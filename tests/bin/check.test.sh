@@ -58,7 +58,7 @@ WORKFLOW
   # doc-discovery pipeline; the discovery-failure case below swaps in a
   # failing stub). basename is the anchor guard's cross-file link resolver.
   # mkdir/rm/touch are the external commands the stub itself runs.
-  for tool in bash dirname basename grep find mkdir rm touch tr locale sed sort awk nproc; do
+  for tool in bash dirname basename grep find mkdir rm touch tr locale sed sort awk nproc head; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cat > "$work/tools/stub" <<'STUB'
@@ -193,12 +193,21 @@ called 'cargo test --all-features --test smoke -- --nocapture filter with spaces
 # With cargo-nextest installed bin/test runs it instead, args intact.
 rm "$work/calls.ready"
 ln -s stub "$work/tools/cargo-nextest"
-(cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
+mkdir -p "$work/cgroup/job"
+printf '0::/job\n' > "$work/cgroup-proc"
+printf '1 0 0:1 / %s/cgroup rw - cgroup2 cgroup rw\n' "$work" > "$work/mountinfo"
+printf '2147483648\n' > "$work/cgroup/job/memory.max"
+printf 'MemTotal: 16777216 kB\n' > "$work/meminfo"
+rm "$work/tools/nproc"
+printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc"
+chmod +x "$work/tools/nproc"
+(cd "$work/repo" && env -u NEXTEST_TEST_THREADS PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
+  CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo" \
   bash bin/test --test smoke -- --nocapture 'filter with spaces')
 called 'cargo nextest run --all-features --test smoke -- --nocapture filter with spaces'
 # nextest's width is planned from CPU and memory, never left at one per core...
 threads=$(<"$work/calls.threads")
-[[ $threads =~ ^[1-9][0-9]*$ ]] && (( threads <= $(nproc) )) \
+[[ $threads == 2 ]] \
   || { echo "FAIL: NEXTEST_TEST_THREADS=$threads is not a planned width"; exit 1; }
 # ...and an explicit width wins.
 rm "$work/calls.ready" "$work/calls.threads"

@@ -51,8 +51,14 @@ run_tests() {
     # "num-test-threads") and the shared-db group stay as configured.
     # shellcheck source=bin/lib/resources.sh
     . bin/lib/resources.sh
-    export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-$(plan_jobs 1)}"
-    echo "bin/test: NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS" >&2
+    local threads=${NEXTEST_TEST_THREADS:-}
+    if [[ -z $threads ]]; then threads=$(plan_jobs 1); fi
+    if [[ -n $threads ]]; then
+      export NEXTEST_TEST_THREADS="$threads"
+      echo "bin/test: NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS" >&2
+    else
+      unset NEXTEST_TEST_THREADS
+    fi
     exec cargo nextest run "$@"
   fi
   cargo_test_args "$@"

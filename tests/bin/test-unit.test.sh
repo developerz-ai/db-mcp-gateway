@@ -13,9 +13,18 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 mkdir -p "$work/repo/bin/lib" "$work/tools"
 cp bin/test "$work/repo/bin/"
 cp bin/lib/dotenv.sh bin/lib/queue.sh bin/lib/resources.sh "$work/repo/bin/lib/"
-for tool in bash dirname awk nproc sed; do
+for tool in bash dirname awk nproc sed head; do
   ln -s "$(command -v "$tool")" "$work/tools/$tool"
 done
+printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc-stub"
+chmod +x "$work/tools/nproc-stub"
+rm "$work/tools/nproc"
+ln -s nproc-stub "$work/tools/nproc"
+mkdir -p "$work/cgroup/job"
+printf '0::/job\n' > "$work/cgroup-proc"
+printf '1 0 0:1 / %s/cgroup rw - cgroup2 cgroup rw\n' "$work" > "$work/mountinfo"
+printf '2147483648\n' > "$work/cgroup/job/memory.max"
+printf 'MemTotal: 16777216 kB\n' > "$work/meminfo"
 cat > "$work/tools/cargo" <<'STUB'
 #!/usr/bin/env bash
 printf '%s %s\n' "${0##*/}" "$*" >> "$CALLS"
@@ -25,7 +34,7 @@ chmod +x "$work/tools/cargo"
 
 unit() {
   : > "$work/calls"
-  (cd "$work/repo" && env -i PATH="$work/tools" CALLS="$work/calls" bash bin/test --unit "$@") > "$work/output" 2>&1
+  (cd "$work/repo" && env -i PATH="$work/tools" CALLS="$work/calls" CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo" bash bin/test --unit "$@") > "$work/output" 2>&1
 }
 
 # No docker stub exists: reaching cargo proves Docker is never probed.
@@ -49,11 +58,15 @@ ln -s cargo "$work/tools/cargo-nextest"
 unit || fail 'bin/test --unit failed with nextest'
 [[ $(<"$work/calls") == 'cargo nextest run --lib --bins --test it_offline --all-features' ]] \
   || fail "unexpected nextest call: $(<"$work/calls")"
-[[ $(<"$work/calls.threads") =~ ^[1-9][0-9]*$ ]] \
+[[ $(<"$work/calls.threads") == 2 ]] \
   || fail "nextest ran without a planned width: $(<"$work/calls.threads")"
 
 unit a:: b:: || fail 'two filters failed with nextest'
 [[ $(<"$work/calls") == 'cargo nextest run --lib --bins --test it_offline --all-features a:: b::' ]] \
   || fail "nextest filters rewritten: $(<"$work/calls")"
+
+rm "$work/calls.threads" "$work/meminfo"
+unit || fail 'missing resource probe must not prevent nextest'
+[[ $(<"$work/calls.threads") == unset ]] || fail 'missing memory probe must leave nextest width unset'
 
 echo 'ok: bin/test --unit'
