@@ -58,7 +58,7 @@ WORKFLOW
   # doc-discovery pipeline; the discovery-failure case below swaps in a
   # failing stub). basename is the anchor guard's cross-file link resolver.
   # mkdir/rm/touch are the external commands the stub itself runs.
-  for tool in bash dirname basename grep find mkdir rm touch tr locale sed sort; do
+  for tool in bash dirname basename grep find mkdir rm touch tr locale sed sort awk nproc; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cat > "$work/tools/stub" <<'STUB'
@@ -83,7 +83,8 @@ case "$name $*" in
     [[ -f $CALLS.ready ]] || { echo 'FAIL: cargo before full-stack readiness'; exit 46; }
     if [[ -n ${EXPECT_FILTER:-} ]]; then
       [[ ${!#} == "$EXPECT_FILTER" ]] || exit 47
-    fi ;;
+    fi
+    [[ $1 != nextest ]] || printf '%s\n' "${NEXTEST_TEST_THREADS-unset}" >> "$CALLS.threads" ;;
   'cargo tree '*)
     printf 'regex-syntax feature "unicode-case"\nregex-syntax feature "unicode-perl"\n' ;;
   'npm run build')
@@ -195,6 +196,14 @@ ln -s stub "$work/tools/cargo-nextest"
 (cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
   bash bin/test --test smoke -- --nocapture 'filter with spaces')
 called 'cargo nextest run --all-features --test smoke -- --nocapture filter with spaces'
+# nextest's width is planned from CPU and memory, never left at one per core...
+threads=$(<"$work/calls.threads")
+[[ $threads =~ ^[1-9][0-9]*$ ]] && (( threads <= $(nproc) )) \
+  || { echo "FAIL: NEXTEST_TEST_THREADS=$threads is not a planned width"; exit 1; }
+# ...and an explicit width wins.
+rm "$work/calls.ready" "$work/calls.threads"
+(cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" NEXTEST_TEST_THREADS=3 bash bin/test --test smoke)
+[[ $(<"$work/calls.threads") == 3 ]] || { echo 'FAIL: explicit NEXTEST_TEST_THREADS was overridden'; exit 1; }
 rm "$work/tools/cargo-nextest"
 # The restored ci.yml parity stages: a mutable action ref fails the SHA-pin
 # scan (real code), and the token scanner's hit (exit 1) and tooling failure

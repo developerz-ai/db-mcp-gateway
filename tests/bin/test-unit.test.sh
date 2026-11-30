@@ -12,13 +12,14 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
 mkdir -p "$work/repo/bin/lib" "$work/tools"
 cp bin/test "$work/repo/bin/"
-cp bin/lib/dotenv.sh bin/lib/queue.sh "$work/repo/bin/lib/"
-for tool in bash dirname; do
+cp bin/lib/dotenv.sh bin/lib/queue.sh bin/lib/resources.sh "$work/repo/bin/lib/"
+for tool in bash dirname awk nproc sed; do
   ln -s "$(command -v "$tool")" "$work/tools/$tool"
 done
 cat > "$work/tools/cargo" <<'STUB'
 #!/usr/bin/env bash
 printf '%s %s\n' "${0##*/}" "$*" >> "$CALLS"
+[[ $1 != nextest ]] || printf '%s\n' "${NEXTEST_TEST_THREADS-unset}" >> "$CALLS.threads"
 STUB
 chmod +x "$work/tools/cargo"
 
@@ -48,6 +49,8 @@ ln -s cargo "$work/tools/cargo-nextest"
 unit || fail 'bin/test --unit failed with nextest'
 [[ $(<"$work/calls") == 'cargo nextest run --lib --bins --test it_offline --all-features' ]] \
   || fail "unexpected nextest call: $(<"$work/calls")"
+[[ $(<"$work/calls.threads") =~ ^[1-9][0-9]*$ ]] \
+  || fail "nextest ran without a planned width: $(<"$work/calls.threads")"
 
 unit a:: b:: || fail 'two filters failed with nextest'
 [[ $(<"$work/calls") == 'cargo nextest run --lib --bins --test it_offline --all-features a:: b::' ]] \
