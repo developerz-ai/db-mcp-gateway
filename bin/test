@@ -44,6 +44,21 @@ cargo_test_args() {
 
 run_tests() {
   if command -v cargo-nextest >/dev/null 2>&1; then
+    # nextest defaults to one test per core; a test process links the whole
+    # gateway, so size the width by memory too (bin/lib/resources.sh,
+    # cgroup-aware). An explicit NEXTEST_TEST_THREADS or -j wins. The
+    # run-alone tests in .config/nextest.toml (threads-required =
+    # "num-test-threads") and the shared-db group stay as configured.
+    # shellcheck source=bin/lib/resources.sh
+    . bin/lib/resources.sh
+    local threads=${NEXTEST_TEST_THREADS:-}
+    if [[ -z $threads ]]; then threads=$(plan_jobs 1); fi
+    if [[ -n $threads ]]; then
+      export NEXTEST_TEST_THREADS="$threads"
+      echo "bin/test: NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS" >&2
+    else
+      unset NEXTEST_TEST_THREADS
+    fi
     exec cargo nextest run "$@"
   fi
   cargo_test_args "$@"

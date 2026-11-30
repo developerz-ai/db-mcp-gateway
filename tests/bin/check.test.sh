@@ -58,7 +58,7 @@ WORKFLOW
   # doc-discovery pipeline; the discovery-failure case below swaps in a
   # failing stub). basename is the anchor guard's cross-file link resolver.
   # mkdir/rm/touch are the external commands the stub itself runs.
-  for tool in bash dirname basename grep find mkdir rm touch tr locale sed sort; do
+  for tool in bash dirname basename grep find mkdir rm touch tr locale sed sort awk nproc head; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cat > "$work/tools/stub" <<'STUB'
@@ -83,7 +83,8 @@ case "$name $*" in
     [[ -f $CALLS.ready ]] || { echo 'FAIL: cargo before full-stack readiness'; exit 46; }
     if [[ -n ${EXPECT_FILTER:-} ]]; then
       [[ ${!#} == "$EXPECT_FILTER" ]] || exit 47
-    fi ;;
+    fi
+    [[ $1 != nextest ]] || printf '%s\n' "${NEXTEST_TEST_THREADS-unset}" >> "$CALLS.threads" ;;
   'cargo tree '*)
     printf 'regex-syntax feature "unicode-case"\nregex-syntax feature "unicode-perl"\n' ;;
   'npm run build')
@@ -192,9 +193,26 @@ called 'cargo test --all-features --test smoke -- --nocapture filter with spaces
 # With cargo-nextest installed bin/test runs it instead, args intact.
 rm "$work/calls.ready"
 ln -s stub "$work/tools/cargo-nextest"
-(cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
+mkdir -p "$work/cgroup/job"
+printf '0::/job\n' > "$work/cgroup-proc"
+printf '1 0 0:1 / %s/cgroup rw - cgroup2 cgroup rw\n' "$work" > "$work/mountinfo"
+printf '2147483648\n' > "$work/cgroup/job/memory.max"
+printf 'MemTotal: 16777216 kB\n' > "$work/meminfo"
+rm "$work/tools/nproc"
+printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc"
+chmod +x "$work/tools/nproc"
+(cd "$work/repo" && env -u NEXTEST_TEST_THREADS PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
+  CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo" \
   bash bin/test --test smoke -- --nocapture 'filter with spaces')
 called 'cargo nextest run --all-features --test smoke -- --nocapture filter with spaces'
+# nextest's width is planned from CPU and memory, never left at one per core...
+threads=$(<"$work/calls.threads")
+[[ $threads == 2 ]] \
+  || { echo "FAIL: NEXTEST_TEST_THREADS=$threads is not a planned width"; exit 1; }
+# ...and an explicit width wins.
+rm "$work/calls.ready" "$work/calls.threads"
+(cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" NEXTEST_TEST_THREADS=3 bash bin/test --test smoke)
+[[ $(<"$work/calls.threads") == 3 ]] || { echo 'FAIL: explicit NEXTEST_TEST_THREADS was overridden'; exit 1; }
 rm "$work/tools/cargo-nextest"
 # The restored ci.yml parity stages: a mutable action ref fails the SHA-pin
 # scan (real code), and the token scanner's hit (exit 1) and tooling failure
