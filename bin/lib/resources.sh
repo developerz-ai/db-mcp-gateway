@@ -10,7 +10,7 @@ _membership() {
   if [[ $1 == v2 ]]; then
     awk '/^0::/ { print substr($0, 4); exit }' "$CGROUP_PROC"
   else
-    awk -F: -v c="$1" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { print $3; exit } }' "$CGROUP_PROC"
+    awk -F: -v c="$1" '{ n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] == c) { print substr($0, length($1) + length($2) + 3); exit } }' "$CGROUP_PROC"
   fi
 }
 
@@ -62,6 +62,11 @@ memory_budget_kib() {
       limit=$(< "$f")
       if [[ $limit =~ ^[0-9]+$ ]] && (( limit / 1024 < kib )); then kib=$((limit / 1024)); fi
     done
+    # v1 exposes inherited limits above the mount root in memory.stat.
+    if [[ -r $dir/memory.stat ]]; then
+      limit=$(awk '$1 == "hierarchical_memory_limit" { print $2; exit }' "$dir/memory.stat")
+      if [[ $limit =~ ^[0-9]+$ ]] && (( limit / 1024 < kib )); then kib=$((limit / 1024)); fi
+    fi
   done < <(_cgroup_dirs v2; _cgroup_dirs memory)
   echo "$kib"
 }

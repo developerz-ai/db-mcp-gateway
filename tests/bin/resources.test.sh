@@ -28,6 +28,20 @@ put memory/job/memory.limit_in_bytes 5368709120
 put cpu,cpuacct/job/cpu.cfs_quota_us 100000
 put cpu,cpuacct/job/cpu.cfs_period_us 100000
 [[ $(plan 0.000001) == 1 ]] || fail 'v1 combined CPU mount'
+rm -rf "$work/root"; mkdir -p "$work/root"
+printf '4:cpu,cpuacct:/tenant/build:worker\n5:memory:/tenant/build:worker\n' > "$work/proc"
+put memory/build:worker/memory.limit_in_bytes 3221225472
+[[ $(plan 1) == 3 ]] || fail 'v1 membership with colon preserves memory leaf'
+put cpu,cpuacct/build:worker/cpu.cfs_quota_us 100000
+put cpu,cpuacct/build:worker/cpu.cfs_period_us 100000
+[[ $(plan 0.000001) == 1 ]] || fail 'v1 membership with colon preserves CPU leaf'
+rm -rf "$work/root"; mkdir -p "$work/root"
+printf '5:memory:/tenant/job\n' > "$work/proc"
+put memory/job/memory.limit_in_bytes 9223372036854771712
+put memory/job/memory.stat $'cache 0\nhierarchical_memory_limit 2147483648\nrss 0'
+[[ $(plan 1) == 2 ]] || fail 'v1 hidden ancestor hierarchical memory limit'
+put memory/job/memory.stat 'hierarchical_memory_limit invalid'
+[[ $(plan 1) == 8 ]] || fail 'invalid hierarchical memory limit ignored'
 MEMINFO_PROC="$work/missing"; export MEMINFO_PROC
 [[ -z $(plan 1) ]] || fail 'missing memory probe must leave width unset'
 MEMINFO_PROC="$work/meminfo"; export MEMINFO_PROC
