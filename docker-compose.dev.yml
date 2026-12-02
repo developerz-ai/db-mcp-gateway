@@ -54,10 +54,10 @@ services:
     volumes:
       - permissions-mysql-data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD"]
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql -h 127.0.0.1 -u \"$$MYSQL_USER\" -D \"$$MYSQL_DATABASE\" -e 'SELECT 1' >/dev/null 2>&1"]
       interval: 3s
       timeout: 3s
-      retries: 20
+      retries: 30
 
   # Mongo target for #58 integration tests. The root user is what tests
   # connect as — production deployments wire a least-privilege read role
