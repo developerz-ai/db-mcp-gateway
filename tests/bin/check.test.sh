@@ -39,6 +39,10 @@ STUB
   # only sees the fixture's minimal ci.yml, not the real pages.yml.
   printf 'echo "pages workflow artifact-handoff regression" >> "$CALLS"\n' \
     > "$work/repo/tests/bin/pages-workflow.test.sh"
+  # The weekly scan contract is invoked by the gate; the real contract test
+  # reads the checked-in workflow, which this minimal fixture does not have.
+  printf 'echo "weekly image-scan contract" >> "$CALLS"\n' \
+    > "$work/repo/tests/bin/weekly-scan-contract.test.sh"
   # One pinned ref and one local action: both halves of the SHA-pin scan's
   # filtering must accept them, or the clean run below fails.
   cat > "$work/repo/.github/workflows/ci.yml" <<'WORKFLOW'
@@ -182,6 +186,8 @@ assert_output 'passed, 0 failed'
 assert_output 'no website/docs tree — nothing to check (pass)'
 # The artifact-handoff regression ran too: the gate's own stage must invoke it.
 called 'pages workflow artifact-handoff regression'
+# The weekly image-scan contract ran too: the gate's own stage must invoke it.
+called 'weekly image-scan contract'
 # Every job ran: the summary must claim no skip.
 assert_output '✓ Local quality checks passed (no publishing or deployment)'
 not_called 'ps --status running'
@@ -298,7 +304,7 @@ done
 fixture
 run_gate 42 FAIL_AT='cargo fmt --all -- --check'
 assert_output 'Jobs not reached'
-for job in 'test' 'cargo audit' 'secret-scan' 'doc-anchor guard' 'pages artifact-handoff regression' 'pages typecheck/build/artifact guard'; do
+for job in 'test' 'cargo audit' 'secret-scan' 'doc-anchor guard' 'pages artifact-handoff regression' 'weekly image-scan contract' 'pages typecheck/build/artifact guard'; do
   assert_not_run "NOT RUN: $job - the gate stopped before this job"
 done
 
@@ -395,7 +401,7 @@ fixture
 printf 'exit 44\n' > "$work/repo/tests/bin/check.test.sh"
 run_gate 44
 # Stopping at the FIRST job names every job the gate never reached.
-for job in 'public-tree guard' 'fmt + clippy' 'test' 'cargo audit' 'secret-scan' 'doc-anchor guard' 'pages artifact-handoff regression' 'pages typecheck/build/artifact guard'; do
+for job in 'public-tree guard' 'fmt + clippy' 'test' 'cargo audit' 'secret-scan' 'doc-anchor guard' 'pages artifact-handoff regression' 'weekly image-scan contract' 'pages typecheck/build/artifact guard'; do
   assert_not_run "NOT RUN: $job - the gate stopped before this job"
 done
 # A VALID fragment resolves and the gate passes. The double-hyphen target is

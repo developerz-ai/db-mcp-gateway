@@ -78,7 +78,9 @@ ENV GIT_SHA=${GIT_SHA}
 RUN cargo build --release --locked
 
 # ---- runtime ----
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+# Distroless Debian 13 (nonroot, glibc). Debian 12's libssl3 3.0.20 carries
+# HIGH CVE-2026-84782 and fails the pinned weekly Trivy scan.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 WORKDIR /app
 
 COPY --from=builder /src/target/release/db-mcp-gateway /usr/local/bin/db-mcp-gateway
