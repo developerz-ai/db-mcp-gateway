@@ -79,14 +79,30 @@ extract_scan_step() {
   fi
 }
 
-# The step runs `docker run <image> image <flags>`. The stub records its argv,
-# prints a fake finding, and exits with $SCAN_RC.
+# Reject any invocation that does not exactly match the scan contract before
+# returning the fixture's Trivy status.
 make_stubs() {
   local bin=$1
   mkdir -p "$bin"
   cat > "$bin/docker" <<'STUB'
 #!/usr/bin/env bash
+expected=(run --rm
+  'aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c'
+  image --no-progress --platform "$EXPECTED_PLATFORM" --ignore-unfixed
+  --severity HIGH,CRITICAL --exit-code 1
+  'ghcr.io/developerz-ai/db-mcp-gateway:latest')
+actual=("$@")
 printf '%s\n' "$@" > "$SCAN_ARGV"
+if [[ $# != ${#expected[@]} ]]; then
+  printf 'unexpected docker argument count: %s\n' "$#" >&2
+  exit 97
+fi
+for ((i = 0; i < ${#expected[@]}; i++)); do
+  if [[ ${actual[i]} != "${expected[i]}" ]]; then
+    printf 'unexpected docker argument at position %s\n' "$((i + 1))" >&2
+    exit 97
+  fi
+done
 printf '%s\n' "$SCAN_OUTPUT"
 exit "$SCAN_RC"
 STUB
@@ -102,6 +118,7 @@ run_scan() {
     GITHUB_REPOSITORY=developerz-ai/db-mcp-gateway \
     GITHUB_STEP_SUMMARY="$work/$label.summary" \
     PLATFORM="$2" \
+    EXPECTED_PLATFORM="$2" \
     SCAN_ARGV="$work/$label.argv" \
     SCAN_OUTPUT="$3" \
     SCAN_RC="$4" \
@@ -122,20 +139,13 @@ exercise_workflow() {
   # Clean Trivy result must not be turned into a failure by the tee wrapper.
   rc=$(run_scan "$label-clean" linux/amd64 'no findings' 0)
   if [[ $rc == 0 ]]; then ok; else bad "$label clean: expected exit 0, got $rc"; fi
-  # Recorded argv proves the image, platform and severity flags reached Trivy.
-  local argv="$work/${label//\//-}-linux-amd64.argv"
-  if [[ -f $argv ]]; then
-    assert_has "$label" "$argv" 'ghcr.io/developerz-ai/db-mcp-gateway:latest'
-    assert_has "$label" "$argv" '--platform'
-    assert_has "$label" "$argv" 'linux/amd64'
-    assert_has "$label" "$argv" '--severity'
-    assert_has "$label" "$argv" 'HIGH,CRITICAL'
-    assert_has "$label" "$argv" '--ignore-unfixed'
-    assert_has "$label" "$argv" '--exit-code'
-    assert_has "$label" "$argv" '1'
-  else
-    bad "$label: docker stub was not invoked"
-  fi
+  for platform in linux/amd64 linux/arm64; do
+    if [[ -f $work/${label//\//-}-${platform//\//-}.argv ]]; then
+      ok
+    else
+      bad "$label $platform: docker stub was not invoked"
+    fi
+  done
 }
 
 make_stubs "$work/bin"
@@ -166,6 +176,26 @@ if old not in source:
 path.write_text(source.replace(old, new, 1))
 PY
 exercise_workflow 'fail-open fixture' "$work/fail-open.yml" 0
+
+# Malformed invocations must be rejected, not treated as Trivy findings.
+for mutation in exit-code platform; do
+  python3 - "$workflow" "$work/$mutation.yml" "$mutation" <<'PY'
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1]).read_text()
+old, new = {
+    'exit-code': ('--exit-code 1 ', '--exit-code 10 '),
+    'platform': ('          docker run --rm', '          PLATFORM=linux/amd64\n          docker run --rm'),
+}[sys.argv[3]]
+if old not in source:
+    raise SystemExit(f'could not mutate {sys.argv[3]}')
+Path(sys.argv[2]).write_text(source.replace(old, new, 1))
+PY
+  extract_scan_step "$work/$mutation.yml" "$work/scan.sh"
+  rc=$(run_scan "mutation-$mutation" linux/arm64 'finding' 1)
+  if [[ $rc == 97 ]]; then ok; else bad "$mutation mutation: expected rejection 97, got $rc"; fi
+done
 
 printf 'weekly image-scan contract: %s passed, %s failed\n' "$pass" "$failed"
 if (( failed > 0 )); then exit 1; fi
