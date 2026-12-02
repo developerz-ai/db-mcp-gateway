@@ -46,6 +46,7 @@ pending_jobs=(
   'secret-scan'
   'doc-anchor guard'
   'pages artifact-handoff regression'
+  'weekly image-scan contract'
   'pages typecheck/build/artifact guard'
 )
 
@@ -201,6 +202,12 @@ job_reached 'pages artifact-handoff regression'
 # Pins the Pages upload/deploy contract: deploy waits for a separate build job
 # that runs the sensitive-asset guard before uploading a named artifact.
 bash tests/bin/pages-workflow.test.sh
+
+echo '→ weekly image-scan contract'
+job_reached 'weekly image-scan contract'
+# Pins the advisory weekly Trivy scan: pinned image and severity flags, both
+# platforms, and a HIGH/CRITICAL finding must still fail the step.
+bash tests/bin/weekly-scan-contract.test.sh
 
 echo '→ website typecheck, build and Pages artifact guard'
 job_reached 'pages typecheck/build/artifact guard'
