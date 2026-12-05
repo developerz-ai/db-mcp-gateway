@@ -135,10 +135,8 @@ release:
   channels: []
 
 escalate:
-  # `breaking_change`: a human decides a change to the MCP tool surface, error codes, config schema
-  # or audit shape that a running deployment must react to. Security needs no entry here: it is one
-  # of the platform's hardcoded asks (security, license, CLA), which this list cannot remove.
-  ask_before_acting: [breaking_change]
+  # Owner ruling 2026-12-05: no category asks a human; the platform's hardcoded asks (security, license, CLA) stay.
+  ask_before_acting: []
 
 # The checkups nothing else triggers. A red `main` reaches the agent through the platform's
 # `cron.base_red_ask`, so there is no `health` schedule (census 2026-11-28: 270 firings, 8 asks, 0 merges).
