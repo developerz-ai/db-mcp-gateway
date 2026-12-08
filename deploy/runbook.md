@@ -284,6 +284,10 @@ An intent row the reaper closed because no completion row arrived. Never answere
 
 The audit store refused a write; the call was refused (nothing is returned unaudited). For a write whose completion row failed, the body says `write: applied` or `unknown`: check the target before retrying. See [GatewayAuditUnavailable](#gatewayauditunavailable).
 
+### `stale_fence`
+
+A fenced `run_query` write, or an `advance_fence`, carried an epoch below the one recorded for its key: another holder took the work over, and the statement never reached the target. The fencing working as designed; not counted by any alert. A steady stream from one caller means it keeps writing after losing its lease — a caller bug. **Checks:** `audit_calls.error_message` names both epochs; `SELECT * FROM write_fences WHERE fence_key = '<key>'` on the state DB. See [spec 03 §Write fences](../website/docs/initial-idea/03-mcp-tools.md#write-fences).
+
 ### `rate_limited`
 
 HTTP 429, per-identity concurrency cap (`requests_shed_total{scope="identity"}`). Not an audit outcome. See [GatewayRequestsShed](#gatewayrequestsshed).

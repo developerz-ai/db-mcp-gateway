@@ -205,6 +205,11 @@ fn silent_grant_reports_gateway_ceilings() {
     assert_eq!(limits[2]["action"], "history_read");
     assert!(limits[2].get("statement_timeout_ms").is_none());
     assert!(limits[0].get("row_limit").is_none());
+    let tools = db["tools"].as_array().unwrap();
+    assert!(
+        tools.contains(&serde_json::json!("advance_fence")),
+        "{tools:?}"
+    );
 }
 
 /// `query_write` on a database without `write_role` is not `writes`

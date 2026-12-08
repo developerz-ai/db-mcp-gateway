@@ -2,7 +2,8 @@
 //! Mongo and SQL gates at the tool edge.
 
 use super::*;
-use crate::tools::audit_dispatch::{Reply, error_outcome};
+use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
+use crate::tools::audit_dispatch::{OutcomeCode, Reply, error_outcome};
 
 #[test]
 fn a_timed_out_write_says_it_may_have_committed() {

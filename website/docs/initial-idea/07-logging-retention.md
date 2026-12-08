@@ -83,6 +83,7 @@ Every target call writes an intent — reads and writes alike (owner decision, p
 | `internal` | tool | Gateway bug; details in the operational log only |
 | `cancelled` | drop guard / tool | Client disconnected, or another call's `cancel_query` stopped it |
 | `audit_unavailable` | dispatch | The audit store refused a write; the drop-guard retry records it |
+| `stale_fence` | tool | A `run_query` write or `advance_fence` whose write-fence epoch is below the recorded one ([03 §Write fences](03-mcp-tools.md#write-fences)); nothing reached the target |
 | `abandoned` | reaper | An intent never got a completion row |
 
 `rate_limited` and `service_overloaded` are HTTP rejections before dispatch and never reach this column (see the carve-out above).

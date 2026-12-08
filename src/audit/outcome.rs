@@ -28,10 +28,13 @@ pub enum OutcomeCode {
     Cancelled,
     Abandoned,
     AuditUnavailable,
+    /// A fenced write whose epoch is below the one recorded for its key:
+    /// another holder owns the work now (spec 03 §Write fences).
+    StaleFence,
 }
 
 impl OutcomeCode {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Success,
         Self::DryRun,
         Self::Forbidden,
@@ -48,6 +51,7 @@ impl OutcomeCode {
         Self::Cancelled,
         Self::Abandoned,
         Self::AuditUnavailable,
+        Self::StaleFence,
     ];
 
     /// The wire / `audit_calls.outcome` spelling (spec 03 §Errors).
@@ -69,6 +73,7 @@ impl OutcomeCode {
             Self::Cancelled => "cancelled",
             Self::Abandoned => "abandoned",
             Self::AuditUnavailable => "audit_unavailable",
+            Self::StaleFence => "stale_fence",
         }
     }
 
@@ -116,6 +121,7 @@ mod tests {
             (OutcomeCode::Cancelled, "cancelled"),
             (OutcomeCode::Abandoned, "abandoned"),
             (OutcomeCode::AuditUnavailable, "audit_unavailable"),
+            (OutcomeCode::StaleFence, "stale_fence"),
         ];
         assert_eq!(expected.len(), OutcomeCode::ALL.len());
         for (code, spelling) in expected {

@@ -76,6 +76,7 @@ binary(it_global) | (binary(it_db) & (
   | test(=refresh_tokens_real_db::expired_chain_is_rejected_and_swept)
   | test(=session_cache_real_db::gc_deletes_long_expired_rows_and_keeps_the_rest)
   | test(=two_replicas_real_db::pruners_on_two_replicas_never_fail_or_touch_retained_rows)
+  | test(=write_fence_e2e::the_sweep_deletes_only_idle_fences)
 ))
 """
 threads-required = "num-test-threads"

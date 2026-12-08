@@ -186,6 +186,11 @@ pub(super) fn database_view(
         .map(|h| action_limits(server.kind, h))
         .collect();
     let mut tools: Vec<&'static str> = limits.iter().flat_map(|l| l.tools.clone()).collect();
+    // `query_write` has no limits entry; its one tool of its own is listed
+    // where a write can land.
+    if writes {
+        tools.push(super::ADVANCE_FENCE);
+    }
     tools.sort_unstable();
     Some(SafeDatabaseView {
         server: server.name.clone(),

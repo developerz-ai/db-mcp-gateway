@@ -1,4 +1,5 @@
-//! Supervised background loops: the audit pruner and the auth state GC.
+//! Supervised background loops: the audit pruner, the auth state GC and the
+//! write-fence sweep.
 //!
 //! Each loop stops when the shutdown token fires and is restarted if it
 //! panics — a panicking prune must not end retention for the life of the pod.
@@ -19,6 +20,7 @@ use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::audit::stream::StreamSinks;
 use db_mcp_gateway::auth::SessionStore;
 use db_mcp_gateway::auth::oauth::{AuthCodes, ClientRegistry, PendingFlows, RefreshTokens};
+use db_mcp_gateway::state::fences;
 
 use super::metrics::held::{held, unix_now_secs};
 
@@ -29,6 +31,11 @@ const PRUNE_MAX_JITTER: Duration = Duration::from_secs(300);
 /// a seq-scan DELETE every tick (plan 101 slice 01 findings 3–4).
 const AUTH_GC_EVERY: Duration = Duration::from_secs(300);
 const RESTART_BACKOFF: Duration = Duration::from_secs(5);
+/// Days a write fence may go untouched before the sweep deletes it. Without
+/// the sweep every unit of work ever fenced keeps its row forever. A holder
+/// that writes again after this long finds no record, so its fence passes as
+/// a first write: this must outlast any lease a caller holds.
+const FENCE_IDLE_DAYS: i32 = 30;
 
 /// Run `make_loop()` until `shutdown`; restart it after a panic.
 pub(crate) fn supervise<F, Fut>(name: &'static str, shutdown: CancellationToken, make_loop: F)
@@ -70,6 +77,39 @@ pub(crate) fn spawn_audit_pruner(pool: PgPool, ttl_days: u32, shutdown: Cancella
             }
         }
     });
+}
+
+/// Hourly write-fence retention sweep on the background pool.
+pub(crate) fn spawn_fence_sweeper(pool: PgPool, shutdown: CancellationToken) {
+    supervise("fence_sweeper", shutdown, move |shutdown| {
+        let pool = pool.clone();
+        async move {
+            let start = Instant::now() + jitter(PRUNE_MAX_JITTER);
+            let mut ticker = interval_at(start, PRUNE_EVERY);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = ticker.tick() => sweep_fences_once(&pool).await,
+                }
+            }
+        }
+    });
+}
+
+async fn sweep_fences_once(pool: &PgPool) {
+    match fences::prune_idle(pool, FENCE_IDLE_DAYS).await {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(
+            rows,
+            idle_days = FENCE_IDLE_DAYS,
+            "deleted idle write fences"
+        ),
+        Err(err) => tracing::error!(
+            class = %db_mcp_gateway::state::connect_error_class(&err),
+            "write fence sweep failed"
+        ),
+    }
 }
 
 /// Two-phase audit reaper (`audit::reaper::run_streaming`) on the background

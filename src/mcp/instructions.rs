@@ -8,7 +8,7 @@ use super::jsonrpc::SERVER_OVERLOADED;
 use super::limits::{result_cap, row_ceiling, run_query_default_rows, timeout_ceiling};
 
 /// What to do on each tool error code an agent can act on.
-const ON_ERROR: [(OutcomeCode, &str); 13] = [
+const ON_ERROR: [(OutcomeCode, &str); 14] = [
     (
         OutcomeCode::Forbidden,
         "no grant for that server, database or action; see list_servers / list_databases",
@@ -40,6 +40,7 @@ const ON_ERROR: [(OutcomeCode, &str); 13] = [
         "the tool is not offered for that server kind",
     ),
     (OutcomeCode::Cancelled, "cancel_query stopped it"),
+    (OutcomeCode::StaleFence, "superseded; stop"),
     (
         OutcomeCode::Unavailable,
         "transient; retry only if `retryable`, else check whether a write landed",

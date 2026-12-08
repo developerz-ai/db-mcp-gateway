@@ -18,7 +18,7 @@ use db_mcp_gateway::transport::tls;
 use startup::{
     AuthGcTargets, Shutdown, build_app_state, connect_state_db, init_logging, install_recorder,
     serve, spawn_audit_pruner, spawn_audit_reaper, spawn_auth_state_gc,
-    spawn_dropped_lines_exporter, spawn_metrics_listener,
+    spawn_dropped_lines_exporter, spawn_fence_sweeper, spawn_metrics_listener,
 };
 
 fn main() -> anyhow::Result<ExitCode> {
@@ -151,6 +151,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         config.audit_retention_days,
         shutdown.stop.clone(),
     );
+    spawn_fence_sweeper(background_db.clone(), shutdown.stop.clone());
     spawn_audit_reaper(
         background_db.clone(),
         app_state.mcp.audit_sinks.clone(),

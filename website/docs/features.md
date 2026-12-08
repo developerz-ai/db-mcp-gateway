@@ -114,13 +114,14 @@ Comprehensive feature breakdown of db-mcp-gateway with technical benefits and im
 
 ### Complete MCP Tool Surface
 
-- **What it does:** Ten MCP tools cover all database interaction patterns
+- **What it does:** Twelve MCP tools cover all database interaction patterns
 - **Tools included:**
   - `list_servers` - Enumerate target servers visible to the caller
   - `list_databases` - Enumerate available databases on a server
   - `describe_schema` - Get table/column metadata with types
   - `sample_table` - Preview data with configurable sample size
-  - `run_query` - Execute SQL with safety limits
+  - `run_query` - Execute SQL with safety limits; a `fence` refuses a write from a superseded lease holder
+  - `advance_fence` - Record a new lease holder's write-fence epoch, so the previous holder's late write is refused
   - `explain` - Get query execution plans
   - `get_query_history` - Retrieve a user's own recent queries from the audit log
   - `table_stats` - Table and index sizes, row estimates, scan and vacuum statistics

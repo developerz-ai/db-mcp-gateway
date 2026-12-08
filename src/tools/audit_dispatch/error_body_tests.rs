@@ -189,6 +189,7 @@ fn every_client_code_has_a_hint() {
         Internal,
         Cancelled,
         AuditUnavailable,
+        StaleFence,
     ] {
         assert!(!hint(code).is_empty(), "{code}");
         let transient = matches!(code, Unavailable | AuditUnavailable | Cancelled);

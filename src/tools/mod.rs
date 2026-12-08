@@ -8,6 +8,7 @@
 //! MUST go through a credential-free view type (see `SafeServerView`); never
 //! serialize a `crate::config::Server` to the wire.
 
+mod advance_fence;
 mod args;
 pub mod audit_dispatch;
 pub mod cancel_query;
@@ -15,6 +16,7 @@ mod context;
 pub mod db_activity;
 pub mod describe_schema;
 pub mod explain;
+mod fence;
 pub mod get_query_history;
 pub mod list_databases;
 pub mod list_servers;
@@ -83,6 +85,7 @@ pub use context::ToolCtx;
 
 // Re-export canonical names so dispatch and the advertised capability can
 // never drift apart.
+pub use crate::mcp::protocol::ADVANCE_FENCE_TOOL as ADVANCE_FENCE;
 pub use crate::mcp::protocol::CANCEL_QUERY_TOOL as CANCEL_QUERY;
 pub use crate::mcp::protocol::DB_ACTIVITY_TOOL as DB_ACTIVITY;
 pub use crate::mcp::protocol::DESCRIBE_SCHEMA_TOOL as DESCRIBE_SCHEMA;
@@ -202,6 +205,7 @@ pub async fn dispatch_call(id: Value, ctx: ToolCtx<'_>, params: Option<Value>) -
             SAMPLE_TABLE => sample_table::run(ctx, id, args).await,
             EXPLAIN => explain::run(ctx, id, args).await,
             RUN_QUERY => run_query::run(ctx, id, args).await,
+            ADVANCE_FENCE => advance_fence::run(ctx, id, args).await,
             GET_QUERY_HISTORY => get_query_history::run(ctx, id, args).await,
             TABLE_STATS => table_stats::run(ctx, id, args).await,
             DB_ACTIVITY => db_activity::run(ctx, id, args).await,
@@ -229,13 +233,14 @@ fn audited_tool_name(name: &str) -> &'static str {
 }
 
 /// Every tool `dispatch_call` routes.
-const ALL_TOOLS: [&str; 11] = [
+const ALL_TOOLS: [&str; 12] = [
     LIST_SERVERS,
     LIST_DATABASES,
     DESCRIBE_SCHEMA,
     SAMPLE_TABLE,
     EXPLAIN,
     RUN_QUERY,
+    ADVANCE_FENCE,
     GET_QUERY_HISTORY,
     TABLE_STATS,
     DB_ACTIVITY,

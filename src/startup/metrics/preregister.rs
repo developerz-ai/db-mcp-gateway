@@ -9,7 +9,7 @@ use metrics::counter;
 
 /// Every code a dispatch can report. `abandoned` is the reaper's, never a
 /// dispatch's. [`exhaustive`] stops a new code from being missed here.
-const DISPATCH_OUTCOMES: [OutcomeCode; 15] = [
+const DISPATCH_OUTCOMES: [OutcomeCode; 16] = [
     OutcomeCode::Success,
     OutcomeCode::DryRun,
     OutcomeCode::Forbidden,
@@ -25,6 +25,7 @@ const DISPATCH_OUTCOMES: [OutcomeCode; 15] = [
     OutcomeCode::Internal,
     OutcomeCode::Cancelled,
     OutcomeCode::AuditUnavailable,
+    OutcomeCode::StaleFence,
 ];
 
 /// The fixed-label counters, plus `tool_calls` for every tool and code.
@@ -101,6 +102,7 @@ pub(super) fn exhaustive(code: OutcomeCode) {
     match code {
         Success | DryRun | Forbidden | ForbiddenSql | PermissionDenied | UndefinedObject
         | InvalidArguments | ReasonRequired | Timeout | SyntaxError | Unavailable
-        | UnsupportedBackend | Internal | Cancelled | AuditUnavailable | Abandoned => {}
+        | UnsupportedBackend | Internal | Cancelled | AuditUnavailable | Abandoned | StaleFence => {
+        }
     }
 }

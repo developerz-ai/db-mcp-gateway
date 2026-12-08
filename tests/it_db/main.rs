@@ -154,4 +154,5 @@ mod tool_errors_body_e2e;
 mod transport_wave2_admin_databases;
 mod two_replicas_real_db;
 mod whoami_e2e;
+mod write_fence_e2e;
 mod write_tier_e2e;

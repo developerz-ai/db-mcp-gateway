@@ -6,6 +6,7 @@
 //! migrate refuses to start the process.
 
 pub mod audit;
+pub mod fences;
 mod migrate;
 pub mod oauth;
 pub mod permissions;
