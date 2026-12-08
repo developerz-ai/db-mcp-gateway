@@ -88,7 +88,10 @@ async fn only_pure_reads_are_annotated_read_only() {
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
         let hints = &tool["annotations"];
-        let mutating = matches!(name, "run_query" | "explain" | "cancel_query");
+        let mutating = matches!(
+            name,
+            "run_query" | "explain" | "cancel_query" | "advance_fence"
+        );
         assert_eq!(hints["readOnlyHint"], !mutating, "{name}: {hints}");
         assert_eq!(hints["openWorldHint"], false, "{name}: {hints}");
         let destructive = mutating.then(|| json!(name == "run_query"));

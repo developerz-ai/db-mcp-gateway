@@ -21,7 +21,7 @@ The dispatch-time log line (`message: "tool dispatched"`, one per `tools/call` t
 | `tool` | string | `run_query` / `explain` / `list_servers` / … |
 | `server` | string | `<server>` from the call args, empty for tools that aren't server-scoped |
 | `db` | string | `<database>` from the call args, empty for tools that aren't database-scoped |
-| `outcome` | string | The audit outcome code: `success`, `dry_run`, `forbidden`, `forbidden_sql`, `permission_denied`, `undefined_object`, `invalid_arguments`, `reason_required`, `timeout`, `syntax_error`, `unavailable`, `unsupported_backend`, `internal`, `cancelled`, `audit_unavailable` (`abandoned` is written only by the reaper) — the full set, [spec 07 §Outcomes](../initial-idea/07-logging-retention.md#outcomes). `rate_limited` / `service_overloaded` are HTTP rejections before dispatch and never appear here |
+| `outcome` | string | The audit outcome code: `success`, `dry_run`, `forbidden`, `forbidden_sql`, `permission_denied`, `undefined_object`, `invalid_arguments`, `reason_required`, `timeout`, `syntax_error`, `unavailable`, `unsupported_backend`, `internal`, `cancelled`, `audit_unavailable`, `stale_fence` (`abandoned` is written only by the reaper) — the full set, [spec 07 §Outcomes](../initial-idea/07-logging-retention.md#outcomes). `rate_limited` / `service_overloaded` are HTTP rejections before dispatch and never appear here |
 | `access` | string | `read` / `write` |
 | `upstream_run_id`, `upstream_actor` | string | The service-token attribution headers, when sent ([headless agents](../usage/headless-agents.md)) |
 | `duration_ms` | integer | Wall-clock the tool took; `0` for outcomes where the tool didn't start (e.g. forbidden before any work) |

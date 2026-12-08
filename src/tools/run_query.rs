@@ -8,24 +8,25 @@
 use std::num::NonZeroU32;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
 use crate::config::{Action, Grant, ServerKind};
-use crate::exec::{Access, ExecQuery, ExecResult, QueryParam};
+use crate::exec::{Access, ExecQuery, QueryParam};
 use crate::mcp::jsonrpc::Response;
+use crate::state::fences::Fence;
 
 use super::ToolCtx;
 use super::args::{LIMIT_AT_LEAST_ONE, parse_arguments};
 use super::audit_dispatch::{
-    AuditHeader, Outcome, OutcomeCode, ToolErrorMessages, WriteEffect, audit_outcome,
-    invalid_arguments, note_timeout_limit, outcome_from_exec_error, reject_arguments,
-    run_audited_with_params, write_state,
+    AuditHeader, Outcome, ToolErrorMessages, WriteEffect, audit_outcome, invalid_arguments,
+    note_timeout_limit, outcome_from_exec_error, reject_arguments, run_audited_with_params,
+    write_state,
 };
+use super::fence::{self, FenceArg};
 use super::query_params::{parse_params, unsupported_for};
+use super::tabular::RowShaping;
 use super::tabular::caps::{ByteCaps, MaxBytes, RowLimit};
-use super::tabular::{RowShaping, rows_outcome};
 use super::target::{effective_row_limit, ensure_reason, forbidden, record_intent, resolve_target};
 
 const TOOL_NAME: &str = "run_query";
@@ -61,21 +62,16 @@ pub struct Arguments {
     /// Values bound to `$1..$n` (Postgres only); see `query_params`.
     #[serde(default)]
     pub params: Vec<Value>,
-}
-
-/// `run_query`'s fields beside the shared row-result ones.
-#[derive(Debug, Serialize)]
-struct WriteFields {
-    /// Rows the write changed; absent for a read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rows_affected: Option<u64>,
-    /// The write was rolled back.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    dry_run: bool,
+    /// Refuse the write when this epoch is below the one recorded for the
+    /// key (spec 03 §Write fences).
+    #[serde(default, deserialize_with = "fence::present")]
+    pub fence: Option<FenceArg>,
 }
 
 const DRY_RUN_NEEDS_WRITE: &str =
     "`dry_run` applies only to an INSERT/UPDATE/DELETE under a query_write grant";
+const FENCE_NEEDS_WRITE: &str =
+    "`fence` applies only to an INSERT/UPDATE/DELETE under a query_write grant, not a dry_run";
 
 pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
     let args: Arguments = match parse_arguments(arguments) {
@@ -102,10 +98,17 @@ pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Respo
             return audit_outcome(ctx, id, header, outcome).await;
         }
     };
-    let (args, params) = (&args, &params);
+    let fence = match args.fence.as_ref().map(FenceArg::validate).transpose() {
+        Ok(fence) => fence,
+        Err(err) => {
+            let outcome = invalid_arguments(id.clone(), &err.to_string());
+            return audit_outcome(ctx, id, header, outcome).await;
+        }
+    };
+    let (args, params, fence) = (&args, &params, fence.as_ref());
     let stored = (!args.params.is_empty()).then_some(args.params.as_slice());
     run_audited_with_params(ctx, id, header, stored, |id, grants| async move {
-        compute_outcome(ctx, id, &grants, &header, args, params).await
+        compute_outcome(ctx, id, &grants, &header, args, params, fence).await
     })
     .await
 }
@@ -117,6 +120,7 @@ async fn compute_outcome(
     header: &AuditHeader<'_>,
     args: &Arguments,
     params: &[QueryParam],
+    fence: Option<&Fence>,
 ) -> Outcome {
     // Constraints come from the read-level merge: it matches *every* grant that
     // applies to this (server, db) — `query_write` included, since it implies
@@ -177,6 +181,9 @@ async fn compute_outcome(
     if args.dry_run && access != Access::ReadWrite {
         return invalid_arguments(id, DRY_RUN_NEEDS_WRITE);
     }
+    if fence.is_some() && (access != Access::ReadWrite || args.dry_run) {
+        return invalid_arguments(id, FENCE_NEEDS_WRITE);
+    }
 
     let row_limit = effective_row_limit(args.limit, constraints.row_limit, DEFAULT_ROW_LIMIT);
     let shaping = RowShaping {
@@ -213,6 +220,14 @@ async fn compute_outcome(
     if let Err(refused) = record_intent(ctx, header, &target, access, stored).await {
         return *refused;
     }
+    // Held across the send: no newer epoch is recorded until it returns.
+    let mut hold = match fence {
+        Some(fence) => match fence::hold_for_write(ctx, &target, fence).await {
+            Ok(hold) => Some(hold),
+            Err(refused) => return *refused,
+        },
+        None => None,
+    };
 
     // Start the wall clock BEFORE pool open so error paths (timeout,
     // unavailable, syntax_error) still surface `duration_ms` in the audit
@@ -228,9 +243,18 @@ async fn compute_outcome(
         request_id: ctx.request.request_id,
     };
     let executed = match ctx.registry.get_or_open(server, database).await {
-        Ok(adapter) => adapter.execute_with_params(query, params).await,
+        Ok(adapter) => {
+            // Dropping `hold` on a refusal rolls it back.
+            if let Err(refused) = fence::confirm(ctx, hold.as_mut()).await {
+                return *refused;
+            }
+            adapter.execute_with_params(query, params).await
+        }
         Err(err) => Err(err),
     };
+    if let Some(hold) = hold {
+        fence::release(ctx, hold).await;
+    }
     let state = write_state(&executed, args.dry_run);
     let (mut outcome, rows_affected) = match executed {
         Ok(result) => {
@@ -256,35 +280,13 @@ async fn compute_outcome(
     outcome
 }
 
-/// A write cut off by the deadline or `cancel_query` may have been cut off
-/// mid-commit: say so in the client message and the audit row instead of
-/// implying nothing happened. A `dry_run` write is exempt — it rolls the
-/// transaction back and cannot commit, so its outcome is never
-/// indeterminate.
-fn note_indeterminate_write(outcome: &mut Outcome, dry_run: bool) {
-    if dry_run || !matches!(outcome.code, OutcomeCode::Timeout | OutcomeCode::Cancelled) {
-        return;
-    }
-    if let Some(message) = outcome.error_message.as_mut() {
-        message.push_str(&format!(" ({WRITE_MAY_HAVE_COMMITTED})"));
-    }
-}
-
-fn result_outcome(id: Value, result: ExecResult, shaping: RowShaping, dry_run: bool) -> Outcome {
-    let fields = WriteFields {
-        rows_affected: result.rows_affected,
-        dry_run,
-    };
-    let mut outcome = rows_outcome(id, result, shaping, fields);
-    if dry_run && outcome.code == OutcomeCode::Success {
-        outcome.code = OutcomeCode::DryRun;
-    }
-    outcome
-}
-
 #[path = "run_query_access.rs"]
 mod access;
 use access::{mongo_access, redis_access, statement_access};
+
+#[path = "run_query_result.rs"]
+mod result;
+use result::{note_indeterminate_write, result_outcome};
 
 #[cfg(test)]
 #[path = "run_query_tests.rs"]

@@ -146,6 +146,9 @@ fn hint(code: OutcomeCode) -> &'static str {
             "this tool is not offered on this server's kind; use run_query"
         }
         OutcomeCode::Cancelled => "cancel_query stopped this call; call again if still needed",
+        OutcomeCode::StaleFence => {
+            "another holder owns this work now; stop, and do not resend this write"
+        }
         OutcomeCode::Internal | OutcomeCode::Abandoned => {
             "a gateway fault: report the request_id to the gateway operator"
         }

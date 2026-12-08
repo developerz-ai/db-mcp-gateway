@@ -8,8 +8,10 @@ use crate::mcp::limits::{
     result_cap, row_ceiling, run_query_default_rows, sample_default_rows, timeout_ceiling,
 };
 use crate::mcp::protocol::{
-    CANCEL_QUERY_TOOL, EXPLAIN_TOOL, RUN_QUERY_TOOL, SAMPLE_TABLE_TOOL, Tool, ToolAnnotations,
+    ADVANCE_FENCE_TOOL, CANCEL_QUERY_TOOL, EXPLAIN_TOOL, RUN_QUERY_TOOL, SAMPLE_TABLE_TOOL, Tool,
+    ToolAnnotations,
 };
+use crate::state::fences::{FENCE_EPOCH_MAX, FENCE_KEY_MAX_BYTES};
 
 const MAX_BYTES_DESCRIPTION: &str = "Cap on the JSON size of the returned rows: the leading \
                                      rows that fit are kept, truncated_by: byte_cap.";
@@ -31,6 +33,31 @@ fn params_schema() -> serde_json::Value {
         // Any JSON value; a type list is beyond some clients' schema support.
         "items": {},
         "description": PARAMS_DESCRIPTION
+    })
+}
+
+const FENCE_DESCRIPTION: &str = "Write fence: `key` names your unit of work, `epoch` your \
+                                 lease on it. A write whose epoch is below the one recorded for \
+                                 the key is refused stale_fence and never sent; otherwise the \
+                                 epoch is recorded.";
+
+/// The `fence` property `run_query` and `advance_fence` share. `maxLength`
+/// counts characters, the gateway bytes: the description says so.
+fn fence_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "key":   { "type": "string", "minLength": 1, "maxLength": FENCE_KEY_MAX_BYTES,
+                       "description": format!(
+                           "1 to {FENCE_KEY_MAX_BYTES} bytes of UTF-8 (not characters); no \
+                            control characters." ) },
+            "epoch": { "type": "integer", "minimum": 0, "maximum": FENCE_EPOCH_MAX,
+                       "description": "At most 2^53 - 1, the largest integer a JSON \
+                                       double keeps exact." }
+        },
+        "required": ["key", "epoch"],
+        "additionalProperties": false,
+        "description": FENCE_DESCRIPTION
     })
 }
 
@@ -118,8 +145,8 @@ pub(super) fn run_query() -> Tool {
              Statement timeout {} (a grant may lower it). \
              Read-only unless a query_write grant allows one INSERT/UPDATE/DELETE \
              on Postgres; `dry_run: true` runs that write and rolls it back (triggers \
-             fire; sequences advance). Mongo \
-             and Redis are always read-only.",
+             fire; sequences advance); `fence` refuses a write from a superseded \
+             holder. Mongo and Redis are always read-only.",
             run_query_default_rows(),
             row_ceiling(),
             result_cap(),
@@ -134,6 +161,7 @@ pub(super) fn run_query() -> Tool {
                 "limit":    { "type": "integer", "minimum": 1 },
                 "params":   params_schema(),
                 "dry_run":  { "type": "boolean", "default": false },
+                "fence":    fence_schema(),
                 "max_bytes":      { "type": "integer", "minimum": 2,
                                     "description": MAX_BYTES_DESCRIPTION },
                 "max_cell_bytes": { "type": "integer", "minimum": 1,
@@ -144,6 +172,31 @@ pub(super) fn run_query() -> Tool {
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::mutating(true),
+    }
+}
+
+pub(super) fn advance_fence() -> Tool {
+    Tool {
+        name: ADVANCE_FENCE_TOOL,
+        title: "Advance write fence",
+        description: "Record your epoch for a write-fence key without writing, when you \
+                      take over a unit of work: from then on a run_query write fenced \
+                      with a lower epoch is refused stale_fence. A lower epoch than the \
+                      recorded one is itself refused stale_fence. Needs query_write; \
+                      sends nothing to the database."
+            .to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "server":   { "type": "string" },
+                "database": { "type": "string" },
+                "fence":    fence_schema(),
+                "reason":   { "type": "string", "description": REASON_DESCRIPTION }
+            },
+            "required": ["server", "database", "fence"],
+            "additionalProperties": false
+        }),
+        annotations: ToolAnnotations::mutating(false),
     }
 }
 

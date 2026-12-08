@@ -192,6 +192,18 @@ async fn list_databases_reports_effective_grant_fields() {
     let sandbox = &databases[1];
     assert_eq!(sandbox["name"], "sandbox");
     assert_eq!(sandbox["writes"], true);
+    assert!(
+        sandbox["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("advance_fence"))
+    );
+    assert!(
+        !app["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("advance_fence"))
+    );
     assert_eq!(sandbox["limits"][1]["row_limit"], 100_000);
     assert_eq!(sandbox["limits"][1]["statement_timeout_ms"], 30_000);
 

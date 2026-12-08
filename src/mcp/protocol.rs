@@ -22,6 +22,7 @@ pub const DESCRIBE_SCHEMA_TOOL: &str = "describe_schema";
 pub const SAMPLE_TABLE_TOOL: &str = "sample_table";
 pub const EXPLAIN_TOOL: &str = "explain";
 pub const RUN_QUERY_TOOL: &str = "run_query";
+pub const ADVANCE_FENCE_TOOL: &str = "advance_fence";
 pub const GET_QUERY_HISTORY_TOOL: &str = "get_query_history";
 pub const TABLE_STATS_TOOL: &str = "table_stats";
 pub const DB_ACTIVITY_TOOL: &str = "db_activity";

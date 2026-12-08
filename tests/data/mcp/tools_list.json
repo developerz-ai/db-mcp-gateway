@@ -186,7 +186,7 @@
     {
       "name": "run_query",
       "title": "Run query",
-      "description": "Run one statement under your grants. `sql` depends on the server kind (see its description). Returns columns, rows, truncated, row_limit, elapsed_ms and, for a write, rows_affected. Rows: default 1,000, `limit` up to 100,000, a grant may lower both; a result stops at 32 MiB. When `truncated`, `truncated_by` says which cap hit and `hint` how to page for the rest. Statement timeout 30 s (a grant may lower it). Read-only unless a query_write grant allows one INSERT/UPDATE/DELETE on Postgres; `dry_run: true` runs that write and rolls it back (triggers fire; sequences advance). Mongo and Redis are always read-only.",
+      "description": "Run one statement under your grants. `sql` depends on the server kind (see its description). Returns columns, rows, truncated, row_limit, elapsed_ms and, for a write, rows_affected. Rows: default 1,000, `limit` up to 100,000, a grant may lower both; a result stops at 32 MiB. When `truncated`, `truncated_by` says which cap hit and `hint` how to page for the rest. Statement timeout 30 s (a grant may lower it). Read-only unless a query_write grant allows one INSERT/UPDATE/DELETE on Postgres; `dry_run: true` runs that write and rolls it back (triggers fire; sequences advance); `fence` refuses a write from a superseded holder. Mongo and Redis are always read-only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -214,6 +214,29 @@
             "type": "boolean",
             "default": false
           },
+          "fence": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "1 to 256 bytes of UTF-8 (not characters); no control characters."
+              },
+              "epoch": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "At most 2^53 - 1, the largest integer a JSON double keeps exact."
+              }
+            },
+            "required": [
+              "key",
+              "epoch"
+            ],
+            "additionalProperties": false,
+            "description": "Write fence: `key` names your unit of work, `epoch` your lease on it. A write whose epoch is below the one recorded for the key is refused stale_fence and never sent; otherwise the epoch is recorded."
+          },
           "max_bytes": {
             "type": "integer",
             "minimum": 2,
@@ -239,6 +262,60 @@
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "advance_fence",
+      "title": "Advance write fence",
+      "description": "Record your epoch for a write-fence key without writing, when you take over a unit of work: from then on a run_query write fenced with a lower epoch is refused stale_fence. A lower epoch than the recorded one is itself refused stale_fence. Needs query_write; sends nothing to the database.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "fence": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "1 to 256 bytes of UTF-8 (not characters); no control characters."
+              },
+              "epoch": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "At most 2^53 - 1, the largest integer a JSON double keeps exact."
+              }
+            },
+            "required": [
+              "key",
+              "epoch"
+            ],
+            "additionalProperties": false,
+            "description": "Write fence: `key` names your unit of work, `epoch` your lease on it. A write whose epoch is below the one recorded for the key is refused stale_fence and never sent; otherwise the epoch is recorded."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server",
+          "database",
+          "fence"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
         "openWorldHint": false
       }
     },

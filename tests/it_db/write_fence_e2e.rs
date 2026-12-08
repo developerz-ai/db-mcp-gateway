@@ -1,0 +1,671 @@
+//! Write fences (spec 03 §Write fences): a `run_query` write carrying a fence
+//! whose epoch is below the one recorded for its key is refused
+//! `stale_fence` and never reaches the target; `advance_fence` records a new
+//! holder's epoch before it writes; the row lock a fenced write holds across
+//! its send keeps a newer epoch from being recorded while an older write is
+//! still in flight.
+//!
+//! Needs the state and target Postgres (`bin/dev up`).
+
+use std::time::Duration;
+
+use crate::common::audit::latest_audit;
+use crate::common::gateway::{LoggedInGateway, spawn_logged_in};
+use crate::common::idp::MockUser;
+use crate::common::pg_target::ensure_read_role;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+const FENCE_YAML: &str = r#"
+servers:
+  - name: target
+    kind: postgres
+    description: E2E target DB
+    host: localhost
+    port: __TARGET_PORT__
+    tls: insecure
+    databases:
+      - name: app
+        role: dbmcp_test_ro
+        password: ro-dev-only
+        write_role: app
+        write_password: app-dev-only
+
+permissions:
+  - group: writers
+    grants:
+      - { server: target, database: app, action: query_write }
+  - group: readers
+    grants:
+      - { server: target, database: app, action: query_read }
+"#;
+
+/// A logged-in caller in `group`, a scratch log table on the target, and a
+/// fence key no other test uses.
+struct Fixture {
+    gw: LoggedInGateway,
+    target: PgPool,
+    table: String,
+    key: String,
+}
+
+impl Fixture {
+    async fn new(group: &str) -> Self {
+        let yaml = crate::common::pg_target::config_yaml(FENCE_YAML);
+        Self::with_yaml(group, &yaml).await
+    }
+
+    /// [`Self::new`] on a gateway booted from `yaml` (ports already filled).
+    async fn with_yaml(group: &str, yaml: &str) -> Self {
+        ensure_read_role().await;
+        let user = MockUser {
+            sub: format!("fence-{}", uuid::Uuid::new_v4().simple()),
+            email: "fence-e2e@example.com".into(),
+            groups: vec![group.into()],
+        };
+        let gw = spawn_logged_in(yaml, user).await;
+        let target = PgPool::connect(&crate::common::env::target_db_url())
+            .await
+            .expect("target-db reachable; run `bin/dev up`");
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let table = format!("fence_e2e_{suffix}");
+        // `seq` comes from a sequence: a statement that reached the target
+        // advances it even if it then failed, so an untouched sequence proves
+        // nothing was sent.
+        for sql in [
+            format!("CREATE TABLE \"{table}\" (seq bigserial PRIMARY KEY, epoch bigint)"),
+            format!("INSERT INTO \"{table}\" (seq, epoch) VALUES (0, 0)"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&target)
+                .await
+                .expect("scratch table");
+        }
+        Self {
+            gw,
+            target,
+            table,
+            key: format!("work:{suffix}"),
+        }
+    }
+
+    async fn call(&self, tool: &str, args: Value) -> Value {
+        self.spawn_call(tool, args).await.expect("call task")
+    }
+
+    /// The call on its own task, so the test can watch the databases while it
+    /// is in flight.
+    fn spawn_call(&self, tool: &str, args: Value) -> tokio::task::JoinHandle<Value> {
+        let mut arguments = json!({ "server": "target", "database": "app" });
+        for (name, value) in args.as_object().expect("object") {
+            arguments[name] = value.clone();
+        }
+        let (url, bearer, tool) = (self.gw.url.clone(), self.gw.bearer.clone(), tool.to_owned());
+        tokio::spawn(async move { post(&url, &bearer, &tool, arguments).await })
+    }
+
+    /// Wait until a backend of `pool` whose query starts with `prefix` is
+    /// waiting on a lock.
+    async fn until_lock_wait(pool: &PgPool, prefix: &str) {
+        let deadline = tokio::time::Instant::now() + LOCK_WAIT_DEADLINE;
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND starts_with(query, $1))",
+            )
+            .bind(prefix)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no backend ever waited on a lock running {prefix:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn touched_at(&self) -> chrono::DateTime<chrono::Utc> {
+        sqlx::query_scalar(
+            "SELECT touched_at FROM write_fences \
+             WHERE server_name = 'target' AND database_name = 'app' AND fence_key = $1",
+        )
+        .bind(&self.key)
+        .fetch_one(&self.gw.state_db)
+        .await
+        .unwrap()
+    }
+
+    /// Append a row tagged `epoch`, fenced at `epoch`.
+    async fn write(&self, epoch: u64) -> Value {
+        let sql = format!("INSERT INTO \"{}\" (epoch) VALUES ({epoch})", self.table);
+        let fence = json!({ "key": self.key, "epoch": epoch });
+        self.call("run_query", json!({ "sql": sql, "fence": fence }))
+            .await
+    }
+
+    async fn advance(&self, epoch: u64) -> Value {
+        let fence = json!({ "key": self.key, "epoch": epoch });
+        self.call("advance_fence", json!({ "fence": fence })).await
+    }
+
+    /// Epochs of the rows written through the gateway, in landing order.
+    async fn landed(&self) -> Vec<i64> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT epoch FROM \"{}\" WHERE seq > 0 ORDER BY seq",
+            self.table
+        )))
+        .fetch_all(&self.target)
+        .await
+        .unwrap()
+    }
+
+    /// Whether any statement has drawn from the table's sequence.
+    async fn sequence_touched(&self) -> bool {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT is_called FROM \"{}_seq_seq\"",
+            self.table
+        )))
+        .fetch_one(&self.target)
+        .await
+        .unwrap()
+    }
+
+    async fn recorded(&self) -> Option<i64> {
+        sqlx::query_scalar(
+            "SELECT epoch FROM write_fences \
+             WHERE server_name = 'target' AND database_name = 'app' AND fence_key = $1",
+        )
+        .bind(&self.key)
+        .fetch_optional(&self.gw.state_db)
+        .await
+        .unwrap()
+    }
+
+    async fn latest(&self, tool: &str, label: &str) -> db_mcp_gateway::audit::AuditRow {
+        latest_audit(&self.gw.state_db, &self.gw.user_sub, tool, label).await
+    }
+
+    async fn finish(self) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE \"{}\"",
+            self.table
+        )))
+        .execute(&self.target)
+        .await
+        .expect("drop scratch table");
+        sqlx::query("DELETE FROM write_fences WHERE fence_key = $1")
+            .bind(&self.key)
+            .execute(&self.gw.state_db)
+            .await
+            .expect("drop fence row");
+    }
+}
+
+/// Only a stuck run waits this long: the waits below end in milliseconds.
+const LOCK_WAIT_DEADLINE: Duration = Duration::from_secs(30);
+
+async fn post(url: &str, bearer: &str, tool: &str, arguments: Value) -> Value {
+    reqwest::Client::new()
+        .post(format!("{url}/mcp"))
+        .bearer_auth(bearer)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+fn payload(response: &Value) -> Value {
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("text content: {response}"));
+    serde_json::from_str(text).expect("payload is valid JSON")
+}
+
+fn assert_success(response: &Value) {
+    assert_eq!(response["result"]["isError"], false, "{response}");
+}
+
+fn assert_stale(response: &Value) {
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let body = payload(response);
+    assert_eq!(body["code"], "stale_fence", "{response}");
+    assert_eq!(body["retryable"], false, "{response}");
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_stale_epoch_is_refused_and_the_target_sees_no_statement() {
+    let fx = Fixture::new("writers").await;
+    assert_success(&fx.advance(5).await);
+
+    let resp = fx.write(4).await;
+    assert_stale(&resp);
+    let body = payload(&resp);
+    assert_eq!(body["write"], "not_applied", "{resp}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("epoch 5"), "{message}");
+
+    assert!(
+        !fx.sequence_touched().await,
+        "a refused write reached the target"
+    );
+    assert!(fx.landed().await.is_empty());
+    assert_eq!(fx.recorded().await, Some(5), "a stale fence moves nothing");
+    let row = fx.latest("run_query", "stale write").await;
+    assert_eq!(row.outcome, "stale_fence");
+    assert_eq!(row.rows_affected, None);
+    fx.finish().await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_equal_or_higher_epoch_passes_and_advances() {
+    let fx = Fixture::new("writers").await;
+
+    for epoch in [1, 1, 3] {
+        let resp = fx.write(epoch).await;
+        assert_success(&resp);
+        assert_eq!(payload(&resp)["rows_affected"], 1, "{resp}");
+        assert_eq!(fx.recorded().await, Some(epoch.try_into().unwrap()));
+        assert_eq!(
+            fx.latest("run_query", "fenced write").await.outcome,
+            "success"
+        );
+    }
+    assert_stale(&fx.write(2).await);
+    assert_eq!(fx.landed().await, vec![1, 1, 3]);
+    assert_eq!(fx.recorded().await, Some(3));
+    fx.finish().await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_advance_refuses_the_old_holders_late_write() {
+    let fx = Fixture::new("writers").await;
+    assert_success(&fx.write(1).await);
+
+    let resp = fx.advance(2).await;
+    assert_success(&resp);
+    assert_eq!(payload(&resp), json!({ "key": fx.key, "epoch": 2 }));
+    let row = fx.latest("advance_fence", "advance").await;
+    assert_eq!(row.outcome, "success");
+    assert_eq!(row.sql, Some(format!("epoch 2 key {}", fx.key)));
+
+    assert_stale(&fx.write(1).await);
+    assert_stale(&fx.advance(1).await);
+    assert_eq!(
+        fx.latest("advance_fence", "stale advance").await.outcome,
+        "stale_fence"
+    );
+    assert_success(&fx.advance(2).await);
+    assert_success(&fx.write(2).await);
+    assert_eq!(fx.landed().await, vec![1, 2]);
+    fx.finish().await;
+}
+
+/// The fenced write holds the key's row lock while its statement is in the
+/// target, so an advance to a newer epoch waits for it to land. Synchronised
+/// on what the databases report, never on elapsed time: serial, because the
+/// state-side wait is found by its statement text, which another fence test
+/// could share.
+#[tokio::test]
+#[serial_test::serial(world)]
+async fn a_newer_advance_waits_for_an_older_write_in_flight() {
+    let fx = Fixture::new("writers").await;
+    // Hold the target table, so the epoch-1 write blocks inside the target.
+    let mut blocker = fx.target.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE \"{}\" IN EXCLUSIVE MODE",
+        fx.table
+    )))
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let fence = json!({ "key": fx.key, "epoch": 1 });
+    let old = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
+    // The write holds the fence and is blocked inside the target.
+    Fixture::until_lock_wait(&fx.target, &sql).await;
+
+    let fence = json!({ "key": fx.key, "epoch": 2 });
+    let new = fx.spawn_call("advance_fence", json!({ "fence": fence }));
+    // The advance is blocked on the fence row the write holds.
+    Fixture::until_lock_wait(&fx.gw.state_db, "INSERT INTO write_fences").await;
+    assert!(!old.is_finished() && !new.is_finished());
+    assert_eq!(fx.recorded().await, Some(1), "epoch 2 recorded mid-write");
+
+    blocker.commit().await.unwrap();
+    assert_success(&old.await.unwrap());
+    assert_success(&new.await.unwrap());
+    assert_eq!(fx.recorded().await, Some(2));
+    assert_stale(&fx.write(1).await);
+    assert_eq!(fx.landed().await, vec![1]);
+    let row = fx.latest("run_query", "late write").await;
+    assert_eq!(row.outcome, "stale_fence");
+    let row = fx.latest("advance_fence", "waited advance").await;
+    assert_eq!(row.outcome, "success");
+    fx.finish().await;
+}
+
+/// A refused advance changes nothing, not even the retention clock; an
+/// accepted one, equal epoch included, refreshes it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_stale_advance_leaves_the_retention_clock_alone() {
+    let fx = Fixture::new("writers").await;
+    assert_success(&fx.advance(5).await);
+    sqlx::query(
+        "UPDATE write_fences SET touched_at = now() - interval '10 days' WHERE fence_key = $1",
+    )
+    .bind(&fx.key)
+    .execute(&fx.gw.state_db)
+    .await
+    .unwrap();
+    let before = fx.touched_at().await;
+
+    assert_stale(&fx.advance(4).await);
+    assert_stale(&fx.write(4).await);
+    assert_eq!(
+        fx.touched_at().await,
+        before,
+        "a stale fence moved touched_at"
+    );
+    let row = fx.latest("advance_fence", "stale advance").await;
+    assert_eq!(row.outcome, "stale_fence");
+
+    assert_success(&fx.advance(5).await);
+    assert!(
+        fx.touched_at().await > before,
+        "an equal epoch refreshes retention"
+    );
+    fx.finish().await;
+}
+
+/// Writers at two epochs race on one key: once the higher one is recorded,
+/// no lower write lands after it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn concurrent_writers_never_land_a_lower_epoch_after_a_higher_one() {
+    let fx = Fixture::new("writers").await;
+    for round in 0..10_u64 {
+        let low = 2 * round + 1;
+        let high = low + 1;
+        let writes = (0..6).map(|i| fx.write(if i % 2 == 0 { low } else { high }));
+        for resp in futures::future::join_all(writes).await {
+            let ok = resp["result"]["isError"] == false;
+            assert!(ok || payload(&resp)["code"] == "stale_fence", "{resp}");
+        }
+    }
+    let landed = fx.landed().await;
+    assert!(
+        landed.windows(2).all(|pair| pair[0] <= pair[1]),
+        "a lower epoch landed after a higher one: {landed:?}"
+    );
+    assert_eq!(fx.recorded().await, Some(20));
+    let row = fx.latest("run_query", "racing writes").await;
+    assert!(
+        ["success", "stale_fence"].contains(&row.outcome.as_str()),
+        "{}",
+        row.outcome
+    );
+    fx.finish().await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_write_without_a_fence_is_unchanged() {
+    let fx = Fixture::new("writers").await;
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (7)", fx.table);
+    let resp = fx.call("run_query", json!({ "sql": sql })).await;
+    assert_success(&resp);
+    assert_eq!(payload(&resp)["rows_affected"], 1, "{resp}");
+    assert_eq!(fx.latest("run_query", "unfenced").await.outcome, "success");
+    assert_eq!(fx.landed().await, vec![7]);
+    assert_eq!(fx.recorded().await, None, "no fence, no record");
+    fx.finish().await;
+}
+
+/// A fence only means something on a write that can land: on a read, a
+/// `dry_run`, or malformed, it is refused `invalid_arguments`, audited.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_fence_off_a_real_write_is_invalid_arguments() {
+    let fx = Fixture::new("writers").await;
+    let insert = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let fence = json!({ "key": fx.key, "epoch": 1 });
+    let cases = [
+        json!({ "sql": "SELECT 1", "fence": fence }),
+        json!({ "sql": insert, "dry_run": true, "fence": fence }),
+        json!({ "sql": insert, "fence": { "key": "", "epoch": 1 } }),
+        json!({ "sql": insert, "fence": null }),
+        json!({ "sql": insert, "fence": { "key": "k", "epoch": u64::MAX } }),
+        // Past 2^53 - 1 a JSON client's double rounds two epochs to one.
+        json!({ "sql": insert, "fence": { "key": "k", "epoch": 9_007_199_254_740_992_u64 } }),
+        json!({ "sql": insert, "fence": { "key": "k", "epoch": -1 } }),
+        json!({ "sql": insert, "fence": { "key": "k", "epoch": 1, "x": 1 } }),
+    ];
+    for args in cases {
+        let resp = fx.call("run_query", args.clone()).await;
+        assert_eq!(resp["error"]["code"], -32602, "{args} → {resp}");
+        let row = fx.latest("run_query", "bad fence").await;
+        assert_eq!(row.outcome, "invalid_arguments", "{args}");
+    }
+    assert!(!fx.sequence_touched().await);
+    assert_eq!(fx.recorded().await, None);
+    fx.finish().await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn advance_needs_query_write() {
+    let fx = Fixture::new("readers").await;
+    let resp = fx.advance(1).await;
+    assert_eq!(payload(&resp)["code"], "forbidden", "{resp}");
+    assert_eq!(
+        fx.latest("advance_fence", "reader").await.outcome,
+        "forbidden"
+    );
+    assert_eq!(fx.recorded().await, None);
+    fx.finish().await;
+}
+
+/// A TCP forwarder to the target that lets no connection through until the
+/// test opens its gate, and reports each one that arrives: a deterministic
+/// point where a call has taken its fence hold and waits for the target.
+struct GatedTarget {
+    port: u16,
+    arrived: tokio::sync::mpsc::UnboundedReceiver<()>,
+    gate: tokio::sync::watch::Sender<bool>,
+}
+
+impl GatedTarget {
+    async fn start() -> Self {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let (arrivals, arrived) = tokio::sync::mpsc::unbounded_channel();
+        let (gate, opened) = tokio::sync::watch::channel(false);
+        let upstream = ("localhost", crate::common::pg_target::target_port());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = socket.accept().await {
+                let _ = arrivals.send(());
+                let mut opened = opened.clone();
+                tokio::spawn(async move {
+                    if opened.wait_for(|open| *open).await.is_err() {
+                        return;
+                    }
+                    let Ok(mut server) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+        Self {
+            port,
+            arrived,
+            gate,
+        }
+    }
+
+    fn open(&self) {
+        self.gate.send_replace(true);
+    }
+}
+
+/// End to end: a fenced write whose hold session dies while it waits for its
+/// target connection is refused at the pre-send check, and the target sees
+/// nothing. Serial: the hold's backend is found by its statement text.
+#[tokio::test]
+#[serial_test::serial(world)]
+async fn a_write_whose_hold_dies_before_the_send_is_refused_unsent() {
+    let mut target = GatedTarget::start().await;
+    let yaml = FENCE_YAML.replace(
+        crate::common::pg_target::PORT_PLACEHOLDER,
+        &target.port.to_string(),
+    );
+    let fx = Fixture::with_yaml("writers", &yaml).await;
+
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let fence = json!({ "key": fx.key, "epoch": 1 });
+    let write = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
+    // The adapter opens on the first call: its connection reaching the gate
+    // means the write holds the fence and waits for the target.
+    target
+        .arrived
+        .recv()
+        .await
+        .expect("the write reached the target");
+    let killed: bool = sqlx::query_scalar(
+        "SELECT bool_or(pg_terminate_backend(pid)) FROM pg_stat_activity \
+         WHERE state = 'idle in transaction' AND starts_with(query, 'INSERT INTO write_fences')",
+    )
+    .fetch_one(&fx.gw.state_db)
+    .await
+    .unwrap();
+    assert!(killed, "found the hold's backend");
+    target.open();
+
+    let resp = write.await.unwrap();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let body = payload(&resp);
+    assert_eq!(body["code"], "unavailable", "{resp}");
+    assert_eq!(body["write"], "not_applied", "{resp}");
+    assert!(
+        !fx.sequence_touched().await,
+        "a write without its hold reached the target"
+    );
+    assert!(fx.landed().await.is_empty());
+    let row = fx.latest("run_query", "lost hold").await;
+    assert_eq!(row.outcome, "unavailable");
+    assert_eq!(fx.recorded().await, Some(1), "the committed advance stays");
+    fx.finish().await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_advance_with_a_bad_fence_is_invalid_arguments() {
+    let fx = Fixture::new("writers").await;
+    for fence in [
+        Value::Null,
+        json!({ "key": fx.key, "epoch": 9_007_199_254_740_992_u64 }),
+        json!({ "key": "", "epoch": 1 }),
+    ] {
+        let resp = fx.call("advance_fence", json!({ "fence": fence })).await;
+        assert_eq!(resp["error"]["code"], -32602, "{fence} → {resp}");
+        let row = fx.latest("advance_fence", "bad fence").await;
+        assert_eq!(row.outcome, "invalid_arguments", "{fence}");
+    }
+    assert_eq!(fx.recorded().await, None);
+    fx.finish().await;
+}
+
+/// A hold whose state session died (a failover, a killed backend) no longer
+/// holds the lock: `confirm` says so, so the write is refused unsent.
+/// Serial: the hold's backend is found by its statement text.
+#[tokio::test]
+#[serial_test::serial(world)]
+async fn a_lost_hold_fails_its_confirm() {
+    use db_mcp_gateway::state::fences::{self, Fence, FenceEpoch, FenceKey, FenceScope};
+    let pool = crate::common::env::state_pool().await;
+    let key = format!("lost:{}", uuid::Uuid::new_v4().simple());
+    let fence = Fence {
+        key: FenceKey::parse(&key).unwrap(),
+        epoch: FenceEpoch::try_from(1).unwrap(),
+    };
+    let scope = FenceScope {
+        server: "lost",
+        database: "db",
+    };
+
+    let mut live = fences::hold(&pool, scope, &fence).await.unwrap().unwrap();
+    live.confirm().await.expect("a live hold confirms");
+    live.release().await.unwrap();
+
+    let mut lost = fences::hold(&pool, scope, &fence).await.unwrap().unwrap();
+    let killed: bool = sqlx::query_scalar(
+        "SELECT bool_or(pg_terminate_backend(pid)) FROM pg_stat_activity \
+         WHERE state = 'idle in transaction' AND starts_with(query, 'INSERT INTO write_fences')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(killed, "found the hold's backend");
+    assert!(lost.confirm().await.is_err(), "a dead hold confirmed");
+    drop(lost);
+
+    sqlx::query("DELETE FROM write_fences WHERE fence_key = $1")
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// The retention sweep deletes fences idle past the cutoff and keeps the rest.
+#[tokio::test]
+#[serial_test::serial(world)]
+async fn the_sweep_deletes_only_idle_fences() {
+    let pool = crate::common::env::state_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let (idle, fresh) = (format!("idle:{suffix}"), format!("fresh:{suffix}"));
+    for (key, age_days) in [(&idle, 31), (&fresh, 29)] {
+        sqlx::query(
+            "INSERT INTO write_fences (server_name, database_name, fence_key, epoch, touched_at) \
+             VALUES ('sweep', 'db', $1, 1, now() - make_interval(days => $2))",
+        )
+        .bind(key)
+        .bind(age_days)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let deleted = db_mcp_gateway::state::fences::prune_idle(&pool, 30)
+        .await
+        .unwrap();
+    assert!(deleted >= 1, "{deleted}");
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT fence_key FROM write_fences WHERE fence_key IN ($1, $2)")
+            .bind(&idle)
+            .bind(&fresh)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, vec![fresh.clone()]);
+    sqlx::query("DELETE FROM write_fences WHERE fence_key = $1")
+        .bind(&fresh)
+        .execute(&pool)
+        .await
+        .unwrap();
+}

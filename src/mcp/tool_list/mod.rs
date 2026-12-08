@@ -26,6 +26,7 @@ impl ToolsListResult {
                 query::sample_table(),
                 query::explain(),
                 query::run_query(),
+                query::advance_fence(),
                 catalog::get_query_history(),
                 catalog::table_stats(),
                 catalog::db_activity(),
