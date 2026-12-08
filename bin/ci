@@ -95,11 +95,19 @@ finish() {
 }
 trap finish EXIT
 
-# Shared box: cap cargo's build parallelism by default. A dedicated machine
-# lifts it with `CARGO_BUILD_JOBS=$(nproc) bin/check`; otherwise the gate's
-# compile is held to two cores whatever the machine has.
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-
+# Shared box: size the gate's workers from the same effective memory budget
+# bin/test uses. The plan is printed once so a peak can be tied to its workers.
+# An explicit CARGO_BUILD_JOBS still wins.
+# shellcheck source=bin/lib/resources.sh
+. bin/lib/resources.sh
+verify_plan=$(plan_verify_workers) || true
+if [[ -n $verify_plan ]]; then
+  printf 'verify-plan: %s\n' "$(printf '%s\n' "$verify_plan" | tr '\n' ' ')"
+fi
+if [[ -z ${CARGO_BUILD_JOBS:-} ]]; then
+  planned_build_jobs=$(verify_plan_value cargo_build_jobs <<<"$verify_plan")
+  if [[ -n $planned_build_jobs ]]; then export CARGO_BUILD_JOBS="$planned_build_jobs"; fi
+fi
 job_reached 'orchestration regression'
 # tests/bin/check.test.sh replaces this entry in its own fixture; the real
 # script never recurses into the gate.

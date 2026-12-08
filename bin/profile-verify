@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# bin/profile-verify — sample the whole-tree RSS of the verify entry point.
+# Reports a peak against the 10240 MiB budget target and fails above 16384 MiB.
+#
+# Usage: bin/profile-verify [options] [command [args...]]
+#   command              Command to run and sample (default: bin/check).
+#   --fixture DIR        Report a fixture of proc-like snapshots, run no command.
+#   --interval SECONDS   Sampling interval (default: 0.1).
+#   --target MIB         Budget target (default: 10240).
+#   --limit MIB          Hard cap; exit 1 when exceeded (default: 16384).
+#   --help               Show this help.
+#
+# Fixtures hold one directory per sample (ordered by name), each with
+# <pid>/status (VmRSS), <pid>/comm, <pid>/cmdline (NUL- or newline-separated)
+# and <pid>/task/<pid>/children (descendant pids, one per line).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+interval=0.1
+target_mib=10240
+limit_mib=16384
+fixture=''
+
+usage() { sed -n '2,14p' "$0"; }
+
+while (( $# > 0 )); do
+  case "$1" in
+    --fixture) [[ $# -ge 2 ]] || { echo 'profile-verify: --fixture needs a directory' >&2; exit 2; }; fixture=$2; shift 2 ;;
+    --interval) [[ $# -ge 2 ]] || { echo 'profile-verify: --interval needs a value' >&2; exit 2; }; interval=$2; shift 2 ;;
+    --target) [[ $# -ge 2 ]] || { echo 'profile-verify: --target needs a value' >&2; exit 2; }; target_mib=$2; shift 2 ;;
+    --limit) [[ $# -ge 2 ]] || { echo 'profile-verify: --limit needs a value' >&2; exit 2; }; limit_mib=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "profile-verify: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+for value in "$target_mib" "$limit_mib"; do
+  [[ $value =~ ^[1-9][0-9]*$ ]] || { echo "profile-verify: invalid MiB threshold '$value'" >&2; exit 2; }
+done
+if [[ $interval =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] && [[ $interval != 0 && $interval != 0.0 ]]; then
+  :
+else
+  echo "profile-verify: invalid sampling interval '$interval'" >&2
+  exit 2
+fi
+
+# The first process class matching a pid wins; the root shell stays "other".
+class_of() {
+  local comm=$1 cmdline=$2
+  # Node's workers have a full cmdline; a nextest binary has a truncated comm
+  # but an argv[0] under target/debug (NULs are normalised to spaces).
+  case $cmdline in
+    *node*|*docusaurus*|*tsc*|*npm*) echo node/docusaurus/tsc; return ;;
+    */deps/*|*/test/*|*/tests/*|*/target/debug/*|*/target/release/*) ;;
+    *) case $comm in
+    node|npm|tsc|docusaurus) echo node/docusaurus/tsc; return ;;
+         cargo|rustc|rustdoc) echo rustc/cargo; return ;;
+       esac ;;
+  esac
+  case $cmdline in
+    *nextest*) echo nextest\ test\ binaries; return ;;
+    *rustc*|*cargo*|*rustdoc*) echo rustc/cargo; return ;;
+    */deps/*|*/test/*|*/tests/*|*/target/debug/*|*/target/release/*|*it_db-*|*it_offline-*) echo nextest\ test\ binaries; return ;;
+    *node*|*docusaurus*|*tsc*|*npm*) echo node/docusaurus/tsc; return ;;
+  esac
+  echo other
+}
+
+# One sample is held in memory, never written to disk: a full gate runs for
+# minutes and a snapshot per 0.1 s would fill the box with millions of files.
+# Reading /proc with bash builtins also keeps the sampler itself cheap; counting
+# every process on a shared box would measure other people's work, not this run.
+declare -A rss=() comms=() cmds=() kids=()
+declare -a pid_list=()
+
+read_rss() {
+  local file=$1 line
+  rss_kib=0
+  while IFS= read -r line; do
+    [[ $line == VmRSS:* ]] || continue
+    read -r _ rss_kib _ <<<"$line"
+    break
+  done < "$file"
+  [[ $rss_kib =~ ^[0-9]+$ ]] || rss_kib=0
+}
+
+sample_live() {
+  local status pid arg children
+  rss=(); comms=(); cmds=(); kids=(); pid_list=()
+  for status in /proc/[0-9]*/status; do
+    [[ -r $status ]] || continue
+    pid=${status#/proc/}; pid=${pid%/status}
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    read_rss "$status"
+    rss[$pid]=$rss_kib
+    comms[$pid]=''
+    [[ ! -r /proc/$pid/comm ]] || read -r "comms[$pid]" < "/proc/$pid/comm" || true
+    cmds[$pid]=''
+    if [[ -r /proc/$pid/cmdline ]]; then
+      while IFS= read -r -d '' arg; do cmds[$pid]+="$arg "; done < "/proc/$pid/cmdline"
+    fi
+    kids[$pid]=''
+    children="/proc/$pid/task/$pid/children"
+    [[ ! -r $children ]] || read -r "kids[$pid]" < "$children" || true
+    pid_list+=("$pid")
+  done
+}
+
+sample_fixture() {
+  local dir=$1 status pid children_file cmd_file comm_file
+  rss=(); comms=(); cmds=(); kids=(); pid_list=()
+  for status in "$dir"/*/status; do
+    [[ -f $status ]] || continue
+    pid=${status%/status}; pid=${pid##*/}
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    read_rss "$status"
+    rss[$pid]=$rss_kib
+    comm_file="$dir/$pid/comm"
+    comms[$pid]=''
+    [[ ! -f $comm_file ]] || IFS= read -r "comms[$pid]" < "$comm_file" || true
+    cmd_file="$dir/$pid/cmdline"
+    cmds[$pid]=''
+    [[ ! -f $cmd_file ]] || cmds[$pid]=$(tr '\0' ' ' < "$cmd_file")
+    kids[$pid]=''
+    children_file="$dir/$pid/task/$pid/children"
+    [[ ! -f $children_file ]] || kids[$pid]=$(tr '\n' ' ' < "$children_file")
+    pid_list+=("$pid")
+  done
+}
+
+# With a root pid, walk only that process and its descendants. Fixture samples
+# have no designated root and treat every pid in the directory as one.
+measure_sample() {
+  local root=${1:-}
+  local -a queue=() seen=()
+  local pid child comm cmdline class known total=0 stale=0
+  local -A contrib=()
+  contrib['rustc/cargo']=0
+  contrib['node/docusaurus/tsc']=0
+  contrib['nextest test binaries']=0
+  contrib['other']=0
+  if [[ -n $root ]]; then
+    queue=("$root")
+  else
+    queue=("${pid_list[@]}")
+  fi
+  while (( ${#queue[@]} > 0 )); do
+    pid=${queue[0]}
+    queue=("${queue[@]:1}")
+    known=0
+    for child in "${seen[@]}"; do [[ $child == "$pid" ]] && known=1 && break; done
+    (( known == 0 )) || continue
+    seen+=("$pid")
+    # A child that exited before its status was read is counted once as stale.
+    if [[ -z ${rss[$pid]+set} ]]; then
+      stale=$((stale + 1))
+      continue
+    fi
+    total=$((total + rss[$pid]))
+    class=$(class_of "${comms[$pid]:-}" "${cmds[$pid]:-}")
+    contrib[$class]=$(( ${contrib[$class]:-0} + rss[$pid] ))
+    for child in ${kids[$pid]:-}; do
+      [[ $child =~ ^[0-9]+$ ]] || continue
+      queue+=("$child")
+    done
+  done
+  printf '%s %s %s %s %s %s\n' "$total" "${contrib[rustc/cargo]}" \
+    "${contrib[node/docusaurus/tsc]}" "${contrib['nextest test binaries']}" \
+    "${contrib[other]}" "$stale"
+}
+
+summarise_fixture() {
+  local dir=$1 sample best=0 best_dir='' line count=0
+  local best_rust=0 best_node=0 best_nextest=0 best_other=0 best_stale=0
+  local values total rust node nextest other stale
+  while IFS= read -r sample; do
+    [[ -d "$dir/$sample" ]] || continue
+    sample_fixture "$dir/$sample"
+    line=$(measure_sample '')
+    read -r total rust node nextest other stale <<<"$line"
+    count=$((count + 1))
+    if (( total > best )); then
+      best=$total; best_dir=$sample; best_rust=$rust; best_node=$node
+      best_nextest=$nextest; best_other=$other; best_stale=$stale
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+  [[ -n $best_dir ]] || { echo 'profile-verify: fixture has no process snapshots' >&2; exit 2; }
+  echo "$((best / 1024)) $((best_rust / 1024)) $((best_node / 1024)) $((best_nextest / 1024)) $((best_other / 1024)) $best_stale $count"
+}
+
+print_report() {
+  local mode=$1 samples=$2 peak=$3 rust=$4 node=$5 nextest=$6 other=$7 stale=$8
+  echo "mode=$mode samples=$samples stale=$stale"
+  echo "whole-tree peak=${peak} MiB"
+  echo "contributor rustc/cargo=${rust} MiB"
+  echo "contributor nextest test binaries=${nextest} MiB"
+  echo "contributor node/docusaurus/tsc=${node} MiB"
+  echo "contributor other=${other} MiB"
+  if (( peak > limit_mib )); then
+    echo "verdict above hard cap ${limit_mib} MiB: ${peak} MiB"
+    return 1
+  fi
+  if (( peak > target_mib )); then
+    echo "verdict above target ${target_mib} MiB but below hard cap ${limit_mib} MiB: ${peak} MiB"
+    return 0
+  fi
+  echo "verdict within ${target_mib} MiB target: ${peak} MiB"
+}
+
+if [[ -n $fixture ]]; then
+  for tool in tr find sort; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "profile-verify: '$tool' is required" >&2; exit 75; }
+  done
+  read -r peak rust node nextest other stale samples \
+    < <(summarise_fixture "$fixture")
+  print_report fixture "$samples" "$peak" "$rust" "$node" "$nextest" "$other" "$stale"
+  exit $?
+fi
+
+(( $# > 0 )) || set -- bin/check
+"$@" &
+child=$!
+samples=0
+peak=0
+rust=0; node=0; nextest=0; other=0; stale=0
+while :; do
+  sample_live
+  line=$(measure_sample "$child")
+  read -r total sample_rust sample_node sample_nextest sample_other sample_stale <<<"$line"
+  samples=$((samples + 1))
+  if (( total > peak )); then
+    peak=$total; rust=$sample_rust; node=$sample_node
+    nextest=$sample_nextest; other=$sample_other; stale=$sample_stale
+  fi
+  kill -0 "$child" 2>/dev/null || break
+  sleep "$interval"
+done
+set +e
+wait "$child"
+command_rc=$?
+set -e
+
+peak=$((peak / 1024)); rust=$((rust / 1024)); node=$((node / 1024))
+nextest=$((nextest / 1024)); other=$((other / 1024))
+print_report process "$samples" "$peak" "$rust" "$node" "$nextest" "$other" "$stale"
+report_rc=$?
+echo "command exit=$command_rc samples=$samples"
+if (( report_rc != 0 )); then exit "$report_rc"; fi
+exit "$command_rc"

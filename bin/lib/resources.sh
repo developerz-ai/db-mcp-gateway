@@ -100,3 +100,56 @@ plan_jobs() {
   awk -v c="$cpus" -v k="$kib" -v g="$gib_per_job" 'BEGIN {
     m = int(k / 1048576 / g); j = (m < c) ? m : c; if (j < 1) j = 1; print j }'
 }
+
+# Verify-gate workers share one budget. The cgroup/host probe is a hard cap;
+# the ceiling keeps the whole toolchain (build + test + target processes) below
+# the verify target. GATE_MEMORY_CEILING_MIB overrides the ceiling on a box with
+# more headroom; an empty probe leaves every planned width unset.
+
+gate_memory_kib() {
+  local kib ceiling
+  kib=$(memory_budget_kib) || return 0
+  [[ $kib =~ ^[1-9][0-9]*$ ]] || return 0
+  if [[ -n ${GATE_MEMORY_CEILING_MIB:-} ]]; then
+    [[ $GATE_MEMORY_CEILING_MIB =~ ^[1-9][0-9]*$ ]] || return 0
+    ceiling=$((GATE_MEMORY_CEILING_MIB * 1024))
+    (( kib < ceiling )) || kib=$ceiling
+  else
+    # Default ceiling reserves headroom under the 10240 MiB verify target:
+    # the build, nextest processes and the target DB all share this box.
+    ceiling=$((5120 * 1024))
+    (( kib < ceiling )) || kib=$ceiling
+  fi
+  echo "$kib"
+}
+
+# Shares the effective budget between the build jobs and nextest. Both are
+# sized from the same cgroup cap and CPU quota. Empty output means a probe was
+# unavailable, so callers leave the corresponding width unset.
+plan_verify_workers() {
+  local kib cpus mib build threads
+  kib=$(gate_memory_kib) || return 0
+  [[ -n $kib ]] || return 0
+  cpus=$(cpu_budget) || return 0
+  [[ -n $cpus ]] || return 0
+  mib=$((kib / 1024))
+  build=$((mib / 2048))
+  threads=$((mib / 1024))
+  (( build < 1 )) && build=1
+  (( threads < 1 )) && threads=1
+  (( build < cpus )) || build=$cpus
+  (( threads < cpus )) || threads=$cpus
+  printf 'memory_budget_mib=%s\n' "$mib"
+  printf 'cargo_build_jobs=%s\n' "$build"
+  printf 'nextest_threads=%s\n' "$threads"
+}
+
+verify_plan_value() {
+  local key=$1 line
+  while IFS= read -r line; do
+    [[ $line == "$key="* ]] || continue
+    printf '%s\n' "${line#"$key="}"
+    return 0
+  done < <(plan_verify_workers)
+  return 0
+}

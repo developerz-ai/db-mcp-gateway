@@ -280,12 +280,13 @@ quality jobs in [ci.yml](.github/workflows/ci.yml) and validation in
 |---|---|
 | `ci.yml` / `fmt` | `bin/lint`: `cargo fmt --all -- --check`, then the job's SHA-pin scan — same anchoring, 40-hex allow regex and local-action exemption as the workflow's step; each grep's status is checked on its own, so a scan that cannot read `.github/workflows` fails closed instead of reporting an empty result |
 | `ci.yml` / `clippy` | `bin/lint`: debug all-target/all-feature clippy and release all-feature clippy, both `-D warnings`; `bin/check-scrub-features` checks the non-dev regex feature graph |
-| `ci.yml` / `test` | `bin/test`: `cargo nextest run --all-targets --all-features` when cargo-nextest is installed, else `cargo test` with the same flags, including bench-harness tests, real-DB setup and argument forwarding |
+| `ci.yml` / `test` | `bin/test`: `cargo nextest run --all-targets --all-features` when cargo-nextest is installed, else `cargo test` with the same flags, including bench-harness tests, real-DB setup and argument forwarding; nextest width derives from the shared cgroup-aware memory budget and CPU quota, and an explicit `NEXTEST_TEST_THREADS` or `-j` wins |
 | `ci.yml` / `audit` | `cargo audit` — CI's exact command; no advisory is ignored, on the command line or in `.cargo/audit.toml` (the one config cargo-audit reads) |
 | `ci.yml` / `secret-scan` | `bin/secret-scan`, the script the workflow (and `.githooks/pre-commit`, with `--staged`) runs: every tracked file's contents, file names and symlink targets, fail-closed (exit 2) when the scan cannot run, reporting a hit by location (`path:line` or a masked path) and never by the matched credential — plus the regex regression run from the same script CI runs (`bash tests/bin/secret-scan-regex.test.sh`) |
 | `pages.yml` / `build` | In `website/`: `npm run typecheck` and `npm run build` |
 | `pages.yml` / pre-upload artifact guard | Post-build sensitive/config-asset denylist over `website/build/` |
 | Local orchestration regression | `bash tests/bin/check.test.sh`: temporary fixture checkouts and command stubs, no real DB mocks or recursive full-gate execution |
+| Local peak-RSS profiler | `bin/profile-verify [command...]`: samples the verify command and all its descendants from `/proc`, reports the whole-tree peak and top process classes, and fails above the hard cap; `--fixture DIR` reports a saved proc tree with no gate, Docker, DB or toolchain |
 
 The gate installs nothing. It separates two kinds of missing prerequisite:
 
@@ -300,6 +301,27 @@ The gate installs nothing. It separates two kinds of missing prerequisite:
   Pages job). A missing one makes that one job report
   `NOT RUN: <job> - <reason> (<how to enable it>)`; the gate keeps grading every
   other job and still reaches a verdict.
+
+The gate sizes its workers from one cgroup-aware effective memory budget
+(`bin/lib/resources.sh`): `bin/ci` derives `CARGO_BUILD_JOBS` from it instead
+of using a fixed 2, and `bin/test` derives nextest's width from the same
+budget. An explicit `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS` or `-j` always
+wins; if the memory or CPU probes are unavailable, that width is left unset.
+`bin/ci` prints exactly one startup line beginning `verify-plan:`, carrying
+`memory_budget_mib=<N>`, `cargo_build_jobs=<N>` and `nextest_threads=<N>`, so
+a measured peak can be tied to the workers that produced it. The budget
+ceiling defaults to 5120 MiB of headroom (override with
+`GATE_MEMORY_CEILING_MIB`), targeting a whole-tree peak of **10240 MiB** with
+a hard cap of **16384 MiB**.
+
+The request-supplied baseline whole-tree peak is **11996 MiB**, above the
+target. Its contributors are rustc during clippy/build, linked nextest test
+binaries, and node/docusaurus/tsc workers. Reproduce a comparable measurement
+with `bin/profile-verify bin/check`; the peak is the largest single-instant
+sum of RSS across the launched process and its descendants (other processes on
+a shared box are excluded), and the report
+compares it with both thresholds. `bin/profile-verify` exits nonzero above
+16384 MiB; exceeding 10240 MiB alone is a report, not a gate failure.
 
 A job that runs and fails keeps its own non-zero exit code — a red gate is
 never converted into a skip. Every job that did not run is named in the output

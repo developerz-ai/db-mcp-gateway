@@ -106,13 +106,40 @@ STUB
   for tool in cargo cargo-audit docker node npm rustc cc make git python3; do
     ln -s stub "$work/tools/$tool"
   done
+  # Deterministic resource probes for the verify-plan startup line. The host's
+  # real cgroup and meminfo must not decide the fixture's expected numbers.
+  # Replace the symlink created by basic(): resources.sh shells out directly.
+  rm -f "$work/tools/nproc"
+  mkdir -p "$work/cgroup/job"
+  printf '0::/job\n' > "$work/cgroup-proc"
+  printf '1 0 0:1 / %s/cgroup rw - cgroup2 cgroup rw\n' "$work" > "$work/mountinfo"
+  printf '2147483648\n' > "$work/cgroup/job/memory.max"
+  printf 'MemTotal: 16777216 kB\n' > "$work/meminfo"
+  printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc"
+  chmod +x "$work/tools/nproc"
   : > "$work/calls"
+  : > "$work/calls.jobs"
+  # Probe the gate's own planner in the copied bin/ci: log the value it
+  # exports, independent of a CARGO_BUILD_JOBS inherited from the caller.
+  python3 - "$work/repo/bin/ci" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+marker = "job_reached 'orchestration regression'"
+probe = "printf 'CARGO_BUILD_JOBS=%s\\n' \"${CARGO_BUILD_JOBS-unset}\" >> \"$CALLS_JOBS\"\n"
+assert marker in s
+p.write_text(s.replace(marker, probe + marker, 1))
+PY
 }
 
 run_gate() {
   local expected=$1 rc=0
   shift
-  (cd "$work/repo" && env PATH="$work/tools" HOME="$work" CALLS="$work/calls" "$@" bash bin/check) > "$work/output" 2>&1 || rc=$?
+  (cd "$work/repo" && env -u CARGO_BUILD_JOBS PATH="$work/tools" HOME="$work" CALLS="$work/calls" \
+    CALLS_JOBS="$work/calls.jobs" \
+    CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" \
+    MEMINFO_PROC="$work/meminfo" "$@" bash bin/check) > "$work/output" 2>&1 || rc=$?
   if [[ $rc != "$expected" ]]; then
     printf 'FAIL: expected exit %s, got %s\n' "$expected" "$rc"
     # Output is fixture-only, but avoid printing simulated token diagnostics.
@@ -190,6 +217,21 @@ called 'pages workflow artifact-handoff regression'
 called 'weekly image-scan contract'
 # Every job ran: the summary must claim no skip.
 assert_output '✓ Local quality checks passed (no publishing or deployment)'
+# The gate prints one plan from the shared effective budget and exports its
+# build width; the fixture's 2 GiB cgroup cap and 8 CPUs give 1 build job.
+plan_line=$(grep -c '^verify-plan: ' "$work/output" || true)
+[[ $plan_line == 1 ]] || fail "expected exactly one verify-plan line, got $plan_line"
+assert_output 'verify-plan: memory_budget_mib=2048 cargo_build_jobs=1 nextest_threads=2'
+grep -qF 'CARGO_BUILD_JOBS=1' "$work/calls.jobs" \
+  || { echo "FAIL: planned CARGO_BUILD_JOBS was not exported: $(cat "$work/calls.jobs")"; exit 1; }
+# An explicit override must win over the plan.
+fixture
+run_gate 0 CARGO_BUILD_JOBS=6
+grep -qF 'CARGO_BUILD_JOBS=6' "$work/calls.jobs" \
+  || { echo 'FAIL: explicit CARGO_BUILD_JOBS was overridden'; exit 1; }
+assert_output 'verify-plan: memory_budget_mib=2048 cargo_build_jobs=1 nextest_threads=2'
+fixture
+run_gate 0
 not_called 'ps --status running'
 # Readiness is rechecked even for an already-started stack; quoted args survive.
 rm "$work/calls.ready"

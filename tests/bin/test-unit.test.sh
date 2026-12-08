@@ -59,11 +59,17 @@ unit || fail 'bin/test --unit failed with nextest'
 [[ $(<"$work/calls") == 'cargo nextest run --lib --bins --test it_offline --all-features' ]] \
   || fail "unexpected nextest call: $(<"$work/calls")"
 [[ $(<"$work/calls.threads") == 2 ]] \
-  || fail "nextest ran without a planned width: $(<"$work/calls.threads")"
+  || fail "nextest width is not from the shared budget: $(<"$work/calls.threads")"
 
 unit a:: b:: || fail 'two filters failed with nextest'
 [[ $(<"$work/calls") == 'cargo nextest run --lib --bins --test it_offline --all-features a:: b::' ]] \
   || fail "nextest filters rewritten: $(<"$work/calls")"
+
+rm -f "$work/calls.threads"
+(cd "$work/repo" && env -i PATH="$work/tools" CALLS="$work/calls" NEXTEST_TEST_THREADS=5 \
+  CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo" \
+  bash bin/test --unit) > "$work/output" 2>&1 || fail 'explicit nextest width failed'
+[[ $(<"$work/calls.threads") == 5 ]] || fail 'explicit NEXTEST_TEST_THREADS was overridden'
 
 rm "$work/calls.threads" "$work/meminfo"
 unit || fail 'missing resource probe must not prevent nextest'

@@ -11,6 +11,7 @@ chmod +x "$work/tools/nproc"
 printf 'MemTotal:       16777216 kB\n' > "$work/meminfo"
 export PATH="$work/tools:$PATH" CGROUP_PROC="$work/proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo"
 plan() { plan_jobs "$1"; }
+verify() { verify_plan_value "$1"; }
 put() { mkdir -p "$(dirname "$work/root/$1")"; printf '%s\n' "$2" > "$work/root/$1"; }
 . bin/lib/resources.sh
 printf '0::/tenant/job/child\n' > "$work/proc"
@@ -45,6 +46,44 @@ put memory/job/memory.stat 'hierarchical_memory_limit invalid'
 MEMINFO_PROC="$work/missing"; export MEMINFO_PROC
 [[ -z $(plan 1) ]] || fail 'missing memory probe must leave width unset'
 MEMINFO_PROC="$work/meminfo"; export MEMINFO_PROC
+printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc"
+chmod +x "$work/tools/nproc"
+# The gate planner shares the cgroup cap with plan_jobs but uses 2 GiB per
+# build job and 1 GiB per test process.
+rm -rf "$work/root"; mkdir -p "$work/root"
+printf '0::/tenant/job\n' > "$work/proc"
+printf '1 0 0:1 /tenant %s/root rw - cgroup2 cgroup rw\n' "$work" > "$work/mountinfo"
+put job/memory.max 3221225472
+put job/cpu.max '800000 100000'
+[[ $(verify memory_budget_mib) == 3072 ]] || fail 'v2 gate memory budget'
+[[ $(verify cargo_build_jobs) == 1 ]] || fail 'cgroup memory limits build jobs below CPU'
+[[ $(verify nextest_threads) == 3 ]] || fail 'cgroup memory limits nextest threads'
+# A big host is capped by the configured gate ceiling, reserving headroom.
+put job/memory.max 17179869184
+[[ $(verify memory_budget_mib) == 5120 ]] || fail 'gate ceiling default reserves headroom'
+[[ $(verify cargo_build_jobs) == 2 ]] || fail 'gate ceiling caps build jobs'
+[[ $(verify nextest_threads) == 5 ]] || fail 'gate ceiling caps nextest threads'
+GATE_MEMORY_CEILING_MIB=4096
+[[ $(verify memory_budget_mib) == 4096 ]] || fail 'configured gate ceiling'
+[[ $(verify cargo_build_jobs) == 2 ]] || fail 'configured gate ceiling caps build jobs'
+[[ $(verify nextest_threads) == 4 ]] || fail 'configured gate ceiling caps nextest threads'
+unset GATE_MEMORY_CEILING_MIB
+# An ancestor limit still applies through the v1 memory mount root. Use a
+# fresh root so no quota left by an earlier case can leak into this one.
+rm -rf "$work/root"; mkdir -p "$work/root"
+printf '4:cpu,cpuacct:/job\n5:memory:/job\n' > "$work/proc"
+printf '1 0 0:1 / %s/root/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct\n2 0 0:2 / %s/root/memory rw - cgroup cgroup rw,memory\n' "$work" "$work" > "$work/mountinfo"
+put memory/job/memory.limit_in_bytes 4294967296
+put cpu,cpuacct/job/cpu.cfs_quota_us 400000
+put cpu,cpuacct/job/cpu.cfs_period_us 100000
+[[ $(verify memory_budget_mib) == 4096 ]] || fail 'v1 ancestor gate memory limit'
+[[ $(verify cargo_build_jobs) == 2 ]] || fail 'v1 ancestor limit plans build jobs'
+[[ $(verify nextest_threads) == 4 ]] || fail 'v1 ancestor limit plans nextest threads'
+MEMINFO_PROC="$work/missing"; export MEMINFO_PROC
+[[ -z $(verify memory_budget_mib) ]] || fail 'missing memory probe leaves gate width unset'
+MEMINFO_PROC="$work/meminfo"; export MEMINFO_PROC
 printf '#!/usr/bin/env bash\nexit 1\n' > "$work/tools/nproc"
-[[ -z $(plan 1) ]] || fail 'failed CPU probe must leave width unset'
+chmod +x "$work/tools/nproc"
+[[ -z $(verify nextest_threads) ]] || fail 'failed CPU probe leaves gate width unset'
+[[ -z $(plan 1) ]] || fail 'failed CPU probe must leave legacy width unset'
 echo 'ok: bin/lib/resources.sh'
