@@ -4,7 +4,8 @@
 //!
 //! The target is a separate database, so the guarantee is ordering, not
 //! cross-database atomicity: once epoch N is recorded, no write fenced below N
-//! reaches the target afterwards. Two steps give it:
+//! is sent to the target afterwards (an older write already in flight can still
+//! land late through the two edges documented below). Two steps give it:
 //!
 //! 1. [`advance`] records `max(recorded, epoch)` in its own committed
 //!    transaction. The record survives even when the caller disconnects
