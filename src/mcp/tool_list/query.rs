@@ -11,7 +11,7 @@ use crate::mcp::protocol::{
     ADVANCE_FENCE_TOOL, CANCEL_QUERY_TOOL, EXPLAIN_TOOL, RUN_QUERY_TOOL, SAMPLE_TABLE_TOOL, Tool,
     ToolAnnotations,
 };
-use crate::state::fences::FENCE_KEY_MAX_BYTES;
+use crate::state::fences::{FENCE_EPOCH_MAX, FENCE_KEY_MAX_BYTES};
 
 const MAX_BYTES_DESCRIPTION: &str = "Cap on the JSON size of the returned rows: the leading \
                                      rows that fit are kept, truncated_by: byte_cap.";
@@ -41,13 +41,19 @@ const FENCE_DESCRIPTION: &str = "Write fence: `key` names your unit of work, `ep
                                  the key is refused stale_fence and never sent; otherwise the \
                                  epoch is recorded.";
 
-/// The `fence` property `run_query` and `advance_fence` share.
+/// The `fence` property `run_query` and `advance_fence` share. `maxLength`
+/// counts characters, the gateway bytes: the description says so.
 fn fence_schema() -> serde_json::Value {
     json!({
         "type": "object",
         "properties": {
-            "key":   { "type": "string", "minLength": 1, "maxLength": FENCE_KEY_MAX_BYTES },
-            "epoch": { "type": "integer", "minimum": 0, "maximum": i64::MAX }
+            "key":   { "type": "string", "minLength": 1, "maxLength": FENCE_KEY_MAX_BYTES,
+                       "description": format!(
+                           "1 to {FENCE_KEY_MAX_BYTES} bytes of UTF-8 (not characters); no \
+                            control characters." ) },
+            "epoch": { "type": "integer", "minimum": 0, "maximum": FENCE_EPOCH_MAX,
+                       "description": "At most 2^53 - 1, the largest integer a JSON \
+                                       double keeps exact." }
         },
         "required": ["key", "epoch"],
         "additionalProperties": false,

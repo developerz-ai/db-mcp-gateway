@@ -22,11 +22,25 @@
 //! A dropped call (client disconnect) rolls the hold back while its target
 //! statement is being cancelled; one already committing can then land after a
 //! newer epoch is recorded. Step 1 still keeps every lower epoch out.
+//!
+//! The lock is only as durable as the hold's state session: a failover,
+//! restart or killed backend ends it. [`FenceHold::confirm`] checks the
+//! session right before the send; a session lost after that check, while the
+//! statement waits for a target connection or runs, can let a newer epoch be
+//! recorded first. Only enforcing the epoch inside the target transaction
+//! would close that, and the gateway writes nothing to a target but the
+//! caller's statement.
 
 use sqlx::{PgPool, Postgres, Transaction};
 
 /// Longest byte length of a fence key.
 pub const FENCE_KEY_MAX_BYTES: usize = 256;
+
+/// Highest epoch accepted: 2^53 - 1, the largest integer a JSON number keeps
+/// exactly in a client that parses numbers as doubles (JavaScript). Above it,
+/// two epochs can reach the gateway as one value and an old lease would pass
+/// as the new one.
+pub const FENCE_EPOCH_MAX: u64 = (1 << 53) - 1;
 
 /// `SET LOCAL` for every fence transaction. The request pool's 10 s
 /// statement timeout would fail an advance queued behind a fenced write that
@@ -49,7 +63,7 @@ const ADVANCE_SQL: &str = "INSERT INTO write_fences (server_name, database_name,
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FenceKey(String);
 
-/// A holder's epoch: non-negative and within Postgres `bigint`.
+/// A holder's epoch: 0 to [`FENCE_EPOCH_MAX`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FenceEpoch(i64);
 
@@ -62,7 +76,7 @@ pub enum FenceError {
     KeyTooLong,
     #[error("`fence.key` contains a control character")]
     ControlCharacter,
-    #[error("`fence.epoch` exceeds {}", i64::MAX)]
+    #[error("`fence.epoch` exceeds {FENCE_EPOCH_MAX} (2^53 - 1)")]
     EpochTooLarge,
 }
 
@@ -89,6 +103,9 @@ impl TryFrom<u64> for FenceEpoch {
     type Error = FenceError;
 
     fn try_from(raw: u64) -> Result<Self, FenceError> {
+        if raw > FENCE_EPOCH_MAX {
+            return Err(FenceError::EpochTooLarge);
+        }
         i64::try_from(raw)
             .map(Self)
             .map_err(|_| FenceError::EpochTooLarge)
@@ -134,6 +151,18 @@ pub struct Stale {
 pub struct FenceHold(Transaction<'static, Postgres>);
 
 impl FenceHold {
+    /// Prove the hold's session is still alive, so the row lock is still
+    /// held. Call immediately before the target send: a session lost since
+    /// [`hold`] (a state-DB failover or restart, a killed backend) released
+    /// the lock with it, and a newer epoch may already be recorded. `Err`
+    /// means the write MUST NOT be sent.
+    pub async fn confirm(&mut self) -> Result<(), sqlx::Error> {
+        sqlx::query("SELECT 1")
+            .execute(&mut *self.0)
+            .await
+            .map(|_| ())
+    }
+
     /// Commit and release the row lock. Call only once the target call is
     /// over, whatever its outcome.
     pub async fn release(self) -> Result<(), sqlx::Error> {
@@ -150,7 +179,12 @@ pub async fn advance(
 ) -> Result<Result<(), Stale>, sqlx::Error> {
     let mut tx = begin(pool).await?;
     let verdict = upsert(&mut tx, scope, fence).await?;
-    tx.commit().await?;
+    // A refusal changes nothing, not even `touched_at`: a caller retrying a
+    // stale epoch must not postpone the row's retention.
+    match verdict {
+        Ok(()) => tx.commit().await?,
+        Err(_) => tx.rollback().await?,
+    }
     Ok(verdict)
 }
 
@@ -244,14 +278,14 @@ mod tests {
     }
 
     #[test]
-    fn epoch_fits_bigint() {
+    fn epoch_stops_at_the_largest_exact_json_double() {
         assert_eq!(FenceEpoch::try_from(0).map(FenceEpoch::get), Ok(0));
-        let max = i64::MAX.unsigned_abs();
+        let max = FENCE_EPOCH_MAX;
+        assert_eq!(max, 9_007_199_254_740_991);
         assert_eq!(FenceEpoch::try_from(max).map(FenceEpoch::get), Ok(max));
-        assert_eq!(
-            FenceEpoch::try_from(max + 1),
-            Err(FenceError::EpochTooLarge)
-        );
+        for over in [max + 1, max + 2, u64::MAX] {
+            assert_eq!(FenceEpoch::try_from(over), Err(FenceError::EpochTooLarge));
+        }
         assert!(FenceEpoch::try_from(2).unwrap() > FenceEpoch::try_from(1).unwrap());
     }
 }

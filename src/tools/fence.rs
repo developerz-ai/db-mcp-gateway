@@ -18,6 +18,17 @@ pub struct FenceArg {
     pub epoch: u64,
 }
 
+/// `#[serde(default, deserialize_with = "present")]` for an optional
+/// `fence`: an omitted one is `None`, an explicit `null` is refused rather
+/// than read as "no fence" — a caller that meant to fence must not write
+/// unfenced by mistake.
+pub(super) fn present<'de, D>(deserializer: D) -> Result<Option<FenceArg>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    FenceArg::deserialize(deserializer).map(Some)
+}
+
 impl FenceArg {
     pub(super) fn validate(&self) -> Result<Fence, FenceError> {
         Ok(Fence {
@@ -49,6 +60,28 @@ pub(super) async fn hold_for_write(
         Err(err) => state_failed(ctx, &err),
     };
     Err(Box::new(not_applied(refused)))
+}
+
+/// Prove the hold still holds, immediately before the target send. `Err` is
+/// the refusal to answer, and the write MUST NOT be sent.
+pub(super) async fn confirm(
+    ctx: ToolCtx<'_>,
+    hold: Option<&mut FenceHold>,
+) -> Result<(), Box<Outcome>> {
+    let Some(hold) = hold else {
+        return Ok(());
+    };
+    hold.confirm().await.map_err(|err| {
+        tracing::error!(
+            class = %crate::state::connect_error_class(&err),
+            request_id = %ctx.request.request_id,
+            "write fence hold lost before the send; write refused"
+        );
+        Box::new(not_applied(error_outcome(
+            OutcomeCode::Unavailable,
+            "write fence hold lost; nothing was sent",
+        )))
+    })
 }
 
 /// Release a hold once the target call is over. The write's outcome stands
@@ -119,7 +152,7 @@ mod tests {
         assert_eq!(empty.validate(), Err(FenceError::EmptyKey));
         let huge = FenceArg {
             key: "k".into(),
-            epoch: u64::MAX,
+            epoch: fences::FENCE_EPOCH_MAX + 1,
         };
         assert_eq!(huge.validate(), Err(FenceError::EpochTooLarge));
     }

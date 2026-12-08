@@ -64,7 +64,7 @@ pub struct Arguments {
     pub params: Vec<Value>,
     /// Refuse the write when this epoch is below the one recorded for the
     /// key (spec 03 §Write fences).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fence::present")]
     pub fence: Option<FenceArg>,
 }
 
@@ -221,7 +221,7 @@ async fn compute_outcome(
         return *refused;
     }
     // Held across the send: no newer epoch is recorded until it returns.
-    let hold = match fence {
+    let mut hold = match fence {
         Some(fence) => match fence::hold_for_write(ctx, &target, fence).await {
             Ok(hold) => Some(hold),
             Err(refused) => return *refused,
@@ -243,7 +243,13 @@ async fn compute_outcome(
         request_id: ctx.request.request_id,
     };
     let executed = match ctx.registry.get_or_open(server, database).await {
-        Ok(adapter) => adapter.execute_with_params(query, params).await,
+        Ok(adapter) => {
+            // Dropping `hold` on a refusal rolls it back.
+            if let Err(refused) = fence::confirm(ctx, hold.as_mut()).await {
+                return *refused;
+            }
+            adapter.execute_with_params(query, params).await
+        }
         Err(err) => Err(err),
     };
     if let Some(hold) = hold {

@@ -64,7 +64,7 @@ Every target call writes an intent — reads and writes alike (owner decision, p
 
 ### Outcomes
 
-`audit_calls.outcome` holds exactly one of these 16 values (`src/audit/outcome.rs`; spec [03](03-mcp-tools.md) §Errors for the client-facing ones):
+`audit_calls.outcome` holds exactly one of these 17 values (`src/audit/outcome.rs`; spec [03](03-mcp-tools.md) §Errors for the client-facing ones):
 
 | Outcome | Written by | Meaning |
 |---|---|---|

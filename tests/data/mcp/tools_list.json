@@ -220,12 +220,14 @@
               "key": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 256
+                "maxLength": 256,
+                "description": "1 to 256 bytes of UTF-8 (not characters); no control characters."
               },
               "epoch": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 9223372036854775807
+                "maximum": 9007199254740991,
+                "description": "At most 2^53 - 1, the largest integer a JSON double keeps exact."
               }
             },
             "required": [
@@ -282,12 +284,14 @@
               "key": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 256
+                "maxLength": 256,
+                "description": "1 to 256 bytes of UTF-8 (not characters); no control characters."
               },
               "epoch": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 9223372036854775807
+                "maximum": 9007199254740991,
+                "description": "At most 2^53 - 1, the largest integer a JSON double keeps exact."
               }
             },
             "required": [

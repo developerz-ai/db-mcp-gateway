@@ -84,25 +84,53 @@ impl Fixture {
     }
 
     async fn call(&self, tool: &str, args: Value) -> Value {
+        self.spawn_call(tool, args).await.expect("call task")
+    }
+
+    /// The call on its own task, so the test can watch the databases while it
+    /// is in flight.
+    fn spawn_call(&self, tool: &str, args: Value) -> tokio::task::JoinHandle<Value> {
         let mut arguments = json!({ "server": "target", "database": "app" });
         for (name, value) in args.as_object().expect("object") {
             arguments[name] = value.clone();
         }
-        reqwest::Client::new()
-            .post(format!("{}/mcp", self.gw.url))
-            .bearer_auth(&self.gw.bearer)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": { "name": tool, "arguments": arguments }
-            }))
-            .send()
+        let (url, bearer, tool) = (self.gw.url.clone(), self.gw.bearer.clone(), tool.to_owned());
+        tokio::spawn(async move { post(&url, &bearer, &tool, arguments).await })
+    }
+
+    /// Wait until a backend of `pool` whose query starts with `prefix` is
+    /// waiting on a lock.
+    async fn until_lock_wait(pool: &PgPool, prefix: &str) {
+        let deadline = tokio::time::Instant::now() + LOCK_WAIT_DEADLINE;
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND starts_with(query, $1))",
+            )
+            .bind(prefix)
+            .fetch_one(pool)
             .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap()
+            .unwrap();
+            if waiting {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no backend ever waited on a lock running {prefix:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn touched_at(&self) -> chrono::DateTime<chrono::Utc> {
+        sqlx::query_scalar(
+            "SELECT touched_at FROM write_fences \
+             WHERE server_name = 'target' AND database_name = 'app' AND fence_key = $1",
+        )
+        .bind(&self.key)
+        .fetch_one(&self.gw.state_db)
+        .await
+        .unwrap()
     }
 
     /// Append a row tagged `epoch`, fenced at `epoch`.
@@ -169,6 +197,27 @@ impl Fixture {
             .await
             .expect("drop fence row");
     }
+}
+
+/// Only a stuck run waits this long: the waits below end in milliseconds.
+const LOCK_WAIT_DEADLINE: Duration = Duration::from_secs(30);
+
+async fn post(url: &str, bearer: &str, tool: &str, arguments: Value) -> Value {
+    reqwest::Client::new()
+        .post(format!("{url}/mcp"))
+        .bearer_auth(bearer)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
 }
 
 fn payload(response: &Value) -> Value {
@@ -261,9 +310,12 @@ async fn an_advance_refuses_the_old_holders_late_write() {
 }
 
 /// The fenced write holds the key's row lock while its statement is in the
-/// target, so an advance to a newer epoch waits for it to land.
+/// target, so an advance to a newer epoch waits for it to land. Synchronised
+/// on what the databases report, never on elapsed time: serial, because the
+/// state-side wait is found by its statement text, which another fence test
+/// could share.
 #[tokio::test]
-#[serial_test::parallel(world)]
+#[serial_test::serial(world)]
 async fn a_newer_advance_waits_for_an_older_write_in_flight() {
     let fx = Fixture::new("writers").await;
     // Hold the target table, so the epoch-1 write blocks inside the target.
@@ -276,29 +328,63 @@ async fn a_newer_advance_waits_for_an_older_write_in_flight() {
     .await
     .unwrap();
 
-    let old = fx.write(1);
-    let new = async {
-        // Let the old write take the fence and reach the target first.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let advance = fx.advance(2);
-        tokio::pin!(advance);
-        let early = tokio::time::timeout(Duration::from_millis(700), &mut advance).await;
-        assert!(
-            early.is_err(),
-            "the advance did not wait for the write in flight"
-        );
-        blocker.commit().await.unwrap();
-        advance.await
-    };
-    let (old, new) = tokio::join!(old, new);
-    assert_success(&old);
-    assert_success(&new);
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let fence = json!({ "key": fx.key, "epoch": 1 });
+    let old = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
+    // The write holds the fence and is blocked inside the target.
+    Fixture::until_lock_wait(&fx.target, &sql).await;
+
+    let fence = json!({ "key": fx.key, "epoch": 2 });
+    let new = fx.spawn_call("advance_fence", json!({ "fence": fence }));
+    // The advance is blocked on the fence row the write holds.
+    Fixture::until_lock_wait(&fx.gw.state_db, "INSERT INTO write_fences").await;
+    assert!(!old.is_finished() && !new.is_finished());
+    assert_eq!(fx.recorded().await, Some(1), "epoch 2 recorded mid-write");
+
+    blocker.commit().await.unwrap();
+    assert_success(&old.await.unwrap());
+    assert_success(&new.await.unwrap());
+    assert_eq!(fx.recorded().await, Some(2));
     assert_stale(&fx.write(1).await);
     assert_eq!(fx.landed().await, vec![1]);
     let row = fx.latest("run_query", "late write").await;
     assert_eq!(row.outcome, "stale_fence");
     let row = fx.latest("advance_fence", "waited advance").await;
     assert_eq!(row.outcome, "success");
+    fx.finish().await;
+}
+
+/// A refused advance changes nothing, not even the retention clock; an
+/// accepted one, equal epoch included, refreshes it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_stale_advance_leaves_the_retention_clock_alone() {
+    let fx = Fixture::new("writers").await;
+    assert_success(&fx.advance(5).await);
+    sqlx::query(
+        "UPDATE write_fences SET touched_at = now() - interval '10 days' WHERE fence_key = $1",
+    )
+    .bind(&fx.key)
+    .execute(&fx.gw.state_db)
+    .await
+    .unwrap();
+    let before = fx.touched_at().await;
+
+    assert_stale(&fx.advance(4).await);
+    assert_stale(&fx.write(4).await);
+    assert_eq!(
+        fx.touched_at().await,
+        before,
+        "a stale fence moved touched_at"
+    );
+    let row = fx.latest("advance_fence", "stale advance").await;
+    assert_eq!(row.outcome, "stale_fence");
+
+    assert_success(&fx.advance(5).await);
+    assert!(
+        fx.touched_at().await > before,
+        "an equal epoch refreshes retention"
+    );
     fx.finish().await;
 }
 
@@ -358,7 +444,10 @@ async fn a_fence_off_a_real_write_is_invalid_arguments() {
         json!({ "sql": "SELECT 1", "fence": fence }),
         json!({ "sql": insert, "dry_run": true, "fence": fence }),
         json!({ "sql": insert, "fence": { "key": "", "epoch": 1 } }),
+        json!({ "sql": insert, "fence": null }),
         json!({ "sql": insert, "fence": { "key": "k", "epoch": u64::MAX } }),
+        // Past 2^53 - 1 a JSON client's double rounds two epochs to one.
+        json!({ "sql": insert, "fence": { "key": "k", "epoch": 9_007_199_254_740_992_u64 } }),
         json!({ "sql": insert, "fence": { "key": "k", "epoch": -1 } }),
         json!({ "sql": insert, "fence": { "key": "k", "epoch": 1, "x": 1 } }),
     ];
@@ -385,6 +474,65 @@ async fn advance_needs_query_write() {
     );
     assert_eq!(fx.recorded().await, None);
     fx.finish().await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_advance_with_a_bad_fence_is_invalid_arguments() {
+    let fx = Fixture::new("writers").await;
+    for fence in [
+        Value::Null,
+        json!({ "key": fx.key, "epoch": 9_007_199_254_740_992_u64 }),
+        json!({ "key": "", "epoch": 1 }),
+    ] {
+        let resp = fx.call("advance_fence", json!({ "fence": fence })).await;
+        assert_eq!(resp["error"]["code"], -32602, "{fence} → {resp}");
+        let row = fx.latest("advance_fence", "bad fence").await;
+        assert_eq!(row.outcome, "invalid_arguments", "{fence}");
+    }
+    assert_eq!(fx.recorded().await, None);
+    fx.finish().await;
+}
+
+/// A hold whose state session died (a failover, a killed backend) no longer
+/// holds the lock: `confirm` says so, so the write is refused unsent.
+/// Serial: the hold's backend is found by its statement text.
+#[tokio::test]
+#[serial_test::serial(world)]
+async fn a_lost_hold_fails_its_confirm() {
+    use db_mcp_gateway::state::fences::{self, Fence, FenceEpoch, FenceKey, FenceScope};
+    let pool = crate::common::env::state_pool().await;
+    let key = format!("lost:{}", uuid::Uuid::new_v4().simple());
+    let fence = Fence {
+        key: FenceKey::parse(&key).unwrap(),
+        epoch: FenceEpoch::try_from(1).unwrap(),
+    };
+    let scope = FenceScope {
+        server: "lost",
+        database: "db",
+    };
+
+    let mut live = fences::hold(&pool, scope, &fence).await.unwrap().unwrap();
+    live.confirm().await.expect("a live hold confirms");
+    live.release().await.unwrap();
+
+    let mut lost = fences::hold(&pool, scope, &fence).await.unwrap().unwrap();
+    let killed: bool = sqlx::query_scalar(
+        "SELECT bool_or(pg_terminate_backend(pid)) FROM pg_stat_activity \
+         WHERE state = 'idle in transaction' AND starts_with(query, 'INSERT INTO write_fences')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(killed, "found the hold's backend");
+    assert!(lost.confirm().await.is_err(), "a dead hold confirmed");
+    drop(lost);
+
+    sqlx::query("DELETE FROM write_fences WHERE fence_key = $1")
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 /// The retention sweep deletes fences idle past the cutoff and keeps the rest.
