@@ -25,9 +25,10 @@
 //!
 //! The lock is only as durable as the hold's state session: a failover,
 //! restart or killed backend ends it. [`FenceHold::confirm`] checks the
-//! session right before the send; a session lost after that check, while the
-//! statement waits for a target connection or runs, can let a newer epoch be
-//! recorded first. Only enforcing the epoch inside the target transaction
+//! session right before the send. A session lost after that check, while the
+//! statement waits for a target connection or runs, frees the lock: a newer
+//! holder can record its epoch and commit its write first, and the old write,
+//! already past the check, still lands after it. Only enforcing the epoch inside the target transaction
 //! would close that, and the gateway writes nothing to a target but the
 //! caller's statement.
 

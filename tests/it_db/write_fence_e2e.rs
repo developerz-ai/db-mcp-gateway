@@ -51,13 +51,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new(group: &str) -> Self {
+        let yaml = crate::common::pg_target::config_yaml(FENCE_YAML);
+        Self::with_yaml(group, &yaml).await
+    }
+
+    /// [`Self::new`] on a gateway booted from `yaml` (ports already filled).
+    async fn with_yaml(group: &str, yaml: &str) -> Self {
         ensure_read_role().await;
         let user = MockUser {
             sub: format!("fence-{}", uuid::Uuid::new_v4().simple()),
             email: "fence-e2e@example.com".into(),
             groups: vec![group.into()],
         };
-        let gw = spawn_logged_in(&crate::common::pg_target::config_yaml(FENCE_YAML), user).await;
+        let gw = spawn_logged_in(yaml, user).await;
         let target = PgPool::connect(&crate::common::env::target_db_url())
             .await
             .expect("target-db reachable; run `bin/dev up`");
@@ -473,6 +479,98 @@ async fn advance_needs_query_write() {
         "forbidden"
     );
     assert_eq!(fx.recorded().await, None);
+    fx.finish().await;
+}
+
+/// A TCP forwarder to the target that lets no connection through until the
+/// test opens its gate, and reports each one that arrives: a deterministic
+/// point where a call has taken its fence hold and waits for the target.
+struct GatedTarget {
+    port: u16,
+    arrived: tokio::sync::mpsc::UnboundedReceiver<()>,
+    gate: tokio::sync::watch::Sender<bool>,
+}
+
+impl GatedTarget {
+    async fn start() -> Self {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let (arrivals, arrived) = tokio::sync::mpsc::unbounded_channel();
+        let (gate, opened) = tokio::sync::watch::channel(false);
+        let upstream = ("localhost", crate::common::pg_target::target_port());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = socket.accept().await {
+                let _ = arrivals.send(());
+                let mut opened = opened.clone();
+                tokio::spawn(async move {
+                    if opened.wait_for(|open| *open).await.is_err() {
+                        return;
+                    }
+                    let Ok(mut server) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+        Self {
+            port,
+            arrived,
+            gate,
+        }
+    }
+
+    fn open(&self) {
+        self.gate.send_replace(true);
+    }
+}
+
+/// End to end: a fenced write whose hold session dies while it waits for its
+/// target connection is refused at the pre-send check, and the target sees
+/// nothing. Serial: the hold's backend is found by its statement text.
+#[tokio::test]
+#[serial_test::serial(world)]
+async fn a_write_whose_hold_dies_before_the_send_is_refused_unsent() {
+    let mut target = GatedTarget::start().await;
+    let yaml = FENCE_YAML.replace(
+        crate::common::pg_target::PORT_PLACEHOLDER,
+        &target.port.to_string(),
+    );
+    let fx = Fixture::with_yaml("writers", &yaml).await;
+
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let fence = json!({ "key": fx.key, "epoch": 1 });
+    let write = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
+    // The adapter opens on the first call: its connection reaching the gate
+    // means the write holds the fence and waits for the target.
+    target
+        .arrived
+        .recv()
+        .await
+        .expect("the write reached the target");
+    let killed: bool = sqlx::query_scalar(
+        "SELECT bool_or(pg_terminate_backend(pid)) FROM pg_stat_activity \
+         WHERE state = 'idle in transaction' AND starts_with(query, 'INSERT INTO write_fences')",
+    )
+    .fetch_one(&fx.gw.state_db)
+    .await
+    .unwrap();
+    assert!(killed, "found the hold's backend");
+    target.open();
+
+    let resp = write.await.unwrap();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let body = payload(&resp);
+    assert_eq!(body["code"], "unavailable", "{resp}");
+    assert_eq!(body["write"], "not_applied", "{resp}");
+    assert!(
+        !fx.sequence_touched().await,
+        "a write without its hold reached the target"
+    );
+    assert!(fx.landed().await.is_empty());
+    let row = fx.latest("run_query", "lost hold").await;
+    assert_eq!(row.outcome, "unavailable");
+    assert_eq!(fx.recorded().await, Some(1), "the committed advance stays");
     fx.finish().await;
 }
 

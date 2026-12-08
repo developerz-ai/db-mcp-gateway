@@ -78,6 +78,7 @@ binary(it_global) | (binary(it_db) & (
   | test(=two_replicas_real_db::pruners_on_two_replicas_never_fail_or_touch_retained_rows)
   | test(=write_fence_e2e::a_lost_hold_fails_its_confirm)
   | test(=write_fence_e2e::a_newer_advance_waits_for_an_older_write_in_flight)
+  | test(=write_fence_e2e::a_write_whose_hold_dies_before_the_send_is_refused_unsent)
   | test(=write_fence_e2e::the_sweep_deletes_only_idle_fences)
 ))
 """
