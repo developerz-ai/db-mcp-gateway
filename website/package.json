@@ -33,7 +33,12 @@
   },
   "overrides": {
     "joi": "17.13.7",
-    "tinypool": "2.1.2"
+    "tinypool": "2.1.2",
+    "websocket-driver": "0.8.0",
+    "ws": "7.5.14",
+    "webpack-dev-server": {
+      "ws": "8.23.0"
+    }
   },
   "browserslist": {
     "production": [
