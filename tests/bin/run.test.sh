@@ -6,17 +6,35 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'kill "${listener_pid:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+# Shell helpers only: sourcing the library at top level would export all
+# seven *_PORT values into every fixture and change what bin/run sees.
+# shellcheck disable=SC1091
+find_free_port() (
+  # shellcheck disable=SC1091
+  . bin/lib/ports.sh
+  find_free_port "$@"
+)
+port_is_free() (
+  # shellcheck disable=SC1091
+  . bin/lib/ports.sh
+  port_is_free "$@"
+)
 
 fixture() {
   rm -rf "$work/repo" "$work/tools"
   mkdir -p "$work/repo/bin/lib" "$work/repo/config" "$work/tools"
   cp bin/run "$work/repo/bin/"
   cp bin/lib/dotenv.sh "$work/repo/bin/lib/"
+  cp bin/lib/ports.sh "$work/repo/bin/lib/"
   cp config/dev.yaml "$work/repo/config/"
-  for tool in bash dirname grep sed mkdir cat mktemp mv rm seq; do
+  # bin/run sources .env from its script's root; the real repo's ignored .env
+  # must not leak its local ports into these fixtures.
+  : > "$work/repo/.env"
+  for tool in bash dirname grep sed mkdir cat mktemp mv rm seq chmod; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cat > "$work/tools/stub" <<'STUB'
@@ -49,9 +67,28 @@ STUB
   : > "$work/calls"
 }
 
+# Default ports are pinned for each fixture: this host may already have a
+# dev stack publishing them, and a published port is exactly the pin case.
+# Ports supplied by the caller or by the fixture's .env keep their own value.
 run() {
-  (cd "$work/repo" && env -i PATH="$work/tools" HOME="$work" CALLS="$work/calls" "$@" bash bin/run) \
-    > "$work/output" 2>&1
+  local -a pins=() pin_args=()
+  local -A supplied=()
+  local arg name
+  for arg in "$@"; do
+    [[ $arg == *=* ]] && supplied[${arg%%=*}]=1
+  done
+  while IFS='=' read -r name _; do
+    [[ -n $name ]] && supplied[$name]=1
+  done < "$work/repo/.env"
+  pins=(STATE_DB_PORT=5433 TARGET_DB_PORT=5434 PERMISSIONS_MYSQL_PORT=3307
+        TARGET_MONGO_PORT=27018 TARGET_REDIS_PORT=6380 TARGET_DRAGONFLY_PORT=6381
+        TARGET_YB_PORT=5435)
+  for arg in "${pins[@]}"; do
+    name=${arg%%=*}
+    [[ -n ${supplied[$name]:-} ]] || pin_args+=("$arg")
+  done
+  (cd "$work/repo" && env -i PATH="$work/tools" HOME="$work" CALLS="$work/calls" \
+    "${pin_args[@]}" "$@" bash bin/run) > "$work/output" 2>&1
 }
 
 expect_call() { grep -qxF -- "$1" "$work/calls" || { cat "$work/calls" >&2; fail "missing call: $1"; }; }
@@ -112,12 +149,73 @@ expect_call 'env OIDC_CLIENT_ID=from-shell'
 expect_call 'cargo run --bin db-mcp-gateway -- --config target/dev/config.yaml'
 grep -qx '    port: 5999' "$work/repo/target/dev/config.yaml" || fail 'rendered config keeps the old port'
 diff <(sed 's/^    port: 5999$/    port: 5434/' "$work/repo/target/dev/config.yaml") config/dev.yaml >/dev/null || fail 'rendered config changed other lines'
+# A port already published by the running stack is a pin: it stays, even when
+# the loopback port is occupied by another listener.
+fixture
+listener_pid=''
+pinned=$(find_free_port 46100) || fail 'no free port for the pinned-port check'
+python3 - "$pinned" >/dev/null 2>&1 <<'PY' &
+import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', int(sys.argv[1])))
+s.listen(5)
+time.sleep(30)
+PY
+listener_pid=$!
+for _ in $(seq 1 100); do
+  (exec 3<>"/dev/tcp/127.0.0.1/$pinned") 2>/dev/null && break
+  sleep 0.02
+done
+run TARGET_DB_PORT="$pinned" OIDC_CLIENT_ID=from-shell || fail 'bin/run failed with a busy pinned port'
+expect_call 'cargo run --bin db-mcp-gateway -- --config target/dev/config.yaml'
+reject_call 'cargo run --bin db-mcp-gateway -- --config config/dev.yaml'
+grep -qx "    port: $pinned" "$work/repo/target/dev/config.yaml" \
+  || fail "pinned port $pinned not rendered into config"
+kill "$listener_pid" 2>/dev/null || true
+listener_pid=''
+
+# A persisted .env value held by another listener is still a container pin:
+# bin/run must keep it in the rendered config, matching the stack compose
+# publishes. The shell stays unset so .env supplies the value, as after setup.
+fixture
+persisted=$(find_free_port 46200) || fail 'no free port for the persisted-port check'
+printf 'TARGET_DB_PORT=%s\n' "$persisted" > "$work/repo/.env"
+python3 - "$persisted" >/dev/null 2>&1 <<'PY' &
+import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', int(sys.argv[1])))
+s.listen(5)
+time.sleep(30)
+PY
+listener_pid=$!
+for _ in $(seq 1 100); do
+  (exec 3<>"/dev/tcp/127.0.0.1/$persisted") 2>/dev/null && break
+  sleep 0.02
+done
+run || fail "bin/run failed with persisted busy port $persisted"
+reject_call 'cargo run --bin db-mcp-gateway -- --config config/dev.yaml'
+expect_call 'cargo run --bin db-mcp-gateway -- --config target/dev/config.yaml'
+grep -qx "    port: $persisted" "$work/repo/target/dev/config.yaml" \
+  || fail "persisted port $persisted not rendered into config"
+kill "$listener_pid" 2>/dev/null || true
+listener_pid=''
 
 # --idp adds Dex under its profile; other flags reach cargo.
 fixture
-run || true
+# No caller pins or .env values: reserve_ports keeps free defaults, so the
+# original committed config is used. This host's dev stack may occupy them,
+# so pass them explicitly as free-port pins for this fixture only.
+printf '%s\n' \
+  'STATE_DB_PORT=5433' 'TARGET_DB_PORT=5434' 'PERMISSIONS_MYSQL_PORT=3307' \
+  'TARGET_MONGO_PORT=27018' 'TARGET_REDIS_PORT=6380' \
+  'TARGET_DRAGONFLY_PORT=6381' 'TARGET_YB_PORT=5435' > "$work/repo/.env"
 : > "$work/calls"
-(cd "$work/repo" && env -i PATH="$work/tools" HOME="$work" CALLS="$work/calls" bash bin/run --idp --release) \
+(cd "$work/repo" && env -i PATH="$work/tools" HOME="$work" CALLS="$work/calls" \
+  STATE_DB_PORT=5433 TARGET_DB_PORT=5434 PERMISSIONS_MYSQL_PORT=3307 \
+  TARGET_MONGO_PORT=27018 TARGET_REDIS_PORT=6380 TARGET_DRAGONFLY_PORT=6381 \
+  TARGET_YB_PORT=5435 bash bin/run --idp --release) \
   > "$work/output" 2>&1 || fail 'bin/run --idp failed'
 expect_call 'docker compose -f docker-compose.dev.yml --profile idp up -d --wait state-db target-db dex'
 expect_call 'cargo run --bin db-mcp-gateway --release -- --config config/dev.yaml'

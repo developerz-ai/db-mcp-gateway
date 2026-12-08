@@ -13,6 +13,11 @@ cd "$(dirname "$0")/.."
 
 # shellcheck source=bin/lib/dotenv.sh
 . bin/lib/dotenv.sh
+# shellcheck source=bin/lib/ports.sh
+. bin/lib/ports.sh
+# Reserve before defaults below: STATE_DB_URL and the rendered target config
+# must use the same ports compose will publish (bin/dev up does the same).
+reserve_ports
 
 compose=(docker compose -f docker-compose.dev.yml)
 services=(state-db target-db)

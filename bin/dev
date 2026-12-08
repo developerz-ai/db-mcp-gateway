@@ -19,11 +19,13 @@ cd "$(dirname "$0")/.."
 
 # shellcheck source=bin/lib/dotenv.sh
 . bin/lib/dotenv.sh
+# shellcheck source=bin/lib/ports.sh
+. bin/lib/ports.sh
 
 COMPOSE=(docker compose -f docker-compose.dev.yml)
 
 case "${1:-up}" in
-  up)    "${COMPOSE[@]}" up -d --wait ;;
+  up)    reserve_ports; "${COMPOSE[@]}" up -d --wait ;;
   down)  "${COMPOSE[@]}" down ;;
   reset) "${COMPOSE[@]}" down -v ;;
   # "$@" not "${@:-}": with no service argument the latter expands to a single

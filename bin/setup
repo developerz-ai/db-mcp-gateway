@@ -111,6 +111,26 @@ fi
 
 echo '→ fetching locked Rust dependencies'
 step 'Locked dependency fetch failed. Check registry access and Cargo.lock consistency, then retry.' cargo fetch --locked
+echo '→ reserving ports for the dependency services'
+# Helpers are optional here so setup still runs from a trimmed copy of bin/
+# (the script's own tests use one); the full checkout always ships them.
+# Load .env first: a persisted, busy port is a container publishing it, so it
+# must be kept rather than re-reserved (which would recreate the stack).
+if [[ -r bin/lib/dotenv.sh ]]; then
+  # shellcheck source=bin/lib/dotenv.sh
+  . bin/lib/dotenv.sh
+fi
+if [[ -r bin/lib/ports.sh ]]; then
+  # shellcheck source=bin/lib/ports.sh
+  . bin/lib/ports.sh
+  reserve_ports
+  # Later scripts and the Rust fixtures read .env, not this process's exports.
+  [[ -r .env ]] || : > .env
+  if declare -F persist_env_ports >/dev/null; then
+    persist_env_ports
+  fi
+fi
+
 echo '→ starting dependency services and waiting for health'
 step 'Dependency startup failed. Check Docker resources, image registry access, local port availability and service health.' \
   docker compose -f docker-compose.dev.yml up -d --wait
