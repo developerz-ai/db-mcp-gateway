@@ -91,6 +91,10 @@ with socket.socket() as listener:
 PY
 then ok 'real wildcard probe detects address-specific listener'; else bad 'real wildcard probe misses address-specific listener'; fi
 
+status=0
+PYTHONHOME="$TMP/nonexistent" bash -c '. ./port.sh; check_port_available 5434' >/dev/null 2>&1 || status=$?
+if [[ $status == 2 ]]; then ok 'interpreter failure is a probe error'; else bad "interpreter failure returned $status"; fi
+
 # check_port_available: strict input, inverse of the probe.
 for p in '' 0 65536 99999 0123 '1a' '-1' ' 1' 1.2; do
   if PATH="$TMP:$PATH" ./resolve.sh check "$p" >/dev/null 2>&1; then
@@ -122,6 +126,31 @@ out=$(./resolve.sh reserve 2>/dev/null)
 grep -qx 'TARGET_DB_PORT=5434' .env && ok 'fresh port persisted' || bad 'fresh port not persisted'
 grep -qx 'OTHER=value' .env && ok 'other .env keys preserved' || bad 'other .env keys lost'
 [[ $(stat -c %a .env) == 640 ]] && ok '.env mode preserved' || bad '.env mode changed'
+
+# Verify the final content is present before applying a read-only mode.
+printf 'OTHER=value\n' > .env
+chmod 444 .env
+cat > fakebin/chmod <<'STUB'
+#!/usr/bin/env bash
+grep -qx 'TARGET_DB_PORT=5434' "$2" || exit 1
+exec /bin/chmod "$@"
+STUB
+/bin/chmod +x fakebin/chmod
+if ./resolve.sh reserve >/dev/null 2>&1 && [[ $(stat -c %a .env) == 444 ]]; then
+  ok 'read-only mode applied after final write'
+else
+  bad 'read-only mode applied before final write'
+fi
+rm fakebin/chmod
+/bin/chmod 640 .env
+
+printf 'TARGET_DB_PORT=5434\nOTHER=value\nTARGET_DB_PORT=5435\n' > .env
+out=$(./resolve.sh reserve 2>/dev/null)
+if [[ $out == 'EXPORTED=5434' && $(grep -c '^TARGET_DB_PORT=' .env) == 1 ]] && grep -qx 'TARGET_DB_PORT=5434' .env; then
+  ok 'duplicate ports normalized to selected port'
+else
+  bad 'duplicate ports not normalized'
+fi
 
 # Foreign occupant of the default moves to the next free, never back onto an
 # occupied port.
@@ -175,12 +204,18 @@ rm .env
 printf 'OTHER=preserve\n' > .env
 cat > fakebin/cat <<'STUB'
 #!/usr/bin/env bash
-exit 1
+if [[ -e cat-called ]]; then : > cat-failed; exit 1; fi
+: > cat-called
+exec /bin/cat "$@"
 STUB
 chmod +x fakebin/cat
 if ./resolve.sh reserve >/dev/null 2>&1; then bad 'read error ignored'; else ok 'read error aborts'; fi
-[[ $(<.env) == 'OTHER=preserve' ]] && ok 'read error preserves file' || bad 'read error replaced file'
-rm fakebin/cat
+if [[ -e cat-failed && $(<.env) == 'OTHER=preserve' ]]; then
+  ok 'rewrite read error preserves file'
+else
+  bad 'rewrite read error was not reached or replaced file'
+fi
+rm -f fakebin/cat cat-called cat-failed
 
 # Force the temporary file's writes to fail without changing the original.
 cat > fakebin/mktemp <<'STUB'
@@ -195,10 +230,12 @@ rm fakebin/mktemp
 
 # Unexpected probe errors abort the scan rather than being mistaken for busy.
 cat >> port.sh <<'STUB'
-check_port_available() { return 2; }
+check_port_available() { [[ $1 == 5434 ]] && return 2; return 0; }
 STUB
 # resolve.sh overrides the probe, so exercise the helper directly.
-if bash -c '. ./port.sh; find_free_port 5434' >/dev/null 2>&1; then bad 'probe error ignored'; else ok 'probe error propagated'; fi
+status=0
+out=$(bash -c '. ./port.sh; find_free_port 5434' 2>/dev/null) || status=$?
+if [[ $status == 2 && -z $out ]]; then ok 'probe error propagated'; else bad "probe error returned $status, output '$out'"; fi
 
 printf 'ports.test.sh: %s passed, %s failed\n' "$pass" "$fail"
 (( fail == 0 ))

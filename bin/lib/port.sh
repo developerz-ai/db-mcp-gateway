@@ -11,9 +11,9 @@ __dbmcp_validate_port() {
 # Bind the wildcard address Docker publishes, not just loopback. Status 1 is
 # occupied; status 2 is an unexpected probe failure and must abort scanning.
 check_port_available() {
-  local port
+  local port status=0
   port=$(__dbmcp_validate_port "${1-}") || return 2
-  python3 - "$port" <<'PY'
+  python3 - "$port" <<'PY' || status=$?
 import errno, socket, sys
 for family, address in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):
     try:
@@ -25,10 +25,15 @@ for family, address in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):
         if family == socket.AF_INET6 and e.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
             continue
         if e.errno == errno.EADDRINUSE:
-            sys.exit(1)
+            sys.exit(10)
         print('port probe failed: ' + str(e), file=sys.stderr)
         sys.exit(2)
 PY
+  case $status in
+    0) return 0 ;;
+    10) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 
 find_free_port() {
@@ -48,18 +53,20 @@ find_free_port() {
 __dbmcp_persisted_port() {
   [[ ! -L .env ]] || { echo 'refusing symlinked .env' >&2; return 1; }
   [[ -e .env ]] || return 0
-  local line contents
+  local line contents value='' found=0
   contents=$(cat .env) || return 1
   while IFS= read -r line; do
     if [[ $line == TARGET_DB_PORT=* ]]; then
-      __dbmcp_validate_port "${line#TARGET_DB_PORT=}" || return 0
-      return 0
+      (( found == 0 )) || return 0
+      found=1
+      value=$(__dbmcp_validate_port "${line#TARGET_DB_PORT=}") || return 0
     fi
   done <<< "$contents"
+  [[ -z $value ]] || printf '%s\n' "$value"
 }
 
 __dbmcp_write_env_port() {
-  local port=$1 env_tmp env_mode= line found=0
+  local port=$1 env_tmp env_mode='' line found=0
   [[ ! -L .env ]] || { echo 'refusing symlinked .env' >&2; return 1; }
   env_tmp=$(mktemp ".env.tmp.XXXXXX") || return 1
   if [[ -e .env ]]; then
@@ -69,16 +76,20 @@ __dbmcp_write_env_port() {
     contents=$(cat .env) || { rm -f "$env_tmp"; return 1; }
     while IFS= read -r line; do
       if [[ $line == TARGET_DB_PORT=* ]]; then
-        printf 'TARGET_DB_PORT=%s\n' "$port" >> "$env_tmp" || { rm -f "$env_tmp"; return 1; }
+        if (( ! found )); then
+          printf 'TARGET_DB_PORT=%s\n' "$port" >> "$env_tmp" || { rm -f "$env_tmp"; return 1; }
+        fi
         found=1
       elif [[ -n $line || -n $contents ]]; then
         printf '%s\n' "$line" >> "$env_tmp" || { rm -f "$env_tmp"; return 1; }
       fi
     done <<< "$contents"
-    chmod "$env_mode" "$env_tmp" || { rm -f "$env_tmp"; return 1; }
   fi
   if (( ! found )); then
     printf 'TARGET_DB_PORT=%s\n' "$port" >> "$env_tmp" || { rm -f "$env_tmp"; return 1; }
+  fi
+  if [[ -n $env_mode ]]; then
+    chmod "$env_mode" "$env_tmp" || { rm -f "$env_tmp"; return 1; }
   fi
   mv -f "$env_tmp" .env || { rm -f "$env_tmp"; return 1; }
 }
