@@ -54,7 +54,7 @@ step 'Cargo cannot run the pinned toolchain. Install the toolchain from rust-too
 
 echo '→ checking host packages'
 if command -v dpkg >/dev/null 2>&1; then
-  if ! dpkg -s build-essential openssl curl >/dev/null 2>&1; then
+  if ! dpkg -s build-essential openssl curl python3 >/dev/null 2>&1; then
     command -v apt-get >/dev/null 2>&1 || fail 'Install build-essential, openssl and curl with apt-get, then retry.'
     APT=(apt-get)
     if (( EUID != 0 )); then
@@ -63,11 +63,11 @@ if command -v dpkg >/dev/null 2>&1; then
     fi
     step 'Package index update failed. Check apt repositories and network access, then retry.' "${APT[@]}" update
     step 'Host package installation failed. Ask an administrator to install build-essential, openssl and curl, then retry.' \
-      "${APT[@]}" install -y --no-install-recommends build-essential openssl curl
+      "${APT[@]}" install -y --no-install-recommends build-essential openssl curl python3
   fi
 else
   echo '  non-Debian host: not installing packages, only checking for them'
-  for tool in cc make openssl curl; do
+  for tool in cc make openssl curl python3; do
     command -v "$tool" >/dev/null 2>&1 || fail "'$tool' is missing. Install a C toolchain, make, openssl and curl with your package manager, then retry."
   done
 fi
@@ -94,8 +94,27 @@ install_nextest() {
 }
 
 install_cargo_audit() {
+  local target checksum archive
   if command -v cargo-binstall >/dev/null 2>&1; then
     cargo binstall --no-confirm --locked "cargo-audit@${CARGO_AUDIT_VERSION}" && return 0
+  fi
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) target=x86_64-unknown-linux-musl; checksum=4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811 ;;
+    Linux-aarch64) target=aarch64-unknown-linux-gnu; checksum=00eff3158429b9629abe8748e971f29f99ee53d4cff54a25072cbb15167bdda8 ;;
+    Darwin-arm64) target=aarch64-apple-darwin; checksum=84101204e5b8013c9a8d7251766aebdef3e7fa1a3ef040cde44d65b48b8c4056 ;;
+    Darwin-x86_64) target=x86_64-apple-darwin; checksum=845ec02452dd233c292be887700ac99a38a697299423081ee0d8ea1a0c961464 ;;
+    *) target= ;;
+  esac
+  if [[ -n $target ]] && command -v shasum >/dev/null 2>&1; then
+    archive=$(mktemp) || return 1
+    if curl -fsSL "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/cargo-audit-${target}-v${CARGO_AUDIT_VERSION}.tgz" -o "$archive" &&
+      [[ $(shasum -a 256 "$archive" | cut -d' ' -f1) == "$checksum" ]] &&
+      tar -xzf "$archive" -C "${CARGO_HOME:-$HOME/.cargo}/bin" --strip-components=1 "cargo-audit-${target}-v${CARGO_AUDIT_VERSION}/cargo-audit"; then
+      rm -f "$archive"
+      return 0
+    fi
+    rm -f "$archive"
+    echo 'prebuilt cargo-audit download or checksum failed; compiling from source' >&2
   fi
   cargo install --locked "cargo-audit@${CARGO_AUDIT_VERSION}"
 }
@@ -112,6 +131,14 @@ fi
 echo '→ fetching locked Rust dependencies'
 step 'Locked dependency fetch failed. Check registry access and Cargo.lock consistency, then retry.' cargo fetch --locked
 echo '→ starting dependency services and waiting for health'
+echo '→ checking target-db port availability'
+# shellcheck source=bin/lib/port.sh
+. bin/lib/port.sh
+# Resolve before compose: the result is persisted to .env (compose reads it),
+# exported to this process, and picked up by bin/test via dotenv.sh. A repeat
+# setup keeps the persisted port even when the default is free again.
+reserve_ports || fail 'Could not resolve a free target-db port. No listener was stopped or rebound.'
+
 step 'Dependency startup failed. Check Docker resources, image registry access, local port availability and service health.' \
   docker compose -f docker-compose.dev.yml up -d --wait
 
