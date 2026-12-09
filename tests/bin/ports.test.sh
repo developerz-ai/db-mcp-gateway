@@ -63,12 +63,33 @@ esac
 RESOLVE
 chmod +x resolve.sh
 export PATH="$TMP/fakebin:$PATH"
+cat > fakebin/docker <<'DOCKER'
+#!/usr/bin/env bash
+case "$*" in
+  *'ps --status running --services') [[ -z ${TEST_PUBLISHED_PORT:-} ]] || echo target-db ;;
+  *'port target-db 5432') echo "0.0.0.0:$TEST_PUBLISHED_PORT" ;;
+esac
+DOCKER
+chmod +x fakebin/docker
 
 pass=0
 fail=0
 ok() { printf 'ok: %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf 'FAIL: %s\n' "$1" >&2; fail=$((fail + 1)); }
 occ() { : > "occupied/$1"; }
+
+# Hold a non-default loopback address while exercising the real wildcard bind.
+if python3 - <<'PY'
+import socket, subprocess
+with socket.socket() as listener:
+    listener.bind(('127.0.0.2', 0))
+    listener.listen()
+    port = str(listener.getsockname()[1])
+    result = subprocess.run(['bash', '-c', '. ./port.sh; check_port_available "$1"', '_', port])
+    if result.returncode != 1:
+        raise SystemExit('wildcard probe did not detect the address-specific listener')
+PY
+then ok 'real wildcard probe detects address-specific listener'; else bad 'real wildcard probe misses address-specific listener'; fi
 
 # check_port_available: strict input, inverse of the probe.
 for p in '' 0 65536 99999 0123 '1a' '-1' ' 1' 1.2; do
@@ -113,8 +134,12 @@ grep -qx 'TARGET_DB_PORT=5437' .env && ok 'chosen port persisted' || bad 'chosen
 
 # A persisted port held by our own stack must not be churned, even though the
 # default is now free. This pins the config-vs-published-port regression.
+: > occupied/5437
+rm -f occupied/5434
+export TEST_PUBLISHED_PORT=5437
 out=$(./resolve.sh reserve 2>/dev/null)
 [[ $out == 'EXPORTED=5437' ]] && ok 'own-stack persisted port not churned' || bad "own-stack port churned: $out"
+unset TEST_PUBLISHED_PORT
 
 # A stale persisted port (no listener) is rewritten to the requested default.
 rm -f occupied/5434
@@ -131,6 +156,49 @@ else
   ok 'invalid requested port fails closed'
 fi
 grep -qx 'TARGET_DB_PORT=5434' .env && ok 'invalid input left .env untouched' || bad 'invalid input rewrote .env'
+
+# A foreign listener on a persisted port is not evidence of ownership.
+printf 'TARGET_DB_PORT=5437\n' > .env
+out=$(./resolve.sh reserve 2>/dev/null)
+[[ $out == 'EXPORTED=5434' ]] && ok 'foreign persisted listener not reused' || bad "foreign listener reused: $out"
+
+# A symlink must never be replaced with a world-readable copy of its target.
+rm .env
+printf 'SECRET=private\n' > private
+chmod 600 private
+ln -s private .env
+if ./resolve.sh reserve >/dev/null 2>&1; then bad 'symlink accepted'; else ok 'symlink rejected'; fi
+[[ -L .env && $(stat -c %a private) == 600 ]] && ok 'private target unchanged' || bad 'private target changed'
+rm .env
+
+# A failed read must not truncate or replace an existing environment file.
+printf 'OTHER=preserve\n' > .env
+cat > fakebin/cat <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+chmod +x fakebin/cat
+if ./resolve.sh reserve >/dev/null 2>&1; then bad 'read error ignored'; else ok 'read error aborts'; fi
+[[ $(<.env) == 'OTHER=preserve' ]] && ok 'read error preserves file' || bad 'read error replaced file'
+rm fakebin/cat
+
+# Force the temporary file's writes to fail without changing the original.
+cat > fakebin/mktemp <<'STUB'
+#!/usr/bin/env bash
+ln -s /dev/full .env.tmp.fail
+printf '%s\n' .env.tmp.fail
+STUB
+chmod +x fakebin/mktemp
+if ./resolve.sh reserve >/dev/null 2>&1; then bad 'write error ignored'; else ok 'write error aborts'; fi
+[[ $(<.env) == 'OTHER=preserve' && ! -e .env.tmp.fail ]] && ok 'write error preserves file and cleans temporary' || bad 'write error damaged file or left temporary'
+rm fakebin/mktemp
+
+# Unexpected probe errors abort the scan rather than being mistaken for busy.
+cat >> port.sh <<'STUB'
+check_port_available() { return 2; }
+STUB
+# resolve.sh overrides the probe, so exercise the helper directly.
+if bash -c '. ./port.sh; find_free_port 5434' >/dev/null 2>&1; then bad 'probe error ignored'; else ok 'probe error propagated'; fi
 
 printf 'ports.test.sh: %s passed, %s failed\n' "$pass" "$fail"
 (( fail == 0 ))

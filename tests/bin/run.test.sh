@@ -29,7 +29,7 @@ check_port_available() {
 PORT
   } > "$work/repo/bin/lib/port.sh"
   cp config/dev.yaml "$work/repo/config/"
-  for tool in bash dirname grep sed mkdir cat mktemp mv rm seq cut head; do
+  for tool in bash dirname grep sed mkdir cat mktemp mv rm seq cut head stat chmod; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cat > "$work/tools/stub" <<'STUB'
@@ -43,6 +43,7 @@ if [[ $name == docker ]]; then
 fi
 case "$name $*" in
   'docker compose '*' ps --status running --services') printf '%s\n' ${RUNNING:-} ;;
+  'docker compose '*' port target-db 5432') printf '%s\n' "0.0.0.0:${PUBLISHED_PORT:-5434}" ;;
   'docker compose '*' exec -T '*' pg_isready '*) [[ -z ${NOT_READY:-} ]] ;;
   'openssl rand -hex 32')
     # A failing openssl may still have written part of its output.
@@ -79,7 +80,7 @@ rendered_port() {
   [[ -n $used ]] && file="$work/repo/$used"
   grep -m1 '^    port: ' "$file" | sed 's/^    port: //'
 }
-compose_port() { grep -o 'published=[0-9]*' "$work/calls" | head -1 | cut -d= -f2; }
+compose_port() { grep -o 'published=[0-9][0-9]*' "$work/calls" | head -1 | cut -d= -f2; }
 
 # Defaults, nothing running: both services started, committed config used, token minted.
 fixture
@@ -144,7 +145,10 @@ diff <(sed 's/^    port: 5999$/    port: 5434/' "$work/repo/target/dev/config.ya
 # agree with the persisted value, and the listener is not disturbed.
 fixture
 printf 'TARGET_DB_PORT=5436\nSTATE_DB_URL=postgres://state:state@127.0.0.1:5433/dbmcp_state\n' > "$work/repo/.env"
-run || fail "bin/run failed with own-stack port: $(<"$work/output")"
+mkdir -p "$work/repo/occupied"
+: > "$work/repo/occupied/5436"
+run RUNNING='state-db target-db' PUBLISHED_PORT=5436 || fail "bin/run failed with own-stack port: $(<"$work/output")"
+reject_call 'up -d --wait'
 [[ $(rendered_port) == 5436 ]] || fail "own-stack port churned in config: $(rendered_port)"
 [[ $(compose_port) == 5436 ]] || fail "own-stack port churned in compose: $(compose_port)"
 expect_call 'compose-env-port=5436'

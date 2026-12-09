@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
-# Port availability helpers for bin/setup, bin/dev, bin/run.
-# check_port_available: 0 when the port has no listener, 1 when occupied or
-# invalid. find_free_port: echoes the first available port at or above its
-# argument. reserve_ports: resolves TARGET_DB_PORT, persists it to .env and
-# exports it. All three fail closed: invalid input or an I/O error returns
-# non-zero, with no fallback to an unproven port.
+# Port availability and atomic .env persistence for the dev stack.
 
-# Canonical decimal port in 1..65535. Leading zeros are rejected: bash reads
-# them as octal and compose would publish a different port than we rendered.
 __dbmcp_validate_port() {
   local raw=${1-}
   [[ $raw =~ ^(0|[1-9][0-9]{0,4})$ ]] || return 1
@@ -15,100 +8,104 @@ __dbmcp_validate_port() {
   printf '%s\n' "$raw"
 }
 
-# A successful TCP connect means somebody listens on 127.0.0.1 or 0.0.0.0
-# (how Docker publishes ports). The contract is the inverse of the connect.
+# Bind the wildcard address Docker publishes, not just loopback. Status 1 is
+# occupied; status 2 is an unexpected probe failure and must abort scanning.
 check_port_available() {
   local port
-  port=$(__dbmcp_validate_port "${1-}") || return 1
-  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-    return 1
-  fi
-  return 0
+  port=$(__dbmcp_validate_port "${1-}") || return 2
+  python3 - "$port" <<'PY'
+import errno, socket, sys
+for family, address in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            if family == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            s.bind((address, int(sys.argv[1])))
+    except OSError as e:
+        if family == socket.AF_INET6 and e.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+            continue
+        if e.errno == errno.EADDRINUSE:
+            sys.exit(1)
+        print('port probe failed: ' + str(e), file=sys.stderr)
+        sys.exit(2)
+PY
 }
 
 find_free_port() {
-  local port next
+  local port status
   port=$(__dbmcp_validate_port "${1-}") || return 1
-  while ! check_port_available "$port"; do
-    next=$(__dbmcp_validate_port "$((port + 1))") || return 1
-    port=$next
+  while :; do
+    status=0
+    check_port_available "$port" || status=$?
+    case $status in
+      0) printf '%s\n' "$port"; return 0 ;;
+      1) port=$(__dbmcp_validate_port "$((port + 1))") || return 1 ;;
+      *) return "$status" ;;
+    esac
   done
-  printf '%s\n' "$port"
 }
 
-# Echo a valid port from .env, or nothing when absent/stale. Kept separate so
-# reserve_ports can tell "we chose this earlier" from an arbitrary shell value.
 __dbmcp_persisted_port() {
-  [[ -f .env ]] || return 0
-  local line
-  while IFS= read -r line || [[ -n $line ]]; do
+  [[ ! -L .env ]] || { echo 'refusing symlinked .env' >&2; return 1; }
+  [[ -e .env ]] || return 0
+  local line contents
+  contents=$(cat .env) || return 1
+  while IFS= read -r line; do
     if [[ $line == TARGET_DB_PORT=* ]]; then
       __dbmcp_validate_port "${line#TARGET_DB_PORT=}" || return 0
       return 0
     fi
-  done < .env
-  return 0
+  done <<< "$contents"
 }
 
-# Atomic rewrite: same directory, same mode, every other key untouched.
 __dbmcp_write_env_port() {
-  local port=$1 env_tmp env_mode=
+  local port=$1 env_tmp env_mode= line found=0
+  [[ ! -L .env ]] || { echo 'refusing symlinked .env' >&2; return 1; }
   env_tmp=$(mktemp ".env.tmp.XXXXXX") || return 1
-  if [[ -f .env ]]; then
-    env_mode=$(stat -c %a .env 2>/dev/null || stat -f %A .env 2>/dev/null) || env_mode=
-    if ! {
-      while IFS= read -r line || [[ -n $line ]]; do
-        if [[ $line == TARGET_DB_PORT=* ]]; then
-          printf 'TARGET_DB_PORT=%s\n' "$port"
-        else
-          printf '%s\n' "$line"
-        fi
-      done < .env
-      grep -q '^TARGET_DB_PORT=' .env || printf 'TARGET_DB_PORT=%s\n' "$port"
-    } > "$env_tmp"; then
-      rm -f "$env_tmp"
-      return 1
-    fi
-    if [[ -n $env_mode ]] && ! chmod "$env_mode" "$env_tmp"; then
-      rm -f "$env_tmp"
-      return 1
-    fi
-  elif ! printf 'TARGET_DB_PORT=%s\n' "$port" > "$env_tmp"; then
-    rm -f "$env_tmp"
-    return 1
+  if [[ -e .env ]]; then
+    env_mode=$(stat -c %a .env 2>/dev/null || stat -f %A .env 2>/dev/null) || { rm -f "$env_tmp"; return 1; }
+    # Read the entire file first: a failed open or read must never replace it.
+    local contents
+    contents=$(cat .env) || { rm -f "$env_tmp"; return 1; }
+    while IFS= read -r line; do
+      if [[ $line == TARGET_DB_PORT=* ]]; then
+        printf 'TARGET_DB_PORT=%s\n' "$port" >> "$env_tmp" || { rm -f "$env_tmp"; return 1; }
+        found=1
+      elif [[ -n $line || -n $contents ]]; then
+        printf '%s\n' "$line" >> "$env_tmp" || { rm -f "$env_tmp"; return 1; }
+      fi
+    done <<< "$contents"
+    chmod "$env_mode" "$env_tmp" || { rm -f "$env_tmp"; return 1; }
   fi
-  if ! mv -f "$env_tmp" .env; then
-    rm -f "$env_tmp"
-    return 1
+  if (( ! found )); then
+    printf 'TARGET_DB_PORT=%s\n' "$port" >> "$env_tmp" || { rm -f "$env_tmp"; return 1; }
   fi
+  mv -f "$env_tmp" .env || { rm -f "$env_tmp"; return 1; }
 }
 
-# Resolve the target-db port once, for every consumer: compose interpolates
-# .env, bin/test loads it via dotenv.sh, and bin/run renders the same value
-# into config/dev.yaml. A port already in .env that still has a listener is
-# our running stack's published port, so keep it even when the default is
-# now free; re-picking it would change the published port under a live stack
-# and desync the rendered config. Only the requested default with a foreign
-# listener triggers a move. A stale persisted port (no listener) is rewritten
-# to the requested value.
 reserve_ports() {
-  local requested persisted candidate
+  local requested persisted candidate running published status
   requested=$(__dbmcp_validate_port "${TARGET_DB_PORT:-5434}") || return 1
   persisted=$(__dbmcp_persisted_port) || return 1
-
-  if [[ -n $persisted && $persisted != "$requested" ]] && ! check_port_available "$persisted"; then
-    echo "  keeping persisted target-db port $persisted (held by the running dev stack)" >&2
-    export TARGET_DB_PORT="$persisted"
-    return 0
+  running=$(docker compose -f docker-compose.dev.yml ps --status running --services) || return 1
+  if grep -qx 'target-db' <<< "$running"; then
+    published=$(docker compose -f docker-compose.dev.yml port target-db 5432) || return 1
+    published=${published%%$'\n'*}
+    published=${published##*:}
+    candidate=$(__dbmcp_validate_port "$published") || return 1
+    echo "  keeping target-db port $candidate (held by the running dev stack)" >&2
+  else
+    candidate=$requested
+    status=0
+    check_port_available "$candidate" || status=$?
+    case $status in
+      0) ;;
+      1) echo "  port $candidate occupied, finding alternative..." >&2
+         candidate=$(find_free_port "$((candidate + 1))") || return 1
+         echo "  using port $candidate" >&2 ;;
+      *) return "$status" ;;
+    esac
   fi
-
-  candidate=$requested
-  if ! check_port_available "$candidate"; then
-    echo "  port $candidate occupied, finding alternative..." >&2
-    candidate=$(find_free_port "$((candidate + 1))") || return 1
-    echo "  using port $candidate" >&2
-  fi
-
   if [[ $candidate != "$persisted" ]]; then
     __dbmcp_write_env_port "$candidate" || return 1
   fi

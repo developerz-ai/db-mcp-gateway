@@ -22,35 +22,22 @@ STUB
 # Patch only check_port_available's socket line by defining a wrapper after
 # the helper loads: dev sources port.sh at runtime, so override via a stub
 # copy that keeps every other line of the real helper intact.
-python3 - "$ROOT/bin/lib/port.sh" <<'PY'
-import sys
-src = open(sys.argv[1]).read()
-needle = '''# A successful TCP connect means somebody listens on 127.0.0.1 or 0.0.0.0
-# (how Docker publishes ports). The contract is the inverse of the connect.
-check_port_available() {
-  local port
-  port=$(__dbmcp_validate_port "${1-}") || return 1
-  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-    return 1
-  fi
-  return 0
-}
-'''
-replacement = '''# Stub probe for tests: a marker file means "a listener holds this port".
-# All validation, scanning and persistence remain from the real helper.
+cat >> bin/lib/port.sh <<'STUB'
 check_port_available() {
   local port
   port=$(__dbmcp_validate_port "${1-}") || return 1
   [[ -e "occupied/$port" ]] && return 1
   return 0
 }
-'''
-assert needle in src, "port.sh probe block changed; update this fixture"
-open("bin/lib/port.sh", "w").write(src.replace(needle, replacement))
-PY
+STUB
 
 cat > fakebin/docker <<'DOCKER'
 #!/usr/bin/env bash
+if [[ $* == *'ps --status running --services' ]]; then
+  [[ -e running ]] && echo target-db
+  exit 0
+fi
+if [[ $* == *'port target-db 5432' ]]; then echo '0.0.0.0:5436'; exit 0; fi
 printf 'compose args: %s\n' "$*"
 if [[ ${1:-} == compose ]]; then
   printf 'PUBLISHED=%s\n' "${TARGET_DB_PORT:-unset}"
@@ -89,13 +76,15 @@ grep -q 'INTERPOLATED=5435' out.txt && ok 'compose interpolates persisted port' 
 # A persisted port held by our own stack must not be churned.
 printf 'TARGET_DB_PORT=5436\nOTHER=value\n' > .env
 : > occupied/5436
+: > running
 run_dev || bad "dev up exited $?"
 grep -q 'PUBLISHED=5436' out.txt && ok 'own-stack port kept' || bad "own-stack port churned: $(cat out.txt)"
+rm running
 
 # Non-up subcommands must not touch .env at all.
 printf 'OTHER=value\n' > .env
 PATH="$TMP/fakebin:$PATH" ./bin/dev ps > out.txt 2>&1 || bad "dev ps exited $?"
-grep -qx 'TARGET_DB_PORT=' .env && bad 'dev ps wrote .env' || ok 'non-up dev subcommand leaves .env alone'
+[[ $(<.env) == 'OTHER=value' ]] && ok 'non-up dev subcommand leaves .env alone' || bad 'dev ps wrote .env'
 
 # A failed port resolution aborts before compose is invoked.
 cat > fakebin/fake_fail <<'FAIL'

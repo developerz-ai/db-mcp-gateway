@@ -15,7 +15,7 @@ fixture() {
   rm -rf "${work:?}/repo" "${work:?}/tools" "${work:?}/home"
   mkdir -p "$work/repo/bin/lib" "$work/tools" "$work/home/.cargo/bin"
   cp bin/setup "$work/repo/bin/"
-  for tool in bash dirname mkdir tail sed grep mktemp mv stat chmod cut; do
+  for tool in bash dirname mkdir tail sed grep mktemp mv stat chmod cut cat rm python3; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cp bin/lib/port.sh "$work/repo/bin/lib/port.sh"
@@ -39,6 +39,8 @@ if [[ $name == docker ]]; then
   printf 'COMPOSE_ENV_PORT=%s\n' "$(grep '^TARGET_DB_PORT=' .env 2>/dev/null | cut -d= -f2 || true)" >> "$CALLS"
 fi
 case "$name $*" in
+  'docker compose '*' ps --status running --services') [[ -z ${PUBLISHED_PORT:-} ]] || echo target-db ;;
+  'docker compose '*' port target-db 5432') echo "0.0.0.0:$PUBLISHED_PORT" ;;
   'uname -s') echo Linux ;;
   'uname -m') echo x86_64 ;;
   'curl '*) echo 'tarball-bytes' ;;
@@ -50,7 +52,7 @@ if [[ "$name $*" == "${FAIL_AT:-}" ]]; then
 fi
 STUB
   chmod +x "$work/tools/stub"
-  for tool in cargo docker git cc make openssl curl tar uname cat; do
+  for tool in cargo docker git cc make openssl curl tar uname; do
     ln -s stub "$work/tools/$tool"
   done
   : > "$work/calls"
@@ -189,7 +191,9 @@ fixture
 port_fixture free
 : > "$work/repo/occupied/5435"
 printf 'TARGET_DB_PORT=5435\n' > "$work/repo/.env"
+env=(PUBLISHED_PORT=5435)
 setup || fail "setup churned own-stack port: $(<"$work/output")"
+env=()
 grep -qxF 'TARGET_DB_PORT=5435' "$work/repo/.env" || fail 'own-stack persisted port rewritten'
 grep -qF 'held by the running dev stack' "$work/output" || fail 'own-stack port not identified'
 compose_port 5435
