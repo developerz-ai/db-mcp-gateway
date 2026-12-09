@@ -2,7 +2,8 @@
 # Isolated tests for bin/setup: every external tool is a stub recording its
 # calls. Pins: the non-Debian path checks instead of installing, a failed
 # stage shows the log's tail, prebuilt nextest before compiling it, cargo-audit
-# installed, and git hooks only on --hooks.
+# installed, git hooks only on --hooks, and the chosen target-db port is
+# persisted to .env and reaches the compose consumer in every port case.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
@@ -12,15 +13,31 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
 fixture() {
   rm -rf "${work:?}/repo" "${work:?}/tools" "${work:?}/home"
-  mkdir -p "$work/repo/bin" "$work/tools" "$work/home/.cargo/bin"
+  mkdir -p "$work/repo/bin/lib" "$work/tools" "$work/home/.cargo/bin"
   cp bin/setup "$work/repo/bin/"
-  for tool in bash dirname mkdir tail; do
+  for tool in bash dirname mkdir tail sed grep mktemp mv stat chmod cut; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
+  cp bin/lib/port.sh "$work/repo/bin/lib/port.sh"
+  # Stub only the TCP probe by overriding this one function after the real
+  # helper loads. Validation, scanning, .env rewrite and export in
+  # reserve_ports stay the real implementation, so this fixture cannot drift.
+  cat >> "$work/repo/bin/lib/port.sh" <<'PORT'
+check_port_available() {
+  local port
+  port=$(__dbmcp_validate_port "${1-}") || return 1
+  [[ -e "occupied/$port" ]] && return 1
+  return 0
+}
+PORT
   cat > "$work/tools/stub" <<'STUB'
 #!/usr/bin/env bash
 name=${0##*/}
 printf '%s %s\n' "$name" "$*" >> "$CALLS"
+if [[ $name == docker ]]; then
+  printf 'TARGET_DB_PORT=%s\n' "${TARGET_DB_PORT-}" >> "$CALLS"
+  printf 'COMPOSE_ENV_PORT=%s\n' "$(grep '^TARGET_DB_PORT=' .env 2>/dev/null | cut -d= -f2 || true)" >> "$CALLS"
+fi
 case "$name $*" in
   'uname -s') echo Linux ;;
   'uname -m') echo x86_64 ;;
@@ -37,6 +54,7 @@ STUB
     ln -s stub "$work/tools/$tool"
   done
   : > "$work/calls"
+  port_fixture free
 }
 
 setup() {
@@ -44,8 +62,32 @@ setup() {
     > "$work/output" 2>&1
 }
 env=()
+
+# Occupancy is a marker file per port; both free and occupied cases use the
+# same real helper. The occupied fixture marks 5434, so 5435 is the next free.
+port_fixture() {
+  local mode=$1
+  mkdir -p "$work/repo/occupied"
+  case $mode in
+    free) rm -f "$work/repo/occupied"/543{4,5,6} ;;
+    occupied) : > "$work/repo/occupied/5434" ;;
+    *) fail "unknown port fixture: $mode" ;;
+  esac
+}
+
 called() { grep -qxF -- "$1" "$work/calls" || { cat "$work/calls" >&2; fail "missing call: $1"; }; }
 not_called() { ! grep -qF -- "$1" "$work/calls" || fail "unexpected call: $1"; }
+
+# The compose stub records TARGET_DB_PORT as it sees it, immediately after
+# the docker compose call line. Read the value paired with that call only.
+compose_port() {
+  local expected=$1 actual
+  actual=$(grep -A1 -xF 'docker compose -f docker-compose.dev.yml up -d --wait' "$work/calls" \
+    | grep '^TARGET_DB_PORT=' | sed 's/^TARGET_DB_PORT=//') || true
+  [[ $actual == "$expected" ]] || fail "compose received '$actual', expected '$expected'"
+  # Compose interpolates the .env file; the stub records that value too.
+  grep -qxF "COMPOSE_ENV_PORT=$expected" "$work/calls" || fail "compose .env port is not $expected"
+}
 
 # Non-Debian host (no dpkg): no package manager is driven; nextest comes from
 # its release tarball (no cargo-binstall), cargo-audit from cargo install.
@@ -97,5 +139,79 @@ not_called 'docker compose -f docker-compose.dev.yml up'
 fixture
 rc=0; setup --bogus || rc=$?
 [[ $rc == 2 ]] || fail "unknown flag exited $rc"
+
+# --- Regression tests for port detection ---
+
+# Free 5434, no .env: setup completes and creates .env with the default port.
+fixture
+port_fixture free
+setup || { cat "$work/output"; fail "setup failed when port 5434 free"; }
+grep -qF "checking target-db port availability" "$work/output" || fail 'port check not announced'
+not_called 'find_free_port'
+grep -qxF 'TARGET_DB_PORT=5434' "$work/repo/.env" || fail 'free setup did not persist 5434'
+compose_port 5434
+
+# Free 5434, stale .env: rewrite it so compose, bin/* and the tests agree.
+fixture
+port_fixture free
+printf 'SOME_OTHER_KEY=keep-me\nTARGET_DB_PORT=5437\nTARGET_DB_NAME=app\n' > "$work/repo/.env"
+chmod 640 "$work/repo/.env"
+setup || fail "setup failed with a stale .env and free port: $(<"$work/output")"
+[[ $(stat -c %a "$work/repo/.env") == 640 ]] || fail 'atomic .env rewrite did not preserve its mode'
+grep -qxF 'TARGET_DB_PORT=5434' "$work/repo/.env" || fail 'stale port was not replaced with 5434'
+grep -qxF 'SOME_OTHER_KEY=keep-me' "$work/repo/.env" || fail 'unrelated .env line was dropped'
+compose_port 5434
+
+# Occupied 5434 without .env: setup picks 5435 and persists it.
+fixture
+port_fixture occupied
+setup || fail "setup failed when port 5434 occupied: $(<"$work/output")"
+grep -qF "port 5434 occupied" "$work/output" || fail 'occupied port message missing'
+grep -qF "using port 5435" "$work/output" || fail 'alternative port message missing'
+grep -qxF 'TARGET_DB_PORT=5435' "$work/repo/.env" || fail 'TARGET_DB_PORT not set to alternative 5435 in .env'
+compose_port 5435
+
+# Occupied 5434 with an existing stale .env: rewrite the persisted port and
+# export the same value to compose.
+fixture
+port_fixture occupied
+printf 'SOME_OTHER_KEY=keep-me\nTARGET_DB_PORT=5437\nTARGET_DB_NAME=app\n' > "$work/repo/.env"
+setup || fail "setup failed with an existing .env: $(<"$work/output")"
+! grep -qF 'local: can only be used in a function' "$work/output" || fail 'top-level local error in output'
+grep -qxF 'TARGET_DB_PORT=5435' "$work/repo/.env" || fail 'existing .env port not replaced with 5435'
+grep -qxF 'SOME_OTHER_KEY=keep-me' "$work/repo/.env" || fail 'unrelated .env line was dropped'
+compose_port 5435
+
+# A persisted port held by our own running stack is not churned, even when
+# the default 5434 is free: re-picking would desync the rendered config from
+# the published port. No listener is stopped or rebound.
+fixture
+port_fixture free
+: > "$work/repo/occupied/5435"
+printf 'TARGET_DB_PORT=5435\n' > "$work/repo/.env"
+setup || fail "setup churned own-stack port: $(<"$work/output")"
+grep -qxF 'TARGET_DB_PORT=5435' "$work/repo/.env" || fail 'own-stack persisted port rewritten'
+grep -qF 'held by the running dev stack' "$work/output" || fail 'own-stack port not identified'
+compose_port 5435
+
+# find_free_port failing must abort before compose is started: no silent
+# fallback to a port that may be occupied by a foreign listener.
+fixture
+port_fixture occupied
+cat >> "$work/repo/bin/lib/port.sh" <<'PORT'
+find_free_port() { return 1; }
+PORT
+if setup; then fail 'failed find_free_port accepted'; fi
+grep -qF 'checking target-db port availability' "$work/output" || fail 'port selection was not announced'
+not_called 'docker compose -f docker-compose.dev.yml up'
+
+# A malformed persisted port is never adopted: it is treated as stale and
+# rewritten to the validated default, so compose cannot publish port 0.
+fixture
+port_fixture free
+printf 'TARGET_DB_PORT=05434\n' > "$work/repo/.env"
+setup || fail "setup failed with malformed persisted port: $(<"$work/output")"
+grep -qxF 'TARGET_DB_PORT=5434' "$work/repo/.env" || fail 'malformed persisted port not repaired'
+compose_port 5434
 
 echo 'ok: bin/setup'

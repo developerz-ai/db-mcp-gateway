@@ -112,6 +112,14 @@ fi
 echo '→ fetching locked Rust dependencies'
 step 'Locked dependency fetch failed. Check registry access and Cargo.lock consistency, then retry.' cargo fetch --locked
 echo '→ starting dependency services and waiting for health'
+echo '→ checking target-db port availability'
+# shellcheck source=bin/lib/port.sh
+. bin/lib/port.sh
+# Resolve before compose: the result is persisted to .env (compose reads it),
+# exported to this process, and picked up by bin/test via dotenv.sh. A repeat
+# setup keeps the persisted port even when the default is free again.
+reserve_ports || fail 'Could not resolve a free target-db port. No listener was stopped or rebound.'
+
 step 'Dependency startup failed. Check Docker resources, image registry access, local port availability and service health.' \
   docker compose -f docker-compose.dev.yml up -d --wait
 

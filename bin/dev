@@ -17,6 +17,15 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# shellcheck source=bin/lib/port.sh
+. bin/lib/port.sh
+# Only `up` creates listeners; reserve there so a down/reset/ps/logs/psql
+# invocation never rewrites .env from a transient availability snapshot.
+# The resolved port is persisted for compose and exported to this process.
+if [[ ${1:-up} == up ]]; then
+  reserve_ports || { echo 'bin/dev: could not resolve a free target-db port' >&2; exit 1; }
+fi
+
 # shellcheck source=bin/lib/dotenv.sh
 . bin/lib/dotenv.sh
 

@@ -14,6 +14,12 @@ cd "$(dirname "$0")/.."
 # shellcheck source=bin/lib/dotenv.sh
 . bin/lib/dotenv.sh
 
+# shellcheck source=bin/lib/port.sh
+. bin/lib/port.sh
+# Keep the persisted port when our stack holds it: re-picking would publish a
+# different host port than the one rendered into config/dev.yaml below.
+reserve_ports || { echo 'bin/run: could not resolve a free target-db port' >&2; exit 1; }
+
 compose=(docker compose -f docker-compose.dev.yml)
 services=(state-db target-db)
 if [[ ${1:-} == --idp ]]; then
