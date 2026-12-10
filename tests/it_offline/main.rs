@@ -17,6 +17,7 @@ mod cli_check;
 mod cli_config_schema;
 mod cli_mint;
 mod cli_roles;
+mod compose_port;
 mod isolation_guard;
 mod mcp_surface;
 mod metrics_catalogue;
