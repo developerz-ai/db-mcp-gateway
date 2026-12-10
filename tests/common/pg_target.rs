@@ -22,12 +22,7 @@ pub const PORT_PLACEHOLDER: &str = "__TARGET_PORT__";
 
 /// The target's port: `TARGET_DB_PORT`, else the dev stack's 5434.
 pub fn target_port() -> u16 {
-    match std::env::var("TARGET_DB_PORT") {
-        Ok(port) => port
-            .parse()
-            .unwrap_or_else(|err| panic!("TARGET_DB_PORT={port:?} is not a port: {err}")),
-        Err(_) => DEFAULT_TARGET_PORT,
-    }
+    super::env::compose_port("TARGET_DB_PORT", DEFAULT_TARGET_PORT)
 }
 
 /// `TARGET_FLAVOR=yugabyte`: the target is YugabyteDB YSQL, not Postgres.

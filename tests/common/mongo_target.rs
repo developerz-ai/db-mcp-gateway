@@ -1,4 +1,5 @@
-//! Fixtures for the target Mongo (`target-mongo`, :27018). The dev
+//! Fixtures for the target Mongo (`target-mongo`, :27018, or
+//! `TARGET_MONGO_PORT` when set — the knob compose publishes it on). The dev
 //! container's `app` user is the root user and authenticates against `admin`.
 
 use db_mcp_gateway::audit::drain::DetachedTasks;
@@ -10,10 +11,25 @@ use mongodb::options::{ClientOptions, Credential, ServerAddress};
 use uuid::Uuid;
 
 pub const TARGET_HOST: &str = "localhost";
-pub const TARGET_PORT: u16 = 27018;
+const DEFAULT_TARGET_PORT: u16 = 27018;
 pub const TARGET_USER: &str = "app";
 pub const TARGET_PASSWORD: &str = "app-dev-only";
 pub const TARGET_DB: &str = "app";
+
+/// The placeholder [`config_yaml`] swaps for [`target_port`]. Left
+/// unreplaced it is not a valid port, so a forgotten call fails config parse.
+pub const PORT_PLACEHOLDER: &str = "__MONGO_PORT__";
+
+/// The target's port: `TARGET_MONGO_PORT`, else the dev stack's 27018.
+pub fn target_port() -> u16 {
+    super::env::compose_port("TARGET_MONGO_PORT", DEFAULT_TARGET_PORT)
+}
+
+/// A gateway config template with every [`PORT_PLACEHOLDER`] set to
+/// [`target_port`].
+pub fn config_yaml(template: &str) -> String {
+    template.replace(PORT_PLACEHOLDER, &target_port().to_string())
+}
 
 /// A mongo server named `name`, holding [`database`].
 pub fn server(name: &str) -> Server {
@@ -22,7 +38,7 @@ pub fn server(name: &str) -> Server {
         kind: ServerKind::Mongo,
         description: String::new(),
         host: TARGET_HOST.to_string(),
-        port: TARGET_PORT,
+        port: target_port(),
         tls: Tls::Insecure,
         tls_ca_file: None,
         pool: None,
@@ -66,7 +82,7 @@ pub fn side_client() -> Client {
     let options = ClientOptions::builder()
         .hosts(vec![ServerAddress::Tcp {
             host: TARGET_HOST.to_string(),
-            port: Some(TARGET_PORT),
+            port: Some(target_port()),
         }])
         .credential(credential)
         .default_database(TARGET_DB.to_string())
