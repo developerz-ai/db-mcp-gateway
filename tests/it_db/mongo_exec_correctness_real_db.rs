@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 use crate::common::mongo_target::{
-    TARGET_DB, TARGET_HOST, TARGET_PORT, adapter, database, drop_collection, server, side_client,
+    TARGET_DB, TARGET_HOST, adapter, database, drop_collection, server, side_client, target_port,
     unique_collection,
 };
 use db_mcp_gateway::audit::drain::DetachedTasks;
@@ -219,7 +219,7 @@ async fn pool_of_one(port: u16, detached: DetachedTasks) -> MongoAdapter {
 }
 
 async fn forward(mut client: TcpStream, markers: Arc<Vec<String>>, swallowed: Signal) {
-    let Ok(mut server) = TcpStream::connect((TARGET_HOST, TARGET_PORT)).await else {
+    let Ok(mut server) = TcpStream::connect((TARGET_HOST, target_port())).await else {
         return;
     };
     let (mut up, mut down) = ([0u8; 16 * 1024], [0u8; 16 * 1024]);

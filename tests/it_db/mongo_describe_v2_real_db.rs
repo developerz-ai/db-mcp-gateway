@@ -18,7 +18,7 @@ use crate::common::audit::latest_audit;
 use crate::common::gateway::{LoggedInGateway, spawn_logged_in};
 use crate::common::idp::MockUser;
 use crate::common::mongo_target::{
-    TARGET_DB, adapter, database, server, side_client, unique_collection,
+    TARGET_DB, adapter, config_yaml, database, server, side_client, unique_collection,
 };
 
 const SERVER: &str = "mongo";
@@ -246,7 +246,7 @@ servers:
     kind: mongo
     description: E2E target Mongo
     host: localhost
-    port: 27018
+    port: __MONGO_PORT__
     tls: insecure
     databases:
       - { name: app, role: app, password: app-dev-only, auth_database: admin }
@@ -266,7 +266,7 @@ async fn boot(group: &str) -> LoggedInGateway {
         email: "mongo-describe@example.com".to_string(),
         groups: vec![group.to_string()],
     };
-    spawn_logged_in(YAML, user).await
+    spawn_logged_in(&config_yaml(YAML), user).await
 }
 
 async fn describe_full(gateway: &LoggedInGateway, coll: &str) -> Value {

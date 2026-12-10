@@ -11,7 +11,9 @@ use uuid::Uuid;
 use crate::common::audit::latest_audit;
 use crate::common::gateway::{LoggedInGateway, spawn_logged_in};
 use crate::common::idp::MockUser;
-use crate::common::mongo_target::{TARGET_DB, drop_collection, side_client, unique_collection};
+use crate::common::mongo_target::{
+    TARGET_DB, config_yaml, drop_collection, side_client, unique_collection,
+};
 
 const YAML: &str = r#"
 servers:
@@ -19,7 +21,7 @@ servers:
     kind: mongo
     description: E2E target Mongo
     host: localhost
-    port: 27018
+    port: __MONGO_PORT__
     tls: insecure
     databases:
       - { name: app, role: app, password: app-dev-only, auth_database: admin }
@@ -46,7 +48,7 @@ async fn boot(group: &str) -> LoggedInGateway {
         email: "mongo-system@example.com".to_string(),
         groups: vec![group.to_string()],
     };
-    spawn_logged_in(YAML, user).await
+    spawn_logged_in(&config_yaml(YAML), user).await
 }
 
 /// One `tools/call`, its tool result, and the audit row's `(outcome, sql)`.
