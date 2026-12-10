@@ -20,6 +20,9 @@ use uuid::Uuid;
 
 use crate::auth::pkce;
 
+/// Public domain separator, kept stable so pending logins survive upgrades.
+const KEY_LABEL: &[u8] = b"db-mcp-gateway/oauth-login-flow/v1";
+
 /// What `/auth/login` or `/authorize` sends the IdP for a login keyed by
 /// `state`, and what `/auth/callback` checks the IdP's answer against.
 pub struct LoginSecrets {
@@ -43,7 +46,7 @@ pub(super) struct FlowKey(Arc<[u8; 32]>);
 impl FlowKey {
     /// The key every replica holding `signing_key` derives alike.
     pub(super) fn from_signing_key(signing_key: &[u8]) -> Self {
-        Self(Arc::new(hmac_sha256(signing_key, &[signing_key])))
+        Self(Arc::new(hmac_sha256(signing_key, &[KEY_LABEL])))
     }
 
     /// A key no other process holds: for the single-process memory store.

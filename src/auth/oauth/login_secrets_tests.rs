@@ -65,9 +65,24 @@ fn hmac_key_is_hashed_only_past_one_block() {
     );
 }
 
-/// A login started before a rolling deploy must finish on a replica after it.
-/// The signing key here is generated at runtime, so nothing is pinned in the
-/// repository while the cross-replica property is still covered.
+/// Public fixture vectors from before the derivation change: pending logins
+/// must survive a rolling deploy, including for keys longer than an HMAC block.
+#[test]
+fn derived_secrets_match_pre_deploy_outputs() {
+    let short = FlowKey::from_signing_key(b"shared-signing-key").secrets("state-1");
+    assert_eq!(short.nonce, "ZEXXGuYYocLh_YlLBg54XCdxHsKRSgADGtpj61appXg");
+    assert_eq!(
+        short.idp_verifier,
+        "vWp4lAMx0RYmTJ6WnuayJalHlJr949eIVrQZJQ59JPc"
+    );
+    let long = FlowKey::from_signing_key(&[b'a'; 100]).secrets("state-1");
+    assert_eq!(long.nonce, "I_W9AHsNBCO94hDNbvO29Qi3EzbYykChK1PrO8z5RxU");
+    assert_eq!(
+        long.idp_verifier,
+        "3sHGHbaq07z-D0waOzKbEJ_npILFB08b-LaZTeCRBwg"
+    );
+}
+
 #[test]
 fn replicas_sharing_a_signing_key_derive_the_same_secrets() {
     let signing_key = Uuid::new_v4().into_bytes();
