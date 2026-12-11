@@ -30,8 +30,33 @@ const HISTORY_SQL: &str = history_sql!("");
 /// The digest lookup. Its own statement, not an optional `($9 IS NULL OR …)`
 /// predicate: a generic prepared plan cannot use an optional predicate as an
 /// index condition, so the digest would only filter the caller's whole
-/// history.
-pub const HISTORY_BY_DIGEST_SQL: &str = history_sql!("AND sql_sha256 = decode($9::text, 'hex') ");
+/// history. Bind the decoded digest directly as `bytea` so the predicate
+/// compares the indexed column with a parameter of the same type. The
+/// real-DB regression checks the chosen generic plan uses the digest index.
+pub const HISTORY_BY_DIGEST_SQL: &str = history_sql!("AND sql_sha256 = $9::bytea ");
+
+/// Decode the caller's 64-hex-char digest into the 32 bytes `sql_sha256`
+/// stores. `parse_sql_sha256` validates at the tool edge; this is the state
+/// layer's own guard for direct callers, returning a typed error rather than
+/// panicking on a bad pair.
+fn decode_digest(digest: &str) -> Result<Vec<u8>, sqlx::Error> {
+    let bytes = digest.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(sqlx::Error::Decode(
+            "sql_sha256 must be 64 hex characters".into(),
+        ));
+    }
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let hex =
+                std::str::from_utf8(pair).map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
+            u8::from_str_radix(hex, 16).map_err(|err| sqlx::Error::Decode(Box::new(err)))
+        })
+        .collect()
+}
 
 /// SECURITY-CRITICAL — used by `tools::get_query_history`. One page of the
 /// caller's `audit_calls` rows for `(server, database)`, newest first, scoped
@@ -50,7 +75,11 @@ pub async fn select_user_history(
         Some(cursor) => (Some(cursor.occurred_at), Some(cursor.id)),
         None => (None, None),
     };
-    let sql = match query.sql_sha256 {
+    let digest = match query.sql_sha256 {
+        Some(raw) => Some(decode_digest(raw)?),
+        None => None,
+    };
+    let sql = match digest {
         Some(_) => HISTORY_BY_DIGEST_SQL,
         None => HISTORY_SQL,
     };
@@ -64,7 +93,7 @@ pub async fn select_user_history(
         .bind(before_id)
         .bind(i64::from(query.limit) + 1)
         .bind(query.upstream_run_id);
-    if let Some(digest) = query.sql_sha256 {
+    if let Some(digest) = digest {
         statement = statement.bind(digest);
     }
     let rows = statement.fetch_all(pool).await?;
