@@ -95,6 +95,11 @@ async fn every_row_carries_its_digest_and_the_lookup_seeks_it() {
             .iter()
             .all(|e| e.sql_sha256.as_deref() == Some(hash.as_str()))
     );
+    assert!(
+        page.entries
+            .windows(2)
+            .all(|pair| pair[0].occurred_at >= pair[1].occurred_at)
+    );
 
     // Give the planner a realistic history to cost against: on an empty
     // table every index is equally cheap and the choice is a coin toss. A
@@ -117,10 +122,6 @@ async fn every_row_carries_its_digest_and_the_lookup_seeks_it() {
         .expect("analyze");
 
     let mut tx = p.begin().await.expect("tx");
-    sqlx::query("SET LOCAL enable_seqscan = off")
-        .execute(&mut *tx)
-        .await
-        .expect("planner setting");
     // The production statement, planned as a generic prepared plan (what a
     // cached sqlx statement runs after five executions): the digest must be
     // an index condition, or a rare hash still walks the caller's history.
@@ -135,12 +136,40 @@ async fn every_row_carries_its_digest_and_the_lookup_seeks_it() {
     .map(|row| row.try_get::<String, _>(0).expect("plan line"))
     .collect::<Vec<_>>()
     .join("\n");
-    assert!(
-        plan.contains("audit_calls_history_sha_idx")
-            && plan
+    // EXPLAIN prints an operator's properties on the lines after its header,
+    // so match each scan header with the properties that belong to it.
+    let scans: Vec<_> = plan
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let index = ["audit_calls_history_idx", "audit_calls_history_sha_idx"]
+                .into_iter()
+                .find(|name| line.contains(name))?;
+            let properties = plan
                 .lines()
-                .any(|line| line.contains("Index Cond") && line.contains("sql_sha256")),
+                .skip(i + 1)
+                .take_while(|next| next.starts_with(" ") && !next.contains("->"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some((index, line.contains("Index Scan"), properties))
+        })
+        .collect();
+    assert!(
+        scans.iter().any(|&(index, is_index_scan, ref properties)| {
+            index == "audit_calls_history_sha_idx"
+                && is_index_scan
+                && properties.contains("Index Cond:")
+                && properties.contains("sql_sha256")
+        }),
         "{plan}"
+    );
+    assert!(
+        !scans.iter().any(|&(index, _, ref properties)| {
+            index == "audit_calls_history_idx"
+                && properties.contains("Filter:")
+                && properties.contains("sql_sha256")
+        }),
+        "the digest must seek the sha index, not filter the whole history: {plan}"
     );
     let indexed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_indexes \
