@@ -11,6 +11,25 @@ use uuid::Uuid;
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::state_pool;
 
+fn has_digest_property(properties: &str, label: &str) -> bool {
+    properties.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix(label)
+            .is_some_and(|value| value.contains("sql_sha256"))
+    })
+}
+
+#[test]
+#[serial_test::parallel(world)]
+fn digest_property_matches_only_its_own_line() {
+    let filtered = "Index Cond: (user_sub = $1)\nFilter: (sql_sha256 = $9)";
+    assert!(!has_digest_property(filtered, "Index Cond:"));
+    assert!(has_digest_property(filtered, "Filter:"));
+    let indexed = "Index Cond: (sql_sha256 = $9)\nFilter: (user_sub = $1)";
+    assert!(has_digest_property(indexed, "Index Cond:"));
+    assert!(!has_digest_property(indexed, "Filter:"));
+}
+
 fn call(sub: &str, sql: &str) -> AuditRow {
     AuditRow {
         id: Uuid::new_v4(),
@@ -158,16 +177,13 @@ async fn every_row_carries_its_digest_and_the_lookup_seeks_it() {
         scans.iter().any(|&(index, is_index_scan, ref properties)| {
             index == "audit_calls_history_sha_idx"
                 && is_index_scan
-                && properties.contains("Index Cond:")
-                && properties.contains("sql_sha256")
+                && has_digest_property(properties, "Index Cond:")
         }),
         "{plan}"
     );
     assert!(
         !scans.iter().any(|&(index, _, ref properties)| {
-            index == "audit_calls_history_idx"
-                && properties.contains("Filter:")
-                && properties.contains("sql_sha256")
+            index == "audit_calls_history_idx" && has_digest_property(properties, "Filter:")
         }),
         "the digest must seek the sha index, not filter the whole history: {plan}"
     );

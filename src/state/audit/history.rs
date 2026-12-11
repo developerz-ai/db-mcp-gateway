@@ -30,9 +30,9 @@ const HISTORY_SQL: &str = history_sql!("");
 /// The digest lookup. Its own statement, not an optional `($9 IS NULL OR …)`
 /// predicate: a generic prepared plan cannot use an optional predicate as an
 /// index condition, so the digest would only filter the caller's whole
-/// history. `$9` is `bytea`, not `decode($9::text, 'hex')`: the expression
-/// hides the equality from the planner, leaving `sql_sha256` in a Filter on
-/// `audit_calls_history_idx`.
+/// history. Bind the decoded digest directly as `bytea` so the predicate
+/// compares the indexed column with a parameter of the same type. The
+/// real-DB regression checks the chosen generic plan uses the digest index.
 pub const HISTORY_BY_DIGEST_SQL: &str = history_sql!("AND sql_sha256 = $9::bytea ");
 
 /// Decode the caller's 64-hex-char digest into the 32 bytes `sql_sha256`
