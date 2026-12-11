@@ -117,31 +117,30 @@ async fn every_row_carries_its_digest_and_the_lookup_seeks_it() {
         .expect("analyze");
 
     let mut tx = p.begin().await.expect("tx");
-    sqlx::query("SET LOCAL enable_seqscan = off")
-        .execute(&mut *tx)
-        .await
-        .expect("planner setting");
     // The production statement, planned as a generic prepared plan (what a
     // cached sqlx statement runs after five executions): the digest must be
     // an index condition, or a rare hash still walks the caller's history.
     // Simple protocol: an extended-protocol prepare would demand the `$n`.
-    let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN (GENERIC_PLAN) {HISTORY_BY_DIGEST_SQL}"
-    )))
-    .fetch_all(&mut *tx)
-    .await
-    .expect("explain")
-    .iter()
-    .map(|row| row.try_get::<String, _>(0).expect("plan line"))
-    .collect::<Vec<_>>()
-    .join("\n");
-    assert!(
-        plan.contains("audit_calls_history_sha_idx")
-            && plan
-                .lines()
-                .any(|line| line.contains("Index Cond") && line.contains("sql_sha256")),
-        "{plan}"
-    );
+    // Repeat under normal planner choices so a lucky costing cannot pass.
+    for attempt in 0..3 {
+        let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (GENERIC_PLAN) {HISTORY_BY_DIGEST_SQL}"
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .expect("explain")
+        .iter()
+        .map(|row| row.try_get::<String, _>(0).expect("plan line"))
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(
+            plan.contains("audit_calls_history_sha_idx")
+                && plan
+                    .lines()
+                    .any(|line| line.contains("Index Cond") && line.contains("sql_sha256")),
+            "attempt {attempt}: {plan}"
+        );
+    }
     let indexed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_indexes \
          WHERE tablename = 'audit_calls' AND indexname = 'audit_calls_history_sha_idx')",
