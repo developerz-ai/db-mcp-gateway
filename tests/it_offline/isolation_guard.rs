@@ -9,6 +9,8 @@
 //! `.config/nextest.toml` names every `serial(world)` test in its
 //! `threads-required = "num-test-threads"` override; the second guard keeps
 //! that list and the attributes in step; `bin/regen-serial` rewrites it.
+//! `shared_db_group_runs_one_test_at_a_time` pins the `shared-db` group to a
+//! single thread so the port-race flake cannot come back by a config edit.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -147,6 +149,69 @@ fn every_serial_world_test_runs_alone_under_nextest() {
     );
 }
 
+/// `max-threads` of the `shared-db` group from the `[test-groups]` table.
+fn shared_db_max_threads(config: &str) -> Option<u32> {
+    let table = config.split("[test-groups]").nth(1)?.split("\n[").next()?;
+    let value = table.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "shared-db").then(|| value.trim())
+    })?;
+    value
+        .trim_start_matches('{')
+        .trim()
+        .strip_prefix("max-threads")
+        .and_then(|rest| rest.split_once('='))
+        .map(|(_, value)| value.trim().trim_end_matches('}').trim())
+        .and_then(|value| value.parse().ok())
+}
+
+/// Every `kind(test)` test must land in `shared-db`, and `profile.ci` must inherit
+/// `profile.default`; otherwise CI's `--profile ci` run skips the serialization.
+fn serial_config_applies_to_every_test_and_to_ci(config: &str) -> bool {
+    let Ok(config) = toml::from_str::<toml::Value>(config) else {
+        return false;
+    };
+    let catch_all = config
+        .get("profile")
+        .and_then(|p| p.get("default"))
+        .and_then(|p| p.get("overrides"))
+        .and_then(toml::Value::as_array)
+        .is_some_and(|overrides| {
+            overrides.iter().any(|entry| {
+                entry.get("filter").and_then(toml::Value::as_str) == Some("kind(test)")
+                    && entry.get("test-group").and_then(toml::Value::as_str) == Some("shared-db")
+                    && entry.get("platform").is_none()
+            })
+        });
+    let ci_inherits_default = config
+        .get("profile")
+        .and_then(|p| p.get("ci"))
+        .and_then(|p| p.get("inherits"))
+        .and_then(toml::Value::as_str)
+        == Some("default");
+    catch_all && ci_inherits_default
+}
+
+#[test]
+fn shared_db_group_runs_one_test_at_a_time() {
+    let config =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(".config/nextest.toml"))
+            .expect(".config/nextest.toml is readable");
+    assert_eq!(
+        shared_db_max_threads(&config),
+        Some(1),
+        "`[test-groups] shared-db` must stay at `max-threads = 1`: gateway-booting it_db tests \
+         choose ports by bind-then-drop, so a higher width lets two POST /mcp to each other's \
+         metrics listener and get a bare 404 (boot_network flake). Do not raise it."
+    );
+    assert!(
+        serial_config_applies_to_every_test_and_to_ci(&config),
+        "the `kind(test)` catch-all override and `[profile.ci] inherits = \"default\"` must stay: \
+         without them CI's `--profile ci` run leaves tests outside the serial group and the \
+         gateway port race returns."
+    );
+}
+
 #[test]
 fn guard_fires_on_a_test_without_isolation() {
     let bare = "#[tokio::test]\nasync fn t() {}\n";
@@ -162,4 +227,72 @@ fn serial_names_come_from_the_fn_after_the_attribute() {
     let source = "#[tokio::test]\n#[serial_test::serial(world)]\nasync fn sweeps() {}\n\
                   #[tokio::test]\n#[serial_test::parallel(world)]\nasync fn reads() {}\n";
     assert_eq!(serial_tests("m", source), vec!["m::sweeps"]);
+}
+
+#[test]
+fn shared_db_width_is_parsed_from_the_group_entry() {
+    assert_eq!(
+        shared_db_max_threads("[test-groups]\nshared-db = { max-threads = 1 }\n"),
+        Some(1)
+    );
+    assert_eq!(
+        shared_db_max_threads("[test-groups]\nshared-db = { max-threads = 4 }\n"),
+        Some(4)
+    );
+    assert_eq!(
+        shared_db_max_threads("[profile.default]\nslow-timeout = 1\n"),
+        None
+    );
+}
+
+#[test]
+fn serial_config_detects_a_missing_catch_all_or_ci_inheritance() {
+    let header = "[profile.default]\nfail-fast = false\n\n";
+    let catch_all = "[[profile.default.overrides]]\nfilter = \"kind(test)\"\n\
+                    test-group = \"shared-db\"\n\n";
+    let good = format!("{header}{catch_all}[profile.ci]\ninherits = \"default\"\nretries = 0\n");
+    assert!(serial_config_applies_to_every_test_and_to_ci(&good));
+    let no_catch_all = format!(
+        "{header}[[profile.default.overrides]]\nfilter = \"binary(it_db)\"\n\
+                               test-group = \"shared-db\"\n[profile.ci]\ninherits = \"default\"\n"
+    );
+    assert!(!serial_config_applies_to_every_test_and_to_ci(
+        &no_catch_all
+    ));
+    let no_inheritance = format!("{header}{catch_all}[profile.ci]\nretries = 0\n");
+    assert!(!serial_config_applies_to_every_test_and_to_ci(
+        &no_inheritance
+    ));
+    let moved_to_ci = format!(
+        "{header}[profile.ci]\ninherits = \"default\"\n\
+                              [[profile.ci.overrides]]\nfilter = \"kind(test)\"\n\
+                              test-group = \"shared-db\"\n"
+    );
+    assert!(!serial_config_applies_to_every_test_and_to_ci(&moved_to_ci));
+}
+
+#[test]
+fn shared_db_width_ignores_similarly_named_groups() {
+    let config =
+        "[test-groups]\nshared-db-extra = { max-threads = 1 }\nshared-db = { max-threads = 4 }\n";
+    assert_eq!(shared_db_max_threads(config), Some(4));
+}
+
+#[test]
+fn serial_config_rejects_platform_limited_catch_all() {
+    let config = "[profile.default]\n[[profile.default.overrides]]\nfilter = \"kind(test)\"\ntest-group = \"shared-db\"\nplatform = { host = \"cfg(windows)\" }\n[profile.ci]\ninherits = \"default\"\n";
+    assert!(!serial_config_applies_to_every_test_and_to_ci(config));
+    for key in ["\"platform\"", "'platform'", "\"plat\\u0066orm\""] {
+        let quoted = config.replace("platform =", &format!("{key} ="));
+        assert!(
+            !serial_config_applies_to_every_test_and_to_ci(&quoted),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn serial_config_rejects_commented_inheritance() {
+    let config = "[profile.default]\n[[profile.default.overrides]]\nfilter = \"kind(test)\"\ntest-group = \"shared-db\"\n[profile.ci]\n# inherits = \"default\"\n";
+    assert!(!serial_config_applies_to_every_test_and_to_ci(config));
 }
