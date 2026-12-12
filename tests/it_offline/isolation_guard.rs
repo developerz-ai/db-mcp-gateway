@@ -168,37 +168,27 @@ fn shared_db_max_threads(config: &str) -> Option<u32> {
 /// Every `kind(test)` test must land in `shared-db`, and `profile.ci` must inherit
 /// `profile.default`; otherwise CI's `--profile ci` run skips the serialization.
 fn serial_config_applies_to_every_test_and_to_ci(config: &str) -> bool {
-    // Bind the scan to the default profile: an override under another profile
-    // would not serialize CI, so it must not satisfy the guard.
-    let Some(start) = config.find("[profile.default]") else {
+    let Ok(config) = toml::from_str::<toml::Value>(config) else {
         return false;
     };
-    let end = config[start..]
-        .find("\n[profile.")
-        .map_or(config.len(), |offset| start + offset);
-    let default_profile = &config[start..end];
-    let catch_all = default_profile
-        .split("[[profile.default.overrides]]")
-        .skip(1)
-        .any(|block| {
-            block
-                .lines()
-                .any(|line| line.trim() == "filter = \"kind(test)\"")
-                && block
-                    .lines()
-                    .any(|line| line.trim() == "test-group = \"shared-db\"")
-                && !block.lines().any(|line| {
-                    line.split_once('=')
-                        .is_some_and(|(key, _)| key.trim() == "platform")
-                })
+    let catch_all = config
+        .get("profile")
+        .and_then(|p| p.get("default"))
+        .and_then(|p| p.get("overrides"))
+        .and_then(toml::Value::as_array)
+        .is_some_and(|overrides| {
+            overrides.iter().any(|entry| {
+                entry.get("filter").and_then(toml::Value::as_str) == Some("kind(test)")
+                    && entry.get("test-group").and_then(toml::Value::as_str) == Some("shared-db")
+                    && entry.get("platform").is_none()
+            })
         });
-    let ci_inherits_default = config.split("[profile.ci]").nth(1).is_some_and(|block| {
-        block.split("\n[").next().is_some_and(|block| {
-            block
-                .lines()
-                .any(|line| line.trim() == "inherits = \"default\"")
-        })
-    });
+    let ci_inherits_default = config
+        .get("profile")
+        .and_then(|p| p.get("ci"))
+        .and_then(|p| p.get("inherits"))
+        .and_then(toml::Value::as_str)
+        == Some("default");
     catch_all && ci_inherits_default
 }
 
@@ -292,6 +282,13 @@ fn shared_db_width_ignores_similarly_named_groups() {
 fn serial_config_rejects_platform_limited_catch_all() {
     let config = "[profile.default]\n[[profile.default.overrides]]\nfilter = \"kind(test)\"\ntest-group = \"shared-db\"\nplatform = { host = \"cfg(windows)\" }\n[profile.ci]\ninherits = \"default\"\n";
     assert!(!serial_config_applies_to_every_test_and_to_ci(config));
+    for key in ["\"platform\"", "'platform'", "\"plat\\u0066orm\""] {
+        let quoted = config.replace("platform =", &format!("{key} ="));
+        assert!(
+            !serial_config_applies_to_every_test_and_to_ci(&quoted),
+            "{key}"
+        );
+    }
 }
 
 #[test]

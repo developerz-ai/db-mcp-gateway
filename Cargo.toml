@@ -204,6 +204,7 @@ db-mcp-gateway = { path = ".", features = ["test-support"] }
 proptest = "1"
 serial_test = "3"            # Serialize real-DB tests that share one global table (cap, GC)
 tempfile = "3"
+toml = "1"
 rcgen = "0.14"                # Self-signed certs for the TLS+SIGHUP integration test
 libc = "0.2"                  # `raise(SIGHUP)` from the integration test (in-process signal)
 
