@@ -27,9 +27,9 @@ fixture() {
   rm -rf "$work/repo" "$work/tools"
   mkdir -p "$work/repo/bin/lib" "$work/repo/config" "$work/tools"
   cp bin/run "$work/repo/bin/"
-  cp bin/lib/dotenv.sh bin/lib/ports.sh "$work/repo/bin/lib/"
+  cp bin/lib/dotenv.sh bin/lib/ports.sh bin/lib/port.sh "$work/repo/bin/lib/"
   cp config/dev.yaml "$work/repo/config/"
-  for tool in bash dirname grep sed mkdir cat mktemp mv rm seq cut head stat chmod diff; do
+  for tool in bash dirname grep sed mkdir cat mktemp mv rm seq cut head stat chmod diff python3; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cat > "$work/tools/stub" <<'STUB'
@@ -182,7 +182,7 @@ persisted_port=$(<"$port_file")
 [[ $persisted_port =~ ^[1-9][0-9]{0,4}$ ]] && (( persisted_port <= 65535 )) \
   || { stop_listener; fail "bad listener port: $persisted_port"; }
 printf 'OTHER_KEY=keep-me\nTARGET_DB_PORT=%s\n' "$persisted_port" > "$work/repo/.env"
-env_before=$(<"$work/repo/.env")
+cp "$work/repo/.env" "$work/env_before"
 python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()' "$persisted_port" >/dev/null 2>&1 \
   || fail 'persisted port is not held by the listener'
 run || fail 'bin/run failed with a busy persisted port'
@@ -207,10 +207,12 @@ expect_call "compose-env-port=$persisted_port"
 # call fails even if the rendered config happened to look correct.
 substitute_calls=$(grep -F 'compose-env-port=' "$work/calls" | grep -vFx "compose-env-port=$persisted_port" || true)
 [[ -z $substitute_calls ]] || fail "compose saw a substituted port: $substitute_calls"
+substitute_calls=$(grep '^docker published=' "$work/calls" | grep -vFx "docker published=$persisted_port" || true)
+[[ -z $substitute_calls ]] || fail "compose published a substituted port: $substitute_calls"
 reject_call 'cargo run --bin db-mcp-gateway -- --config config/dev.yaml'
-# Any rewrite (key order, mode, formatting) would show up here even if the
+# Any content rewrite (key order, trailing newlines, formatting) shows up even if the
 # persisted port line itself stayed the same.
-[[ $(<"$work/repo/.env") == "$env_before" ]] || fail '.env changed during bin/run with a busy persisted port'
+cmp -s "$work/env_before" "$work/repo/.env" || fail '.env changed during bin/run with a busy persisted port'
 # Kill and reap before cleanup, so no listener survives the suite.
 stop_listener
 

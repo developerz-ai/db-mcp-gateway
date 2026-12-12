@@ -26,7 +26,7 @@ fixture() {
   mkdir -p "$work/repo/bin/lib" "$work/repo/config" "$work/tools"
   cp "$root/bin/dev" "$work/repo/bin/dev"
   cp "$root/bin/lib/dotenv.sh" "$work/repo/bin/lib/dotenv.sh"
-  cp "$root/bin/lib/ports.sh" "$work/repo/bin/lib/ports.sh"
+  cp "$root/bin/lib/ports.sh" "$root/bin/lib/port.sh" "$work/repo/bin/lib/"
   cp -r "$root/config/." "$work/repo/config/"
   cat >"$work/tools/docker" <<'STUB'
 #!/usr/bin/env bash
@@ -36,7 +36,7 @@ printf 'PORT %s\n' "${TARGET_DB_PORT-unset}" >> "$CALLS"
 printf 'DOTENV %s\n' "$(grep '^TARGET_DB_PORT=' .env 2>/dev/null | cut -d= -f2 || true)" >> "$CALLS"
 exit 0
 STUB
-  for tool in bash dirname grep sed cat mktemp mv rm cut seq head; do
+  for tool in bash dirname grep sed cat mktemp mv rm cut seq head python3 stat chmod; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   chmod +x "$work/tools/docker"
@@ -160,14 +160,14 @@ reject 'own-stack port not substituted' 'PORT 5435' "$work/calls"
 # Non-up subcommands must never touch port state or rewrite .env.
 fixture
 printf 'TARGET_DB_PORT=5434\n' >"$work/repo/.env"
-env_before=$(<"$work/repo/.env")
 for sub in down reset ps 'logs -f gateway' psql; do
+  cp "$work/repo/.env" "$work/env_before"
   run_dev $sub >/dev/null 2>&1 || true
   reject "non-up '$sub' does not substitute a port" 'PORT 5435' "$work/calls"
   check "non-up '$sub' forwards the persisted port" 'PORT 5434' "$(<"$work/calls")"
+  cmp -s "$work/env_before" "$work/repo/.env" || { printf 'FAIL: non-up %s changed .env\n' "$sub"; fails=$((fails + 1)); }
   : > "$work/calls"
 done
-check 'non-up subcommands leave .env alone' "$env_before" "$(<"$work/repo/.env")"
 
 # Invalid explicit port fails before compose runs and leaves .env untouched.
 fixture
@@ -179,7 +179,7 @@ else
   printf 'FAIL: invalid port did not abort: %s\n' "$out"
   fails=$((fails + 1))
 fi
-reject 'invalid port never called compose' 'DEVARG docker' "$work/calls"
+[[ ! -s $work/calls ]] || { printf 'FAIL: invalid port called compose\n'; fails=$((fails + 1)); }
 check 'invalid port left .env alone' 'TARGET_DB_PORT=abc' "$(<"$work/repo/.env")"
 
 # A failing port resolver aborts before compose, with no silent fallback.
@@ -195,7 +195,7 @@ else
   printf 'FAIL: failed resolution did not abort: %s\n' "$out"
   fails=$((fails + 1))
 fi
-reject 'failed resolution never called compose' 'DEVARG docker' "$work/calls"
+[[ ! -s $work/calls ]] || { printf 'FAIL: failed resolution called compose\n'; fails=$((fails + 1)); }
 
 # Real local listener on the persisted port, exercised through env -i PATH with
 # a dedicated tools dir: bin/dev up passes that exact port to the compose stub.
@@ -203,7 +203,7 @@ fixture
 port=$(start_listener)
 listener_pid=$(<"$work/listener.pid")
 printf 'OTHER_KEY=keep-me\nTARGET_DB_PORT=%s\n' "$port" >"$work/repo/.env"
-env_before=$(<"$work/repo/.env")
+cp "$work/repo/.env" "$work/env_before"
 python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()' "$port" >/dev/null 2>&1 \
   || { printf 'FAIL: persisted port is not held by the listener\n'; fails=$((fails + 1)); }
 if ! run_dev up >/dev/null 2>&1; then
@@ -234,7 +234,7 @@ else
   printf 'ok: real listener: every compose call carries the persisted port\n'
 fi
 check 'real listener: compose up invoked' 'DEVARG compose -f docker-compose.dev.yml up -d --wait' "$log"
-check 'real listener: .env unchanged' "$env_before" "$(<"$work/repo/.env")"
+cmp -s "$work/env_before" "$work/repo/.env" || { printf 'FAIL: real listener: .env changed\n'; fails=$((fails + 1)); }
 stop_listener
 
 if (( fails )); then
