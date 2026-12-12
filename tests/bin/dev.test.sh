@@ -1,108 +1,244 @@
 #!/usr/bin/env bash
-# Isolated stubbed tests for bin/dev port reservation. Real bin/dev logic,
-# stubbed compose, stubbed TCP probe. No container is started or stopped.
+# bin/dev tests (stubbed docker: no real databases or containers).
+# Includes real-listener cases: an explicitly persisted TARGET_DB_PORT stays in
+# compose even when a local process already holds that port.
 set -euo pipefail
-
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
-cd "$TMP"
-mkdir -p bin/lib fakebin occupied
-
-cp "$ROOT/bin/dev" bin/dev
-cp "$ROOT/bin/lib/port.sh" bin/lib/port.sh
-cp "$ROOT/bin/lib/dotenv.sh" bin/lib/dotenv.sh
-
-# Stubbed TCP probe: occupancy is a marker file per port. Both 127.0.0.1 and
-# 0.0.0.0 listeners count as occupied (the real helper checks 127.0.0.1).
-cat > bin/lib/port_probe_stub <<'STUB'
-# sourced by the port helper override below
-:
-STUB
-# Patch only check_port_available's socket line by defining a wrapper after
-# the helper loads: dev sources port.sh at runtime, so override via a stub
-# copy that keeps every other line of the real helper intact.
-cat >> bin/lib/port.sh <<'STUB'
-check_port_available() {
-  local port
-  port=$(__dbmcp_validate_port "${1-}") || return 1
-  [[ -e "occupied/$port" ]] && return 1
-  return 0
+root=$(cd "$(dirname "$0")/../.." && pwd)
+work=$(mktemp -d)
+listener_pid=
+# Outside $work: `fixture` recreates that directory between cases.
+listener_stop=$(mktemp)
+rm -f "$listener_stop"
+stop_listener() {
+  : > "$listener_stop"
+  if [[ -n $listener_pid ]]; then
+    kill "$listener_pid" 2>/dev/null || true
+    wait "$listener_pid" 2>/dev/null || true
+    listener_pid=
+  fi
 }
-STUB
+trap 'stop_listener; rm -f "$listener_stop"; rm -rf "$work"' EXIT
 
-cat > fakebin/docker <<'DOCKER'
+# One fixture for every case: dedicated tools dir, docker stub, and env -i PATH
+# so no caller environment or real container can affect the result.
+fixture() {
+  rm -rf "$work/repo" "$work/tools" "$work/listener.ready" "$work/listener.pid"
+  mkdir -p "$work/repo/bin/lib" "$work/repo/config" "$work/tools"
+  cp "$root/bin/dev" "$work/repo/bin/dev"
+  cp "$root/bin/lib/dotenv.sh" "$work/repo/bin/lib/dotenv.sh"
+  cp "$root/bin/lib/ports.sh" "$root/bin/lib/port.sh" "$work/repo/bin/lib/"
+  cp -r "$root/config/." "$work/repo/config/"
+  cat >"$work/tools/docker" <<'STUB'
 #!/usr/bin/env bash
-if [[ $* == *'ps --status running --services' ]]; then
-  [[ -e running ]] && echo target-db
-  exit 0
-fi
-if [[ $* == *'port target-db 5432' ]]; then echo '0.0.0.0:5436'; exit 0; fi
-printf 'compose args: %s\n' "$*"
-if [[ ${1:-} == compose ]]; then
-  printf 'PUBLISHED=%s\n' "${TARGET_DB_PORT:-unset}"
-  printf 'ENVFILE_PORT=%s\n' "$(grep '^TARGET_DB_PORT=' .env 2>/dev/null || echo missing)"
-  # Mirror compose interpolation from the .env, as docker compose would.
-  printf 'INTERPOLATED=%s\n' "$(grep '^TARGET_DB_PORT=' .env 2>/dev/null | cut -d= -f2 || echo missing)"
-fi
+set -euo pipefail
+printf 'DEVARG %s\n' "$*" >> "$CALLS"
+printf 'PORT %s\n' "${TARGET_DB_PORT-unset}" >> "$CALLS"
+printf 'DOTENV %s\n' "$(grep '^TARGET_DB_PORT=' .env 2>/dev/null | cut -d= -f2 || true)" >> "$CALLS"
 exit 0
-DOCKER
-chmod +x fakebin/docker
-export PATH="$TMP/fakebin:$PATH"
-
-pass=0
-fail=0
-ok() { printf 'ok: %s\n' "$1"; pass=$((pass + 1)); }
-bad() { printf 'FAIL: %s\n' "$1" >&2; fail=$((fail + 1)); }
-
-run_dev() { PATH="$TMP/fakebin:$PATH" ./bin/dev up > out.txt 2>&1; }
-
-# Free default: 5434 for compose, .env, and the Rust fixtures.
-printf 'OTHER=value\n' > .env
-chmod 640 .env
-run_dev || bad "dev up exited $?"
-grep -q 'PUBLISHED=5434' out.txt && ok 'free 5434 published by compose' || bad "free 5434 not published: $(cat out.txt)"
-grep -qx 'TARGET_DB_PORT=5434' .env && ok 'free 5434 persisted' || bad 'free 5434 not persisted'
-[[ $(stat -c %a .env) == 640 ]] && ok '.env mode preserved' || bad '.env mode changed'
-
-# Occupied default: next free port is chosen and reaches compose and .env.
-: > occupied/5434
-printf 'OTHER=value\n' > .env
-run_dev || bad "dev up exited $?"
-grep -q 'PUBLISHED=5435' out.txt && ok 'occupied 5434 moves compose to 5435' || bad "compose port wrong: $(cat out.txt)"
-grep -qx 'TARGET_DB_PORT=5435' .env && ok 'occupied 5434 persists 5435' || bad '5435 not persisted'
-grep -q 'INTERPOLATED=5435' out.txt && ok 'compose interpolates persisted port' || bad 'compose interpolation mismatch'
-
-# A persisted port held by our own stack must not be churned.
-printf 'TARGET_DB_PORT=5436\nOTHER=value\n' > .env
-: > occupied/5436
-: > running
-run_dev || bad "dev up exited $?"
-grep -q 'PUBLISHED=5436' out.txt && ok 'own-stack port kept' || bad "own-stack port churned: $(cat out.txt)"
-rm running
-
-# Non-up subcommands must not touch .env at all.
-printf 'OTHER=value\n' > .env
-PATH="$TMP/fakebin:$PATH" ./bin/dev ps > out.txt 2>&1 || bad "dev ps exited $?"
-[[ $(<.env) == 'OTHER=value' ]] && ok 'non-up dev subcommand leaves .env alone' || bad 'dev ps wrote .env'
-
-# A failed port resolution aborts before compose is invoked.
-cat > fakebin/fake_fail <<'FAIL'
-#!/usr/bin/env bash
-exit 1
-FAIL
-chmod +x fakebin/fake_fail
-cat >> bin/lib/port.sh <<'STUB'
-# Simulate a failed search without looping through the whole port range.
-find_free_port() { return 1; }
 STUB
-rm -f out.txt
-if PATH="$TMP/fakebin:$PATH" ./bin/dev up > out.txt 2>&1; then
-  bad 'failed port resolution did not abort'
-else
-  ok 'failed port resolution aborted'
-fi
-if grep -q 'compose args:' out.txt; then bad 'compose ran after resolution failure'; else ok 'compose skipped on resolution failure'; fi
+  for tool in bash dirname grep sed cat mktemp mv rm cut seq head python3 stat chmod; do
+    ln -s "$(command -v "$tool")" "$work/tools/$tool"
+  done
+  chmod +x "$work/tools/docker"
+  ln -sf "$(command -v sleep)" "$work/tools/sleep"
+  : > "$work/calls"
+}
 
-printf 'dev.test.sh: %s passed, %s failed\n' "$pass" "$fail"
-(( fail == 0 ))
+# Bind a real listener on an ephemeral port; its ready file carries the port.
+# The EXIT trap always kills it.
+start_listener() {
+  # One ready file per listener: reusing a name would make an earlier
+  # listener's accept loop exit when a later case starts its own listener.
+  local ready=$work/listener.$$.$RANDOM.ready
+  rm -f "$listener_stop"
+  python3 -c '
+import os, socket, sys
+ready, stop = sys.argv[1], sys.argv[2]
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0)); s.listen(8)
+open(ready, "w").write(str(s.getsockname()[1]))
+s.settimeout(0.1)
+while not os.path.exists(stop):
+    try:
+        c, _ = s.accept(); c.close()
+    except socket.timeout:
+        pass
+' "$ready" "$listener_stop" >"$work/listener.log" 2>&1 </dev/null &
+  # start_listener is called in a command substitution, so its assignments
+  # live in a subshell. Publish the PID through a file for the caller.
+  printf '%s' "$!" > "$work/listener.pid"
+  for _ in $(seq 50); do
+    if [[ -s $ready ]]; then break; fi
+    sleep 0.1
+  done
+  [[ -s $ready ]] || { printf 'FAIL: listener never started\n'; exit 1; }
+  printf '%s' "$(<"$ready")"
+}
+
+run_dev() {
+  (cd "$work/repo" && env -i PATH="$work/tools" HOME="$work" CALLS="$work/calls" bin/dev "$@")
+}
+
+fails=0
+check() {
+  local label=$1 want=$2 got=$3
+  if [[ $got == *"$want"* ]]; then
+    printf 'ok: %s\n' "$label"
+  else
+    printf 'FAIL: %s: wanted %q in:\n%s\n' "$label" "$want" "$got"
+    fails=$((fails + 1))
+  fi
+}
+reject() {
+  local label=$1 unwanted=$2 file=$3
+  if grep -qF -- "$unwanted" "$file"; then
+    printf 'FAIL: %s: unexpected %q\n' "$label" "$unwanted"
+    fails=$((fails + 1))
+  else
+    printf 'ok: %s\n' "$label"
+  fi
+}
+
+# Default, no .env: compose gets no port, never a placeholder.
+fixture
+run_dev up >/dev/null 2>&1 || true
+log=$(<"$work/calls")
+check 'default no .env: calls docker up' 'DEVARG compose -f docker-compose.dev.yml up -d --wait' "$log"
+check 'default no .env: docker stub called' 'DEVARG compose -f docker-compose.dev.yml up -d --wait' "$log"
+check 'default no .env: .env has no persisted port' 'DOTENV ' "$log"
+
+# Free 5434 reaches compose and stays in .env.
+fixture
+printf 'TARGET_DB_PORT=5434\n' >"$work/repo/.env"
+run_dev up >/dev/null 2>&1 || true
+log=$(<"$work/calls")
+check 'free 5434 to compose' 'PORT 5434' "$log"
+check 'free 5434 in .env' 'DOTENV 5434' "$log"
+check 'free 5434 unchanged in .env' 'TARGET_DB_PORT=5434' "$(<"$work/repo/.env")"
+
+# Occupied default resolved to 5435 before dev starts (as bin/setup does):
+# bin/dev passes that exact port to compose and never re-resolves it.
+fixture
+# bin/setup already resolved the busy default to 5435 and persisted it; dev
+# must publish exactly that value, with a real listener holding an unrelated
+# ephemeral port that a substituted port could collide with.
+port=$(start_listener)
+listener_pid=$(<"$work/listener.pid")
+printf 'TARGET_DB_PORT=5435\n' >"$work/repo/.env"
+run_dev up >/dev/null 2>&1 || true
+log=$(<"$work/calls")
+check 'occupied default moved to 5435 is preserved' 'PORT 5435' "$log"
+check 'occupied default 5435 stays in .env' 'DOTENV 5435' "$log"
+check 'occupied default 5435 unchanged in .env' 'TARGET_DB_PORT=5435' "$(<"$work/repo/.env")"
+reject 'occupied default not substituted' "PORT $((port + 1))" "$work/calls"
+# Reap this listener before the next case starts another one: a later
+# `fixture` call clears listener_pid, which would leave this one running.
+stop_listener
+
+# A persisted port held by our own stack is kept, never churned.
+fixture
+printf 'TARGET_DB_PORT=5436\n' >"$work/repo/.env"
+cat >"$work/tools/docker" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'DEVARG %s\n' "$*" >> "$CALLS"
+printf 'PORT %s\n' "${TARGET_DB_PORT-unset}" >> "$CALLS"
+printf 'DOTENV %s\n' "$(grep '^TARGET_DB_PORT=' .env 2>/dev/null | cut -d= -f2 || true)" >> "$CALLS"
+case "$*" in
+  *'ps --status running --services') printf 'target-db\n' ;;
+  *'port target-db 5432') printf '0.0.0.0:5436\n' ;;
+esac
+exit 0
+STUB
+chmod +x "$work/tools/docker"
+run_dev up >/dev/null 2>&1 || true
+log=$(<"$work/calls")
+check 'own-stack port kept in compose' 'PORT 5436' "$log"
+check 'own-stack port kept in .env' 'DOTENV 5436' "$log"
+reject 'own-stack port not substituted' 'PORT 5435' "$work/calls"
+
+# Non-up subcommands must never touch port state or rewrite .env.
+fixture
+printf 'TARGET_DB_PORT=5434\n' >"$work/repo/.env"
+for sub in down reset ps 'logs -f gateway' psql; do
+  cp "$work/repo/.env" "$work/env_before"
+  run_dev $sub >/dev/null 2>&1 || true
+  reject "non-up '$sub' does not substitute a port" 'PORT 5435' "$work/calls"
+  check "non-up '$sub' forwards the persisted port" 'PORT 5434' "$(<"$work/calls")"
+  cmp -s "$work/env_before" "$work/repo/.env" || { printf 'FAIL: non-up %s changed .env\n' "$sub"; fails=$((fails + 1)); }
+  : > "$work/calls"
+done
+
+# Invalid explicit port fails before compose runs and leaves .env untouched.
+fixture
+printf 'TARGET_DB_PORT=abc\n' >"$work/repo/.env"
+out=$(run_dev up 2>&1) || true
+if [[ $out == *'TARGET_DB_PORT must be a valid port number'* ]]; then
+  printf 'ok: invalid port aborts\n'
+else
+  printf 'FAIL: invalid port did not abort: %s\n' "$out"
+  fails=$((fails + 1))
+fi
+[[ ! -s $work/calls ]] || { printf 'FAIL: invalid port called compose\n'; fails=$((fails + 1)); }
+check 'invalid port left .env alone' 'TARGET_DB_PORT=abc' "$(<"$work/repo/.env")"
+
+# A failing port resolver aborts before compose, with no silent fallback.
+fixture
+printf 'TARGET_DB_PORT=5434\n' >"$work/repo/.env"
+cat >>"$work/repo/bin/lib/ports.sh" <<'PORTS'
+reserve_ports() { echo 'resolver failed' >&2; return 1; }
+PORTS
+out=$(run_dev up 2>&1) || true
+if [[ $out == *'resolver failed'* ]]; then
+  printf 'ok: failed resolution aborts\n'
+else
+  printf 'FAIL: failed resolution did not abort: %s\n' "$out"
+  fails=$((fails + 1))
+fi
+[[ ! -s $work/calls ]] || { printf 'FAIL: failed resolution called compose\n'; fails=$((fails + 1)); }
+
+# Real local listener on the persisted port, exercised through env -i PATH with
+# a dedicated tools dir: bin/dev up passes that exact port to the compose stub.
+fixture
+port=$(start_listener)
+listener_pid=$(<"$work/listener.pid")
+printf 'OTHER_KEY=keep-me\nTARGET_DB_PORT=%s\n' "$port" >"$work/repo/.env"
+cp "$work/repo/.env" "$work/env_before"
+python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()' "$port" >/dev/null 2>&1 \
+  || { printf 'FAIL: persisted port is not held by the listener\n'; fails=$((fails + 1)); }
+if ! run_dev up >/dev/null 2>&1; then
+  printf 'FAIL: bin/dev up failed with a busy persisted port\n'
+  fails=$((fails + 1))
+fi
+if kill -0 "$listener_pid" 2>/dev/null; then
+  printf 'ok: real listener: listener alive after bin/dev up\n'
+else
+  printf 'FAIL: listener died during bin/dev up\n'
+  fails=$((fails + 1))
+fi
+python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()' "$port" >/dev/null 2>&1 \
+  || { printf 'FAIL: bin/dev up released or stole the busy persisted port\n'; fails=$((fails + 1)); }
+kill -0 "$listener_pid" 2>/dev/null \
+  || { printf 'FAIL: listener was replaced during bin/dev up\n'; fails=$((fails + 1)); }
+log=$(<"$work/calls")
+# The stub records one PORT line per docker call; every call must carry the
+# exact persisted port. A substitute anywhere in the log fails this case.
+check 'real listener: compose receives persisted port' "PORT $port" "$log"
+reject 'real listener: no substituted port in compose calls' 'PORT 5437' "$work/calls"
+reject 'real listener: port not substituted' "PORT $((port + 1))" "$work/calls"
+other_ports=$(grep '^PORT ' "$work/calls" | grep -vxF "PORT $port" || true)
+if [[ -n $other_ports ]]; then
+  printf 'FAIL: real listener: compose saw another port: %s\n' "$other_ports"
+  fails=$((fails + 1))
+else
+  printf 'ok: real listener: every compose call carries the persisted port\n'
+fi
+check 'real listener: compose up invoked' 'DEVARG compose -f docker-compose.dev.yml up -d --wait' "$log"
+cmp -s "$work/env_before" "$work/repo/.env" || { printf 'FAIL: real listener: .env changed\n'; fails=$((fails + 1)); }
+stop_listener
+
+if (( fails )); then
+  printf '%d failed\n' "$fails"
+  exit 1
+fi
+printf 'ok: bin/dev\n'
