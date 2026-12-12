@@ -1538,27 +1538,75 @@ impl HeldRollback {
                 }
                 read = server.read(&mut server_chunk) => {
                     let Ok(n @ 1..) = read else { return };
-                    let mut whole = Vec::new();
-                    for frame in server_frames.feed(&server_chunk[..n]) {
-                        // Only the rollback's own leaves the session idle.
-                        if rolling_back && frame.kind == Some(b'Z') && frame.body() == b"I" {
-                            rolling_back = false;
-                            let (release_tx, release_rx) = oneshot::channel();
-                            if held.send(release_tx).await.is_err() {
-                                return;
-                            }
-                            // The test releases this exact rollback's answer.
-                            let _ = release_rx.await;
-                        }
-                        whole.extend_from_slice(&frame.raw);
-                    }
-                    if client.write_all(&whole).await.is_err() {
+                    if !Self::forward_server(&mut client, &held, &mut rolling_back, server_frames.feed(&server_chunk[..n])).await {
                         return;
                     }
                 }
             }
         }
     }
+
+    async fn forward_server(
+        client: &mut (impl AsyncWrite + Unpin),
+        held: &mpsc::Sender<oneshot::Sender<()>>,
+        rolling_back: &mut bool,
+        frames: Vec<Frame>,
+    ) -> bool {
+        let mut whole = Vec::new();
+        for frame in frames {
+            if *rolling_back && frame.kind == Some(b'Z') && frame.body() == b"I" {
+                *rolling_back = false;
+                // Earlier frames in this TCP read must reach the driver first.
+                if client.write_all(&whole).await.is_err() {
+                    return false;
+                }
+                whole.clear();
+                let (release_tx, release_rx) = oneshot::channel();
+                if held.send(release_tx).await.is_err() {
+                    return false;
+                }
+                let _ = release_rx.await;
+            }
+            whole.extend_from_slice(&frame.raw);
+        }
+        client.write_all(&whole).await.is_ok()
+    }
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn rollback_relay_forwards_coalesced_frames_before_holding_ready() {
+    let command = b"C\0\0\0\x0dROLLBACK\0";
+    let ready = b"Z\0\0\0\x05I";
+    let mut bytes = command.to_vec();
+    bytes.extend_from_slice(ready);
+    let frames = Frames::from_server().feed(&bytes);
+    let (mut relay, mut client) = tokio::io::duplex(128);
+    let (held_tx, mut held_rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        HeldRollback::forward_server(&mut relay, &held_tx, &mut true, frames).await
+    });
+    let release = held_rx.recv().await.expect("rollback held");
+    let mut received = vec![0; command.len()];
+    tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut received))
+        .await
+        .expect("CommandComplete forwarded before ReadyForQuery is released")
+        .unwrap();
+    assert_eq!(received, command);
+    {
+        let mut probe = [0; 1];
+        let mut read = std::pin::pin!(client.read(&mut probe));
+        assert!(
+            poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    }
+    release.send(()).unwrap();
+    let mut received_ready = vec![0; ready.len()];
+    client.read_exact(&mut received_ready).await.unwrap();
+    assert_eq!(received_ready, ready);
+    assert!(task.await.unwrap());
 }
 
 /// The rows of a truncated read wait for the server's answer to the
