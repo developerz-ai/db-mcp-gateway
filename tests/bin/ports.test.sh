@@ -4,6 +4,11 @@
 # resolver and .env rewrite without binding sockets or starting containers.
 set -euo pipefail
 
+# The caller's exported port values must not pick this fixture's ports. Every
+# case sets its own TARGET_DB_PORT (inline for the invalid-input override) and
+# the docker stub's published port is set explicitly where it is needed.
+unset TARGET_DB_PORT TEST_PUBLISHED_PORT
+
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT

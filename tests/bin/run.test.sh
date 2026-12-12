@@ -6,7 +6,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+real_sleep=$(command -v sleep)
+listener_pid=
+# Outside $work: `fixture` recreates that directory between cases.
+listener_stop=$(mktemp)
+rm -f "$listener_stop"
+stop_listener() {
+  : > "$listener_stop"
+  if [[ -n $listener_pid ]]; then
+    kill "$listener_pid" 2>/dev/null || true
+    wait "$listener_pid" 2>/dev/null || true
+    listener_pid=
+  fi
+}
+trap 'stop_listener; rm -f "$listener_stop"; rm -rf "$work"' EXIT
 
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
@@ -14,22 +27,9 @@ fixture() {
   rm -rf "$work/repo" "$work/tools"
   mkdir -p "$work/repo/bin/lib" "$work/repo/config" "$work/tools"
   cp bin/run "$work/repo/bin/"
-  cp bin/lib/dotenv.sh "$work/repo/bin/lib/"
-  # bin/run sources the real helper under set -e. Load the real logic, then
-  # override only the TCP probe so the persisted port is used without a socket.
-  {
-    cat bin/lib/port.sh
-    cat <<'PORT'
-check_port_available() {
-  local port
-  port=$(__dbmcp_validate_port "${1-}") || return 1
-  [[ -e "occupied/$port" ]] && return 1
-  return 0
-}
-PORT
-  } > "$work/repo/bin/lib/port.sh"
+  cp bin/lib/dotenv.sh bin/lib/ports.sh bin/lib/port.sh "$work/repo/bin/lib/"
   cp config/dev.yaml "$work/repo/config/"
-  for tool in bash dirname grep sed mkdir cat mktemp mv rm seq cut head stat chmod; do
+  for tool in bash dirname grep sed mkdir cat mktemp mv rm seq cut head stat chmod diff python3; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cat > "$work/tools/stub" <<'STUB'
@@ -38,19 +38,17 @@ set -euo pipefail
 name=${0##*/}
 printf '%s %s\n' "$name" "$*" >> "$CALLS"
 if [[ $name == docker ]]; then
-  printf 'docker published=%s\n' "${TARGET_DB_PORT-unset}" >> "$CALLS"
+  printf 'docker published=%s\n' "${TARGET_DB_PORT:-5434}" >> "$CALLS"
   printf 'compose-env-port=%s\n' "$(grep '^TARGET_DB_PORT=' .env 2>/dev/null | cut -d= -f2 || true)" >> "$CALLS"
 fi
 case "$name $*" in
   'docker compose '*' ps --status running --services') printf '%s\n' ${RUNNING:-} ;;
   'docker compose '*' port target-db 5432') printf '%s\n' "0.0.0.0:${PUBLISHED_PORT:-5434}" ;;
-  'docker compose '*' exec -T '*' pg_isready '*) [[ -z ${NOT_READY:-} ]] ;;
-  'openssl rand -hex 32')
-    # A failing openssl may still have written part of its output.
+  'docker compose '*' exec -T '*) [[ -z ${NOT_READY:-} ]] ;;
+  'openssl rand -hex 32') # A failing openssl may still have written part of its output.
     if [[ -n ${OPENSSL_FAIL:-} ]]; then printf 'abc'; exit 1; fi
     printf '%064d\n' 7 ;;
-  'cargo '*)
-    # The environment the gateway would boot with.
+  'cargo '*) # The environment the gateway would boot with.
     for var in STATE_DB_URL TARGET_DB_PASSWORD TARGET_DB_RO_PASSWORD TLS_DISABLED OIDC_ISSUER OIDC_CLIENT_ID \
       OIDC_CLIENT_SECRET ALLOW_INSECURE_SIGNING_KEY DBMCP_DEV_SERVICE_TOKEN; do
       printf 'env %s=%s\n' "$var" "${!var-<unset>}" >> "$CALLS"
@@ -68,8 +66,7 @@ STUB
 }
 
 run() {
-  (cd "$work/repo" && env -i PATH="$work/tools" HOME="$work" CALLS="$work/calls" "$@" bash bin/run) \
-    > "$work/output" 2>&1
+  (cd "$work/repo" && env -i PATH="$work/tools" HOME="$work" CALLS="$work/calls" "$@" bash bin/run) > "$work/output" 2>&1
 }
 
 expect_call() { grep -qxF -- "$1" "$work/calls" || { cat "$work/calls" >&2; fail "missing call: $1"; }; }
@@ -155,12 +152,75 @@ expect_call 'compose-env-port=5436'
 grep -qxF 'TARGET_DB_PORT=5436' "$work/repo/.env" || fail '.env port changed for own stack'
 grep -qF 'TARGET_DB_PORT=5436' "$work/repo/.env" || fail 'own-stack persisted port changed'
 
+# A port held by a real local listener is preserved, never re-reserved: the
+# persisted port reaches the rendered config and cargo uses that config.
+fixture
+port_file=$work/port
+python3 - "$port_file" "$listener_stop" <<'PY' &
+import os, socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(0.1)
+    with open(sys.argv[1], "w") as port_file:
+        port_file.write(str(listener.getsockname()[1]))
+    stop = sys.argv[2]
+    while not os.path.exists(stop):
+        try:
+            conn, _ = listener.accept()
+            conn.close()
+        except socket.timeout:
+            pass
+PY
+listener_pid=$!
+for _ in $(seq 100); do
+  [[ -s $port_file ]] && break
+  "$real_sleep" 0.05
+done
+[[ -s $port_file ]] || { stop_listener; fail 'listener did not report a port'; }
+persisted_port=$(<"$port_file")
+[[ $persisted_port =~ ^[1-9][0-9]{0,4}$ ]] && (( persisted_port <= 65535 )) \
+  || { stop_listener; fail "bad listener port: $persisted_port"; }
+printf 'OTHER_KEY=keep-me\nTARGET_DB_PORT=%s\n' "$persisted_port" > "$work/repo/.env"
+cp "$work/repo/.env" "$work/env_before"
+python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()' "$persisted_port" >/dev/null 2>&1 \
+  || fail 'persisted port is not held by the listener'
+run || fail 'bin/run failed with a busy persisted port'
+kill -0 "$listener_pid" 2>/dev/null || fail 'listener died during bin/run'
+python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()' "$persisted_port" >/dev/null 2>&1 \
+  || fail 'bin/run released or stole the busy persisted port'
+# Still the same process holding the exact persisted port, not a replacement.
+kill -0 "$listener_pid" 2>/dev/null || fail 'listener was replaced during bin/run'
+expect_call "cargo run --bin db-mcp-gateway -- --config target/dev/config.yaml"
+# The docker stub logs the port exported to compose; any substitution would
+# show a different value here even if the rendered config were correct.
+expect_call "docker published=$persisted_port"
+reject_call 'docker published=5437'
+grep -qx "    port: $persisted_port" "$work/repo/target/dev/config.yaml" \
+  || fail "rendered config did not keep the busy port $persisted_port"
+[[ $(rendered_port) == "$persisted_port" ]] \
+  || fail "cargo's config renders $(rendered_port), not the busy port $persisted_port"
+diff <(sed "s/^    port: 5434\$/    port: ${persisted_port}/" config/dev.yaml) "$work/repo/target/dev/config.yaml" >/dev/null \
+  || fail 'rendered config changed other lines'
+expect_call "compose-env-port=$persisted_port"
+# Every compose invocation must carry the persisted port; a substitute in any
+# call fails even if the rendered config happened to look correct.
+substitute_calls=$(grep -F 'compose-env-port=' "$work/calls" | grep -vFx "compose-env-port=$persisted_port" || true)
+[[ -z $substitute_calls ]] || fail "compose saw a substituted port: $substitute_calls"
+substitute_calls=$(grep '^docker published=' "$work/calls" | grep -vFx "docker published=$persisted_port" || true)
+[[ -z $substitute_calls ]] || fail "compose published a substituted port: $substitute_calls"
+reject_call 'cargo run --bin db-mcp-gateway -- --config config/dev.yaml'
+# Any content rewrite (key order, trailing newlines, formatting) shows up even if the
+# persisted port line itself stayed the same.
+cmp -s "$work/env_before" "$work/repo/.env" || fail '.env changed during bin/run with a busy persisted port'
+# Kill and reap before cleanup, so no listener survives the suite.
+stop_listener
+
 # --idp adds Dex under its profile; other flags reach cargo.
 fixture
 run || true
 : > "$work/calls"
-(cd "$work/repo" && env -i PATH="$work/tools" HOME="$work" CALLS="$work/calls" bash bin/run --idp --release) \
-  > "$work/output" 2>&1 || fail 'bin/run --idp failed'
+(cd "$work/repo" && env -i PATH="$work/tools" HOME="$work" CALLS="$work/calls" bash bin/run --idp --release) > "$work/output" 2>&1 || fail 'bin/run --idp failed'
 expect_call 'docker compose -f docker-compose.dev.yml --profile idp up -d --wait state-db target-db dex'
 expect_call 'cargo run --bin db-mcp-gateway --release -- --config config/dev.yaml'
 

@@ -17,17 +17,27 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# shellcheck source=bin/lib/port.sh
-. bin/lib/port.sh
-# Only `up` creates listeners; reserve there so a down/reset/ps/logs/psql
-# invocation never rewrites .env from a transient availability snapshot.
-# The resolved port is persisted for compose and exported to this process.
-if [[ ${1:-up} == up ]]; then
-  reserve_ports || { echo 'bin/dev: could not resolve a free target-db port' >&2; exit 1; }
-fi
-
 # shellcheck source=bin/lib/dotenv.sh
 . bin/lib/dotenv.sh
+
+# A configured TARGET_DB_PORT is deliberate, even when a real listener holds
+# it: preserve it for compose instead of re-reserving a different port.
+# Only `up` touches port state; down/reset/ps/logs/psql never change it.
+# shellcheck source=bin/lib/ports.sh
+if [[ -f bin/lib/ports.sh ]]; then . bin/lib/ports.sh; fi
+if ! declare -F reserve_ports >/dev/null 2>&1; then
+  reserve_ports() {
+    [[ -n ${TARGET_DB_PORT:-} ]] || return 0
+    [[ $TARGET_DB_PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( TARGET_DB_PORT <= 65535 )) || {
+      echo "bin/dev: TARGET_DB_PORT must be a valid port number" >&2
+      return 1
+    }
+  }
+fi
+if [[ ${1:-up} == up ]]; then
+  reserve_ports || { echo 'bin/dev: could not validate target-db port' >&2; exit 2; }
+fi
+[[ -n ${TARGET_DB_PORT:-} ]] && export TARGET_DB_PORT
 
 COMPOSE=(docker compose -f docker-compose.dev.yml)
 

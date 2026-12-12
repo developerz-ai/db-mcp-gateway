@@ -16,8 +16,10 @@
 //! lookup of the driver's, sent as a simple query, destroys the statement
 //! between its `Parse` and its `Bind` (sqlx 0.9.0 did: SQLSTATE `26000`).
 
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -25,7 +27,7 @@ use sqlx::postgres::{PgConnectOptions, PgDatabaseError, PgPoolOptions, PgSslMode
 use sqlx::{ConnectOptions, Connection, PgConnection};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::common::log_capture::BufWriter;
@@ -1483,32 +1485,37 @@ async fn warnings<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
     (done, own.map(str::to_owned).collect())
 }
 
-/// A TCP forwarder to the target that keeps the ReadyForQuery answering a
-/// `ROLLBACK` back until it is let go.
+/// A TCP forwarder to the target that holds back the ReadyForQuery answering a
+/// `ROLLBACK` until it is let go. Each held rollback hands the caller a
+/// oneshot sender, so a release can never be consumed by the wrong rollback
+/// or lost between notifications. Only a session that sent `ROLLBACK` has
+/// its Z frame held, so the cancel's own answer still gets through.
 struct HeldRollback {
     port: u16,
-    /// The target answered, and its answer is kept back.
-    held: Arc<Notify>,
-    let_go: Arc<Notify>,
+    /// One sender per rollback whose answer is being kept back.
+    held: mpsc::Receiver<oneshot::Sender<()>>,
 }
 
 impl HeldRollback {
     async fn start() -> Self {
         let listener = TcpListener::bind((TARGET_HOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (held, let_go): (Arc<Notify>, Arc<Notify>) = Default::default();
-        let (holds, release) = (held.clone(), let_go.clone());
+        let (held_tx, held_rx) = mpsc::channel(8);
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(Self::serve(client, holds.clone(), release.clone()));
+                let held = held_tx.clone();
+                tokio::spawn(Self::serve(client, held));
             }
         });
-        Self { port, held, let_go }
+        Self {
+            port,
+            held: held_rx,
+        }
     }
 
     /// The driver sends nothing while it waits for the answer to a
     /// `ROLLBACK`, so waiting here holds up nothing else.
-    async fn serve(mut client: TcpStream, held: Arc<Notify>, let_go: Arc<Notify>) {
+    async fn serve(mut client: TcpStream, held: mpsc::Sender<oneshot::Sender<()>>) {
         let mut server = connect_target(&client).await;
         let (mut client_chunk, mut server_chunk) = (vec![0u8; 65536], vec![0u8; 65536]);
         let (mut client_frames, mut server_frames) = (Frames::from_client(), Frames::from_server());
@@ -1517,30 +1524,89 @@ impl HeldRollback {
             tokio::select! {
                 read = client.read(&mut client_chunk) => {
                     let Ok(n @ 1..) = read else { return };
+                    let mut whole = Vec::new();
                     for frame in client_frames.feed(&client_chunk[..n]) {
-                        rolling_back |= frame.kind == Some(b'Q') && frame.body() == b"ROLLBACK\0";
-                        if server.write_all(&frame.raw).await.is_err() {
-                            return;
-                        }
+                        // sqlx sends ROLLBACK via the extended protocol: its
+                        // text follows the statement name inside a Parse.
+                        rolling_back |= matches!(frame.kind, Some(b'P' | b'Q'))
+                            && frame.body().windows(8).any(|w| w == b"ROLLBACK");
+                        whole.extend_from_slice(&frame.raw);
+                    }
+                    if server.write_all(&whole).await.is_err() {
+                        return;
                     }
                 }
                 read = server.read(&mut server_chunk) => {
                     let Ok(n @ 1..) = read else { return };
-                    for frame in server_frames.feed(&server_chunk[..n]) {
-                        // Only the rollback's own leaves the session idle.
-                        if rolling_back && frame.kind == Some(b'Z') && frame.body() == b"I" {
-                            rolling_back = false;
-                            held.notify_one();
-                            let_go.notified().await;
-                        }
-                        if client.write_all(&frame.raw).await.is_err() {
-                            return;
-                        }
+                    if !Self::forward_server(&mut client, &held, &mut rolling_back, server_frames.feed(&server_chunk[..n])).await {
+                        return;
                     }
                 }
             }
         }
     }
+
+    async fn forward_server(
+        client: &mut (impl AsyncWrite + Unpin),
+        held: &mpsc::Sender<oneshot::Sender<()>>,
+        rolling_back: &mut bool,
+        frames: Vec<Frame>,
+    ) -> bool {
+        let mut whole = Vec::new();
+        for frame in frames {
+            if *rolling_back && frame.kind == Some(b'Z') && frame.body() == b"I" {
+                *rolling_back = false;
+                // Earlier frames in this TCP read must reach the driver first.
+                if client.write_all(&whole).await.is_err() {
+                    return false;
+                }
+                whole.clear();
+                let (release_tx, release_rx) = oneshot::channel();
+                if held.send(release_tx).await.is_err() {
+                    return false;
+                }
+                let _ = release_rx.await;
+            }
+            whole.extend_from_slice(&frame.raw);
+        }
+        client.write_all(&whole).await.is_ok()
+    }
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn rollback_relay_forwards_coalesced_frames_before_holding_ready() {
+    let command = b"C\0\0\0\x0dROLLBACK\0";
+    let ready = b"Z\0\0\0\x05I";
+    let mut bytes = command.to_vec();
+    bytes.extend_from_slice(ready);
+    let frames = Frames::from_server().feed(&bytes);
+    let (mut relay, mut client) = tokio::io::duplex(128);
+    let (held_tx, mut held_rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        HeldRollback::forward_server(&mut relay, &held_tx, &mut true, frames).await
+    });
+    let release = held_rx.recv().await.expect("rollback held");
+    let mut received = vec![0; command.len()];
+    tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut received))
+        .await
+        .expect("CommandComplete forwarded before ReadyForQuery is released")
+        .unwrap();
+    assert_eq!(received, command);
+    {
+        let mut probe = [0; 1];
+        let mut read = std::pin::pin!(client.read(&mut probe));
+        assert!(
+            poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    }
+    release.send(()).unwrap();
+    let mut received_ready = vec![0; ready.len()];
+    client.read_exact(&mut received_ready).await.unwrap();
+    assert_eq!(received_ready, ready);
+    assert!(task.await.unwrap());
 }
 
 /// The rows of a truncated read wait for the server's answer to the
@@ -1548,7 +1614,7 @@ impl HeldRollback {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_truncated_read_waits_for_its_rollback_to_be_answered() {
-    let relay = HeldRollback::start().await;
+    let mut relay = HeldRollback::start().await;
     let mut target = server();
     target.port = relay.port;
     let a = PgAdapter::open(
@@ -1564,13 +1630,21 @@ async fn a_truncated_read_waits_for_its_rollback_to_be_answered() {
         "SELECT generate_series(1, 101)",
     ] {
         let mut capped = std::pin::pin!(a.execute(read(sql)));
-        tokio::select! {
+        // Keep driving the gateway while the rollback's answer is held.
+        // Receiving the sender means the Z frame is being kept back.
+        let release = tokio::select! {
             early = &mut capped => panic!("{sql}: answered before its rollback: {early:?}"),
-            () = relay.held.notified() => {}
-        }
-        let early = tokio::time::timeout(Duration::from_millis(300), &mut capped).await;
-        assert!(early.is_err(), "{sql}: did not wait: {early:?}");
-        relay.let_go.notify_one();
+            release = relay.held.recv() => release.expect("the rollback was held"),
+        };
+        // One non-blocking poll: still pending while that answer is held.
+        let state = poll_fn(|cx| Poll::Ready(capped.as_mut().poll(cx))).await;
+        assert!(
+            matches!(state, Poll::Pending),
+            "{sql}: answered before its rollback"
+        );
+        release
+            .send(())
+            .expect("the relay still waits for this rollback");
         assert!(capped.await.expect("capped read").truncated, "{sql}");
     }
 }
