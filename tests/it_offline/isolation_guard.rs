@@ -152,10 +152,10 @@ fn every_serial_world_test_runs_alone_under_nextest() {
 /// `max-threads` of the `shared-db` group from the `[test-groups]` table.
 fn shared_db_max_threads(config: &str) -> Option<u32> {
     let table = config.split("[test-groups]").nth(1)?.split("\n[").next()?;
-    let entry = table
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("shared-db"))?;
-    let value = entry.split_once('=')?.1.trim();
+    let value = table.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "shared-db").then(|| value.trim())
+    })?;
     value
         .trim_start_matches('{')
         .trim()
@@ -187,12 +187,17 @@ fn serial_config_applies_to_every_test_and_to_ci(config: &str) -> bool {
                 && block
                     .lines()
                     .any(|line| line.trim() == "test-group = \"shared-db\"")
+                && !block.lines().any(|line| {
+                    line.split_once('=')
+                        .is_some_and(|(key, _)| key.trim() == "platform")
+                })
         });
     let ci_inherits_default = config.split("[profile.ci]").nth(1).is_some_and(|block| {
-        block
-            .split("\n[")
-            .next()
-            .is_some_and(|block| block.contains("inherits = \"default\""))
+        block.split("\n[").next().is_some_and(|block| {
+            block
+                .lines()
+                .any(|line| line.trim() == "inherits = \"default\"")
+        })
     });
     catch_all && ci_inherits_default
 }
@@ -274,4 +279,23 @@ fn serial_config_detects_a_missing_catch_all_or_ci_inheritance() {
                               test-group = \"shared-db\"\n"
     );
     assert!(!serial_config_applies_to_every_test_and_to_ci(&moved_to_ci));
+}
+
+#[test]
+fn shared_db_width_ignores_similarly_named_groups() {
+    let config =
+        "[test-groups]\nshared-db-extra = { max-threads = 1 }\nshared-db = { max-threads = 4 }\n";
+    assert_eq!(shared_db_max_threads(config), Some(4));
+}
+
+#[test]
+fn serial_config_rejects_platform_limited_catch_all() {
+    let config = "[profile.default]\n[[profile.default.overrides]]\nfilter = \"kind(test)\"\ntest-group = \"shared-db\"\nplatform = { host = \"cfg(windows)\" }\n[profile.ci]\ninherits = \"default\"\n";
+    assert!(!serial_config_applies_to_every_test_and_to_ci(config));
+}
+
+#[test]
+fn serial_config_rejects_commented_inheritance() {
+    let config = "[profile.default]\n[[profile.default.overrides]]\nfilter = \"kind(test)\"\ntest-group = \"shared-db\"\n[profile.ci]\n# inherits = \"default\"\n";
+    assert!(!serial_config_applies_to_every_test_and_to_ci(config));
 }
