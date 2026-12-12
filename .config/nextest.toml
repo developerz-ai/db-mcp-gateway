@@ -4,10 +4,16 @@
 # nextest runs every test in its own process, and tests from different binaries
 # run at the same time, so `#[serial_test::serial(world)]` (an in-process lock)
 # serialises nothing here. Every integration test is in the `shared-db` group,
-# 4 at a time — the concurrency `#[serial_test::parallel(world)]` tests already
-# meet under `cargo test`. A test that declares `serial(world)` (a table-wide
-# sweep, cap seeding, a global count) runs alone instead: the override below
-# names each one with `threads-required = "num-test-threads"`, and
+# capped at one thread. Gateway-booting it_db tests choose GATEWAY_BIND and
+# METRICS_BIND by bind-then-drop (tests/it_db/boot_binary.rs:34-39,48,60), so
+# two spawned together can race for the same port: one POSTs /mcp to the other's
+# metrics listener and gets a bare 404 (the boot_network flakes in CI runs
+# 47841478060 and 48216816478). One thread also makes the concurrency
+# `#[serial_test::parallel(world)]` tests safe under nextest.
+# `it_offline::isolation_guard::shared_db_group_runs_one_test_at_a_time` fails
+# if this width is raised. A test declaring `serial(world)` (a table-wide sweep,
+# cap seeding, a global count) runs alone instead: the override below names each
+# one with `threads-required = "num-test-threads"`, and
 # `it_offline::isolation_guard` fails when that list and the attributes drift.
 # `it_global` installs process-wide recorders and counts, so it runs alone too.
 # Unit tests stay parallel.
@@ -19,7 +25,7 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 fail-fast = false
 
 [test-groups]
-shared-db = { max-threads = 4 }
+shared-db = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = """
@@ -90,6 +96,7 @@ filter = "kind(test)"
 test-group = "shared-db"
 
 [profile.ci]
+inherits = "default"
 retries = 0
 fail-fast = false
 

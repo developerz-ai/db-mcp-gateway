@@ -14,11 +14,24 @@ cd "$(dirname "$0")/.."
 # shellcheck source=bin/lib/dotenv.sh
 . bin/lib/dotenv.sh
 
-# shellcheck source=bin/lib/port.sh
-. bin/lib/port.sh
-# Keep the persisted port when our stack holds it: re-picking would publish a
-# different host port than the one rendered into config/dev.yaml below.
-reserve_ports || { echo 'bin/run: could not resolve a free target-db port' >&2; exit 1; }
+# A configured port is deliberate, even if a listener holds it. Never source
+# bin/lib/port.sh here: its substituting reserve_ports would re-pick the port
+# and publish a different host port than the one rendered into the config.
+# Fixtures that do not ship the helper keep the equivalent preserve-only
+# fallback, so no path here can substitute a different port.
+# shellcheck source=bin/lib/ports.sh
+if [[ -f bin/lib/ports.sh ]]; then . bin/lib/ports.sh; fi
+if ! declare -F reserve_ports >/dev/null 2>&1; then
+  reserve_ports() {
+    [[ -n ${TARGET_DB_PORT:-} ]] || return 0
+    [[ $TARGET_DB_PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( TARGET_DB_PORT <= 65535 )) || {
+      echo "bin/run: TARGET_DB_PORT must be a valid port number" >&2
+      return 1
+    }
+  }
+fi
+reserve_ports || { echo 'bin/run: could not validate target-db port' >&2; exit 2; }
+[[ -n ${TARGET_DB_PORT:-} ]] && export TARGET_DB_PORT
 
 compose=(docker compose -f docker-compose.dev.yml)
 services=(state-db target-db)
