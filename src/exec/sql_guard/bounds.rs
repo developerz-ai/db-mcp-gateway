@@ -69,11 +69,20 @@ pub(super) async fn off_the_worker<T>(bytes: usize, f: impl FnOnce() -> T) -> T 
 
 /// Statements guarded off the worker at once.
 pub(super) fn turns() -> &'static Semaphore {
-    static TURNS: OnceLock<Semaphore> = OnceLock::new();
+    &turns_state().0
+}
+
+fn turns_state() -> &'static (Semaphore, usize) {
+    static TURNS: OnceLock<(Semaphore, usize)> = OnceLock::new();
     TURNS.get_or_init(|| {
         let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        Semaphore::new(cores)
+        (Semaphore::new(cores), cores)
     })
+}
+
+#[cfg(test)]
+pub(super) fn turns_capacity() -> usize {
+    turns_state().1
 }
 
 pub(super) fn check_length(sql: &str) -> Result<(), GuardError> {

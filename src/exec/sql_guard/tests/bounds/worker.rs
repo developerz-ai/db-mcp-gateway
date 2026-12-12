@@ -2,16 +2,15 @@
 //! with the other long statements; one whose caller goes away while it waits
 //! is never parsed.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::Duration;
+use std::sync::mpsc::{RecvTimeoutError, channel, sync_channel};
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use super::*;
-use crate::exec::sql_guard::bounds::{off_the_worker, turns};
+use crate::exec::sql_guard::bounds::{off_the_worker, turns, turns_capacity};
 use crate::exec::sql_guard::hold::{Hold, hold};
 
 const SOON: Duration = Duration::from_secs(10);
-
 /// Whether the runtime's one worker runs another task while `off_the_worker`
 /// holds a statement of `bytes` bytes.
 async fn another_task_runs_meanwhile(bytes: usize, wait: Duration) -> bool {
@@ -56,27 +55,56 @@ async fn a_long_statement_is_guarded_on_a_blocking_thread() {
     assert_eq!(guarded.await.expect("returns"), Ok(()));
 }
 
+/// Serialize tests that occupy the shared pool for their entire bodies.
+async fn take_turns_alone() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn as_many_long_statements_are_guarded_at_once_as_there_are_turns() {
-    static NOW: AtomicUsize = AtomicUsize::new(0);
-    static MOST: AtomicUsize = AtomicUsize::new(0);
-    let turns = turns().available_permits();
-    let tasks: Vec<_> = (0..turns * 3)
-        .map(|_| {
-            tokio::spawn(off_the_worker(MAX_SQL_BYTES, || {
-                let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
-                MOST.fetch_max(now, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(20));
-                NOW.fetch_sub(1, Ordering::SeqCst);
-            }))
-        })
-        .collect();
+    let _alone = take_turns_alone().await;
+    let bound = turns_capacity();
+    let (entered, occupied) = sync_channel(bound);
+    let mut tasks = Vec::new();
+    let mut releases = Vec::new();
+    for _ in 0..bound {
+        let entered = entered.clone();
+        let (release, freed) = sync_channel::<()>(1);
+        releases.push(release);
+        tasks.push(tokio::spawn(off_the_worker(MAX_SQL_BYTES, move || {
+            entered.send(()).expect("the test is still collecting");
+            let _ = freed.recv();
+        })));
+    }
+    let mut holders = 0;
+    let deadline = Instant::now() + SOON;
+    while holders < bound {
+        match occupied.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => holders += 1,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("only {holders} of {bound} statements ran at once");
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("a holder left before the test released it");
+            }
+        }
+    }
+
+    // Poll directly so the assertion cannot pass merely because a spawned
+    // task has not been scheduled yet.
+    {
+        let extra = off_the_worker(MAX_SQL_BYTES, || ());
+        tokio::pin!(extra);
+        assert!(matches!(futures::poll!(&mut extra), Poll::Pending));
+    }
+
+    for release in releases {
+        let _ = release.send(());
+    }
     for task in tasks {
         task.await.expect("returns");
     }
-    let most = MOST.load(Ordering::SeqCst);
-    assert!(most <= turns, "{most} at once, {turns} turns");
-    assert!(most > 1 || turns == 1, "one at a time");
 }
 
 /// Every turn taken by a statement held in its parse.
@@ -84,7 +112,7 @@ async fn every_turn_held() -> (
     Vec<Hold>,
     Vec<tokio::task::JoinHandle<Result<Access, GuardError>>>,
 ) {
-    let markers: Vec<_> = (0..turns().available_permits())
+    let markers: Vec<_> = (0..turns_capacity())
         .map(|i| format!("held_{i}_{}", uuid::Uuid::new_v4().simple()))
         .collect();
     let holds: Vec<_> = markers.iter().map(|marker| hold(marker)).collect();
@@ -106,6 +134,7 @@ async fn every_turn_held() -> (
 /// The test holds every turn, so it runs alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_statement_whose_caller_leaves_while_it_waits_is_never_parsed() {
+    let _alone = take_turns_alone().await;
     let (holds, tasks) = every_turn_held().await;
     assert_eq!(turns().available_permits(), 0);
 
