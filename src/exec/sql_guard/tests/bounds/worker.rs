@@ -2,15 +2,19 @@
 //! with the other long statements; one whose caller goes away while it waits
 //! is never parsed.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::Duration;
+use std::num::NonZeroUsize;
+use std::sync::mpsc::{RecvTimeoutError, channel, sync_channel};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Semaphore;
 
 use super::*;
 use crate::exec::sql_guard::bounds::{off_the_worker, turns};
 use crate::exec::sql_guard::hold::{Hold, hold};
 
 const SOON: Duration = Duration::from_secs(10);
+/// A bounded window for the check that the `bound + 1`th turn is refused.
+const BRIEFLY: Duration = Duration::from_millis(200);
 
 /// Whether the runtime's one worker runs another task while `off_the_worker`
 /// holds a statement of `bytes` bytes.
@@ -56,27 +60,88 @@ async fn a_long_statement_is_guarded_on_a_blocking_thread() {
     assert_eq!(guarded.await.expect("returns"), Ok(()));
 }
 
+/// Serializes the two tests that take the shared pool of turns. A guarded
+/// parse consumes our unique marker while we hold it, so another test doing
+/// the same cannot overlap with us. Off the async worker: the marker is
+/// consumed there, and waiting on a worker thread would block the statements
+/// we mean to let run.
+async fn take_turns_alone() {
+    let marker = format!(
+        "turns_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let marker_hold = hold(&marker);
+    // A dedicated blocking task observes the marker being consumed. The
+    // marker's own 60s timeout bounds the guard while we wait.
+    let observing = tokio::task::spawn_blocking(move || {
+        marker_hold
+            .entered
+            .recv_timeout(SOON)
+            .expect("marker consumed");
+    });
+    off_the_worker(MAX_SQL_BYTES, || {
+        is_read_only(&long_statement(&marker)).expect("a guarded statement");
+    })
+    .await;
+    observing.await.expect("the marker was consumed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn as_many_long_statements_are_guarded_at_once_as_there_are_turns() {
-    static NOW: AtomicUsize = AtomicUsize::new(0);
-    static MOST: AtomicUsize = AtomicUsize::new(0);
-    let turns = turns().available_permits();
-    let tasks: Vec<_> = (0..turns * 3)
-        .map(|_| {
-            tokio::spawn(off_the_worker(MAX_SQL_BYTES, || {
-                let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
-                MOST.fetch_max(now, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(20));
-                NOW.fetch_sub(1, Ordering::SeqCst);
-            }))
-        })
-        .collect();
+    take_turns_alone().await;
+    // `turns()` sizes its semaphore from `available_parallelism()` once, so
+    // derive the same capacity here. `available_permits()` cannot: it drops
+    // while another task owns an acquired permit.
+    let bound = std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(Semaphore::MAX_PERMITS);
+    let (entered, occupied) = sync_channel(bound);
+    let mut tasks = Vec::new();
+    let mut releases = Vec::new();
+    for _ in 0..bound {
+        let entered = entered.clone();
+        let (release, freed) = sync_channel::<()>(1);
+        releases.push(release);
+        tasks.push(tokio::spawn(off_the_worker(MAX_SQL_BYTES, move || {
+            entered.send(()).expect("the test is still collecting");
+            let _ = freed.recv_timeout(SOON);
+        })));
+    }
+    let mut holders = 0;
+    let deadline = Instant::now() + SOON;
+    while holders < bound {
+        match occupied.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => holders += 1,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("only {holders} of {bound} statements ran at once");
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("a holder left before the test released it");
+            }
+        }
+    }
+
+    // Every turn is busy, so an extra statement cannot enter: a channel signal
+    // would mean the bound is not enforced.
+    let (extra_entered, extra_seen) = sync_channel(1);
+    let extra = tokio::spawn(off_the_worker(MAX_SQL_BYTES, move || {
+        let _ = extra_entered.try_send(());
+    }));
+    assert_eq!(
+        extra_seen.recv_timeout(BRIEFLY),
+        Err(RecvTimeoutError::Timeout),
+        "a statement entered beyond the bound"
+    );
+    extra.abort();
+    let _ = extra.await;
+
+    for release in releases {
+        let _ = release.send(());
+    }
     for task in tasks {
         task.await.expect("returns");
     }
-    let most = MOST.load(Ordering::SeqCst);
-    assert!(most <= turns, "{most} at once, {turns} turns");
-    assert!(most > 1 || turns == 1, "one at a time");
 }
 
 /// Every turn taken by a statement held in its parse.
@@ -106,6 +171,7 @@ async fn every_turn_held() -> (
 /// The test holds every turn, so it runs alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_statement_whose_caller_leaves_while_it_waits_is_never_parsed() {
+    take_turns_alone().await;
     let (holds, tasks) = every_turn_held().await;
     assert_eq!(turns().available_permits(), 0);
 
