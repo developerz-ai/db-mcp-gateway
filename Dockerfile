@@ -78,8 +78,12 @@ ENV GIT_SHA=${GIT_SHA}
 RUN cargo build --release --locked
 
 # ---- runtime ----
-# Distroless Debian 13 (nonroot, glibc). This index digest carries the deb13 fixes
-# for the HIGH CVEs the previous pin shipped: CVE-2026-136270, CVE-2026-107494, CVE-2026-124709.
+# Distroless Debian 13 (nonroot, glibc). The previous pin (sha256:29ee7076...) shipped
+# libc6 2.41-12+deb13u5 and libssl3t64 3.5.9-1~deb13u1, whose HIGH CVE-2026-136270,
+# CVE-2026-107494 and CVE-2026-124709 fail the pinned weekly Trivy scan (weekly.yml).
+# A scan that is still red on `:latest` after this pin moved means the published
+# index predates the pin: `:latest` only moves on a v* tag (release.yml), so the
+# remedy is a release, not a workflow or scanner change.
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 WORKDIR /app
 
