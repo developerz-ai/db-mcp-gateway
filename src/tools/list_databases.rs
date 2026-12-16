@@ -9,8 +9,9 @@
 //! name was probed.
 //!
 //! Also owns [`SafeDatabaseView`], the per-database view `list_servers` and
-//! `whoami` reuse, so all three report the same thing for one database; its
-//! `writes` also decides the `tools/list` hints (`super::advertised`).
+//! `whoami` reuse, so all three report the same thing for one database, and
+//! [`can_write`], its `writes` alone, which decides the `tools/list` hints
+//! (`super::advertised`).
 
 use std::time::Instant;
 
@@ -178,9 +179,7 @@ pub(super) fn database_view(
         return None;
     }
     let holds = |action| held.iter().any(|h| h.action == action);
-    let writes = holds(Action::QueryWrite)
-        && server.kind == ServerKind::Postgres
-        && database.write_role.is_some();
+    let writes = holds(Action::QueryWrite) && accepts_writes(server, database);
     let limits: Vec<ActionLimits> = held
         .iter()
         .filter(|h| h.action != Action::QueryWrite)
@@ -203,6 +202,33 @@ pub(super) fn database_view(
         tools,
         limits,
     })
+}
+
+/// Whether a data write can land on `database` at all, whoever asks.
+fn accepts_writes(server: &Server, database: &Database) -> bool {
+    server.kind == ServerKind::Postgres && database.write_role.is_some()
+}
+
+/// [`SafeDatabaseView::writes`] without building the view. The configuration
+/// is checked first: most databases accept no writes, and need no grant
+/// resolved to say so.
+pub(super) fn can_write(
+    identity: &Identity,
+    config: &ConfigFile,
+    db_grants: &[Grant],
+    server: &Server,
+    database: &Database,
+) -> bool {
+    accepts_writes(server, database)
+        && held_actions(
+            identity,
+            &server.name,
+            &database.name,
+            &config.permissions,
+            db_grants,
+        )
+        .iter()
+        .any(|held| held.action == Action::QueryWrite)
 }
 
 fn action_limits(kind: ServerKind, held: &HeldAction) -> ActionLimits {

@@ -136,13 +136,7 @@ pub(super) async fn post_handler(
 
     if request.method == TOOLS_LIST {
         let config = state.config.load();
-        let list = tools::advertised(
-            identity.as_ref(),
-            &config,
-            &state.permissions_cache,
-            request_id.as_uuid(),
-        )
-        .await;
+        let list = tools::advertised(identity.as_ref(), &config);
         return Json(jsonrpc::Response::result(id, list)).into_response();
     }
     if request.method != TOOLS_CALL {

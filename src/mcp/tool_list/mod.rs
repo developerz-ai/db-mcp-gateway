@@ -43,7 +43,7 @@ impl ToolsListResult {
         }
     }
 
-    /// [`Self::build`] for a caller who cannot write. Derived from the same
+    /// [`Self::build`] for a service account that cannot write. Derived from the same
     /// entries, so only the hints can ever differ between callers.
     pub(super) fn build_read_only() -> Self {
         let mut list = Self::build();

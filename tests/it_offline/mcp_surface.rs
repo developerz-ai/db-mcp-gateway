@@ -2,9 +2,9 @@
 //! `tools/list` payload, as served over HTTP, against committed fixtures in
 //! `tests/data/mcp/`. A change to a tool's name, title, description, schema
 //! or annotations, or to the instructions, shows up as a fixture diff in
-//! review. `tools_list.json` is what a caller who can write is answered;
-//! `tools_list_read_only_hints.json` the annotations one who cannot gets in
-//! their place. Regenerate with `UPDATE_MCP_FIXTURES=1 cargo test --test
+//! review. `tools_list.json` is what every caller but a read-only service
+//! account is answered; `tools_list_read_only_hints.json` the annotations that
+//! account gets in their place. Regenerate with `UPDATE_MCP_FIXTURES=1 cargo test --test
 //! it_offline mcp_surface::`.
 
 use std::path::PathBuf;
@@ -89,7 +89,7 @@ async fn tools_list_matches_fixture() {
     assert_matches_fixture("tools_list.json", &result);
 }
 
-/// A caller with no write grant reads the same tools with other hints: what
+/// A service account with no write grant reads the same tools with other hints: what
 /// differs from the list above is the fixture, and it is annotations only.
 /// No state DB is reachable here, and a service account's list needs none.
 #[tokio::test]
@@ -114,8 +114,8 @@ async fn read_only_caller_hints_match_fixture() {
     assert_matches_fixture("tools_list_read_only_hints.json", &Value::Object(hints));
 }
 
-/// The hints describe enforcement, so for a caller who may write (or whose
-/// grants are unknown, as here) the tools that can change something must never
+/// The hints describe enforcement, so for a caller who may write (or who is
+/// unknown, as here) the tools that can change something must never
 /// claim to be read-only.
 #[tokio::test]
 async fn only_pure_reads_are_annotated_read_only() {
