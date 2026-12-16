@@ -1,0 +1,10 @@
+{
+  "explain": {
+    "readOnlyHint": true,
+    "openWorldHint": false
+  },
+  "run_query": {
+    "readOnlyHint": true,
+    "openWorldHint": false
+  }
+}

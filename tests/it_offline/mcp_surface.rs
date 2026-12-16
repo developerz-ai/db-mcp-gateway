@@ -2,13 +2,17 @@
 //! `tools/list` payload, as served over HTTP, against committed fixtures in
 //! `tests/data/mcp/`. A change to a tool's name, title, description, schema
 //! or annotations, or to the instructions, shows up as a fixture diff in
-//! review. Regenerate with `UPDATE_MCP_FIXTURES=1 cargo test --test
+//! review. `tools_list.json` is what every caller but a read-only service
+//! account is answered; `tools_list_read_only_hints.json` the annotations that
+//! account gets in their place. Regenerate with `UPDATE_MCP_FIXTURES=1 cargo test --test
 //! it_offline mcp_surface::`.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::common::gateway::{authless_state, bind, serve};
+use crate::common::gateway::{
+    SERVICE_TOKEN, SERVICE_YAML, authless_state, bind, serve, spawn_offline,
+};
 use db_mcp_gateway::config::Config;
 use db_mcp_gateway::transport;
 use serde_json::{Value, json};
@@ -24,11 +28,17 @@ async fn call(method: &str) -> Value {
         ..Config::default()
     };
     serve(listener, transport::test_router(&config, authless_state()));
+    post(&format!("http://{addr}"), "", method).await
+}
+
+/// `method` as `bearer` (ignored by the auth-less router); its `result`.
+async fn post(url: &str, bearer: &str, method: &str) -> Value {
     let body: Value = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap()
-        .post(format!("http://{addr}/mcp"))
+        .post(format!("{url}/mcp"))
+        .bearer_auth(bearer)
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}))
         .send()
         .await
@@ -79,8 +89,34 @@ async fn tools_list_matches_fixture() {
     assert_matches_fixture("tools_list.json", &result);
 }
 
-/// The hints describe enforcement, so the tools that can change something
-/// must never claim to be read-only.
+/// A service account with no write grant reads the same tools with other hints: what
+/// differs from the list above is the fixture, and it is annotations only.
+/// No state DB is reachable here, and a service account's list needs none.
+#[tokio::test]
+async fn read_only_caller_hints_match_fixture() {
+    let shared = call("tools/list").await;
+    let url = spawn_offline(Config::default(), SERVICE_YAML).await;
+    let mut own = post(&url, SERVICE_TOKEN, "tools/list").await;
+
+    let mut hints = serde_json::Map::new();
+    let own_tools = own["tools"].as_array_mut().expect("tools array");
+    for (tool, reference) in own_tools
+        .iter_mut()
+        .zip(shared["tools"].as_array().expect("tools array"))
+    {
+        if tool["annotations"] != reference["annotations"] {
+            let name = tool["name"].as_str().expect("tool name").to_owned();
+            hints.insert(name, tool["annotations"].clone());
+            tool["annotations"] = reference["annotations"].clone();
+        }
+    }
+    assert_eq!(own, shared, "only annotations may depend on the caller");
+    assert_matches_fixture("tools_list_read_only_hints.json", &Value::Object(hints));
+}
+
+/// The hints describe enforcement, so for a caller who may write (or who is
+/// unknown, as here) the tools that can change something must never
+/// claim to be read-only.
 #[tokio::test]
 async fn only_pure_reads_are_annotated_read_only() {
     let result = call("tools/list").await;

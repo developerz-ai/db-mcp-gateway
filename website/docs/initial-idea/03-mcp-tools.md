@@ -19,10 +19,18 @@ Protocol revision `2025-06-18` only. `initialize` answers `protocolVersion`, `ca
 | Tools | `readOnlyHint` | `destructiveHint` | `openWorldHint` |
 |---|---|---|---|
 | `list_servers`, `list_databases`, `describe_schema`, `sample_table`, `get_query_history`, `table_stats`, `db_activity`, `whoami` | `true` | — | `false` |
-| `explain` (`analyze` executes the statement), `cancel_query` (stops a running statement), `advance_fence` (records a write-fence epoch) | `false` | `false` | `false` |
-| `run_query` (a `query_write` grant lets `UPDATE` / `DELETE` through) | `false` | `true` | `false` |
+| `cancel_query` (stops a running statement), `advance_fence` (records a write-fence epoch) | `false` | `false` | `false` |
+| `explain`, every other caller (`analyze` executes the statement) | `false` | `false` | `false` |
+| `run_query`, every other caller (a `query_write` grant lets `UPDATE` / `DELETE` through) | `false` | `true` | `false` |
+| `run_query`, `explain`, a service account that cannot write anywhere | `true` | — | `false` |
 
-The committed snapshot `tests/data/mcp/{initialize,tools_list}.json` is the reviewed form of both payloads; `tests/it_offline/mcp_surface.rs` fails on any drift (`UPDATE_MCP_FIXTURES=1` regenerates it).
+**The hints of `run_query` and `explain` follow the service account.** A client that gates unattended calls on the hints would otherwise hold every `SELECT` of a token the gateway only lets read. "Cannot write" means [`list_databases`](#list_databases) reports `writes: false` to it for every configured database. Both tools are then pure reads: a data write is refused `forbidden_sql`, and what passes runs as the read `role` in a `READ ONLY` transaction on Postgres, the statement `explain` with `analyze: true` executes included; on Mongo and Redis only read commands pass. Names, order, titles, descriptions and schemas are the same for every caller; so are all other hints.
+
+- **A signed-in person always gets the mutating hints.** Their authority may include DB grants ([12-dynamic-permissions](12-dynamic-permissions.md)), and `tools/list` does not read the permissions store: it touches no database, so it cannot fail or wait, and it leaves nothing to audit. A service account's authority is exactly its YAML group ([14-service-tokens](14-service-tokens.md)), so nothing about it is in doubt.
+- **A config reload shows in the next `tools/list`.** The gateway does not push `notifications/tools/list_changed`, so a client that keeps a list across a change keeps stale hints, in either direction. It must not share one caller's list with another.
+- **Enforcement never reads the hints.** Grants are evaluated on every call, so a stale or ignored hint changes neither what runs nor what is refused.
+
+The committed snapshot `tests/data/mcp/{initialize,tools_list}.json` is the reviewed form of both payloads, the list being the one every caller but a read-only service account gets; `tools_list_read_only_hints.json` holds the annotations that account gets instead. `tests/it_offline/mcp_surface.rs` fails on any drift (`UPDATE_MCP_FIXTURES=1` regenerates them).
 
 ## Tools
 

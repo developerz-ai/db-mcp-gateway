@@ -1,8 +1,8 @@
 //! `POST <mcp_path>`: one client→server JSON-RPC message per request.
 //!
-//! Framing only — parse, apply the spec 02 id rule, then hand `tools/call` to
-//! `crate::tools` and everything else to the pure [`super::dispatch`]. The
-//! transport never evaluates a grant or runs SQL.
+//! Framing only — parse, apply the spec 02 id rule, then hand `tools/call` and
+//! `tools/list` to `crate::tools` and everything else to the pure
+//! [`super::dispatch`]. The transport never evaluates a grant or runs SQL.
 
 use std::convert::Infallible;
 
@@ -28,6 +28,7 @@ use crate::mcp::protocol::PROTOCOL_VERSION;
 use crate::tools;
 
 const TOOLS_CALL: &str = "tools/call";
+const TOOLS_LIST: &str = "tools/list";
 const INITIALIZE: &str = "initialize";
 const MCP_CLIENT_HEADER: HeaderName = HeaderName::from_static("x-mcp-client");
 
@@ -133,6 +134,11 @@ pub(super) async fn post_handler(
         }
     };
 
+    if request.method == TOOLS_LIST {
+        let config = state.config.load();
+        let list = tools::advertised(identity.as_ref(), &config);
+        return Json(jsonrpc::Response::result(id, list)).into_response();
+    }
     if request.method != TOOLS_CALL {
         return Json(dispatch::dispatch(id, &request.method)).into_response();
     }

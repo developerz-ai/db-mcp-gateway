@@ -67,6 +67,8 @@ Your token's group decides the tier. Both tiers use the same server and database
 
 A read-tier token cannot write even if the SQL guard had a bug: its statements never reach a role that holds write privileges.
 
+`tools/list` says so too: a token that cannot write to any database gets `run_query` and `explain` annotated `readOnlyHint: true`, so a client that holds or refuses non-read-only tools when nobody is there to approve can let its queries through. A token with a usable `query_write` grant gets `run_query` as `destructiveHint: true`. The hints describe the token's grants at the time of the call; list the tools again after a config change, and never reuse one token's list for another ([spec 03](../initial-idea/03-mcp-tools.md#handshake-and-tool-metadata)).
+
 ## Write semantics
 
 - **One statement per call.** A single `INSERT`, `UPDATE` or `DELETE`, committed before the response returns. No DDL, no `BEGIN`/`COMMIT`, no multi-statement bodies, no Mongo or Redis writes — those are refused `forbidden_sql`.
