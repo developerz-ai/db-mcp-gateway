@@ -1,94 +1,79 @@
-//! The tools a `cluster_act` grant adds.
+//! The tools a `cluster_act` or a `mint` grant adds.
 
 use serde_json::{Value, json};
 
+use super::REASON_DESCRIPTION;
 use super::cluster::schema;
 use crate::mcp::protocol::{
-    ARGOCD_SYNC_TOOL, JOB_RUN_TOOL, K8S_DELETE_POD_TOOL, K8S_EXEC_TOOL, K8S_RESTART_TOOL,
-    K8S_SCALE_TOOL, Tool, ToolAnnotations,
+    JOB_RUN_TOOL, K8S_RESTART_TOOL, MINT_KUBE_TOKEN_TOOL, MINT_SECRET_TOOL, Tool, ToolAnnotations,
 };
 
-const REASON: &str = "Why; always required, kept in the audit log.";
+const ACT_REASON: &str = "Why; always required, kept in the audit log.";
 
 pub(super) fn tools() -> Vec<Tool> {
-    vec![
-        act(
-            K8S_RESTART_TOOL,
-            "Restart a workload",
-            "Rolling restart of a workload; its own strategy replaces the pods. Follow it with \
-             rollout_status.",
-            &["namespace", "kind", "name", "reason"],
-            json!({
-                "namespace": { "type": "string" },
-                "kind": { "type": "string", "enum": ["deployment", "statefulset", "daemonset"] },
-                "name": { "type": "string" },
-                "dry_run": dry_run()
-            }),
-        ),
-        act(
-            K8S_SCALE_TOOL,
-            "Scale a workload",
-            "Set the replica count (0 to 100). Refused unsafe_operation where fewer replicas \
-             would delete a PersistentVolumeClaim.",
-            &["namespace", "kind", "name", "replicas", "reason"],
-            json!({
-                "namespace": { "type": "string" },
-                "kind": { "type": "string", "enum": ["deployment", "statefulset"] },
-                "name": { "type": "string" },
-                "replicas": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "dry_run": dry_run()
-            }),
-        ),
-        act(
-            K8S_DELETE_POD_TOOL,
-            "Delete a pod",
-            "Delete one pod its controller will replace. A pod without a controller is refused \
-             unsafe_operation.",
-            &["namespace", "pod", "reason"],
-            json!({
-                "namespace": { "type": "string" },
-                "pod": { "type": "string" },
-                "dry_run": dry_run()
-            }),
-        ),
-        act(
-            ARGOCD_SYNC_TOOL,
-            "Sync an Argo CD application",
-            "Apply what the Application already tracks in git: no other revision, and no prune, \
-             replace or force requested. Needs a cluster_wide grant.",
-            &["application", "reason"],
-            json!({
-                "application": { "type": "string" },
-                "dry_run": dry_run()
-            }),
-        ),
-        act(
-            JOB_RUN_TOOL,
-            "Run a CronJob now",
-            "Start one Job from a CronJob the operator listed, with its own template.",
-            &["namespace", "cronjob", "reason"],
-            json!({
-                "namespace": { "type": "string" },
-                "cronjob": { "type": "string" },
-                "dry_run": dry_run()
-            }),
-        ),
-        act(
-            K8S_EXEC_TOOL,
-            "Run a command in a container",
-            "Run one argv the operator allowed for the namespace, stdin closed, output up to \
-             256 KiB. No shell unless the argv is one, and no dry run. A command still running \
-             at the timeout keeps running in the container.",
-            &["namespace", "pod", "command", "reason"],
-            json!({
-                "namespace": { "type": "string" },
-                "pod": { "type": "string" },
-                "container": { "type": "string" },
-                "command": { "type": "array", "items": { "type": "string" }, "minItems": 1,
-                             "maxItems": 64 }
-            }),
-        ),
-    ]
+    vec![k8s_restart(), job_run(), mint_kube_token(), mint_secret()]
+}
+
+fn k8s_restart() -> Tool {
+    act(
+        K8S_RESTART_TOOL,
+        "Restart a workload",
+        "Rolling restart of a workload; its own strategy replaces the pods. Refused \
+         unsafe_operation where that would replace no pod (OnDelete, paused) or delete an \
+         ephemeral volume's claim. Follow it with rollout_status.",
+        &["namespace", "kind", "name", "reason"],
+        json!({
+            "namespace": { "type": "string" },
+            "kind": { "type": "string", "enum": ["deployment", "statefulset", "daemonset"] },
+            "name": { "type": "string" },
+            "dry_run": dry_run()
+        }),
+    )
+}
+
+fn job_run() -> Tool {
+    act(
+        JOB_RUN_TOOL,
+        "Run a CronJob now",
+        "Start one Job from a CronJob the operator listed, with its own template.",
+        &["namespace", "cronjob", "reason"],
+        json!({
+            "namespace": { "type": "string" },
+            "cronjob": { "type": "string" },
+            "dry_run": dry_run()
+        }),
+    )
+}
+
+fn mint_kube_token() -> Tool {
+    mint(
+        MINT_KUBE_TOKEN_TOOL,
+        "Mint a cluster token",
+        "A token for a service account the operator listed, 10 to 15 minutes. Shown once; it \
+         ends by itself at `expires_at` and cannot be ended sooner.",
+        &["namespace", "service_account"],
+        json!({
+            "namespace": { "type": "string" },
+            "service_account": { "type": "string" },
+            "ttl_seconds": { "type": "integer", "minimum": 600, "maximum": 900, "default": 600 }
+        }),
+    )
+}
+
+fn mint_secret() -> Tool {
+    mint(
+        MINT_SECRET_TOOL,
+        "Mint a secret value",
+        "Write a new random value (64 hex characters) into a key of a Secret, creating the \
+         Secret if needed. Answers a fingerprint, never the value. A key that exists is \
+         refused conflict.",
+        &["namespace", "secret", "key"],
+        json!({
+            "namespace": { "type": "string" },
+            "secret": { "type": "string" },
+            "key": { "type": "string" }
+        }),
+    )
 }
 
 fn dry_run() -> Value {
@@ -110,7 +95,23 @@ fn act(
         name,
         title,
         description: format!("{description} Needs cluster_act and the x-dbmcp-run-id header."),
-        input_schema: schema(required, properties, REASON),
+        input_schema: schema(required, properties, ACT_REASON),
         annotations: ToolAnnotations::mutating(true),
+    }
+}
+
+fn mint(
+    name: &'static str,
+    title: &'static str,
+    description: &str,
+    required: &[&str],
+    properties: Value,
+) -> Tool {
+    Tool {
+        name,
+        title,
+        description: format!("{description} Needs mint and the x-dbmcp-run-id header."),
+        input_schema: schema(required, properties, REASON_DESCRIPTION),
+        annotations: ToolAnnotations::mutating(false),
     }
 }

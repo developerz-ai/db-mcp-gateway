@@ -3,9 +3,8 @@
 //! one written here is a boot error rather than a grant that silently does
 //! nothing.
 
-use crate::config::schema::{
-    ExecRule, Grant, GrantScope, KubernetesTarget, Server, ServerKind, Subject,
-};
+use crate::config::schema::{Grant, GrantScope, KubernetesTarget, Server, ServerKind, Subject};
+use crate::exec::k8s::is_ca_bundle;
 use crate::exec::k8s::name::{is_label, is_subdomain};
 
 use super::ConfigFileError;
@@ -23,9 +22,15 @@ pub(super) fn validate_kubernetes(server: &Server) -> Result<(), ConfigFileError
     if crate::exec::k8s::base_url(server).is_err() {
         return fail("`host` must be a bare host name or address".into());
     }
-    if let Err(source) = std::fs::metadata(&target.ca_file) {
-        let path = target.ca_file.display();
-        return fail(format!("`ca_file` `{path}` is not readable: {source}"));
+    let path = target.ca_file.display();
+    match std::fs::read(&target.ca_file) {
+        Err(source) => return fail(format!("`ca_file` `{path}` is not readable: {source}")),
+        Ok(pem) if !is_ca_bundle(&pem) => {
+            return fail(format!(
+                "`ca_file` `{path}` is not a PEM bundle of certificates"
+            ));
+        }
+        Ok(_) => {}
     }
     for (field, url) in [
         ("loki_url", &target.loki_url),
@@ -41,11 +46,6 @@ pub(super) fn validate_kubernetes(server: &Server) -> Result<(), ConfigFileError
     if let Some(what) = bad_reference(target) {
         return fail(what);
     }
-    for rule in &target.exec {
-        if let Some(what) = bad_exec_rule(rule) {
-            return fail(format!("`exec` for namespace `{}` {what}", rule.namespace));
-        }
-    }
     Ok(())
 }
 
@@ -59,9 +59,9 @@ fn is_plain_base(url: &url::Url) -> bool {
 }
 
 fn bad_reference(target: &KubernetesTarget) -> Option<String> {
-    let namespaces = std::iter::once(&target.argocd_namespace)
-        .chain(target.exec.iter().map(|rule| &rule.namespace))
-        .chain(target.job_run.iter().map(|job| &job.namespace))
+    let jobs = target.job_run.iter();
+    let namespaces = jobs
+        .map(|job| &job.namespace)
         .chain(target.mint_service_accounts.iter().map(|sa| &sa.namespace));
     let names = target
         .job_run
@@ -77,17 +77,6 @@ fn bad_reference(target: &KubernetesTarget) -> Option<String> {
                 .map(|name| format!("`{name}` is not an object name")),
         )
         .next()
-}
-
-fn bad_exec_rule(rule: &ExecRule) -> Option<&'static str> {
-    match (rule.any_command, rule.commands.is_empty()) {
-        (true, false) => Some("sets both `commands` and `any_command`; pick one"),
-        (false, true) => Some("allows nothing; list `commands` or set `any_command: true`"),
-        (false, false) if rule.commands.iter().any(|argv| argv.is_empty()) => {
-            Some("has an empty command")
-        }
-        _ => None,
-    }
 }
 
 /// One grant of an action [`Action::is_named_only`] covers.

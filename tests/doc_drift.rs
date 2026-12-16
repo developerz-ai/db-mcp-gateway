@@ -25,9 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use db_mcp_gateway::config::ConfigFile;
-use db_mcp_gateway::mcp::protocol::{
-    CLUSTER_ACT_TOOLS, CLUSTER_READ_TOOLS, MINT_TOOLS, TOOLS_LIST,
-};
+use db_mcp_gateway::mcp::protocol::{CLUSTER_TOOLS_LIST, TOOLS_LIST};
 use regex::Regex;
 
 /// The default `MCP_PATH`, which every client URL in the docs must carry.
@@ -477,16 +475,11 @@ fn shipped_text_drops_block_comments_but_not_strings() {
 
 #[test]
 fn tool_lists_name_the_advertised_tools() {
-    let tools: BTreeSet<String> = [
-        &TOOLS_LIST,
-        &CLUSTER_READ_TOOLS,
-        &CLUSTER_ACT_TOOLS,
-        &MINT_TOOLS,
-    ]
-    .iter()
-    .flat_map(|list| &list.tools)
-    .map(|tool| tool.name.to_string())
-    .collect();
+    let tools: BTreeSet<String> = [&TOOLS_LIST, &CLUSTER_TOOLS_LIST]
+        .iter()
+        .flat_map(|list| &list.tools)
+        .map(|tool| tool.name.to_string())
+        .collect();
     assert!(tools.len() >= 10, "tools/list shrank: {tools:?}");
     let readme = read("README.md");
     let line = readme

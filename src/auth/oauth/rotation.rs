@@ -9,7 +9,7 @@ use super::refresh_chain::chain_expired;
 use super::refresh_db::{revoke_paired, revoke_reused_chain};
 use super::refresh_tokens::RefreshBackend;
 use super::{Minted, RefreshToken, RefreshTokens, hash_secret};
-use crate::auth::session::is_reserved_subject;
+use crate::auth::session::is_service_subject;
 use crate::auth::{AuthError, SessionStore};
 use crate::state::oauth as db;
 
@@ -117,7 +117,7 @@ impl RefreshTokens {
         let old = RefreshToken::from(row);
         // A reserved-subject chain predates the IdP-login check; end it too.
         if chain_expired(old.issued_at, Utc::now(), self.ttl())
-            || is_reserved_subject(&old.identity.sub)
+            || is_service_subject(&old.identity.sub)
         {
             // Commit the delete: a lapsed chain is dead either way.
             tx.commit().await?;

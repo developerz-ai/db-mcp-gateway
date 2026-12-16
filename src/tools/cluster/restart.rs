@@ -14,13 +14,9 @@ use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
 use super::call::{Answer, Call, audited, header};
-use super::workload::Workload;
+use super::workload::{Workload, count_pods};
 
 const TOOL: &str = crate::mcp::protocol::K8S_RESTART_TOOL;
-
-/// Why a pod is not replaced: its claim would be deleted with it.
-pub(super) const OWNS_CLAIMS: &str =
-    "its pods own ephemeral PersistentVolumeClaims, which are deleted with the pod";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,8 +59,24 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         .get(&path, &[])
         .await
         .map_err(|err| call.unsent(err))?;
-    if has_pod_owned_claims(&object["spec"]["template"]["spec"]) {
-        return Err(call.unsafe_operation(OWNS_CLAIMS));
+    let spec = &object["spec"];
+    if spec["updateStrategy"]["type"] == "OnDelete" || spec["paused"] == true {
+        return Err(call.unsafe_operation(
+            "a restart would replace no pod: the workload is paused or its update strategy is \
+             OnDelete",
+        ));
+    }
+    // The pods as well as the template: those of an earlier revision may hold
+    // claims the template no longer names.
+    let owning = count_pods(&client, &args.namespace, &object, |pod| {
+        has_pod_owned_claims(&pod["spec"])
+    });
+    let owning = owning.await.map_err(|err| call.unsent(err))?;
+    if has_pod_owned_claims(&spec["template"]["spec"]) || owning != Some(0) {
+        return Err(call.unsafe_operation(
+            "its pods own, or could not all be checked for, ephemeral PersistentVolumeClaims, \
+             which are deleted with the pod",
+        ));
     }
     let at = chrono::Utc::now().to_rfc3339();
     let patch = json!({

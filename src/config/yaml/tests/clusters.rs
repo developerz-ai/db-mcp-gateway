@@ -6,8 +6,7 @@ use crate::config::{Action, GrantScope, ServerKind};
 /// One cluster `k` (its `kubernetes:` block plus `extra`), one
 /// database `pg/app`, and `grant`.
 fn yaml(extra: &str, grant: &str) -> String {
-    // Any readable file passes the boot check of `ca_file`.
-    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
     format!(
         r#"
 servers:
@@ -90,9 +89,6 @@ fn a_cluster_block_is_checked_at_boot() {
         ", loki_url: \"http://user:hunter2@loki\"",
         ", loki_url: \"file:///etc/passwd\"",
         ", prometheus_url: \"http://prom/?x=1\"",
-        ", exec: [{ namespace: web }]",
-        ", exec: [{ namespace: web, commands: [[a]], any_command: true }]",
-        ", exec: [{ namespace: web, commands: [[]] }]",
         ", job_run: [{ namespace: \"*\", cronjob: a }]",
         ", mint_service_accounts: [{ namespace: web, name: \"*\" }]",
         ", insecure_skip_tls_verify: true",
@@ -104,7 +100,12 @@ fn a_cluster_block_is_checked_at_boot() {
     for (from, to) in [
         ("host: k8s.internal", "host: \"k8s.internal/evil\""),
         ("host: k8s.internal", "host: \"u:p@k8s.internal\""),
-        ("/Cargo.toml", "/no-such-file"),
+        ("/data/test_ca.pem", "/data/no-such-file"),
+        // A directory, a file of something else, and a key where a
+        // certificate belongs: none could vouch for an API server.
+        ("/data/test_ca.pem", "/data"),
+        ("/data/test_ca.pem", "/data/check/full.yaml"),
+        ("/data/test_ca.pem", "/data/test_idp_pub.pem"),
         ("kind: kubernetes", "kind: postgres"),
     ] {
         refused(&base.replace(from, to));

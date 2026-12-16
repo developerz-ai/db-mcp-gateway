@@ -9,13 +9,12 @@
 //! is consulted when a call runs.
 
 use crate::auth::{Identity, IdentityKind};
-use crate::authz::subject_matches;
-use crate::config::{Action, ConfigFile};
+use crate::config::ConfigFile;
 use crate::mcp::protocol::{
-    CLUSTER_ACT_TOOLS, CLUSTER_READ_TOOLS, MINT_TOOLS, READ_ONLY_TOOLS_LIST, TOOLS_LIST,
-    ToolsListResult, ToolsListView,
+    CLUSTER_TOOLS_LIST, READ_ONLY_TOOLS_LIST, TOOLS_LIST, Tool, ToolsListResult, ToolsListView,
 };
 
+use super::capabilities::capabilities;
 use super::list_databases::can_write;
 
 /// What `identity` is answered: [`advertised`], then the cluster and minting
@@ -24,24 +23,10 @@ use super::list_databases::can_write;
 /// got before those tools existed.
 pub fn advertised_extra(identity: Option<&Identity>, config: &ConfigFile) -> ToolsListView {
     let mut tools: Vec<_> = advertised(identity, config).tools.iter().collect();
-    let extra: [(Action, &'static ToolsListResult); 3] = [
-        (Action::ClusterRead, &CLUSTER_READ_TOOLS),
-        (Action::ClusterAct, &CLUSTER_ACT_TOOLS),
-        (Action::Mint, &MINT_TOOLS),
-    ];
-    for (action, list) in extra {
-        let holds = |caller: &Identity| {
-            config
-                .permissions
-                .iter()
-                .filter(|permission| subject_matches(&permission.subject, caller))
-                .flat_map(|permission| &permission.grants)
-                .any(|grant| grant.action == action)
-        };
-        if identity.is_some_and(holds) {
-            tools.extend(&list.tools);
-        }
-    }
+    let held = identity.map(|caller| capabilities(caller, config));
+    let held = held.unwrap_or_default();
+    let holds = |tool: &&Tool| held.iter().any(|held| held.tools.contains(&tool.name));
+    tools.extend(CLUSTER_TOOLS_LIST.tools.iter().filter(holds));
     ToolsListView { tools }
 }
 

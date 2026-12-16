@@ -8,14 +8,13 @@
 
 mod client;
 mod error;
-pub mod exec_stream;
 pub mod name;
 mod redact;
 pub mod resource;
 pub mod selector;
 pub mod token;
 
-pub use client::{ClusterClient, Write, base_url, get_backend_json};
+pub use client::{ClusterClient, Write, base_url, get_backend_json, is_ca_bundle};
 pub use error::ClusterError;
 pub use redact::scrub;
 pub use resource::Resource;

@@ -17,7 +17,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::SessionStore;
-use crate::auth::session::is_reserved_subject;
+use crate::auth::session::is_service_subject;
 use crate::authz::PermissionsCache;
 use crate::state::permissions::{PermissionsRepo, PermissionsUser};
 
@@ -103,10 +103,9 @@ pub struct UpdateUserRequest {
 /// check is case-insensitive, matching the login-time refusal.
 fn sso_subject(value: &str, request_id: &str) -> Result<String, AdminError> {
     let sub = bounded(value, "user_sub", MAX_SUB_LEN, request_id)?;
-    if is_reserved_subject(&sub) {
+    if is_service_subject(&sub) {
         return Err(AdminError::invalid(
-            "user_sub `service:*` is a YAML service identity; its grants are its YAML group only \
-             (`dbmcp-system:*` is the gateway itself)",
+            "user_sub `service:*` is a YAML service identity; its grants are its YAML group only",
         )
         .with_request_id(request_id));
     }

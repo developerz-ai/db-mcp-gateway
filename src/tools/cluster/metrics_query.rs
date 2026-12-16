@@ -9,8 +9,8 @@ use url::Url;
 
 use crate::authz::CLUSTER_WIDE_TARGET;
 use crate::exec::Access;
-use crate::exec::k8s::get_backend_json;
 use crate::exec::k8s::selector::{Aggregate, Matcher, MetricParts, RangeFunction, metric_query};
+use crate::exec::k8s::{ClusterError, get_backend_json};
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
@@ -61,6 +61,16 @@ struct Arguments {
 }
 
 impl Arguments {
+    /// Whether any part of the namespaced form is given.
+    fn has_parts(&self) -> bool {
+        self.metric.is_some()
+            || !self.matchers.is_empty()
+            || self.function.is_some()
+            || self.window_seconds.is_some()
+            || self.aggregate.is_some()
+            || !self.by.is_empty()
+    }
+
     /// The confined query, when the call names a namespace.
     fn build(&self) -> Result<Option<String>, &'static str> {
         let Some(namespace) = &self.namespace else {
@@ -122,7 +132,7 @@ async fn compute(
     if let Some(message) = bad_part {
         return Err(call.invalid(message));
     }
-    if args.namespace.is_none() && (args.query.is_none() || args.metric.is_some()) {
+    if args.namespace.is_none() && (args.query.is_none() || args.has_parts()) {
         return Err(call.invalid("pass `namespace` with `metric`, or `query` alone"));
     }
     if args
@@ -144,15 +154,17 @@ async fn compute(
     // Prometheus stops the query itself when the gateway stops waiting.
     let timeout = format!("{}ms", wait.as_millis());
     let end = chrono::Utc::now();
-    let mut params = vec![("query", query.to_owned()), ("timeout", timeout)];
+    let mut params = vec![
+        ("query", query.to_owned()),
+        ("timeout", timeout),
+        // One more than is shown, to know that there are more.
+        ("limit", (limit + 1).to_string()),
+    ];
     let path = match args.since_seconds {
         None => "api/v1/query",
         Some(since) => {
             let start = end - chrono::Duration::seconds(i64::from(since));
-            let step = args
-                .step_seconds
-                .unwrap_or(60)
-                .max(since.div_ceil(MAX_POINTS));
+            let step = step(since, args.step_seconds);
             params.push(("start", start.timestamp().to_string()));
             params.push(("end", end.timestamp().to_string()));
             params.push(("step", step.to_string()));
@@ -161,16 +173,11 @@ async fn compute(
     };
     let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let url = endpoint(base, path);
-    let mut answer = get_backend_json(cluster.target, url, &params, wait, 4 * RESULT_MAX_BYTES)
+    let answer = get_backend_json(cluster.target, url, &params, wait, 4 * RESULT_MAX_BYTES)
         .await
         .map_err(|err| call.failed(err))?;
-    let kind = answer["data"]["resultType"].take();
-    let mut series = match answer["data"]["result"].take() {
-        Value::Array(series) if kind == "vector" || kind == "matrix" => series,
-        // `scalar` and `string` answer one value, not a list of series.
-        Value::Null => Vec::new(),
-        single => vec![single],
-    };
+    let (kind, mut series) =
+        series_of(answer).ok_or_else(|| call.failed(ClusterError::Malformed))?;
     let truncated = series.len() > limit;
     series.truncate(limit);
     let truncated = fit(&mut series) || truncated;
@@ -179,6 +186,34 @@ async fn compute(
         "query": query, "result_type": kind, "series": series, "truncated": truncated,
     });
     Ok(call.ok(&payload, Some(rows), Some(truncated)))
+}
+
+/// The step of a range of `since` seconds: both its ends are points.
+fn step(since: u32, asked: Option<u32>) -> u32 {
+    asked.unwrap_or(60).max(since / MAX_POINTS + 1)
+}
+
+/// The type and the result both backends answer with. `None` for any other
+/// JSON: an endpoint that is not one of theirs must not read as "no match".
+pub(super) fn result_of(mut answer: Value) -> Option<(String, Vec<Value>)> {
+    let data = answer.get_mut("data")?;
+    let kind = data.get("resultType")?.as_str()?.to_owned();
+    match data.get_mut("result")?.take() {
+        Value::Array(result) => Some((kind, result)),
+        _ => None,
+    }
+}
+
+/// [`result_of`] a metric query, as a list of series.
+pub(super) fn series_of(answer: Value) -> Option<(String, Vec<Value>)> {
+    let (kind, result) = result_of(answer)?;
+    let series = match kind.as_str() {
+        "vector" | "matrix" if result.iter().all(|s| s["metric"].is_object()) => result,
+        // One value, not a list.
+        "scalar" | "string" => vec![Value::Array(result)],
+        _ => return None,
+    };
+    Some((kind, series))
 }
 
 /// `path` under `base`, whose own path prefix is kept.
@@ -209,6 +244,36 @@ pub(super) fn not_configured(field: &str) -> Refused {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_holds_at_most_500_points_both_ends_counted() {
+        for since in [1, 60, 499, 500, 501, 999, 1000, MAX_SINCE_S] {
+            assert!(since / step(since, Some(1)) < MAX_POINTS, "{since}");
+        }
+        assert_eq!((step(499, Some(1)), step(500, Some(1))), (1, 2));
+        assert_eq!(step(3600, None), 60);
+    }
+
+    #[test]
+    fn only_an_answer_of_the_backend_counts_as_one() {
+        let answer =
+            |kind: &str, result: Value| json!({ "data": { "resultType": kind, "result": result } });
+        for bad in [
+            json!({}),
+            json!([]),
+            json!("ok"),
+            json!({ "data": [] }),
+            json!({ "data": { "result": [] } }),
+            answer("vector", Value::Null),
+            answer("vector", json!([{ "value": [1, "2"] }])),
+            answer("streams", json!([])),
+        ] {
+            assert!(series_of(bad.clone()).is_none(), "{bad}");
+        }
+        assert!(series_of(answer("matrix", json!([]))).unwrap().1.is_empty());
+        let scalar = series_of(answer("scalar", json!([1, "2"]))).unwrap().1;
+        assert_eq!(scalar, [json!([1, "2"])]);
+    }
 
     #[test]
     fn an_endpoint_keeps_the_base_path() {

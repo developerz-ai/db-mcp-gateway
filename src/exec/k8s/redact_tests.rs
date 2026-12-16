@@ -1,4 +1,4 @@
-//! Every road a Secret's value could take back to the caller. Each case holds
+//! Every road a Secret's or ConfigMap's value could take back to the caller. Each case holds
 //! the value in plain and base64 form and searches the whole answer for both.
 
 use base64::Engine;
@@ -65,30 +65,40 @@ fn list_items_without_a_kind_are_secrets_too() {
     let mut item = secret();
     item.as_object_mut().unwrap().remove("kind");
     let list = json!({ "kind": "SecretList", "metadata": {}, "items": [item, secret()] });
-    for context in ["Secret", "SomethingElse"] {
-        let mut list = list.clone();
-        if context == "SomethingElse" {
-            // Embedded: no discovery name, only the list's own.
-            list = json!({ "wrapped": list });
-        }
-        let answer = scrub(context, list);
-        assert_clean(&answer);
-    }
+    assert_clean(&scrub("Other", json!({ "wrapped": list })));
+    assert_clean(&scrub("Secret", item));
 }
 
+/// A list is built anew from its items: what stands beside them is dropped.
 #[test]
-fn a_mixed_list_hides_only_its_secrets() {
-    let list = json!({ "kind": "List", "items": [
-        { "kind": "ConfigMap", "metadata": { "name": "c" }, "data": { "mode": "fast" } },
-        secret(),
-    ]});
-    for answer in [
-        scrub("List", list.clone()),
-        scrub("Other", json!({ "spec": list })),
-    ] {
+fn a_nested_list_answers_its_items_and_nothing_beside_them() {
+    let pod = json!({ "kind": "Pod", "metadata": { "name": "p" } });
+    let list = json!({
+        "kind": "PodList",
+        "metadata": { "annotations": { "copy": VALUE }, "inner": secret() },
+        "extra": VALUE,
+        "items": [pod, secret()],
+    });
+    let answer = scrub("Widget", json!({ "kind": "Widget", "spec": list }));
+    assert_clean(&answer);
+    let spec = answer["spec"].as_object().unwrap();
+    assert_eq!(spec.keys().collect::<Vec<_>>(), ["kind", "items"]);
+    assert_eq!(spec["items"][0]["metadata"]["name"], "p");
+}
+
+/// What looks like a Secret is treated as one, whatever it is called.
+#[test]
+fn values_beside_metadata_are_named_not_shown() {
+    let template = json!({ "metadata": { "name": "t" }, "data": { "password": VALUE } });
+    let bare = json!({ "stringData": { "password": VALUE } });
+    for inner in [template, bare] {
+        let answer = scrub("ExternalSecret", json!({ "spec": { "template": inner } }));
         assert_clean(&answer);
-        assert!(answer.to_string().contains("fast"), "{answer}");
+        assert_eq!(answer["spec"]["template"]["data_keys"], json!(["password"]));
     }
+    // Nor does a field the view shows carry more than a name.
+    let odd = json!({ "metadata": { "name": { "x": VALUE } }, "type": [VALUE], "data": {} });
+    assert_clean(&scrub("ConfigMap", odd));
 }
 
 #[test]
@@ -102,32 +112,37 @@ fn a_secret_embedded_in_another_object_is_found_at_any_depth() {
     );
 }
 
+/// No text of a ConfigMap is read, so no spelling of a manifest matters.
 #[test]
-fn manifest_text_in_a_string_is_withheld_whole() {
-    let yaml = format!("apiVersion: v1\nkind: Secret\nstringData:\n  password: {VALUE}\n");
+fn a_config_map_answers_its_key_names_only() {
+    let map = json!({
+        "metadata": { "name": "c" },
+        "data": { "all.yaml": format!("kind: >-\n  Secret\nstringData: {{p: {VALUE}}}") },
+        "binaryData": { "release": encoded() },
+    });
+    let answer = scrub("ConfigMap", map);
+    assert_clean(&answer);
+    assert_eq!(answer["data_keys"], json!(["all.yaml", "release"]));
+}
+
+#[test]
+fn manifest_text_in_any_other_string_is_withheld_whole() {
     let compact = secret().to_string();
     let twice = Value::String(compact.clone()).to_string();
+    let block = format!("stringData:\n  password: {VALUE}\nkind: >-\n  Secret\n");
     for text in [
-        yaml.clone(),
+        format!("apiVersion: v1\nkind: Secret\nstringData:\n  password: {VALUE}\n"),
         format!("a: 1\n---\n- kind: 'Secret'\n  x: {VALUE}"),
+        format!("kind: !!str Secret\nx: {VALUE}"),
+        json!({ "manifest": block }).to_string(),
+        block,
         compact,
         twice,
         format!("kind: SecretList\nitems: [{VALUE}]"),
     ] {
-        let map = json!({ "metadata": { "name": "c" }, "data": { "all.yaml": text } });
-        let answer = scrub("ConfigMap", map);
-        assert_clean(&answer);
-        assert_eq!(answer["data"]["all.yaml"], TEXT_WITHHELD);
+        let answer = scrub("Widget", json!({ "spec": { "manifest": text } }));
+        assert_eq!(answer["spec"]["manifest"], TEXT_WITHHELD);
     }
-}
-
-#[test]
-fn a_packed_release_in_a_config_map_is_withheld() {
-    let map = json!({
-        "metadata": { "name": "r", "labels": { "owner": "helm" } },
-        "data": { "release": VALUE },
-    });
-    assert_clean(&scrub("ConfigMap", map));
 }
 
 #[test]

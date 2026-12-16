@@ -67,8 +67,9 @@ fn k8s_get() -> Tool {
         K8S_GET_TOOL,
         "Get Kubernetes objects",
         "One object by name, or a list. `resource` is the plural (`pods`, `deployments`); \
-         give `api_version` for anything outside the common kinds. A Secret answers its key \
-         names, never a value. Needs cluster_read.",
+         give `api_version` for anything outside the common kinds. A Secret and a ConfigMap \
+         answer their key names, never a value. A list with more to it answers `continue`. \
+         Needs cluster_read.",
         &["resource"],
         json!({
             "resource":  { "type": "string" },
@@ -77,7 +78,9 @@ fn k8s_get() -> Tool {
             "name":      { "type": "string" },
             "label_selector": { "type": "string" },
             "field_selector": { "type": "string" },
-            "limit":     { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+            "limit":     { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+            "continue":  { "type": "string",
+                           "description": "The last answer's `continue`, with the same arguments." }
         }),
     )
 }
@@ -104,8 +107,9 @@ fn k8s_events() -> Tool {
     read(
         K8S_EVENTS_TOOL,
         "Kubernetes events",
-        "Recent events, newest first: why a pod is not scheduled, pulled or healthy. Needs \
-         cluster_read.",
+        "Recent events, newest first: why a pod is not scheduled, pulled or healthy. \
+         `scan_complete: false` means there were too many to read all, so newer ones may be \
+         missing. Needs cluster_read.",
         &[],
         json!({
             "namespace": { "type": "string", "description": NAMESPACE_OR_ALL },
@@ -135,7 +139,7 @@ fn rollout_status() -> Tool {
     read(
         ROLLOUT_STATUS_TOOL,
         "Rollout status",
-        "Whether a workload finished rolling out: desired, updated and available counts, \
+        "Whether a workload finished rolling out: desired, updated and available pod counts, \
          conditions and a `complete` verdict. Answers at once, does not wait. Needs \
          cluster_read on the namespace.",
         &["namespace", "kind", "name"],
@@ -165,12 +169,25 @@ fn matchers() -> Value {
     })
 }
 
+/// `tool` in either of its two modes: `query` alone, or `required` and the
+/// other `parts`. Not `oneOf`: some clients refuse one at the top of a schema.
+fn either_mode(mut tool: Tool, required: &[&str], parts: &[&str]) -> Tool {
+    let excluded = required.iter().chain(parts);
+    let excluded: Value = excluded
+        .map(|name| (name.to_string(), json!(false)))
+        .collect();
+    tool.input_schema["if"] = json!({ "required": ["query"] });
+    tool.input_schema["then"] = json!({ "properties": excluded });
+    tool.input_schema["else"] = json!({ "required": required });
+    tool
+}
+
 fn logs_query() -> Tool {
-    read(
+    let tool = read(
         LOGS_QUERY_TOOL,
         "Query logs (Loki)",
         "Log lines of a namespace, newest first: `matchers` pick the streams, `contains` and \
-         `excludes` filter the lines. Free LogQL in `query`, without `namespace`, needs a \
+         `excludes` filter the lines. Or free LogQL in `query` and none of these, which needs a \
          cluster_wide grant. Range at most 24 h. Needs cluster_read.",
         &[],
         json!({
@@ -182,17 +199,18 @@ fn logs_query() -> Tool {
             "since_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600 },
             "limit":     { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100 }
         }),
-    )
+    );
+    either_mode(tool, &["namespace"], &["matchers", "contains", "excludes"])
 }
 
 fn metrics_query() -> Tool {
-    read(
+    let tool = read(
         METRICS_QUERY_TOOL,
         "Query metrics (Prometheus)",
         "One metric of a namespace, now or over `since_seconds`: \
-         `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Free PromQL in \
-         `query`, without `namespace`, needs a cluster_wide grant. Range at most 7 days. Needs \
-         cluster_read.",
+         `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Or free \
+         PromQL in `query` and none of these, which needs a cluster_wide grant. Range at most \
+         7 days, 500 points a series. Needs cluster_read.",
         &[],
         json!({
             "namespace": { "type": "string" },
@@ -210,5 +228,7 @@ fn metrics_query() -> Tool {
             "limit":     { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100,
                            "description": "Series returned." }
         }),
-    )
+    );
+    let parts = ["matchers", "function", "window_seconds", "aggregate", "by"];
+    either_mode(tool, &["namespace", "metric"], &parts)
 }

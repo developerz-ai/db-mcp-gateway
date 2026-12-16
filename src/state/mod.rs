@@ -8,7 +8,6 @@
 pub mod audit;
 pub mod fences;
 mod migrate;
-pub mod mints;
 pub mod oauth;
 pub mod permissions;
 pub mod sessions;

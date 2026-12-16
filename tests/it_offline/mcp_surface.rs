@@ -17,6 +17,8 @@ use db_mcp_gateway::config::Config;
 use db_mcp_gateway::transport;
 use serde_json::{Value, json};
 
+use crate::json_schema::accepts;
+
 const UPDATE_ENV: &str = "UPDATE_MCP_FIXTURES";
 /// Stands in for `serverInfo.version`, which moves with every release.
 const VERSION_PLACEHOLDER: &str = "<crate version>";
@@ -123,7 +125,11 @@ async fn cluster_caller_additions_match_fixture() {
         .concat();
     let cluster = format!(
         "servers:\n  - name: k\n    kind: kubernetes\n    host: k8s.invalid\n    \
-         kubernetes: {{ ca_file: {}/Cargo.toml, token_file: /run/token }}\n",
+         kubernetes:\n      ca_file: {}/tests/data/test_ca.pem\n      \
+         token_file: /run/token\n      loki_url: http://loki.invalid\n      \
+         prometheus_url: http://prometheus.invalid\n      \
+         job_run: [{{ namespace: web, cronjob: report }}]\n      \
+         mint_service_accounts: [{{ namespace: web, name: reader }}]\n",
         env!("CARGO_MANIFEST_DIR")
     );
     let yaml = SERVICE_YAML
@@ -152,6 +158,47 @@ async fn cluster_caller_additions_match_fixture() {
                 | "metrics_query"
         );
         assert_eq!(reads, expected, "{name}");
+    }
+    for tool in &added {
+        let schema = &tool["inputSchema"];
+        // Some clients refuse a whole tool list for one of these.
+        for keyword in ["oneOf", "anyOf", "allOf"] {
+            assert!(schema.get(keyword).is_none(), "{}", tool["name"]);
+        }
+    }
+    let modes = |name: &str| {
+        let tool = added.iter().find(|tool| tool["name"] == name).expect(name);
+        move |args: Value| accepts(&tool["inputSchema"], &args)
+    };
+    let (logs, metrics) = (modes("logs_query"), modes("metrics_query"));
+    for (args, for_logs, for_metrics) in [
+        (json!({ "server": "k" }), false, false),
+        (json!({ "server": "k", "query": "q" }), true, true),
+        (
+            json!({ "server": "k", "query": "q", "since_seconds": 60, "limit": 1 }),
+            true,
+            true,
+        ),
+        (
+            json!({ "server": "k", "query": "q", "matchers": [] }),
+            false,
+            false,
+        ),
+        (
+            json!({ "server": "k", "query": "q", "namespace": "web" }),
+            false,
+            false,
+        ),
+        (json!({ "server": "k", "namespace": "web" }), true, false),
+        (json!({ "server": "k", "metric": "up" }), false, false),
+        (
+            json!({ "server": "k", "namespace": "web", "metric": "up" }),
+            true,
+            true,
+        ),
+    ] {
+        assert_eq!(logs(args.clone()), for_logs, "logs_query {args}");
+        assert_eq!(metrics(args.clone()), for_metrics, "metrics_query {args}");
     }
     assert_matches_fixture(
         "tools_list_cluster_additions.json",

@@ -51,15 +51,66 @@ fn config() -> ConfigFile {
 /// Whether `groups` as `kind` is answered the very list every caller got
 /// before hints followed the caller.
 fn mutating_under(config: &ConfigFile, groups: &[&str], kind: IdentityKind) -> bool {
-    let identity = Identity {
+    std::ptr::eq(
+        advertised(Some(&caller(groups, kind)), config),
+        &*TOOLS_LIST,
+    )
+}
+
+fn caller(groups: &[&str], kind: IdentityKind) -> Identity {
+    Identity {
         session_id: SessionId::new(),
         user_sub: "u".to_string(),
         user_email: "u@example.com".to_string(),
         groups: groups.iter().map(|g| g.to_string()).collect(),
         issued_at: Utc::now(),
         kind,
-    };
-    std::ptr::eq(advertised(Some(&identity), config), &*TOOLS_LIST)
+    }
+}
+
+/// The cluster tools in `kind`'s list for a caller holding all three actions.
+fn cluster_tools(kind: IdentityKind, block: &str) -> Vec<&'static str> {
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let yaml = format!(
+        "servers:\n  - name: k\n    kind: kubernetes\n    host: k8s.internal\n    \
+         kubernetes: {{ ca_file: {ca}, token_file: /run/token{block} }}\n\
+         permissions:\n  - group: agents\n    grants:\n      \
+         - {{ server: k, action: cluster_read, scope: cluster_wide }}\n      \
+         - {{ server: k, action: cluster_act, scope: {{ namespaces: [web] }} }}\n      \
+         - {{ server: k, action: mint, scope: {{ namespaces: [web] }} }}\n"
+    );
+    let config = ConfigFile::from_yaml_str(&yaml).expect("yaml parses");
+    let identity = caller(&["agents"], kind);
+    let list = advertised_extra(Some(&identity), &config).tools;
+    list[TOOLS_LIST.tools.len()..]
+        .iter()
+        .map(|t| t.name)
+        .collect()
+}
+
+/// A person cannot claim the run that an act and a mint need, and a tool
+/// without its backend or its list in the config answers nobody.
+#[test]
+fn cluster_tools_are_those_the_caller_can_really_use() {
+    let reads = [
+        "k8s_get",
+        "k8s_logs",
+        "k8s_events",
+        "k8s_top",
+        "rollout_status",
+    ];
+    assert_eq!(cluster_tools(IdentityKind::Sso, ""), reads);
+    let mut bare = reads.to_vec();
+    bare.extend(["k8s_restart", "mint_secret"]);
+    assert_eq!(cluster_tools(IdentityKind::Service, ""), bare);
+    // Listed, but for a namespace the grants do not reach.
+    let elsewhere = ", job_run: [{ namespace: other, cronjob: report }], \
+                     mint_service_accounts: [{ namespace: other, name: reader }]";
+    assert_eq!(cluster_tools(IdentityKind::Service, elsewhere), bare);
+    let full = ", loki_url: \"http://loki\", prometheus_url: \"http://prom\", \
+                job_run: [{ namespace: web, cronjob: report }], \
+                mint_service_accounts: [{ namespace: web, name: reader }]";
+    assert_eq!(cluster_tools(IdentityKind::Service, full).len(), 11);
 }
 
 fn mutating_for(groups: &[&str], kind: IdentityKind) -> bool {

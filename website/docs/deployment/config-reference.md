@@ -79,8 +79,6 @@ servers:
       token_file: /run/secrets/cluster/token
       loki_url: http://loki.example.internal:3100
       prometheus_url: http://prometheus.example.internal:9090
-      exec:
-        - { namespace: web, commands: [[bin/status, --short]] }
       job_run:
         - { namespace: web, cronjob: nightly-report }
       mint_service_accounts:
@@ -89,12 +87,10 @@ servers:
 
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `ca_file` | path | **yes** | | PEM bundle the API server's certificate must chain to; system roots are not used. Unreadable is a boot error. |
+| `ca_file` | path | **yes** | | PEM bundle the API server's certificate must chain to; system roots are not used. Read and parsed at boot: a missing file, or one without a usable certificate, is a boot error. |
 | `token_file` | path | **yes** | | The gateway's service-account token. Read again for every call, so a rotated token needs no reload. Missing or empty is a boot error. |
 | `loki_url` | URL | no | none | Behind `logs_query`; without it the tool answers `unsupported_backend`. http(s), no credentials, query or fragment. Never receives the cluster token. |
 | `prometheus_url` | URL | no | none | Behind `metrics_query`, same rules. |
-| `argocd_namespace` | string | no | `argocd` | Where `argocd_sync` looks for Applications. |
-| `exec` | list of `{ namespace, commands \| any_command }` | no | `[]` | What `k8s_exec` may run. `commands` lists whole argv arrays, matched exactly; `any_command: true` allows any argv, which hands the caller everything that namespace's containers can reach. Set one of the two. |
 | `job_run` | list of `{ namespace, cronjob }` | no | `[]` | The CronJobs `job_run` may start. |
 | `mint_service_accounts` | list of `{ namespace, name }` | no | `[]` | The service accounts `mint_kube_token` may issue a token for. |
 

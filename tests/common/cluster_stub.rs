@@ -6,9 +6,7 @@
 
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -37,15 +35,6 @@ pub struct ClusterStub {
     pub addr: SocketAddr,
     dir: TempDir,
     seen: Arc<Mutex<Vec<Seen>>>,
-    pace: Arc<Pace>,
-}
-
-/// How long a delete takes, and how many ran at once at most.
-#[derive(Default)]
-struct Pace {
-    delete_ms: AtomicU64,
-    deleting: AtomicUsize,
-    most: AtomicUsize,
 }
 
 impl ClusterStub {
@@ -61,21 +50,9 @@ impl ClusterStub {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let answer: Arc<Answer> = Arc::new(answer);
         let log = Arc::clone(&seen);
-        let pace = Arc::<Pace>::default();
-        let paced = Arc::clone(&pace);
         let app = Router::new().fallback(move |request: Request| {
             let (log, answer) = (Arc::clone(&log), Arc::clone(&answer));
-            let pace = Arc::clone(&paced);
-            async move {
-                if request.method() == "DELETE" {
-                    let now = pace.deleting.fetch_add(1, Ordering::SeqCst) + 1;
-                    pace.most.fetch_max(now, Ordering::SeqCst);
-                    let ms = pace.delete_ms.load(Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
-                    pace.deleting.fetch_sub(1, Ordering::SeqCst);
-                }
-                respond(request, &log, &*answer).await
-            }
+            async move { respond(request, &log, &*answer).await }
         });
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -89,12 +66,7 @@ impl ClusterStub {
                 .serve(app.into_make_service())
                 .await
         });
-        let stub = ClusterStub {
-            addr,
-            dir,
-            seen,
-            pace,
-        };
+        let stub = ClusterStub { addr, dir, seen };
         stub.set_token(GATEWAY_TOKEN);
         stub
     }
@@ -123,16 +95,6 @@ impl ClusterStub {
             self.ca_file().display(),
             self.token_file().display(),
         )
-    }
-
-    /// Make each delete take `ms`.
-    pub fn slow_deletes(&self, ms: u64) {
-        self.pace.delete_ms.store(ms, Ordering::SeqCst);
-    }
-
-    /// The most deletes that were under way at one moment.
-    pub fn most_deletes_at_once(&self) -> usize {
-        self.pace.most.load(Ordering::SeqCst)
     }
 
     pub fn seen(&self) -> Vec<Seen> {

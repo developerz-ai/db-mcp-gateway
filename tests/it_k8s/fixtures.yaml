@@ -14,10 +14,6 @@ kind: Namespace
 metadata: { name: dbmcp }
 ---
 apiVersion: v1
-kind: Namespace
-metadata: { name: argocd }
----
-apiVersion: v1
 kind: ServiceAccount
 metadata: { name: gateway, namespace: dbmcp }
 ---
@@ -37,7 +33,6 @@ rules:
   - { apiGroups: [autoscaling], resources: [horizontalpodautoscalers], verbs: [get, list] }
   - { apiGroups: [policy], resources: [poddisruptionbudgets], verbs: [get, list] }
   - { apiGroups: [networking.k8s.io], resources: [ingresses, networkpolicies], verbs: [get, list] }
-  - { apiGroups: [argoproj.io], resources: [applications], verbs: [get, list] }
   - { apiGroups: [metrics.k8s.io], resources: [pods, nodes], verbs: [get, list] }
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -45,20 +40,11 @@ kind: ClusterRole
 metadata: { name: dbmcp-gateway-act }
 rules:
   - apiGroups: [apps]
-    resources: [deployments, statefulsets, daemonsets, deployments/scale, statefulsets/scale]
+    resources: [deployments, statefulsets, daemonsets]
     verbs: [patch]
-  - apiGroups: [""]
-    resources: [pods]
-    verbs: [delete]
   - apiGroups: [batch]
     resources: [jobs]
     verbs: [create]
-  - apiGroups: [""]
-    resources: [pods/exec]
-    verbs: [get, create]
-  - apiGroups: [argoproj.io]
-    resources: [applications]
-    verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -66,7 +52,7 @@ metadata: { name: dbmcp-gateway-mint }
 rules:
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [get, create, patch, delete]
+    verbs: [get, create, patch]
   - apiGroups: [""]
     resources: [serviceaccounts/token]
     resourceNames: [reader]
@@ -146,18 +132,70 @@ spec:
           restartPolicy: Never
           containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: ["true"] }]
 ---
-# Enough of Argo CD's Application for the API server to take the patch; no
-# controller acts on it.
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata: { name: applications.argoproj.io }
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: settings, namespace: web }
+data: { password: k3s-canary-secret-value }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: scratchy, namespace: web }
 spec:
-  group: argoproj.io
-  scope: Namespaced
-  names: { kind: Application, plural: applications, singular: application }
-  versions:
-    - name: v1alpha1
-      served: true
-      storage: true
-      schema:
-        openAPIV3Schema: { type: object, x-kubernetes-preserve-unknown-fields: true }
+  selector: { matchLabels: { app: scratchy } }
+  template:
+    metadata: { labels: { app: scratchy } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
+---
+# Stands for a pod of an earlier revision of `scratchy`: its selector picks it,
+# the template does not name the claim it owns. No storage class binds that
+# claim, so the pod stays pending.
+apiVersion: v1
+kind: Pod
+metadata: { name: scratchy-earlier, namespace: web, labels: { app: scratchy } }
+spec:
+  containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
+  volumes:
+    - name: scratch
+      ephemeral:
+        volumeClaimTemplate:
+          spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Mi } } }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: manual, namespace: web }
+spec:
+  updateStrategy: { type: OnDelete }
+  selector: { matchLabels: { app: manual } }
+  template:
+    metadata: { labels: { app: manual } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: surging, namespace: web }
+spec:
+  updateStrategy: { type: RollingUpdate, rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } }
+  selector: { matchLabels: { app: surging } }
+  template:
+    metadata: { labels: { app: surging } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: parted, namespace: web }
+spec:
+  replicas: 2
+  serviceName: parted
+  updateStrategy: { type: RollingUpdate, rollingUpdate: { partition: 1 } }
+  selector: { matchLabels: { app: parted } }
+  template:
+    metadata: { labels: { app: parted } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]

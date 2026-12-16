@@ -6,7 +6,6 @@
 mod catalog;
 mod cluster;
 mod cluster_act;
-mod mint;
 mod query;
 
 use super::protocol::{EXPLAIN_TOOL, RUN_QUERY_TOOL, ToolAnnotations, ToolsListResult};
@@ -46,22 +45,10 @@ impl ToolsListResult {
         }
     }
 
-    pub(super) fn build_cluster_read() -> Self {
-        Self {
-            tools: cluster::tools(),
-        }
-    }
-
-    pub(super) fn build_cluster_act() -> Self {
-        Self {
-            tools: cluster_act::tools(),
-        }
-    }
-
-    pub(super) fn build_mint() -> Self {
-        Self {
-            tools: mint::tools(),
-        }
+    pub(super) fn build_cluster() -> Self {
+        let mut tools = cluster::tools();
+        tools.extend(cluster_act::tools());
+        Self { tools }
     }
 
     /// [`Self::build`] for a service account that cannot write. Derived from the same

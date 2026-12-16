@@ -3,7 +3,7 @@
 use super::SAMPLE;
 use crate::config::ServerKind;
 use crate::config::yaml::roles::reject_superuser_role;
-use crate::config::yaml::{ConfigFile, ConfigFileError};
+use crate::config::yaml::{AdminConfig, ConfigFile, ConfigFileError};
 
 #[test]
 fn parses_a_realistic_config() {
@@ -59,6 +59,33 @@ fn parses_the_committed_example_file() {
             .iter()
             .any(|p| p.group() == Some("backend-engineers"))
     );
+}
+
+/// An operator uncomments an example where it stands, so all of them together
+/// must still be one valid config. An example starts at a commented list item
+/// or top-level key and ends with its comment.
+#[test]
+fn parses_the_example_file_with_every_example_uncommented() {
+    let starts = ["- name: ", "- group: ", "admin:", "service_accounts:"];
+    let (mut inside, mut examples, mut yaml) = (false, 0, String::new());
+    for line in include_str!("../../../../config/example.yaml").lines() {
+        let (indent, text) = line.split_at(line.len() - line.trim_start().len());
+        let code = text.strip_prefix("# ");
+        if !inside && code.is_some_and(|c| starts.iter().any(|start| c.starts_with(start))) {
+            (inside, examples) = (true, examples + 1);
+        }
+        inside &= code.is_some();
+        match code {
+            Some(code) if inside => yaml.push_str(&format!("{indent}{code}\n")),
+            _ => yaml.push_str(&format!("{line}\n")),
+        }
+    }
+    assert_eq!(examples, 6, "an example is gone, or starts in a new way");
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let yaml = yaml.replace("/run/secrets/cluster/ca.crt", ca);
+    let config = ConfigFile::from_yaml_str(&yaml).expect("the examples parse together");
+    assert!(config.servers.iter().any(|s| s.kubernetes.is_some()));
+    assert!(matches!(config.admin, AdminConfig::Enabled { .. }));
 }
 
 #[test]

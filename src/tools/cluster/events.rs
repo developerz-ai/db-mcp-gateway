@@ -1,6 +1,7 @@
 //! `k8s_events`: recent events of a namespace, or of the cluster, newest
 //! first, cut down to what an incident needs.
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -15,7 +16,8 @@ use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
 use super::call::{Answer, Call, audited, fit, header};
-use super::get::{MAX_ITEMS, list};
+use super::get::MAX_ITEMS;
+use super::list::{SCAN_ITEMS, list};
 
 const TOOL: &str = crate::mcp::protocol::K8S_EVENTS_TOOL;
 const DEFAULT_EVENTS: u32 = 50;
@@ -83,25 +85,28 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
     let grant = &cluster.constraints;
     let limit = call.limit("limit", args.limit, DEFAULT_EVENTS, grant, MAX_ITEMS)? as usize;
     let client = call.open(&cluster, Access::ReadOnly).await?;
-    // The API pages by name, not by time: take a full page, then the newest.
+    // The API pages by name, not by time: read them all, then take the newest.
     let selectors = [("fieldSelector", fields.as_deref())];
-    let (mut events, more) = list(&client, &path, &selectors, MAX_ITEMS, "Event")
+    let dated = |event: Value| (last_seen(&event), brief(&event));
+    let target = (path.as_str(), "Event");
+    let listed = list(&client, target, &selectors, None, SCAN_ITEMS, dated)
         .await
         .map_err(|err| call.failed(err))?;
-    // RFC 3339 in UTC sorts as text.
-    events.sort_by(|a, b| last_seen(b).cmp(last_seen(a)));
-    let mut truncated = more || events.len() > limit;
-    events.truncate(limit);
-    let mut events: Vec<Value> = events.iter().map(brief).collect();
-    truncated |= fit(&mut events);
+    let mut events = listed.items;
+    events.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let over = events.len() > limit;
+    let mut events: Vec<Value> = events.into_iter().take(limit).map(|(_, e)| e).collect();
+    let truncated = fit(&mut events) || over;
     let rows = events.len();
-    let payload = json!({ "events": events, "truncated": truncated });
-    Ok(call.ok(&payload, Some(rows), Some(truncated)))
+    let payload = json!({
+        "events": events, "truncated": truncated, "scan_complete": !listed.more,
+    });
+    Ok(call.ok(&payload, Some(rows), Some(truncated || listed.more)))
 }
 
 /// The newest of the times an event may carry; which are set depends on the
 /// component that wrote it.
-fn last_seen(event: &Value) -> &str {
+fn last_seen(event: &Value) -> Option<DateTime<Utc>> {
     [
         &event["series"]["lastObservedTime"],
         &event["lastTimestamp"],
@@ -109,14 +114,14 @@ fn last_seen(event: &Value) -> &str {
         &event["metadata"]["creationTimestamp"],
     ]
     .into_iter()
-    .find_map(Value::as_str)
-    .unwrap_or_default()
+    .filter_map(|at| at.as_str()?.parse().ok())
+    .max()
 }
 
 fn brief(event: &Value) -> Value {
     let about = &event["involvedObject"];
     json!({
-        "last_seen": last_seen(event),
+        "last_seen": last_seen(event).map(|at| at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
         "type": event["type"],
         "reason": event["reason"],
         "object": { "kind": about["kind"], "name": about["name"], "namespace": about["namespace"] },
@@ -130,12 +135,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_event_is_dated_by_the_first_time_it_carries() {
-        let created = json!({ "metadata": { "creationTimestamp": "2026-01-01T00:00:00Z" } });
-        assert_eq!(last_seen(&created), "2026-01-01T00:00:00Z");
-        let mut seen = created.clone();
-        seen["lastTimestamp"] = "2026-01-02T00:00:00Z".into();
-        assert_eq!(last_seen(&seen), "2026-01-02T00:00:00Z");
-        assert_eq!(last_seen(&json!({})), "");
+    fn an_event_is_dated_by_the_newest_time_it_carries() {
+        let mut event = json!({ "metadata": { "creationTimestamp": "2026-01-01T00:00:00Z" } });
+        assert_eq!(brief(&event)["last_seen"], "2026-01-01T00:00:00Z");
+        event["lastTimestamp"] = "2026-01-02T00:00:00Z".into();
+        // Text order puts this one first: `.` sorts before `Z`.
+        event["series"]["lastObservedTime"] = "2026-01-02T00:00:00.500000Z".into();
+        assert_eq!(brief(&event)["last_seen"], "2026-01-02T00:00:00.500Z");
+        assert!(brief(&json!({}))["last_seen"].is_null());
     }
 }

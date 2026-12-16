@@ -118,7 +118,6 @@ rules:
   - { apiGroups: [autoscaling], resources: [horizontalpodautoscalers], verbs: [get, list] }
   - { apiGroups: [policy], resources: [poddisruptionbudgets], verbs: [get, list] }
   - { apiGroups: [networking.k8s.io], resources: [ingresses, networkpolicies], verbs: [get, list] }
-  - { apiGroups: [argoproj.io], resources: [applications], verbs: [get, list] }
   - { apiGroups: [metrics.k8s.io], resources: [pods, nodes], verbs: [get, list] }
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -126,18 +125,15 @@ kind: ClusterRole
 metadata: { name: dbmcp-gateway-act }         # cluster_act
 rules:
   - apiGroups: [apps]
-    resources: [deployments, statefulsets, daemonsets, deployments/scale, statefulsets/scale]
+    resources: [deployments, statefulsets, daemonsets]                    # k8s_restart
     verbs: [patch]
-  - { apiGroups: [""], resources: [pods], verbs: [delete] }
-  - { apiGroups: [batch], resources: [jobs], verbs: [create] }             # job_run
-  - { apiGroups: [""], resources: [pods/exec], verbs: [get, create] }      # k8s_exec
-  - { apiGroups: [argoproj.io], resources: [applications], verbs: [patch] } # argocd_sync
+  - { apiGroups: [batch], resources: [jobs], verbs: [create] }            # job_run
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: { name: dbmcp-gateway-mint }        # mint
 rules:
-  - { apiGroups: [""], resources: [secrets], verbs: [get, create, patch, delete] }
+  - { apiGroups: [""], resources: [secrets], verbs: [get, create, patch] }
   - apiGroups: [""]
     resources: [serviceaccounts/token]
     resourceNames: [deployer]                 # the mint_service_accounts of the config
@@ -145,7 +141,7 @@ rules:
 ```
 
 - Name every resource, as above, and do not use `"*"`: it also matches subresources such as `nodes/proxy`, which are far more than a read. For a custom resource, add a rule with its group and plural name.
-- The act and mint tools read an object before they change it, so the read role is needed beside them.
+- `k8s_restart` and `job_run` read the object, and a restart its pods, before they change anything, so the act role needs the read role beside it.
 - Bind `dbmcp-gateway-mint` with a `RoleBinding` in each namespace that mints, never cluster-wide: it can read and write every Secret where it is bound.
 - Where every grant is capped to some namespaces, bind the read and act roles with `RoleBinding`s there too. A fault in the gateway then still cannot reach further.
 - The gateway's own service account must not be in `mint_service_accounts`.

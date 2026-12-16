@@ -6,7 +6,9 @@
 use std::collections::BTreeSet;
 
 use db_mcp_gateway::config::ConfigFile;
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::json_schema::accepts;
 
 const FULL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/check/full.yaml");
 const SCHEMA: &str = concat!(
@@ -99,4 +101,44 @@ fn schema_keys_match_the_serde_types() {
         "schema-only keys (absent from full.yaml): {only_schema:?}\n\
          full.yaml-only keys (absent from the schema): {only_yaml:?}"
     );
+}
+
+/// A grant the editor calls valid boots, and one it marks does not.
+#[test]
+fn the_schema_and_the_parser_agree_on_what_a_grant_needs() {
+    let schema: Value = serde_json::from_str(&std::fs::read_to_string(SCHEMA).unwrap()).unwrap();
+    let full: Value = serde_saphyr::from_str(&std::fs::read_to_string(FULL).unwrap()).unwrap();
+    for (grant, valid) in [
+        (
+            json!({ "server": "prod", "database": "*", "action": "query_read" }),
+            true,
+        ),
+        (json!({ "server": "prod", "action": "query_read" }), false),
+        (
+            json!({ "server": "prod", "database": "*", "action": "query_read",
+                    "scope": "cluster_wide" }),
+            false,
+        ),
+        (
+            json!({ "server": "cluster", "action": "cluster_read", "scope": "cluster_wide" }),
+            true,
+        ),
+        (json!({ "server": "cluster", "action": "mint" }), false),
+        (
+            json!({ "server": "cluster", "database": "web", "action": "cluster_act",
+                    "scope": "cluster_wide" }),
+            false,
+        ),
+    ] {
+        let mut config = full.clone();
+        config["permissions"] = json!([{ "group": "g", "grants": [grant] }]);
+        config.as_object_mut().unwrap().remove("service_accounts");
+        let parsed = ConfigFile::from_yaml_str(&config.to_string());
+        assert_eq!(parsed.is_ok(), valid, "parser, {grant}: {:?}", parsed.err());
+        assert_eq!(
+            accepts(&schema["$defs"]["grant"], &grant),
+            valid,
+            "schema, {grant}"
+        );
+    }
 }

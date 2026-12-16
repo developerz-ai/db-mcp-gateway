@@ -4,7 +4,7 @@
 //! whoever still uses the old value would break.
 
 use base64::Engine;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -12,13 +12,11 @@ use sha2::{Digest, Sha256};
 use crate::exec::Access;
 use crate::exec::k8s::name::{is_data_key, is_subdomain};
 use crate::exec::k8s::resource::namespaced_path;
-use crate::exec::k8s::token::SECRET_PREFIX;
 use crate::exec::k8s::{ClusterError, Write};
 use crate::mcp::jsonrpc::Response;
-use crate::mint::random_value;
 use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
-use crate::tools::audit_dispatch::{OutcomeCode, reject_arguments};
+use crate::tools::audit_dispatch::{OutcomeCode, WriteState, reject_arguments};
 
 use super::call::{Answer, Call, audited, header};
 use super::failure::{refused, with_state};
@@ -55,8 +53,8 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
 }
 
 async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
-    let (cluster, _run_id) = call.mint(&args.server, &args.namespace)?;
-    if !is_subdomain(&args.secret) || args.secret.starts_with(SECRET_PREFIX) {
+    let cluster = call.mint(&args.server, &args.namespace)?;
+    if !is_subdomain(&args.secret) {
         return Err(call.invalid("`secret` is not a usable Secret name"));
     }
     if !is_data_key(&args.key) {
@@ -97,17 +95,16 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
                      own controllers",
                 ));
             }
-            if !existing["data"][&args.key].is_null() {
+            let data = existing["data"].as_object();
+            // A key without a value is somebody's key all the same.
+            if data.is_some_and(|data| data.contains_key(&args.key)) {
                 let mut outcome = refused(
                     OutcomeCode::Conflict,
                     "this key already holds a value; replacing it is a rotation, which this tool \
                      never does",
                     "use the existing value, or mint under a new key",
                 );
-                with_state(
-                    &mut outcome,
-                    crate::tools::audit_dispatch::WriteState::NotApplied,
-                );
+                with_state(&mut outcome, WriteState::NotApplied);
                 return Err(outcome);
             }
             // The version ties the write to the Secret just judged, so a key
@@ -131,6 +128,15 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     Ok(call.changed(&payload, false))
 }
 
+/// 32 random bytes as 64 hex characters: ASCII, with nothing to escape in a
+/// URL, a shell or YAML. `None` without a random source.
+fn random_value() -> Option<SecretString> {
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut()).ok()?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Some(SecretString::from(hex))
+}
+
 fn fingerprint(value: &str) -> String {
     let digest: String = Sha256::digest(value.as_bytes())
         .iter()
@@ -142,6 +148,15 @@ fn fingerprint(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_is_fresh_hex_and_never_printed() {
+        let (a, b) = (random_value().unwrap(), random_value().unwrap());
+        assert_ne!(a.expose_secret(), b.expose_secret());
+        assert_eq!(a.expose_secret().len(), 64);
+        assert!(a.expose_secret().bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(!format!("{a:?}").contains(a.expose_secret()));
+    }
 
     #[test]
     fn a_fingerprint_is_the_head_of_the_digest() {

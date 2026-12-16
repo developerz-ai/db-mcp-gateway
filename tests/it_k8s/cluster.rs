@@ -25,8 +25,7 @@ pub fn ca_file() -> String {
 pub async fn gateway(scope: &str) -> AgentGateway {
     let server = format!(
         "  - name: k\n    kind: kubernetes\n    host: 127.0.0.1\n    port: {}\n    kubernetes:\n      \
-         ca_file: {}\n      token_file: {}\n      exec: [{{ namespace: web, any_command: true }}]\n      \
-         job_run: [{{ namespace: web, cronjob: report }}]\n      \
+         ca_file: {}\n      token_file: {}\n      job_run: [{{ namespace: web, cronjob: report }}]\n      \
          mint_service_accounts: [{{ namespace: web, name: reader }}]\n",
         port(),
         ca_file(),

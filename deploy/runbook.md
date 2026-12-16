@@ -294,11 +294,11 @@ A cluster tool named an object or resource the cluster does not have. Nothing ch
 
 ### `conflict`
 
-A cluster or minting tool found the object changed, busy, or already holding the value, and overwrote nothing; or a run holds as many live tokens as it may (10, 100 an account). Not counted by any alert. **Checks:** many from one caller mean it retries without reading again, or mints without releasing. A `mint_sweep` row with this outcome is for you: the token was made on another cluster than the server's entry points at now. It ends by its own expiry within the hour; to end it sooner, delete the Secret the row names, there.
+A cluster or minting tool found the object changed or already holding the value, and overwrote nothing. Not counted by any alert. **Checks:** many from one caller mean it retries without reading again.
 
 ### `unsafe_operation`
 
-The grant allowed the call; its effect is one the gateway never causes (a deleted claim, a pod nothing replaces, a token that outlives the request). Nothing changed; not counted by any alert.
+The grant allowed the call; its effect is one the gateway never causes (a deleted claim, a restart that replaces no pod, a token that lives longer than 15 minutes). Nothing changed; not counted by any alert.
 
 ### `rate_limited`
 

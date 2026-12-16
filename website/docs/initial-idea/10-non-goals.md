@@ -12,7 +12,7 @@ No visual SQL editor. No "drag a table onto a canvas." The agent writes the SQL;
 
 ## Not a credential vault
 
-We *use* a secret manager; we don't *replace* one. The gateway is not Vault, not 1Password, not AWS Secrets Manager. Today it reads credentials from env vars and mounted files (`${ENV:…}` / `${FILE:…}`) that your orchestrator fills from the secret manager; native `vault:` / `aws-sm:` / `gcp-sm:` refs are recognised but abort boot until those backends ship. If you have no secret manager, get one first. Minting does not change that: the gateway issues a cluster token and forgets it, and keeps only the name it needs to end it ([15](15-clusters-and-minting.md)).
+We *use* a secret manager; we don't *replace* one. The gateway is not Vault, not 1Password, not AWS Secrets Manager. Today it reads credentials from env vars and mounted files (`${ENV:…}` / `${FILE:…}`) that your orchestrator fills from the secret manager; native `vault:` / `aws-sm:` / `gcp-sm:` refs are recognised but abort boot until those backends ship. If you have no secret manager, get one first. Minting does not change that: the gateway issues a cluster token and forgets it ([15](15-clusters-and-minting.md)).
 
 ## Not a SaaS
 

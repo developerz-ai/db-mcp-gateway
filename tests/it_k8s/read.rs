@@ -7,11 +7,12 @@ const ENCODED: &str = "azNzLWNhbmFyeS1zZWNyZXQtdmFsdWU=";
 
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
-async fn secrets_answer_key_names_only() {
+async fn secrets_and_config_maps_answer_key_names_only() {
     let agent = gateway("cluster_wide").await;
     let one = web(json!({ "resource": "secrets", "name": "db" }));
     let every = json!({ "server": "k", "resource": "secrets" });
-    for args in [one, web(json!({ "resource": "secrets" })), every] {
+    let map = web(json!({ "resource": "configmaps", "name": "settings" }));
+    for args in [one, web(json!({ "resource": "secrets" })), every, map] {
         let text = ok(&agent, "k8s_get", args).await.to_string();
         assert!(text.contains("\"password\""), "{text}");
         assert!(!text.contains(VALUE) && !text.contains(ENCODED), "{text}");
@@ -78,16 +79,50 @@ async fn discovery_decides_what_a_resource_is() {
         let (code, body) = agent.call(RUN, "k8s_get", args.clone()).await;
         assert_eq!(code, expected, "{args}: {body}");
     }
-    let page = ok(
+}
+
+/// Page by page, every pod once: the token the API server gave is the one it
+/// takes back.
+#[tokio::test]
+#[ignore = "needs a cluster: bin/test-k8s"]
+async fn a_list_is_read_to_its_end_call_by_call() {
+    let agent = gateway("cluster_wide").await;
+    let mut args = json!({ "server": "k", "resource": "namespaces", "limit": 2 });
+    let mut names = Vec::new();
+    loop {
+        let page = ok(&agent, "k8s_get", args.clone()).await;
+        let items = page["items"].as_array().unwrap();
+        assert!((1..=2).contains(&items.len()), "{page}");
+        names.extend(items.iter().map(|i| i["metadata"]["name"].to_string()));
+        assert_eq!(page["truncated"], page.get("continue").is_some(), "{page}");
+        match page.get("continue") {
+            Some(next) => args["continue"] = next.clone(),
+            None => break,
+        }
+    }
+    let all = ok(
         &agent,
         "k8s_get",
-        json!({ "server": "k", "resource": "pods", "limit": 1 }),
+        json!({ "server": "k", "resource": "namespaces" }),
     )
     .await;
-    assert_eq!(
-        (page["items"].as_array().unwrap().len(), &page["truncated"]),
-        (1, &json!(true))
+    assert_eq!(names.len(), all["items"].as_array().unwrap().len());
+    assert!(
+        names.len() > 4 && names.contains(&"\"web\"".to_owned()),
+        "{names:?}"
     );
+}
+
+#[tokio::test]
+#[ignore = "needs a cluster: bin/test-k8s"]
+async fn a_partitioned_and_a_daemon_rollout_are_judged_by_their_own_rules() {
+    let agent = gateway("{ namespaces: [web] }").await;
+    for (kind, name, to_update) in [("statefulset", "parted", 1), ("daemonset", "surging", 1)] {
+        let args = web(json!({ "kind": kind, "name": name }));
+        let body = until(&agent, "rollout_status", args, |b| b["complete"] == true).await;
+        assert_eq!(body["to_update"], to_update, "{body}");
+        assert_eq!(body["total"], body["desired"], "{body}");
+    }
 }
 
 /// `get` on a proxy subresource reaches into pods and nodes.

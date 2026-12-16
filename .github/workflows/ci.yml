@@ -37,7 +37,7 @@ jobs:
   #
   #   code     the PR or push touches more than docs. Docs = `website/`,
   #            `docs/`, `.claude/` (its hooks are tested by workflow-lint.yml)
-  #            and `*.md`.
+  #            and `*.md`, but for the RBAC example the tests read.
   #            PRs only: a `main` push always runs the Rust jobs, because
   #            `build` publishes this commit's image and the previous commit's
   #            run may have failed (nothing here proves it passed).
@@ -108,8 +108,10 @@ jobs:
           git diff --name-only -z --no-renames "$base" HEAD > "$changed" || everything
           code=true deps=false image=false msrv=false website=false deploy=true
           # Docs-only skips on a PR alone (see `code` above). An empty diff is
-          # not docs-only: it runs everything.
+          # not docs-only: it runs everything. Nor is the RBAC an operator
+          # copies: it_offline holds it to what the cluster suite runs with.
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -s "$changed" ] \
+              && ! matches '^website/docs/deployment/kubernetes\.md$' \
               && ! grep -qvzE '^(website/|docs/|\.claude/)|\.md$' "$changed"; then
             code=false
           fi

@@ -37,16 +37,10 @@ servers:
     kind: kubernetes
     host: k8s.example.internal
     kubernetes:
-      ca_file: tests/data/check/full.yaml
+      ca_file: tests/data/test_ca.pem
       token_file: /var/run/secrets/db-mcp-gateway/token
       loki_url: http://loki.example.internal:3100
       prometheus_url: http://prometheus.example.internal:9090
-      argocd_namespace: argocd
-      exec:
-        - namespace: web
-          commands: [[bin/status, --short]]
-        - namespace: scratch
-          any_command: true
       job_run:
         - namespace: web
           cronjob: nightly-report

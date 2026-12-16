@@ -38,18 +38,38 @@ fn objects(seen: &Seen) -> (u16, Value) {
             item.as_object_mut().unwrap().remove("kind");
             (200, json!({ "kind": "SecretList", "items": [item] }))
         }
-        // An object of another kind that carries a Secret inside.
+        // Manifest text in a spelling of its own, and values that are plain.
         "/api/v1/namespaces/web/configmaps" => {
-            let bundle = json!({
-                "kind": "ConfigMap",
-                "metadata": { "name": "bundle" },
-                "embedded": { "kind": "List", "items": [secret()] },
-            });
-            (
-                200,
-                json!({ "items": [bundle], "metadata": { "continue": "more" } }),
-            )
+            let text = format!("kind: >-\n  Secret\nstringData:\n  password: {VALUE}\n");
+            let data = json!({ "all.yaml": text, "password": VALUE });
+            let map = json!({ "metadata": { "name": "c" }, "data": data });
+            (200, json!({ "items": [map] }))
         }
+        // Objects of another kind that carry Secrets inside.
+        "/apis/apps/v1/namespaces/web/deployments" => {
+            let mut bare = secret();
+            bare.as_object_mut().unwrap().remove("kind");
+            let nested =
+                json!({ "kind": "List", "metadata": { "copy": secret() }, "items": [bare] });
+            let object = json!({ "metadata": { "name": "bundle" }, "spec": nested });
+            (200, json!({ "items": [object] }))
+        }
+        "/api/v1/namespaces/web/events" => events(&seen.query),
+        "/apis/apps/v1/namespaces/web/daemonsets/surging" => (
+            200,
+            json!({
+                "metadata": { "uid": "ds", "generation": 1 },
+                "spec": { "selector": { "matchLabels": { "app": "surging" } },
+                          "updateStrategy": { "rollingUpdate": { "maxSurge": 1 } } },
+                "status": { "observedGeneration": 1, "desiredNumberScheduled": 1,
+                            "updatedNumberScheduled": 1, "numberAvailable": 1 },
+            }),
+        ),
+        "/api/v1/namespaces/web/pods" if seen.query.contains("surging") => {
+            let pod = json!({ "metadata": { "ownerReferences": [{ "uid": "ds" }] } });
+            (200, json!({ "items": [pod, pod] }))
+        }
+        "/api/v1/namespaces/web/pods" if seen.query.contains("paged") => paged_pods(&seen.query),
         // A server that pays no attention to `limit`, as the metrics API.
         "/api/v1/namespaces/web/pods" => {
             let pod = json!({ "metadata": { "name": "p" } });
@@ -67,12 +87,60 @@ fn objects(seen: &Seen) -> (u16, Value) {
                 { "stream": { "pod": "a" }, "values": [["1", "hello"]] },
             ]}}),
         ),
-        "/prom/api/v1/query" => (
-            200,
-            json!({ "data": { "resultType": "vector", "result": [{ "value": [1, "2"] }] } }),
-        ),
+        "/prom/api/v1/query" if seen.query.contains("misconfigured") => (200, json!({})),
+        "/prom/api/v1/query" | "/prom/api/v1/query_range" => {
+            let series = json!({ "metric": {}, "value": [1, "2"] });
+            (
+                200,
+                json!({ "data": { "resultType": "vector", "result": [series, series] } }),
+            )
+        }
         _ => (404, json!({})),
     }
+}
+
+/// 501 events in two pages; the newest is the last, half a second after one
+/// whose time has no fraction.
+fn events(query: &str) -> (u16, Value) {
+    let event = |at: &str, reason: &str| json!({ "lastTimestamp": at, "reason": reason });
+    if query.contains("continue=page-2") {
+        let newest = event("2026-01-02T12:00:00.500000Z", "newest");
+        return (200, json!({ "items": [newest] }));
+    }
+    let mut page = vec![event("2026-01-01T00:00:00Z", "old"); 499];
+    page.push(event("2026-01-02T12:00:00Z", "second"));
+    (
+        200,
+        json!({ "items": page, "metadata": { "continue": "page-2" } }),
+    )
+}
+
+/// Three pods, two to a page whatever the limit.
+fn paged_pods(query: &str) -> (u16, Value) {
+    let pod = |name: &str| json!({ "metadata": { "name": name } });
+    if query.contains("heavy") {
+        let heavy = json!({ "metadata": { "name": "h" }, "status": "x".repeat(600 * 1024) });
+        (
+            200,
+            json!({ "items": [heavy, heavy], "metadata": { "continue": "past-both" } }),
+        )
+    } else if query.contains("continue=expired") {
+        status(410, VALUE)
+    } else if query.contains("continue=next") {
+        (200, json!({ "items": [pod("c")] }))
+    } else {
+        (
+            200,
+            json!({ "items": [pod("a"), pod("b")], "metadata": { "continue": "next" } }),
+        )
+    }
+}
+
+/// The value of `name` in the query string of `seen`.
+fn param(seen: &Seen, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(seen.query.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
 }
 
 async fn booted(grant: &str) -> (ClusterStub, AgentGateway) {
@@ -95,6 +163,7 @@ async fn no_road_returns_a_secret_value() {
         ("secrets", Some("db")),
         ("secrets", None),
         ("configmaps", None),
+        ("deployments", None),
     ] {
         let (code, body) = agent.call(None, "k8s_get", get(resource, name)).await;
         assert_eq!(code, "ok", "{body}");
@@ -203,28 +272,146 @@ async fn backend_queries_are_confined_and_carry_no_token() {
     let seen = stub.seen();
     assert_eq!(seen.len(), 2);
     assert!(seen.iter().all(|s| s.authorization.is_none()), "{seen:?}");
-    let query: Vec<(String, String)> = url::form_urlencoded::parse(seen[0].query.as_bytes())
-        .into_owned()
-        .collect();
-    let param = |name: &str| query.iter().find(|(k, _)| k == name).unwrap().1.clone();
     assert_eq!(
-        param("query"),
-        r#"{namespace="web"} |= "x\"} or {namespace=\"other""#
+        param(&seen[0], "query").as_deref(),
+        Some(r#"{namespace="web"} |= "x\"} or {namespace=\"other""#)
     );
-    assert_eq!(param("limit"), "7", "the grant's row_limit");
+    // The grant's row_limit; one more series tells whether any was left out.
+    assert_eq!(param(&seen[0], "limit").as_deref(), Some("7"));
+    assert_eq!(param(&seen[1], "limit").as_deref(), Some("8"));
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// 200 with another shape is not "no match", and a query of both modes would
+/// run without half of what was asked.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_metrics_query_is_one_mode_and_its_answer_a_real_one() {
+    let (stub, agent) = booted(GRANT).await;
+    let call = |mut args: Value| {
+        args["server"] = "k".into();
+        agent.call(None, "metrics_query", args)
+    };
+    let matchers = json!([{ "label": "job", "value": "web" }]);
+    for part in [
+        json!({ "matchers": matchers }),
+        json!({ "function": "rate" }),
+        json!({ "window_seconds": 60 }),
+        json!({ "aggregate": "sum" }),
+        json!({ "by": ["pod"] }),
+        json!({ "metric": "up" }),
+    ] {
+        let mut args = part.clone();
+        args["query"] = "up".into();
+        let (code, body) = call(args).await;
+        assert_eq!(code, "invalid_arguments", "{part}: {body}");
+    }
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+
+    let (code, body) = call(json!({ "query": "misconfigured" })).await;
+    assert_eq!(code, "internal", "{body}");
+    let range = json!({ "query": "up", "since_seconds": 500, "step_seconds": 1, "limit": 1 });
+    let (code, body) = call(range).await;
+    assert_eq!(
+        (code.as_str(), &body["truncated"]),
+        ("ok", &json!(true)),
+        "{body}"
+    );
+    assert_eq!(body["series"].as_array().unwrap().len(), 1);
+    let sent = stub.seen().pop().unwrap();
+    assert_eq!(param(&sent, "step").as_deref(), Some("2"));
+    assert_eq!(param(&sent, "limit").as_deref(), Some("2"));
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// The API pages by name, so the newest event may be on any page.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn the_newest_event_is_found_on_a_later_page() {
+    let (_stub, agent) = booted(GRANT).await;
+    let args = json!({ "server": "k", "namespace": "web", "limit": 2 });
+    let (code, body) = agent.call(None, "k8s_events", args).await;
+    assert_eq!(code, "ok", "{body}");
+    let reasons: Vec<_> = body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["reason"])
+        .collect();
+    assert_eq!(reasons, ["newest", "second"]);
+    assert_eq!(
+        (&body["truncated"], &body["scan_complete"]),
+        (&json!(true), &json!(true))
+    );
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_list_says_when_there_is_more() {
+async fn a_surge_is_not_complete_while_both_pods_are_there() {
+    let (_stub, agent) = booted(GRANT).await;
+    let args = json!({ "server": "k", "namespace": "web", "kind": "daemonset", "name": "surging" });
+    let (code, body) = agent.call(None, "rollout_status", args).await;
+    assert_eq!(
+        (code.as_str(), &body["complete"]),
+        ("ok", &json!(false)),
+        "{body}"
+    );
+    assert_eq!(body["total"], 2);
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_list_is_read_to_its_end_call_by_call() {
     let (stub, agent) = booted(GRANT).await;
-    let mut args = get("configmaps", None);
+    let names = |body: &Value| -> Vec<String> {
+        let items = body["items"].as_array().unwrap().iter();
+        items
+            .map(|i| i["metadata"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut args = get("pods", None);
+    args["limit"] = json!(2);
+    args["label_selector"] = json!("app=paged");
+    let (_, first) = agent.call(None, "k8s_get", args.clone()).await;
+    assert_eq!(names(&first), ["a", "b"]);
+    assert_eq!(
+        (&first["truncated"], &first["continue"]),
+        (&json!(true), &json!("next"))
+    );
+    assert_eq!(stub.seen()[1].query, "limit=2&labelSelector=app%3Dpaged");
+
+    args["continue"] = first["continue"].clone();
+    let (_, rest) = agent.call(None, "k8s_get", args.clone()).await;
+    assert_eq!(names(&rest), ["c"]);
+    assert_eq!(
+        (&rest["truncated"], rest.get("continue")),
+        (&json!(false), None)
+    );
+
+    // A short page is not the end of the list.
+    args.as_object_mut().unwrap().remove("continue");
     args["limit"] = json!(3);
-    args["label_selector"] = json!("app=web");
-    let (_, body) = agent.call(None, "k8s_get", args).await;
-    assert_eq!(body["truncated"], true, "{body}");
-    assert_eq!(stub.seen()[1].query, "limit=3&labelSelector=app%3Dweb");
+    let (_, whole) = agent.call(None, "k8s_get", args.clone()).await;
+    assert_eq!(names(&whole), ["a", "b", "c"]);
+
+    // The token leads past what did not fit in the answer, so it is no use.
+    let mut heavy = args.clone();
+    heavy["field_selector"] = "heavy".into();
+    heavy["limit"] = json!(2);
+    let (_, body) = agent.call(None, "k8s_get", heavy).await;
+    assert_eq!((names(&body).len(), &body["truncated"]), (1, &json!(true)));
+    assert!(body.get("continue").is_none());
+    assert_eq!(body["hint"], "1 MiB holds 1 of these; send that as `limit`");
+
+    args["continue"] = "expired".into();
+    let (code, body) = agent.call(None, "k8s_get", args).await;
+    assert_eq!(code, "invalid_arguments", "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("expired"),
+        "{body}"
+    );
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 

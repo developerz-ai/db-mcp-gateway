@@ -56,7 +56,7 @@
           "minimum": 0
         }
       },
-      "description": "Spec 12 §Admin API."
+      "description": "Spec 12 \u00a7Admin API."
     },
     "permissions_store": {
       "type": "object",
@@ -338,7 +338,35 @@
       "required": [
         "server",
         "action"
-      ]
+      ],
+      "if": {
+        "properties": {
+          "action": {
+            "enum": [
+              "cluster_read",
+              "cluster_act",
+              "mint"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "database": false,
+          "except": false
+        }
+      },
+      "else": {
+        "required": [
+          "database"
+        ],
+        "properties": {
+          "scope": false
+        }
+      }
     },
     "constraints": {
       "type": "object",
@@ -478,42 +506,6 @@
           "type": "string",
           "format": "uri",
           "description": "Prometheus base URL behind `metrics_query`."
-        },
-        "argocd_namespace": {
-          "type": "string",
-          "default": "argocd"
-        },
-        "exec": {
-          "type": "array",
-          "description": "What `k8s_exec` may run; absent: nothing.",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "namespace": {
-                "type": "string"
-              },
-              "commands": {
-                "type": "array",
-                "items": {
-                  "type": "array",
-                  "minItems": 1,
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                "description": "Whole argv lists; a call must match one exactly."
-              },
-              "any_command": {
-                "type": "boolean",
-                "default": false,
-                "description": "Any argv in this namespace; excludes `commands`."
-              }
-            },
-            "required": [
-              "namespace"
-            ]
-          }
         },
         "job_run": {
           "type": "array",

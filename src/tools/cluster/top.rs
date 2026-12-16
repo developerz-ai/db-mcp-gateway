@@ -14,7 +14,8 @@ use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
 use super::call::{Answer, Call, audited, fit, header};
-use super::get::{MAX_ITEMS, list};
+use super::get::MAX_ITEMS;
+use super::list::list;
 
 const TOOL: &str = crate::mcp::protocol::K8S_TOP_TOOL;
 const METRICS_API: &str = "metrics.k8s.io/v1beta1";
@@ -76,11 +77,12 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
         MAX_ITEMS,
     )?;
     let client = call.open(&cluster, Access::ReadOnly).await?;
-    let (items, more) = list(&client, &path, &[], limit, kind)
+    let (target, want) = ((path.as_str(), kind), limit as usize);
+    let listed = list(&client, target, &[], None, want, |item| brief(&item))
         .await
         .map_err(|err| call.failed(err))?;
-    let mut usage: Vec<Value> = items.iter().map(brief).collect();
-    let truncated = fit(&mut usage) || more;
+    let mut usage = listed.items;
+    let truncated = fit(&mut usage) || listed.more;
     let rows = usage.len();
     let payload = json!({ "usage": usage, "truncated": truncated });
     Ok(call.ok(&payload, Some(rows), Some(truncated)))

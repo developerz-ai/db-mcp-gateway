@@ -1,5 +1,3 @@
-use std::time::{Duration, Instant};
-
 use serde_json::{Value, json};
 
 use crate::cluster::{RUN, ca_file, gateway, ok, port, web};
@@ -18,13 +16,17 @@ pub async fn as_token(token: &str, path: &str) -> u16 {
 
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
-async fn a_minted_token_works_until_it_is_released() {
+async fn a_minted_token_works_where_its_account_may_and_ends_by_itself() {
     let agent = gateway("{ namespaces: [web] }").await;
-    let args = web(json!({ "service_account": "reader", "ttl_seconds": 600 }));
+    let args = web(json!({ "service_account": "reader" }));
+    let before = chrono::Utc::now();
     let minted = ok(&agent, "mint_kube_token", args).await;
+    let expires_at: chrono::DateTime<chrono::Utc> =
+        minted["expires_at"].as_str().unwrap().parse().unwrap();
+    let life = (expires_at - before).num_seconds();
+    assert!((540..=660).contains(&life), "{life} s");
     let token = minted["token"].as_str().unwrap();
-    let pods = "/api/v1/namespaces/web/pods";
-    assert_eq!(as_token(token, pods).await, 200);
+    assert_eq!(as_token(token, "/api/v1/namespaces/web/pods").await, 200);
     for outside in [
         "/api/v1/namespaces/web/secrets",
         "/api/v1/namespaces/other/pods",
@@ -33,14 +35,6 @@ async fn a_minted_token_works_until_it_is_released() {
     }
     let stored = agent.stored_text().await;
     assert!(stored.contains("reader") && !stored.contains(token));
-
-    ok(&agent, "release_mints", json!({})).await;
-    // The API server caches an accepted token for a few seconds.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while as_token(token, pods).await != 401 {
-        assert!(Instant::now() < deadline, "the released token still works");
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
 }
 
 #[tokio::test]

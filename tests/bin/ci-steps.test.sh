@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs two ci.yml step scripts verbatim (extracted from the workflow) against
 # fixtures: the `changes` filter turns `msrv` on for a change to build.rs
-# alone, and the `merge` job's index staging fails when `imagetools create`
+# alone and `code` for the operator RBAC example among the docs, and the `merge` job's index staging fails when `imagetools create`
 # fails, even though a previous run's index tag still inspects cleanly.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -43,6 +43,20 @@ git -C "$repo" commit -q -am build-script
 (cd "$repo" && GITHUB_EVENT_NAME=pull_request GITHUB_OUTPUT="$work/out" RUNNER_TEMP="$work" BEFORE='' \
   bash -e "$work/diff.sh") > /dev/null
 grep -qx 'msrv=true' "$work/out" || fail "build.rs alone did not trigger msrv: $(<"$work/out")"
+
+# changes: the RBAC example in the docs is held to the tested one by a Rust
+# test, so it is not docs-only; its neighbours are.
+for doc in kubernetes:true logging:false; do
+  page=website/docs/deployment/${doc%:*}.md
+  mkdir -p "$repo/${page%/*}"
+  printf 'x\n' > "$repo/$page"
+  git -C "$repo" add "$page"
+  git -C "$repo" commit -q -m "$page"
+  : > "$work/out"
+  (cd "$repo" && GITHUB_EVENT_NAME=pull_request GITHUB_OUTPUT="$work/out" RUNNER_TEMP="$work" BEFORE='' \
+    bash -e "$work/diff.sh") > /dev/null
+  grep -qx "code=${doc#*:}" "$work/out" || fail "$page: wanted code=${doc#*:}: $(<"$work/out")"
+done
 
 # merge/digest: a failed create on a rerun must not sign the old index.
 step_script digest > "$work/digest.sh"

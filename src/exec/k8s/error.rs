@@ -31,6 +31,9 @@ pub enum ClusterError {
     /// 400 / 422: the API refused the request as written.
     #[error("the cluster API rejected the request as invalid")]
     Invalid,
+    /// 410: the list the token continues is no longer kept.
+    #[error("the `continue` token expired; list again without it")]
+    Expired,
     /// 429.
     #[error("the cluster API is overloaded")]
     Overloaded,
@@ -51,6 +54,7 @@ impl ClusterError {
             403 => Self::Denied,
             404 => Self::NotFound,
             409 => Self::Conflict,
+            410 => Self::Expired,
             429 => Self::Overloaded,
             504 => Self::Timeout,
             other => Self::Status(other),

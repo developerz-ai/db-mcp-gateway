@@ -35,8 +35,8 @@ The same holds for keys on a Redis target: there is no `allowed_keys` constraint
 | `history_read` | Read your *own* query history via the `get_query_history` tool ([#169](https://github.com/developerz-ai/db-mcp-gateway/issues/169)). Scoping is on the SSO-verified identity, never a client-supplied user field. Admin-only history access remains via the state DB. |
 
 | `cluster_read` | The read tools of a `kubernetes` server, inside `scope` |
-| `cluster_act` | Restart, scale, delete a pod, sync, run a listed CronJob, run a listed command; a run id and a `reason` on every call |
-| `mint` | Short-lived cluster tokens, new Secret values, and `release_mints`; a run id on every call |
+| `cluster_act` | Restart a workload, run a listed CronJob; a run id and a `reason` on every call |
+| `mint` | Short-lived cluster tokens and new Secret values; a run id on every call, a `reason` where the grant sets `require_reason` |
 
 `query_read` implies `schema_read`. `query_write` implies `query_read`. `cluster_read`, `cluster_act` and `mint` imply nothing and nothing implies them. **No wildcard covers them**: `server: "*"` or a database server with one of them fails boot, and an existing `"*"` grant gives none of them when a cluster is added to the config.
 

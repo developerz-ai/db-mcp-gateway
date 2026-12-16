@@ -130,7 +130,7 @@ impl<'a> Call<'a> {
     /// whatever the grant says.
     pub fn act(&self, server: &str, scope: &str) -> Result<Cluster<'a>, Refused> {
         let cluster = self.authorize(Action::ClusterAct, server, scope)?;
-        self.run_id()?;
+        self.needs_run()?;
         let always = Constraints {
             require_reason: true,
             ..cluster.constraints.clone()
@@ -140,21 +140,22 @@ impl<'a> Call<'a> {
     }
 
     /// `mint` on namespace `scope`, under a run.
-    pub fn mint(&self, server: &str, scope: &str) -> Result<(Cluster<'a>, &'a str), Refused> {
+    pub fn mint(&self, server: &str, scope: &str) -> Result<Cluster<'a>, Refused> {
         let cluster = self.authorize(Action::Mint, server, scope)?;
-        let run_id = self.run_id()?;
+        self.needs_run()?;
         ensure_reason(&cluster.constraints, self.header.reason)?;
-        Ok((cluster, run_id))
+        Ok(cluster)
     }
 
-    /// The run this call claims (spec 14 §Upstream attribution). An act or a
-    /// mint without one could not be traced or released.
-    pub fn run_id(&self) -> Result<&'a str, Refused> {
-        run_scope(self.ctx).ok_or_else(|| {
-            self.invalid(
+    /// An act or a mint must claim its run (spec 14 §Upstream attribution):
+    /// without one it could not be traced.
+    fn needs_run(&self) -> Result<(), Refused> {
+        match run_scope(self.ctx) {
+            Some(_) => Ok(()),
+            None => Err(self.invalid(
                 "this tool needs a service-account call that carries the `x-dbmcp-run-id` header",
-            )
-        })
+            )),
+        }
     }
 
     /// Commit the intent row. On `Err` the cluster MUST NOT be called.

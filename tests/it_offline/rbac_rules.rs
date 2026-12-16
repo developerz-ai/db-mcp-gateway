@@ -7,13 +7,7 @@ use serde_json::Value;
 const DOC: &str = include_str!("../../website/docs/deployment/kubernetes.md");
 const FIXTURES: &str = include_str!("../it_k8s/fixtures.yaml");
 /// The subresources some tool needs.
-const SUBRESOURCES: [&str; 5] = [
-    "pods/log",
-    "pods/exec",
-    "deployments/scale",
-    "statefulsets/scale",
-    "serviceaccounts/token",
-];
+const SUBRESOURCES: [&str; 2] = ["pods/log", "serviceaccounts/token"];
 
 /// The `dbmcp-gateway-*` ClusterRoles in `text`, by name.
 fn roles(text: &str) -> Vec<(String, Value)> {

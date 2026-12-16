@@ -39,14 +39,9 @@ pub const ROLLOUT_STATUS_TOOL: &str = "rollout_status";
 pub const LOGS_QUERY_TOOL: &str = "logs_query";
 pub const METRICS_QUERY_TOOL: &str = "metrics_query";
 pub const K8S_RESTART_TOOL: &str = "k8s_restart";
-pub const K8S_SCALE_TOOL: &str = "k8s_scale";
-pub const K8S_DELETE_POD_TOOL: &str = "k8s_delete_pod";
-pub const ARGOCD_SYNC_TOOL: &str = "argocd_sync";
 pub const JOB_RUN_TOOL: &str = "job_run";
-pub const K8S_EXEC_TOOL: &str = "k8s_exec";
 pub const MINT_KUBE_TOKEN_TOOL: &str = "mint_kube_token";
 pub const MINT_SECRET_TOOL: &str = "mint_secret";
-pub const RELEASE_MINTS_TOOL: &str = "release_mints";
 
 /// Response to `initialize` — the MCP handshake greeting.
 #[derive(Debug, Serialize)]
@@ -166,15 +161,12 @@ pub static TOOLS_LIST: LazyLock<ToolsListResult> = LazyLock::new(ToolsListResult
 pub static READ_ONLY_TOOLS_LIST: LazyLock<ToolsListResult> =
     LazyLock::new(ToolsListResult::build_read_only);
 
-/// The tools a `cluster_read`, a `cluster_act` and a `mint` grant each add to
-/// a caller's `tools/list`.
-pub static CLUSTER_READ_TOOLS: LazyLock<ToolsListResult> =
-    LazyLock::new(ToolsListResult::build_cluster_read);
-pub static CLUSTER_ACT_TOOLS: LazyLock<ToolsListResult> =
-    LazyLock::new(ToolsListResult::build_cluster_act);
-pub static MINT_TOOLS: LazyLock<ToolsListResult> = LazyLock::new(ToolsListResult::build_mint);
+/// Every tool a `cluster_read`, `cluster_act` or `mint` grant can add to a
+/// caller's `tools/list`.
+pub static CLUSTER_TOOLS_LIST: LazyLock<ToolsListResult> =
+    LazyLock::new(ToolsListResult::build_cluster);
 
-/// Several static lists answered as one `tools/list`.
+/// Entries of the static lists answered as one `tools/list`.
 #[derive(Debug, Serialize)]
 pub struct ToolsListView {
     pub tools: Vec<&'static Tool>,

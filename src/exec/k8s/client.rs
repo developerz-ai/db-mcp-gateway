@@ -9,11 +9,10 @@
 
 use std::time::{Duration, Instant};
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::{Certificate, Method, RequestBuilder, Response};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::config::{KubernetesTarget, Password, Server};
@@ -30,7 +29,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Write {
     Create,
     MergePatch,
-    Delete,
 }
 
 impl Write {
@@ -38,14 +36,13 @@ impl Write {
         match self {
             Self::Create => Method::POST,
             Self::MergePatch => Method::PATCH,
-            Self::Delete => Method::DELETE,
         }
     }
 
     fn content_type(self) -> &'static str {
         match self {
             Self::MergePatch => "application/merge-patch+json",
-            Self::Create | Self::Delete => "application/json",
+            Self::Create => "application/json",
         }
     }
 }
@@ -57,7 +54,6 @@ pub struct ClusterClient {
     base: Url,
     token: SecretString,
     deadline: Instant,
-    target: String,
 }
 
 /// `https://<host>:<port>/`; `Err` when `host` is more than a host.
@@ -80,36 +76,22 @@ impl ClusterClient {
             .kubernetes
             .as_ref()
             .ok_or(ClusterError::Config("kubernetes"))?;
-        let (certs, fingerprint) = ca_bundle(target).await?;
+        let certs = ca_bundle(target).await?;
         let http = plain_builder()
             .tls_certs_only(certs)
             .https_only(true)
-            // Exec upgrades the connection, which HTTP/2 does not do.
-            .http1_only()
             .build()
             .map_err(|_| ClusterError::Config("ca_file"))?;
         let token = Password::File(target.token_file.clone())
             .resolve_async()
             .await
             .map_err(|_| ClusterError::Config("token_file"))?;
-        let base = base_url(server)?;
         Ok(Self {
             http,
-            target: format!("{base}#{fingerprint}"),
-            base,
+            base: base_url(server)?,
             token,
             deadline: Instant::now() + budget,
         })
-    }
-
-    /// Which cluster this is, whatever the config calls it later: its address
-    /// and the CA it proved itself with.
-    pub fn target(&self) -> &str {
-        &self.target
-    }
-
-    pub fn remaining(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
     }
 
     /// `path` is built from checked names ([`super::name`]) only.
@@ -119,7 +101,7 @@ impl ClusterClient {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<RequestBuilder, ClusterError> {
-        let remaining = self.remaining();
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(ClusterError::Timeout);
         }
@@ -156,9 +138,7 @@ impl ClusterClient {
     }
 
     /// One change. `dry_run` asks the API to validate and admit it without
-    /// storing anything. A delete carries the flag in its `DeleteOptions`
-    /// too: the API server ignores the query parameters of a delete that has a
-    /// body, and would delete for real.
+    /// storing anything.
     pub async fn write(
         &self,
         write: Write,
@@ -167,38 +147,12 @@ impl ClusterClient {
         dry_run: bool,
     ) -> Result<Value, ClusterError> {
         let query: &[(&str, &str)] = if dry_run { &[("dryRun", "All")] } else { &[] };
-        let mut body = body.clone();
-        if dry_run && matches!(write, Write::Delete) {
-            body["dryRun"] = serde_json::json!(["All"]);
-        }
         let request = self
             .request(write.method(), path, query)?
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, write.content_type())
             .body(body.to_string());
         read_json(send(request).await?, BODY_MAX_BYTES).await
-    }
-
-    /// Open an upgraded (WebSocket) connection.
-    pub async fn upgrade(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-        headers: HeaderMap,
-    ) -> Result<reqwest::Upgraded, ClusterError> {
-        let request = self.request(Method::GET, path, query)?.headers(headers);
-        let response = request
-            .send()
-            .await
-            .map_err(|err| ClusterError::from_transport(&err))?;
-        match response.status().as_u16() {
-            101 => response
-                .upgrade()
-                .await
-                .map_err(|err| ClusterError::from_transport(&err)),
-            status if status < 400 => Err(ClusterError::Malformed),
-            status => Err(ClusterError::from_status(status)),
-        }
     }
 }
 
@@ -213,7 +167,7 @@ pub async fn get_backend_json(
     max: usize,
 ) -> Result<Value, ClusterError> {
     let http = plain_builder()
-        .tls_certs_merge(ca_bundle(target).await?.0)
+        .tls_certs_merge(ca_bundle(target).await?)
         .build()
         .map_err(|_| ClusterError::Config("ca_file"))?;
     let request = http
@@ -231,20 +185,23 @@ fn plain_builder() -> reqwest::ClientBuilder {
         .connect_timeout(CONNECT_TIMEOUT)
 }
 
-/// The trusted certificates, and a fingerprint of the file.
-async fn ca_bundle(target: &KubernetesTarget) -> Result<(Vec<Certificate>, String), ClusterError> {
-    let bad = ClusterError::Config("ca_file");
-    let pem = tokio::fs::read(&target.ca_file).await.map_err(|_| bad)?;
-    match Certificate::from_pem_bundle(&pem) {
-        // An empty bundle would trust nothing here but the system roots when
-        // merged: refuse it in both uses.
-        Ok(certs) if !certs.is_empty() => {
-            let digest = Sha256::digest(&pem);
-            let digest = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-            Ok((certs, digest))
-        }
-        _ => Err(bad),
-    }
+async fn ca_bundle(target: &KubernetesTarget) -> Result<Vec<Certificate>, ClusterError> {
+    let pem = tokio::fs::read(&target.ca_file).await.ok();
+    pem.and_then(|pem| parse_ca(&pem))
+        .ok_or(ClusterError::Config("ca_file"))
+}
+
+/// The certificates of a PEM bundle; `None` when it holds none, which merged
+/// would trust nothing but the system roots.
+fn parse_ca(pem: &[u8]) -> Option<Vec<Certificate>> {
+    let certs = Certificate::from_pem_bundle(pem).ok()?;
+    (!certs.is_empty()).then_some(certs)
+}
+
+/// Whether every cluster call could trust `pem`. Building a client is what
+/// reads the certificates themselves.
+pub fn is_ca_bundle(pem: &[u8]) -> bool {
+    parse_ca(pem).is_some_and(|certs| plain_builder().tls_certs_only(certs).build().is_ok())
 }
 
 /// Send, and turn a refusal into its typed error. The refusal's body is never

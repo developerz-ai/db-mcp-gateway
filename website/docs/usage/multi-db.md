@@ -101,7 +101,7 @@ servers:
         auth_database: orders
 ```
 
-Set `port:` explicitly — an omitted port defaults to `5432` on every kind except `redis`.
+Set `port:` explicitly — an omitted port defaults to `6379` for `redis`, `443` for `kubernetes` and `5432` for every other kind.
 
 > **Least-privilege role.** The connection still uses a least-privilege mongo role (read-only on the target DB) — defense in depth, same posture as the pg `ro_*` roles. The rejector is the secondary guardrail, not the only one.
 

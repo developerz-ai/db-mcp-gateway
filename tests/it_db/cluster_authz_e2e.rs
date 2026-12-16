@@ -13,13 +13,7 @@ const RUN: Option<&str> = Some("run-1");
 fn changes() -> Vec<(&'static str, Value)> {
     let mut calls = vec![
         ("k8s_restart", json!({ "kind": "deployment", "name": "a" })),
-        (
-            "k8s_scale",
-            json!({ "kind": "deployment", "name": "a", "replicas": 1 }),
-        ),
-        ("k8s_delete_pod", json!({ "pod": "a" })),
         ("job_run", json!({ "cronjob": "report" })),
-        ("k8s_exec", json!({ "pod": "a", "command": ["id"] })),
         ("mint_kube_token", json!({ "service_account": "reader" })),
         ("mint_secret", json!({ "secret": "s", "key": "k" })),
     ];
@@ -28,12 +22,6 @@ fn changes() -> Vec<(&'static str, Value)> {
         args["namespace"] = "web".into();
         args["reason"] = "incident".into();
     }
-    let reason = "incident";
-    calls.push((
-        "argocd_sync",
-        json!({ "server": "k", "application": "a", "reason": reason }),
-    ));
-    calls.push(("release_mints", json!({})));
     calls
 }
 
@@ -45,7 +33,6 @@ async fn booted(stub: &ClusterStub, grants: &str) -> AgentGateway {
     let allowlists = [
         "loki_url: http://127.0.0.1:9",
         "prometheus_url: http://127.0.0.1:9",
-        "exec: [{ namespace: web, any_command: true }]",
         "job_run: [{ namespace: web, cronjob: report }]",
         "mint_service_accounts: [{ namespace: web, name: reader }]",
     ];
@@ -59,7 +46,7 @@ async fn a_cluster_read_token_is_refused_every_act_and_mint_tool() {
     let grant = "      - { server: k, action: cluster_read, scope: cluster_wide }\n";
     let agent = booted(&stub, grant).await;
     let calls = changes();
-    assert_eq!(calls.len(), 9);
+    assert_eq!(calls.len(), 4);
     for (tool, args) in calls {
         let (code, body) = agent.call(RUN, tool, args).await;
         assert_eq!(code, "forbidden", "{tool}: {body}");
@@ -179,26 +166,34 @@ async fn a_namespaced_read_grant_cannot_look_outside_its_namespace() {
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
-/// The two act tools that reach further than a namespace check can see have
-/// their own lists; a grant alone opens neither.
+/// What reaches further than a namespace check can see has the operator's
+/// list; a grant alone opens neither.
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn exec_jobs_tokens_and_syncs_need_more_than_a_namespaced_grant() {
+async fn jobs_and_tokens_need_more_than_a_grant() {
     let stub = stub().await;
     let grants = "      - { server: k, action: cluster_act, scope: { namespaces: [web] } }\n      \
                   - { server: k, action: mint, scope: { namespaces: [web] } }\n";
     let agent = boot(&stub.server_yaml("k", &[]), grants).await;
     for (tool, args) in changes() {
-        if !matches!(
-            tool,
-            "k8s_exec" | "job_run" | "mint_kube_token" | "argocd_sync"
-        ) {
+        if !matches!(tool, "job_run" | "mint_kube_token") {
             continue;
         }
         let (code, body) = agent.call(RUN, tool, args).await;
         assert_eq!(code, "forbidden", "{tool}: {body}");
     }
     assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+    // Nor are they offered.
+    let listed = tool_names(&agent).await;
+    let offered = |name: &str| listed.iter().any(|n| n == name);
+    assert!(
+        !offered("job_run") && !offered("mint_kube_token"),
+        "{listed:?}"
+    );
+    assert!(
+        offered("k8s_restart") && offered("mint_secret"),
+        "{listed:?}"
+    );
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
@@ -214,16 +209,29 @@ async fn a_change_needs_a_run_and_an_act_a_reason() {
         assert_eq!(code, "invalid_arguments", "{tool}: {body}");
         let message = body["message"].as_str().unwrap();
         assert!(message.contains("x-dbmcp-run-id"), "{tool}: {message}");
-        if tool.contains("mint") {
-            continue;
-        }
+        // A mint needs one where its grant says so, which these do not.
+        let expected = if tool.contains("mint") {
+            "not_found"
+        } else {
+            "reason_required"
+        };
         for reason in [Value::Null, json!("  ")] {
             args["reason"] = reason;
             let (code, body) = agent.call(RUN, tool, args.clone()).await;
-            assert_eq!(code, "reason_required", "{tool}: {body}");
+            assert_eq!(code, expected, "{tool}: {body}");
         }
     }
-    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+    let strict = "      - { server: k, action: mint, scope: cluster_wide, constraints: \
+                  { require_reason: true } }\n";
+    let strict = booted(&stub, strict).await;
+    let before = stub.seen().len();
+    for (tool, mut args) in changes().into_iter().skip(2) {
+        args["reason"] = Value::Null;
+        let (code, body) = strict.call(RUN, tool, args).await;
+        assert_eq!(code, "reason_required", "{tool}: {body}");
+    }
+    assert_eq!(stub.seen().len(), before);
+    delete_audit_calls(&strict.gw.state_db, &strict.subject).await;
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 

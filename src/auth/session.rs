@@ -41,19 +41,11 @@ impl From<SessionId> for Uuid {
 /// carrying it would read that account's history and be audited as it.
 pub const SERVICE_SUBJECT_PREFIX: &str = "service:";
 
-/// Subject prefix of what the gateway does on its own account (the mint sweep,
-/// spec 15). No identity carries it: it only names an audit subject.
-pub const SYSTEM_SUBJECT_PREFIX: &str = "dbmcp-system:";
-
-/// Whether `sub` claims a namespace no IdP subject may have. Case-insensitive,
-/// so no look-alike can be built either.
-pub fn is_reserved_subject(sub: &str) -> bool {
-    [SERVICE_SUBJECT_PREFIX, SYSTEM_SUBJECT_PREFIX]
-        .iter()
-        .any(|reserved| {
-            sub.get(..reserved.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(reserved))
-        })
+/// Whether `sub` claims the reserved service namespace. Case-insensitive, so
+/// no look-alike can be built either.
+pub fn is_service_subject(sub: &str) -> bool {
+    sub.get(..SERVICE_SUBJECT_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SERVICE_SUBJECT_PREFIX))
 }
 
 /// Per-request identity, cloned cheaply. `auth::middleware` attaches it to

@@ -1,5 +1,5 @@
 //! `k8s_get`: one object, or a bounded list, of any kind the cluster
-//! serves. A Secret answers its key names only (`exec::k8s::redact`).
+//! serves. A Secret and a ConfigMap answer their key names only (`exec::k8s::redact`).
 //!
 //! Action: `cluster_read` on the namespace; without one the call spans the
 //! cluster (or reads a kind that belongs to no namespace) and needs
@@ -12,13 +12,14 @@ use crate::authz::CLUSTER_WIDE_TARGET;
 use crate::exec::Access;
 use crate::exec::k8s::name::{ApiVersion, is_label, is_object_name, is_resource};
 use crate::exec::k8s::resource::default_version;
-use crate::exec::k8s::{ClusterClient, ClusterError, Resource, scrub};
+use crate::exec::k8s::{ClusterError, Resource, scrub};
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
 use super::call::{Answer, Call, RESULT_MAX_BYTES, audited, fit, header};
+use super::list::list;
 
 const TOOL: &str = crate::mcp::protocol::K8S_GET_TOOL;
 const DEFAULT_ITEMS: u32 = 100;
@@ -42,6 +43,9 @@ struct Arguments {
     field_selector: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
+    /// The `continue` of the answer before.
+    #[serde(default, rename = "continue")]
+    from: Option<String>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -66,6 +70,7 @@ fn describe(args: &Arguments) -> String {
         (" api_version=", &args.api_version),
         (" labels=", &args.label_selector),
         (" fields=", &args.field_selector),
+        (" continue=", &args.from),
     ] {
         if let Some(value) = value {
             what.push_str(label);
@@ -116,6 +121,9 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
         .path(args.namespace.as_deref(), args.name.as_deref())
         .map_err(|err| call.failed(err))?;
     if args.name.is_some() {
+        if args.from.is_some() {
+            return Err(call.invalid("`continue` goes on with a list; drop `name`"));
+        }
         let object = client
             .get(&path, &[])
             .await
@@ -130,43 +138,29 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
         ("labelSelector", args.label_selector.as_deref()),
         ("fieldSelector", args.field_selector.as_deref()),
     ];
-    let (mut items, more) = list(&client, &path, &selectors, limit, &resource.kind)
+    let (from, want) = (args.from.as_deref(), limit as usize);
+    let target = (path.as_str(), resource.kind.as_str());
+    let mut listed = list(&client, target, &selectors, from, want, |item| item)
         .await
         .map_err(|err| call.failed(err))?;
-    let truncated = fit(&mut items) || more;
-    let mut payload = json!({ "kind": resource.kind, "items": items, "truncated": truncated });
-    if truncated {
-        payload["hint"] = "narrow with namespace, name, label_selector or field_selector".into();
+    let cut = fit(&mut listed.items);
+    let (count, truncated) = (listed.items.len(), cut || listed.more);
+    let mut payload = json!({
+        "kind": resource.kind, "items": listed.items, "truncated": truncated,
+    });
+    match listed.next {
+        // The token leads past the items that did not fit, so it is kept back.
+        _ if cut && count > 0 => {
+            payload["hint"] = format!("1 MiB holds {count} of these; send that as `limit`").into();
+        }
+        Some(next) if !cut => {
+            payload["continue"] = next.into();
+            payload["hint"] = "send `continue` back with the same arguments for the rest".into();
+        }
+        _ if truncated => {
+            payload["hint"] = "narrow with namespace, name or a selector".into();
+        }
+        _ => {}
     }
-    let count = payload["items"].as_array().map_or(0, Vec::len);
     Ok(call.ok(&payload, Some(count), Some(truncated)))
-}
-
-/// Up to `limit` scrubbed items, and whether the cluster has more.
-pub(super) async fn list(
-    client: &ClusterClient,
-    path: &str,
-    selectors: &[(&str, Option<&str>)],
-    limit: u32,
-    kind: &str,
-) -> Result<(Vec<Value>, bool), ClusterError> {
-    let asked = limit.to_string();
-    let mut query = vec![("limit", asked.as_str())];
-    query.extend(selectors.iter().filter_map(|(k, v)| Some((*k, (*v)?))));
-    let mut list = client.get(path, &query).await?;
-    let more = list["metadata"]["continue"]
-        .as_str()
-        .is_some_and(|token| !token.is_empty());
-    let Value::Array(items) = list["items"].take() else {
-        return Err(ClusterError::Malformed);
-    };
-    // Not every API behind the server honours `limit`.
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let more = more || items.len() > limit;
-    let items = items
-        .into_iter()
-        .take(limit)
-        .map(|item| scrub(kind, item))
-        .collect();
-    Ok((items, more))
 }

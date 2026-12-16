@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::audit::latest_audit;
+use super::audit::calls_for_request;
 use super::env::state_pool;
 use super::gateway::{GatewayBuilder, TestGateway};
 
@@ -40,6 +40,11 @@ pub async fn boot(servers: &str, grants: &str) -> AgentGateway {
 impl AgentGateway {
     /// One JSON-RPC request, claiming `run` when given.
     pub async fn rpc(&self, run: Option<&str>, method: &str, params: Value) -> Value {
+        self.send(run, method, params).await.1
+    }
+
+    /// The answer, after the id the gateway gave the request.
+    async fn send(&self, run: Option<&str>, method: &str, params: Value) -> (String, Value) {
         let mut request = reqwest::Client::new()
             .post(format!("{}/mcp", self.gw.url))
             .bearer_auth(&self.token)
@@ -49,54 +54,35 @@ impl AgentGateway {
         }
         let response = request.send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        response.json().await.unwrap()
+        let request_id = response.headers()["x-request-id"].to_str().unwrap();
+        let request_id = request_id.to_owned();
+        (request_id, response.json().await.unwrap())
     }
 
     /// Call `tool` for `run`: `(code, payload)`, `code` being `ok`, a tool
     /// error's, or `invalid_arguments` for a JSON-RPC refusal. Asserts that
-    /// the call's audit row tells the same.
+    /// this very request has one audit row, which tells the same.
     pub async fn call(&self, run: Option<&str>, tool: &str, args: Value) -> (String, Value) {
-        let (code, payload) = self.dispatch_tool(run, tool, args).await;
-        let row = latest_audit(&self.gw.state_db, &self.subject, tool, tool).await;
-        let agrees = match row.outcome.as_str() {
-            "success" | "dry_run" => code == "ok",
-            outcome => code == outcome,
+        let params = json!({ "name": tool, "arguments": args });
+        let (request_id, answer) = self.send(run, "tools/call", params).await;
+        let (code, payload) = read_answer(&answer);
+        let rows = calls_for_request(&self.gw.state_db, &request_id).await;
+        let [(outcome, _)] = &rows[..] else {
+            panic!("{tool} {request_id}: {} audit rows", rows.len());
         };
-        assert!(
-            agrees,
-            "{tool} answered {code}, its audit row says {}",
-            row.outcome
-        );
+        let expected = match outcome.as_str() {
+            "success" | "dry_run" => "ok",
+            refused => refused,
+        };
+        assert_eq!(code, expected, "{tool}: its audit row says {outcome}");
         (code, payload)
-    }
-
-    async fn dispatch_tool(&self, run: Option<&str>, tool: &str, args: Value) -> (String, Value) {
-        let answer = self
-            .rpc(
-                run,
-                "tools/call",
-                json!({ "name": tool, "arguments": args }),
-            )
-            .await;
-        if answer["error"]["code"] == -32602 {
-            return ("invalid_arguments".into(), answer["error"].clone());
-        }
-        let text = answer["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no content in {answer}"));
-        let payload: Value = serde_json::from_str(text).unwrap();
-        if answer["result"]["isError"] == true {
-            let error = payload.get("error").unwrap_or(&payload).clone();
-            return (error["code"].as_str().unwrap().into(), error);
-        }
-        ("ok".into(), payload)
     }
 
     /// Everything the state DB holds about this account, as text: what a
     /// minted value must never appear in.
     pub async fn stored_text(&self) -> String {
         let mut out = String::new();
-        for table in ["audit_calls", "audit_call_intents", "minted_credentials"] {
+        for table in ["audit_calls", "audit_call_intents"] {
             let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT row_to_json(t)::text FROM {table} t WHERE user_sub = $1"
             )))
@@ -108,4 +94,19 @@ impl AgentGateway {
         }
         out
     }
+}
+
+fn read_answer(answer: &Value) -> (String, Value) {
+    if answer["error"]["code"] == -32602 {
+        return ("invalid_arguments".into(), answer["error"].clone());
+    }
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no content in {answer}"));
+    let payload: Value = serde_json::from_str(text).unwrap();
+    if answer["result"]["isError"] == true {
+        let error = payload.get("error").unwrap_or(&payload).clone();
+        return (error["code"].as_str().unwrap().into(), error);
+    }
+    ("ok".into(), payload)
 }

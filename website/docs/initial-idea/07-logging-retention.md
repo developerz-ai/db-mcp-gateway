@@ -46,7 +46,7 @@ Every target call writes an intent — reads and writes alike (owner decision, p
 | `ip` | Request socket, as text |
 | `server_name`, `database_name` | Logical names (for a cluster tool, `database_name` is the namespace, `*` when the call spans the cluster); NULL for tools that address neither, or when the arguments never parsed |
 | `db_type` | `postgres` / `mongo` / `redis` / `kubernetes` (the configured `server.kind`, so a YugabyteDB target records `postgres`); NULL when no backend kind was resolved: tools that take no server, and a `run_scoped: true` refusal ([03](03-mcp-tools.md#run_scoped)), which comes before the server is looked up |
-| `tool` | `run_query`, `describe_schema`, …; `mint_sweep` for a credential the gateway ended by itself, under `user_sub` `dbmcp-system:mint-sweep` ([15 §Minting](15-clusters-and-minting.md#minting)); `unknown` for an unknown or missing tool name |
+| `tool` | `run_query`, `describe_schema`, …; `unknown` for an unknown or missing tool name |
 | `sql` | What the call read: the agent's `sql` argument for `run_query` / `explain` — a SQL statement on Postgres, the JSON command document on Mongo, the JSON argv array on Redis (e.g. `["HGETALL","user:1"]`), as sent; `schema.table` for `sample_table` / `table_stats` (on Mongo, `sample_table` stores the `find` it runs, e.g. `{"find":"events","filter":{}}`); `schema` or `schema.table` for `describe_schema` (`database[.collection]` on Mongo); the target `request_id` for `cancel_query`; NULL for tools that read no table |
 | `sql_truncated` | `sql` was cut at the 64 KiB stored-SQL cap (on a character boundary) — one huge statement must not make a huge row in the store or the SIEM export |
 | `sql_sha256` | SHA-256 of the stored `sql` (NULL without `sql`), set by a `BEFORE INSERT` trigger in the state DB whatever the writer sent, so every insert path — completion row, reaper, an older release mid-rollout — carries a digest that matches; `get_query_history`'s hash filter seeks it through `audit_calls_history_sha_idx`. Migrations 0026 (column, trigger, backfill) / 0027 (index) |
@@ -85,7 +85,7 @@ Every target call writes an intent — reads and writes alike (owner decision, p
 | `audit_unavailable` | dispatch | The audit store refused a write; the drop-guard retry records it |
 | `stale_fence` | tool | A `run_query` write or `advance_fence` whose write-fence epoch is below the recorded one ([03 §Write fences](03-mcp-tools.md#write-fences)); nothing reached the target |
 | `not_found` | tool | The cluster holds no such object or resource |
-| `conflict` | tool | The object changed, is busy or already holds the value, or the run holds as many live credentials as it may; nothing was overwritten |
+| `conflict` | tool | The object changed or already holds the value; nothing was overwritten |
 | `unsafe_operation` | tool | Allowed by the grant, refused for its effect ([15 §Acting](15-clusters-and-minting.md#acting)); nothing changed |
 | `abandoned` | reaper | An intent never got a completion row |
 
@@ -131,7 +131,6 @@ The MySQL permissions store is not pruned — neither its `permissions_audit` ta
 | `sessions` (incl. revoked rows — the session denylist) | auth GC, every 5 min | `expires_at` + 1 h grace; `SESSION_TTL_HOURS` ≤ 168 |
 | `oauth_refresh_tokens`, `oauth_refresh_rotated` | auth GC, every 5 min | chain birth + `REFRESH_TTL_DAYS` (default 1, ≤ 366) |
 | `oauth_clients` | auth GC, every 5 min | 90 days after last use (1 h if never authorised) |
-| `minted_credentials` (never the token) | the mint sweep, every 30 s | 30 days after the credential ended; a live row stays until it has ([15 §Minting](15-clusters-and-minting.md#minting)) |
 | `permissions_grants` (revoked), `permissions_users` / `permissions_databases` (soft-deleted) | hourly pruner, after `permissions_audit` | `revoked_at` / `deleted_at` + `AUDIT_RETENTION_DAYS`; live rows are never touched |
 | Pending OAuth flows, auth codes, session cache | process memory, TTL-swept | minutes; gone on restart |
 
@@ -175,7 +174,7 @@ order by occurred_at desc;
 ## What is *not* in the audit log
 
 - The DB password / connection string. Never.
-- A minted token or secret value. A mint's row holds the service account, namespace and expiry.
+- A minted token or secret value. A mint's row holds the service account, the namespace and the life asked for.
 - Result row contents. Counts only.
 - Anything that would re-identify a user beyond what's already in the session.
 

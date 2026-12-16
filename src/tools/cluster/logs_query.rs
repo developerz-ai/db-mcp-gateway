@@ -7,15 +7,15 @@ use serde_json::{Value, json};
 
 use crate::authz::CLUSTER_WIDE_TARGET;
 use crate::exec::Access;
-use crate::exec::k8s::get_backend_json;
 use crate::exec::k8s::selector::{Matcher, log_query};
+use crate::exec::k8s::{ClusterError, get_backend_json};
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
-use crate::tools::audit_dispatch::{OutcomeCode, reject_arguments};
+use crate::tools::audit_dispatch::reject_arguments;
 
 use super::call::{Answer, Call, RESULT_MAX_BYTES, audited, budget, fit, header};
-use super::metrics_query::{endpoint, not_configured, not_confined};
+use super::metrics_query::{endpoint, not_configured, not_confined, result_of, series_of};
 
 const TOOL: &str = crate::mcp::protocol::LOGS_QUERY_TOOL;
 const DEFAULT_LINES: u32 = 100;
@@ -125,42 +125,49 @@ async fn compute(
     let answer = get_backend_json(cluster.target, url, &params, wait, 4 * RESULT_MAX_BYTES)
         .await
         .map_err(|err| call.failed(err))?;
-    let data = &answer["data"];
-    let mut rows = match data["resultType"].as_str() {
-        Some("streams") => lines_of(&data["result"]),
+    let limit = limit as usize;
+    let read = if answer["data"]["resultType"] == "streams" {
+        result_of(answer).and_then(|(_, streams)| newest_lines(&streams, limit))
+    } else {
         // A metric query (free LogQL only): its series as they are.
-        Some(_) => data["result"].as_array().cloned().unwrap_or_default(),
-        None => {
-            return Err(super::failure::refused(
-                OutcomeCode::Internal,
-                "the log backend answered something the gateway cannot read",
-                "report the request_id to the operator",
-            ));
-        }
+        series_of(answer).map(|(_, mut series)| {
+            let more = series.len() > limit;
+            series.truncate(limit);
+            (series, more)
+        })
     };
-    let truncated = rows.len() >= limit as usize;
-    rows.truncate(limit as usize);
-    let truncated = fit(&mut rows) || truncated;
+    let (mut rows, more) = read.ok_or_else(|| call.failed(ClusterError::Malformed))?;
+    let truncated = fit(&mut rows) || more;
     let count = rows.len();
     let payload = json!({ "query": query, "lines": rows, "truncated": truncated });
     Ok(call.ok(&payload, Some(count), Some(truncated)))
 }
 
-/// Every stream's lines in one list, newest first.
-fn lines_of(streams: &Value) -> Vec<Value> {
-    let mut lines: Vec<(u128, Value)> = Vec::new();
-    for stream in streams.as_array().into_iter().flatten() {
-        for entry in stream["values"].as_array().into_iter().flatten() {
-            let at = entry[0]
-                .as_str()
-                .and_then(|ns| ns.parse().ok())
-                .unwrap_or(0);
-            let line = json!({ "ts_ns": entry[0], "labels": stream["stream"], "line": entry[1] });
-            lines.push((at, line));
+/// The newest `limit` lines of all streams together, as many as the result
+/// cap may hold, and whether there may be more. `None` for streams that are
+/// not what Loki sends.
+fn newest_lines(streams: &[Value], limit: usize) -> Option<(Vec<Value>, bool)> {
+    let mut entries = Vec::new();
+    for stream in streams {
+        let labels = &stream["stream"];
+        let labels_size = labels.is_object().then(|| labels.to_string().len())?;
+        for entry in stream["values"].as_array()? {
+            let (at, line) = (entry[0].as_str()?, entry[1].as_str()?);
+            entries.push((at.parse::<u64>().ok()?, line, labels, labels_size));
         }
     }
-    lines.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    lines.into_iter().map(|(_, line)| line).collect()
+    entries.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+    let (mut lines, mut size) = (Vec::new(), 0);
+    for (at, line, labels, labels_size) in entries.iter().take(limit) {
+        // Every line repeats its stream's labels, so a small answer can grow
+        // far past the cap: weigh a line before copying them.
+        size += labels_size + line.len();
+        if size > RESULT_MAX_BYTES {
+            return Some((lines, true));
+        }
+        lines.push(json!({ "ts_ns": at.to_string(), "labels": labels, "line": line }));
+    }
+    Some((lines, entries.len() >= limit))
 }
 
 #[cfg(test)]
@@ -169,14 +176,47 @@ mod tests {
 
     #[test]
     fn lines_of_all_streams_are_merged_newest_first() {
-        let streams = json!([
-            { "stream": { "pod": "a" }, "values": [["30", "c"], ["10", "a"]] },
-            { "stream": { "pod": "b" }, "values": [["20", "b"]] },
-        ]);
-        let lines = lines_of(&streams);
+        let streams = [
+            json!({ "stream": { "pod": "a" }, "values": [["30", "c"], ["10", "a"]] }),
+            json!({ "stream": { "pod": "b" }, "values": [["20", "b"]] }),
+        ];
+        let (lines, more) = newest_lines(&streams, 9).unwrap();
         let text: Vec<_> = lines.iter().map(|l| l["line"].as_str().unwrap()).collect();
-        assert_eq!(text, ["c", "b", "a"]);
-        assert_eq!(lines[1]["labels"]["pod"], "b");
-        assert!(lines_of(&Value::Null).is_empty());
+        assert_eq!((text, more), (vec!["c", "b", "a"], false));
+        assert_eq!(
+            lines[1],
+            json!({ "ts_ns": "20", "labels": { "pod": "b" }, "line": "b" })
+        );
+        let (lines, more) = newest_lines(&streams, 2).unwrap();
+        assert_eq!((lines.len(), more), (2, true));
+    }
+
+    /// 16 KiB of labels on 5,000 one-byte lines would be 78 MiB.
+    #[test]
+    fn labels_are_weighed_before_they_are_copied() {
+        let values: Vec<Value> = (0..5000).map(|n| json!([n.to_string(), "x"])).collect();
+        let labels = json!({ "big": "l".repeat(16 * 1024) });
+        let (lines, more) =
+            newest_lines(&[json!({ "stream": labels, "values": values })], 5000).unwrap();
+        assert!(
+            more && lines.len() <= RESULT_MAX_BYTES / (16 * 1024),
+            "{}",
+            lines.len()
+        );
+        assert_eq!(lines[0]["ts_ns"], "4999");
+    }
+
+    #[test]
+    fn a_stream_of_another_shape_is_refused() {
+        for stream in [
+            json!({}),
+            json!({ "stream": {} }),
+            json!({ "stream": {}, "values": [[1, "x"]] }),
+            json!({ "stream": {}, "values": [["1"]] }),
+            json!({ "stream": "a", "values": [] }),
+        ] {
+            let read = newest_lines(std::slice::from_ref(&stream), 9);
+            assert!(read.is_none(), "{stream}");
+        }
     }
 }

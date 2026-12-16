@@ -1,6 +1,7 @@
 //! What a failed or refused cluster call answers: its outcome code, its next
 //! step, and, for a change, whether it may have happened.
 
+use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
 use crate::exec::k8s::ClusterError;
 use crate::tools::audit_dispatch::{
     OutcomeCode, Reply, WriteEffect, WriteState, elapsed_ms_since, error_outcome,
@@ -45,7 +46,7 @@ impl Call<'_> {
     /// A failed read.
     pub fn failed(&self, err: ClusterError) -> Refused {
         let (code, hint) = match err {
-            ClusterError::Invalid | ClusterError::TooLarge => {
+            ClusterError::Invalid | ClusterError::TooLarge | ClusterError::Expired => {
                 return self.invalid(&err.to_string());
             }
             ClusterError::Config(field) => {
@@ -71,14 +72,22 @@ impl Call<'_> {
         outcome
     }
 
-    /// A failed change that may nevertheless have happened.
+    /// A failed change that may nevertheless have happened. Where it may, the
+    /// answer says to check before sending it again, whatever hint is set here.
     pub fn failed_write(&self, err: ClusterError) -> Refused {
         let state = if err.may_have_applied() {
             WriteState::Unknown
         } else {
             WriteState::NotApplied
         };
-        let mut outcome = self.failed(err);
+        // The answer was too large, not the request: nothing to narrow.
+        let mut outcome = self.failed(match err {
+            ClusterError::TooLarge => ClusterError::Malformed,
+            err => err,
+        });
+        if let (WriteState::Unknown, Some(message)) = (state, &mut outcome.error_message) {
+            message.push_str(&format!(" ({WRITE_MAY_HAVE_COMMITTED})"));
+        }
         with_state(&mut outcome, state);
         outcome
     }

@@ -36,7 +36,7 @@ pub enum OutcomeCode {
     /// The object changed since it was read, or is already there.
     Conflict,
     /// Granted, but its effect is one the gateway never causes (a deleted
-    /// claim, a pod nothing replaces, a role that reaches too far).
+    /// claim, a restart that replaces nothing, a token that lives too long).
     UnsafeOperation,
 }
 
