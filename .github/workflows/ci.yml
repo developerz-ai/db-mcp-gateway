@@ -819,7 +819,7 @@ jobs:
   # so the short-SHA + main tags are pullable from whichever Image Updater (or
   # any external client) is configured to read.
   merge:
-    needs: [build, gate, changes, fmt, clippy, test, yugabyte, deploy, audit, image-check, msrv, website, secret-scan, scripts, public-tree]
+    needs: [build, gate, changes, fmt, clippy, test, yugabyte, deploy, audit, image-check, k8s, msrv, website, secret-scan, scripts, public-tree]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.gate.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
