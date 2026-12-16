@@ -9,6 +9,7 @@
 //! serialize a `crate::config::Server` to the wire.
 
 mod advance_fence;
+mod advertised;
 mod args;
 pub mod audit_dispatch;
 pub mod cancel_query;
@@ -80,6 +81,7 @@ pub(crate) fn db_type_for_server(config: &ConfigFile, server_name: &str) -> Opti
 /// connection* from being pinned by an oversized ask.
 pub(crate) const GATEWAY_ROW_LIMIT_CEILING: u32 = 100_000;
 
+pub use advertised::advertised;
 pub use audit_dispatch::{RequestContext, Upstream, UpstreamClaim};
 pub use context::ToolCtx;
 

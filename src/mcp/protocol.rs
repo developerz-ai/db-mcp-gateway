@@ -136,9 +136,16 @@ pub struct ToolsListResult {
     pub tools: Vec<Tool>,
 }
 
-/// The `tools/list` payload (built in `super::tool_list`). Static, so its JSON
-/// schemas are built once per process rather than on every call.
+/// The `tools/list` payload (built in `super::tool_list`) of a caller who can
+/// write somewhere, and of any caller in doubt. Static, so its JSON schemas
+/// are built once per process rather than on every call.
 pub static TOOLS_LIST: LazyLock<ToolsListResult> = LazyLock::new(ToolsListResult::build);
+
+/// [`TOOLS_LIST`] for a caller who cannot write to any configured database:
+/// the same tools, the query ones annotated read-only. `crate::tools::advertised`
+/// picks between the two.
+pub static READ_ONLY_TOOLS_LIST: LazyLock<ToolsListResult> =
+    LazyLock::new(ToolsListResult::build_read_only);
 
 #[derive(Debug, Serialize)]
 pub struct CallToolResult {

@@ -9,7 +9,8 @@
 //! name was probed.
 //!
 //! Also owns [`SafeDatabaseView`], the per-database view `list_servers` and
-//! `whoami` reuse, so all three report the same thing for one database.
+//! `whoami` reuse, so all three report the same thing for one database; its
+//! `writes` also decides the `tools/list` hints (`super::advertised`).
 
 use std::time::Instant;
 

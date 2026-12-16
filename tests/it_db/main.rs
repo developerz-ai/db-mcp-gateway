@@ -151,6 +151,7 @@ mod tool_args_edge_e2e;
 mod tool_dispatch_coverage;
 mod tool_error_codes_e2e;
 mod tool_errors_body_e2e;
+mod tools_list_hints_e2e;
 mod transport_wave2_admin_databases;
 mod two_replicas_real_db;
 mod whoami_e2e;

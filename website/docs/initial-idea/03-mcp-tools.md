@@ -19,10 +19,19 @@ Protocol revision `2025-06-18` only. `initialize` answers `protocolVersion`, `ca
 | Tools | `readOnlyHint` | `destructiveHint` | `openWorldHint` |
 |---|---|---|---|
 | `list_servers`, `list_databases`, `describe_schema`, `sample_table`, `get_query_history`, `table_stats`, `db_activity`, `whoami` | `true` | — | `false` |
-| `explain` (`analyze` executes the statement), `cancel_query` (stops a running statement), `advance_fence` (records a write-fence epoch) | `false` | `false` | `false` |
-| `run_query` (a `query_write` grant lets `UPDATE` / `DELETE` through) | `false` | `true` | `false` |
+| `cancel_query` (stops a running statement), `advance_fence` (records a write-fence epoch) | `false` | `false` | `false` |
+| `explain`, caller who can write (`analyze` executes the statement) | `false` | `false` | `false` |
+| `run_query`, caller who can write (a `query_write` grant lets `UPDATE` / `DELETE` through) | `false` | `true` | `false` |
+| `run_query`, `explain`, caller who cannot write anywhere | `true` | — | `false` |
 
-The committed snapshot `tests/data/mcp/{initialize,tools_list}.json` is the reviewed form of both payloads; `tests/it_offline/mcp_surface.rs` fails on any drift (`UPDATE_MCP_FIXTURES=1` regenerates it).
+**The hints of `run_query` and `explain` follow the caller.** A client that gates unattended calls on the hints would otherwise hold every `SELECT` of a caller the gateway only lets read. "Can write" is the `writes` field of [`list_databases`](#list_databases), true for at least one configured database: an unexpired `query_write` grant, YAML or DB, that covers a Postgres database with a `write_role`. A `query_write` grant that covers no such database does not count, because no write can reach a target through it. Without one, neither tool can change a target database. On Postgres a data write is refused (`forbidden_sql`; `forbidden` when a `query_write` grant covers a database without a `write_role`) and what passes runs as the read `role` in a `READ ONLY` transaction, the statement `explain` with `analyze: true` executes included. On Mongo and Redis only read commands pass, whatever the grant. One effect stays outside the hint: under a `query_write` grant on a database without a `write_role`, a [fenced](#write-fences) `run_query` write is refused `forbidden` and never sent, but may still record its epoch in the gateway's state database. Names, order, titles, descriptions and schemas are the same for every caller; so are all other hints.
+
+- **In doubt, the mutating hints.** When the caller's DB grants cannot be read, or do not arrive within 2 s, the answer is the list of a caller who can write, and a warning in the log. `tools/list` never fails over it. A service account's grants are YAML only ([14-service-tokens](14-service-tokens.md)), so its hints do not depend on the permissions store.
+- **A grant change shows in the next `tools/list`**, as soon as it would show in a tool call: the list reads the same permissions cache ([12-dynamic-permissions](12-dynamic-permissions.md#cache-invalidation)) and remembers nothing per session. The gateway does not push `notifications/tools/list_changed`, so a client that keeps a list across a change keeps stale hints, in either direction. It must not share one caller's list with another.
+- **Enforcement never reads the hints.** Grants are evaluated on every call, so a stale or ignored hint changes neither what runs nor what is refused.
+- `tools/list` is not a tool call: it writes no audit row.
+
+The committed snapshot `tests/data/mcp/{initialize,tools_list}.json` is the reviewed form of both payloads, the list being the one of a caller who can write; `tools_list_read_only_hints.json` holds the annotations a caller who cannot write gets instead. `tests/it_offline/mcp_surface.rs` fails on any drift (`UPDATE_MCP_FIXTURES=1` regenerates them).
 
 ## Tools
 

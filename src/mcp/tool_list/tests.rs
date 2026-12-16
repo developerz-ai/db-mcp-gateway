@@ -1,0 +1,53 @@
+use serde_json::{Value, json};
+
+use crate::mcp::protocol::{
+    GET_QUERY_HISTORY_TOOL, LIST_SERVERS_TOOL, READ_ONLY_TOOLS_LIST, TOOLS_LIST, ToolsListResult,
+};
+
+fn tools(list: &ToolsListResult) -> Vec<Value> {
+    let value = serde_json::to_value(list).unwrap();
+    value["tools"].as_array().unwrap().clone()
+}
+
+#[test]
+fn list_servers_comes_first() {
+    assert_eq!(tools(&TOOLS_LIST)[0]["name"], LIST_SERVERS_TOOL);
+}
+
+/// `additionalProperties: false` hides any argument the schema omits, so
+/// history pagination must be advertised explicitly.
+#[test]
+fn get_query_history_advertises_cursor_reason_and_limit_ceiling() {
+    let tools = tools(&TOOLS_LIST);
+    let history = tools
+        .iter()
+        .find(|t| t["name"] == GET_QUERY_HISTORY_TOOL)
+        .expect("get_query_history advertised");
+    let props = &history["inputSchema"]["properties"];
+    assert_eq!(props["cursor"]["type"], "string");
+    assert_eq!(props["limit"]["maximum"], 1000);
+    assert_eq!(props["reason"]["type"], "string");
+}
+
+/// The two lists are one surface: swapping the annotations back yields the
+/// same tools, in the same order, with the same text and schemas.
+#[test]
+fn the_read_only_list_differs_only_in_the_hints_of_the_query_tools() {
+    let mutating = tools(&TOOLS_LIST);
+    let read_only = tools(&READ_ONLY_TOOLS_LIST);
+    assert_eq!(mutating.len(), read_only.len());
+
+    let mut changed = Vec::new();
+    for (before, mut after) in mutating.into_iter().zip(read_only) {
+        if before["annotations"] != after["annotations"] {
+            assert_eq!(
+                after["annotations"],
+                json!({ "readOnlyHint": true, "openWorldHint": false })
+            );
+            changed.push(before["name"].clone());
+            after["annotations"] = before["annotations"].clone();
+        }
+        assert_eq!(before, after);
+    }
+    assert_eq!(changed, [json!("explain"), json!("run_query")]);
+}
