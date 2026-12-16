@@ -128,6 +128,7 @@ fn target(port: u16, tls: Tls, tls_ca_file: Option<PathBuf>) -> (Server, Databas
         port,
         tls,
         tls_ca_file,
+        kubernetes: None,
         pool: None,
         databases: vec![database.clone()],
     };

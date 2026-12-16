@@ -118,7 +118,7 @@ Pagination deliberately does *not* apply to the resolver's read: `authz::loader`
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/admin/v1/users` | Register a user (SSO subject + email + cached groups). A `service:*` subject is rejected (400) — a service token's authority is its YAML group only ([14](14-service-tokens.md)) |
+| `POST` | `/admin/v1/users` | Register a user (SSO subject + email + cached groups). A `service:*` or `dbmcp-system:*` subject is rejected (400) — a service token's authority is its YAML group only ([14](14-service-tokens.md)) |
 | `GET` | `/admin/v1/users` | List users |
 | `GET` | `/admin/v1/users/:id` | Fetch one user |
 | `PATCH` | `/admin/v1/users/:id` | Update (e.g. refresh group cache) |

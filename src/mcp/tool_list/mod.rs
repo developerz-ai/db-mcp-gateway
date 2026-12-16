@@ -4,6 +4,9 @@
 //! website/docs/initial-idea/03-mcp-tools.md.
 
 mod catalog;
+mod cluster;
+mod cluster_act;
+mod mint;
 mod query;
 
 use super::protocol::{EXPLAIN_TOOL, RUN_QUERY_TOOL, ToolAnnotations, ToolsListResult};
@@ -40,6 +43,24 @@ impl ToolsListResult {
                 query::cancel_query(),
                 catalog::whoami(),
             ],
+        }
+    }
+
+    pub(super) fn build_cluster_read() -> Self {
+        Self {
+            tools: cluster::tools(),
+        }
+    }
+
+    pub(super) fn build_cluster_act() -> Self {
+        Self {
+            tools: cluster_act::tools(),
+        }
+    }
+
+    pub(super) fn build_mint() -> Self {
+        Self {
+            tools: mint::tools(),
         }
     }
 

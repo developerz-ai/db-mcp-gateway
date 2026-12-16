@@ -202,6 +202,7 @@ mod tests {
             port: 6379,
             tls: Tls::Insecure,
             tls_ca_file: None,
+            kubernetes: None,
             pool: None,
             databases: vec![],
         };

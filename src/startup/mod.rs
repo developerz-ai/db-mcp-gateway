@@ -15,7 +15,8 @@ mod shutdown;
 mod state_db;
 
 pub(crate) use background::{
-    AuthGcTargets, spawn_audit_pruner, spawn_audit_reaper, spawn_auth_state_gc, spawn_fence_sweeper,
+    AuthGcTargets, spawn_audit_pruner, spawn_audit_reaper, spawn_auth_state_gc,
+    spawn_fence_sweeper, spawn_mint_sweeper,
 };
 pub(crate) use boot::build_app_state;
 pub(crate) use logging::{init_logging, spawn_dropped_lines_exporter};

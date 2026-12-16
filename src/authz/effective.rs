@@ -137,7 +137,9 @@ pub fn evaluate_effective_at(
     ))
 }
 
-/// Every action a grant can name, in hierarchy order — the questions
+/// Every action a grant can name on a database's rows or schema, in hierarchy
+/// order (`mint` and the cluster actions are listed by `tools::capabilities`)
+///: the questions
 /// [`held_actions`] asks [`evaluate_effective`].
 pub const ALL_ACTIONS: [Action; 4] = [
     Action::SchemaRead,

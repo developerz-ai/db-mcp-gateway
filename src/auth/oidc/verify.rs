@@ -7,7 +7,7 @@ use super::helpers::claim_is_true;
 use super::jwks::{self, JwksCache, Probe};
 use super::{OidcClient, VerifiedIdentity, discovery::get_json, groups};
 use crate::auth::errors::AuthError;
-use crate::auth::session::is_service_subject;
+use crate::auth::session::is_reserved_subject;
 
 impl OidcClient {
     pub(super) async fn verify_id_token(
@@ -57,7 +57,7 @@ impl OidcClient {
             .and_then(|v| v.as_str())
             .ok_or(AuthError::IdToken)?
             .to_string();
-        if is_service_subject(&sub) {
+        if is_reserved_subject(&sub) {
             // The subject itself stays out of the log: it is IdP-controlled.
             tracing::warn!(
                 "ID token subject uses the reserved service-account prefix; login refused"

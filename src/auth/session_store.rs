@@ -15,7 +15,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::errors::AuthError;
-use super::session::{Identity, Session, SessionId, is_service_subject};
+use super::session::{Identity, Session, SessionId, is_reserved_subject};
 use super::session_cache::{Cached, Inactive, SessionCache, SessionCacheConfig};
 use crate::state::sessions::{self, NewSession};
 
@@ -160,7 +160,7 @@ impl SessionStore {
         };
         let session = Session::from(row);
         // A row minted for a reserved subject before IdP logins were checked.
-        let reason = if is_service_subject(&session.user_sub) {
+        let reason = if is_reserved_subject(&session.user_sub) {
             Some(Inactive::Unknown)
         } else {
             session.inactive(Utc::now())

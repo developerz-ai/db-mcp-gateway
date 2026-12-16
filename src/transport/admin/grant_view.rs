@@ -59,6 +59,9 @@ pub(super) fn grant_json(
     if let Some(profile) = &grant.profile {
         out.insert("profile".into(), json!(profile));
     }
+    if let Some(scope) = &grant.scope {
+        out.insert("scope".into(), json!(scope));
+    }
     if let Some(at) = grant.expires_at {
         out.insert("expires_at".into(), json!(at));
         out.insert("expired".into(), json!(!grant.is_live_at(now)));

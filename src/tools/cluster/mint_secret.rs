@@ -1,0 +1,150 @@
+//! `mint_secret`: a random value written straight into a Secret. The answer
+//! names it and gives a fingerprint; nobody, the caller included, sees the
+//! value. A key that exists is never replaced: that would be a rotation, and
+//! whoever still uses the old value would break.
+
+use base64::Engine;
+use secrecy::ExposeSecret;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::exec::Access;
+use crate::exec::k8s::name::{is_data_key, is_subdomain};
+use crate::exec::k8s::resource::namespaced_path;
+use crate::exec::k8s::token::SECRET_PREFIX;
+use crate::exec::k8s::{ClusterError, Write};
+use crate::mcp::jsonrpc::Response;
+use crate::mint::random_value;
+use crate::tools::ToolCtx;
+use crate::tools::args::parse_arguments;
+use crate::tools::audit_dispatch::{OutcomeCode, reject_arguments};
+
+use super::call::{Answer, Call, audited, header};
+use super::failure::{refused, with_state};
+
+const TOOL: &str = crate::mcp::protocol::MINT_SECRET_TOOL;
+/// Hex digits of the value's SHA-256 shown. The value holds 256 random bits,
+/// so no prefix of its digest helps to find it.
+const FINGERPRINT_HEX: usize = 16;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    server: String,
+    namespace: String,
+    secret: String,
+    key: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
+    let args: Arguments = match parse_arguments(arguments) {
+        Ok(args) => args,
+        Err(message) => return reject_arguments(ctx, id, TOOL, &message).await,
+    };
+    let what = format!(
+        "mint secret subject={}/{} scope={} expires=never",
+        args.secret, args.key, args.namespace
+    );
+    let reason = args.reason.as_deref();
+    let header = header(ctx, TOOL, &args.server, &args.namespace, &what, reason);
+    let args = &args;
+    audited(ctx, id, header, |call| compute(call, args)).await
+}
+
+async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
+    let (cluster, _run_id) = call.mint(&args.server, &args.namespace)?;
+    if !is_subdomain(&args.secret) || args.secret.starts_with(SECRET_PREFIX) {
+        return Err(call.invalid("`secret` is not a usable Secret name"));
+    }
+    if !is_data_key(&args.key) {
+        return Err(call.invalid("`key` must match ^[A-Za-z0-9._-]+$"));
+    }
+    let path = |name| {
+        namespaced_path("v1", &args.namespace, "secrets", name).map_err(|err| call.unsent(err))
+    };
+    let (secret_path, secrets_path) = (path(Some(args.secret.as_str()))?, path(None)?);
+    let Some(value) = random_value() else {
+        return Err(refused(
+            OutcomeCode::Internal,
+            "no random source",
+            "report the request_id to the operator",
+        ));
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(value.expose_secret());
+    let client = call.open(&cluster, Access::ReadWrite).await?;
+    let created = match client.get(&secret_path, &[]).await {
+        Err(ClusterError::NotFound) => {
+            // A Secret that appears meanwhile makes this a conflict.
+            let secret = json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": { "name": args.secret },
+                "type": "Opaque",
+                "data": { args.key.as_str(): encoded },
+            });
+            client
+                .write(Write::Create, &secrets_path, &secret, false)
+                .await
+        }
+        Err(err) => return Err(call.unsent(err)),
+        Ok(existing) => {
+            if existing["type"] != "Opaque" {
+                return Err(call.unsafe_operation(
+                    "only an Opaque Secret takes a minted key; other types are written by their \
+                     own controllers",
+                ));
+            }
+            if !existing["data"][&args.key].is_null() {
+                let mut outcome = refused(
+                    OutcomeCode::Conflict,
+                    "this key already holds a value; replacing it is a rotation, which this tool \
+                     never does",
+                    "use the existing value, or mint under a new key",
+                );
+                with_state(
+                    &mut outcome,
+                    crate::tools::audit_dispatch::WriteState::NotApplied,
+                );
+                return Err(outcome);
+            }
+            // The version ties the write to the Secret just judged, so a key
+            // added meanwhile is a conflict and never overwritten.
+            let patch = json!({
+                "metadata": { "resourceVersion": existing["metadata"]["resourceVersion"] },
+                "data": { args.key.as_str(): encoded },
+            });
+            client
+                .write(Write::MergePatch, &secret_path, &patch, false)
+                .await
+        }
+    };
+    created.map_err(|err| call.failed_write(err))?;
+    let payload = json!({
+        "secret": args.secret,
+        "namespace": args.namespace,
+        "key": args.key,
+        "fingerprint": fingerprint(value.expose_secret()),
+    });
+    Ok(call.changed(&payload, false))
+}
+
+fn fingerprint(value: &str) -> String {
+    let digest: String = Sha256::digest(value.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("sha256:{}", &digest[..FINGERPRINT_HEX])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fingerprint_is_the_head_of_the_digest() {
+        assert_eq!(fingerprint("abc"), "sha256:ba7816bf8f01cfea");
+    }
+}

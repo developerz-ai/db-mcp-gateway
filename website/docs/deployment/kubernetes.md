@@ -97,6 +97,61 @@ Validate the config before it reaches the cluster: `db-mcp-gateway --check --no-
 
 Every value is documented in [`values.yaml`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/helm/db-mcp-gateway/values.yaml). Pin the image by digest with `image.digest`.
 
+## Cluster access
+
+Only for a `kind: kubernetes` server ([config reference](config-reference.md#kubernetes)). The cluster's RBAC is the outer limit and the gateway's grants the inner one, so bind only the parts you grant. These are the rules the integration suite runs with (`tests/it_k8s/fixtures.yaml`):
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: dbmcp-gateway-read }        # cluster_read
+rules:
+  # `secrets` may be left out: k8s_get shows their key names only, and then
+  # answers permission_denied.
+  - apiGroups: [""]
+    resources: [pods, pods/log, services, endpoints, configmaps, secrets, events, nodes, namespaces,
+      persistentvolumeclaims, persistentvolumes, serviceaccounts, replicationcontrollers,
+      resourcequotas, limitranges]
+    verbs: [get, list]
+  - { apiGroups: [apps], resources: [deployments, statefulsets, daemonsets, replicasets], verbs: [get, list] }
+  - { apiGroups: [batch], resources: [jobs, cronjobs], verbs: [get, list] }
+  - { apiGroups: [autoscaling], resources: [horizontalpodautoscalers], verbs: [get, list] }
+  - { apiGroups: [policy], resources: [poddisruptionbudgets], verbs: [get, list] }
+  - { apiGroups: [networking.k8s.io], resources: [ingresses, networkpolicies], verbs: [get, list] }
+  - { apiGroups: [argoproj.io], resources: [applications], verbs: [get, list] }
+  - { apiGroups: [metrics.k8s.io], resources: [pods, nodes], verbs: [get, list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: dbmcp-gateway-act }         # cluster_act
+rules:
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, deployments/scale, statefulsets/scale]
+    verbs: [patch]
+  - { apiGroups: [""], resources: [pods], verbs: [delete] }
+  - { apiGroups: [batch], resources: [jobs], verbs: [create] }             # job_run
+  - { apiGroups: [""], resources: [pods/exec], verbs: [get, create] }      # k8s_exec
+  - { apiGroups: [argoproj.io], resources: [applications], verbs: [patch] } # argocd_sync
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: dbmcp-gateway-mint }        # mint
+rules:
+  - { apiGroups: [""], resources: [secrets], verbs: [get, create, patch, delete] }
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    resourceNames: [deployer]                 # the mint_service_accounts of the config
+    verbs: [create]
+```
+
+- Name every resource, as above, and do not use `"*"`: it also matches subresources such as `nodes/proxy`, which are far more than a read. For a custom resource, add a rule with its group and plural name.
+- The act and mint tools read an object before they change it, so the read role is needed beside them.
+- Bind `dbmcp-gateway-mint` with a `RoleBinding` in each namespace that mints, never cluster-wide: it can read and write every Secret where it is bound.
+- Where every grant is capped to some namespaces, bind the read and act roles with `RoleBinding`s there too. A fault in the gateway then still cannot reach further.
+- The gateway's own service account must not be in `mint_service_accounts`.
+
+Give the token and CA to the pod as files. The chart's `secretMounts` mounts a Secret of type `kubernetes.io/service-account-token`, which holds both `token` and `ca.crt`. Allow the API server (and Loki, Prometheus) in `networkPolicy.egress.targets`.
+
 ## Kustomize
 
 `deploy/kustomize/base` renders the chart's defaults as plain manifests (Deployment, two Services, NetworkPolicy, PodDisruptionBudget, generated ConfigMaps). An overlay sets the image tag, `gateway.env` (the `OIDC_*` variables), `config.yml`, narrows the NetworkPolicy, and creates the `db-mcp-gateway` and `db-mcp-gateway-tls` Secrets. Generated ConfigMap names carry a content hash, so a config change rolls the pods.

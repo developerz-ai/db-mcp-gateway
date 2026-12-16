@@ -7,8 +7,10 @@
 
 #![allow(dead_code)] // each test binary uses a different subset of helpers
 
+pub mod agent;
 pub mod audit;
 pub mod cleanup;
+pub mod cluster_stub;
 pub mod env;
 pub mod gateway;
 pub mod idp;

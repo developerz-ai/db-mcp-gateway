@@ -114,7 +114,7 @@ Comprehensive feature breakdown of db-mcp-gateway with technical benefits and im
 
 ### Complete MCP Tool Surface
 
-- **What it does:** Twelve MCP tools cover all database interaction patterns
+- **What it does:** Twelve MCP tools cover all database interaction patterns; sixteen more, listed only under grants of their own, cover clusters and short-lived credentials ([design](initial-idea/15-clusters-and-minting.md))
 - **Tools included:**
   - `list_servers` - Enumerate target servers visible to the caller
   - `list_databases` - Enumerate available databases on a server
@@ -128,6 +128,22 @@ Comprehensive feature breakdown of db-mcp-gateway with technical benefits and im
   - `db_activity` - The caller's own statements the gateway is running right now (`run_scoped: true`: refuse unless narrowed to the caller's run)
   - `whoami` - Your identity, groups, session expiry and grants
   - `cancel_query` - Cancel one of the caller's own running statements by `request_id` (same `run_scoped`)
+  - `k8s_get` - Kubernetes objects; a Secret answers its key names only
+  - `k8s_logs` - The tail of a container's log
+  - `k8s_events` - Recent events, newest first
+  - `k8s_top` - Current CPU and memory of pods or nodes
+  - `rollout_status` - Whether a workload finished rolling out
+  - `logs_query` - Loki, confined to a namespace
+  - `metrics_query` - Prometheus, confined to a namespace
+  - `k8s_restart` - Rolling restart of a workload
+  - `k8s_scale` - Set a replica count
+  - `k8s_delete_pod` - Delete a pod its controller replaces
+  - `argocd_sync` - Apply what an Argo CD Application already tracks
+  - `job_run` - Start a listed CronJob now
+  - `k8s_exec` - Run a listed command in a container
+  - `mint_kube_token` - A cluster token for a listed service account, at most an hour
+  - `mint_secret` - A random value written into a Secret, answered by fingerprint
+  - `release_mints` - End every token the run was given
 
 ### Multi-Database Support
 - **What it does:** Single gateway instance fronts PostgreSQL, YugabyteDB (YSQL, as a Postgres target), MongoDB and Redis-protocol targets (Redis, Dragonfly, Valkey, KeyDB). MongoDB and Redis are read-only; MySQL/MSSQL are rejected at boot — see [multi-db](usage/multi-db.md)

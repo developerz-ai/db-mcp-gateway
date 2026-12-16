@@ -5,7 +5,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use super::{Action, Constraints};
+use super::{Action, Constraints, GrantScope};
 
 /// Who a `permissions:` block applies to. YAML names exactly one of `group:`
 /// (an IdP group claim) or `user:` (one SSO subject).
@@ -96,6 +96,9 @@ impl TryFrom<PermissionSpec> for Permission {
 #[serde(deny_unknown_fields)]
 pub struct Grant {
     pub server: String,
+    /// Absent on a cluster grant, whose `scope:` says how far it reaches;
+    /// boot rejects a database grant without one.
+    #[serde(default)]
     pub database: String,
     pub action: Action,
     /// Per-grant constraints layered on top of the action. Optional in YAML;
@@ -111,6 +114,10 @@ pub struct Grant {
     /// `constraints` when the config is parsed; kept for display.
     #[serde(default)]
     pub profile: Option<String>,
+    /// How far a `cluster_read`, `cluster_act` or `mint` grant reaches.
+    /// Required there, refused on every other action (boot-checked).
+    #[serde(default)]
+    pub scope: Option<GrantScope>,
     /// DB grants only (`permissions_grants.expires_at`); YAML grants never
     /// expire. Evaluation ignores a grant at or past this instant.
     #[serde(skip)]
@@ -127,6 +134,7 @@ impl Grant {
             constraints,
             except: Vec::new(),
             profile: None,
+            scope: None,
             expires_at: None,
         }
     }

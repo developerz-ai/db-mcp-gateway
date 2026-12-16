@@ -288,6 +288,18 @@ The audit store refused a write; the call was refused (nothing is returned unaud
 
 A fenced `run_query` write, or an `advance_fence`, carried an epoch below the one recorded for its key: another holder took the work over, and the statement never reached the target. The fencing working as designed; not counted by any alert. A steady stream from one caller means it keeps writing after losing its lease — a caller bug. **Checks:** `audit_calls.error_message` names both epochs; `SELECT * FROM write_fences WHERE fence_key = '<key>'` on the state DB. See [spec 03 §Write fences](../website/docs/initial-idea/03-mcp-tools.md#write-fences).
 
+### `not_found`
+
+A cluster tool named an object or resource the cluster does not have. Nothing changed; not counted by any alert. See [spec 15](../website/docs/initial-idea/15-clusters-and-minting.md).
+
+### `conflict`
+
+A cluster or minting tool found the object changed, busy, or already holding the value, and overwrote nothing; or a run holds as many live tokens as it may (10, 100 an account). Not counted by any alert. **Checks:** many from one caller mean it retries without reading again, or mints without releasing. A `mint_sweep` row with this outcome is for you: the token was made on another cluster than the server's entry points at now. It ends by its own expiry within the hour; to end it sooner, delete the Secret the row names, there.
+
+### `unsafe_operation`
+
+The grant allowed the call; its effect is one the gateway never causes (a deleted claim, a pod nothing replaces, a token that outlives the request). Nothing changed; not counted by any alert.
+
 ### `rate_limited`
 
 HTTP 429, per-identity concurrency cap (`requests_shed_total{scope="identity"}`). Not an audit outcome. See [GatewayRequestsShed](#gatewayrequestsshed).

@@ -11,7 +11,7 @@ use super::schema::{
     ConstraintProfiles, LoggingBlock, Permission, PermissionSpec, Server, ServerSpec,
     ServiceAccount, ServiceAccountSpec, apply_constraint_profiles,
 };
-use super::secret::{SecretError, SiteSecretError};
+use super::secret::{Password, SecretError, SiteSecretError};
 use admin::AdminBlock;
 
 pub use admin::{AdminConfig, AdminGroup};
@@ -19,6 +19,7 @@ pub use error::ConfigFileError;
 pub use gateway::{Environment, GatewayBlock};
 
 mod admin;
+mod cluster;
 mod error;
 mod gateway;
 mod limits;
@@ -275,6 +276,9 @@ impl ConfigFile {
                 if let Some(write_password) = &db.write_password {
                     let _ = write_password.resolve()?;
                 }
+            }
+            if let Some(cluster) = &server.kubernetes {
+                let _ = Password::File(cluster.token_file.clone()).resolve()?;
             }
         }
         for account in &self.service_accounts {

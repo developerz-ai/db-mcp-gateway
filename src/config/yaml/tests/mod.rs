@@ -2,6 +2,7 @@
 
 mod admin_store;
 mod boot_rules;
+mod clusters;
 mod load;
 mod logging;
 mod parse_errors;

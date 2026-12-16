@@ -68,7 +68,7 @@ fn render(server: &Server, db: &Database, args: &RolesArgs) -> Result<String, Cl
         ServerKind::Postgres => postgres(server, db, args),
         ServerKind::Mongo => Ok(mongo(server, db)),
         ServerKind::Redis => redis(server, db),
-        ServerKind::Mysql | ServerKind::Mssql => Ok(format!(
+        ServerKind::Mysql | ServerKind::Mssql | ServerKind::Kubernetes => Ok(format!(
             "-- {}: {:?} is not a query target\n",
             label(server, db),
             server.kind

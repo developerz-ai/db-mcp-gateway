@@ -1,0 +1,163 @@
+# What `tests/it_k8s/` finds in its cluster: k3s applies this file at boot.
+# The `dbmcp-gateway-*` roles are the RBAC website/docs/deployment/kubernetes.md
+# gives an operator, so the suite proves those rules are enough.
+apiVersion: v1
+kind: Namespace
+metadata: { name: web }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: other }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: dbmcp }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: argocd }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: gateway, namespace: dbmcp }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: dbmcp-gateway-read }
+rules:
+  # `secrets` may be left out: k8s_get shows their key names only, and then
+  # answers permission_denied.
+  - apiGroups: [""]
+    resources: [pods, pods/log, services, endpoints, configmaps, secrets, events, nodes, namespaces,
+      persistentvolumeclaims, persistentvolumes, serviceaccounts, replicationcontrollers,
+      resourcequotas, limitranges]
+    verbs: [get, list]
+  - { apiGroups: [apps], resources: [deployments, statefulsets, daemonsets, replicasets], verbs: [get, list] }
+  - { apiGroups: [batch], resources: [jobs, cronjobs], verbs: [get, list] }
+  - { apiGroups: [autoscaling], resources: [horizontalpodautoscalers], verbs: [get, list] }
+  - { apiGroups: [policy], resources: [poddisruptionbudgets], verbs: [get, list] }
+  - { apiGroups: [networking.k8s.io], resources: [ingresses, networkpolicies], verbs: [get, list] }
+  - { apiGroups: [argoproj.io], resources: [applications], verbs: [get, list] }
+  - { apiGroups: [metrics.k8s.io], resources: [pods, nodes], verbs: [get, list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: dbmcp-gateway-act }
+rules:
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, deployments/scale, statefulsets/scale]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [get, create]
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: dbmcp-gateway-mint }
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, patch, delete]
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    resourceNames: [reader]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: dbmcp-gateway-read }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: dbmcp-gateway-read }
+subjects: [{ kind: ServiceAccount, name: gateway, namespace: dbmcp }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: dbmcp-gateway-act }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: dbmcp-gateway-act }
+subjects: [{ kind: ServiceAccount, name: gateway, namespace: dbmcp }]
+---
+# Bound in `web` alone: nothing can be minted in another namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: dbmcp-gateway-mint, namespace: web }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: dbmcp-gateway-mint }
+subjects: [{ kind: ServiceAccount, name: gateway, namespace: dbmcp }]
+---
+# The service account tokens are minted for: reads `web`, no Secrets.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: reader, namespace: web }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: reader, namespace: web }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view }
+subjects: [{ kind: ServiceAccount, name: reader, namespace: web }]
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db
+  namespace: web
+  annotations: { example.com/copy: k3s-canary-secret-value }
+type: Opaque
+stringData: { password: k3s-canary-secret-value }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: web, namespace: web }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: web } }
+  template:
+    metadata: { labels: { app: web } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sh, -c, "echo started; sleep 86400"]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: bare, namespace: web }
+spec:
+  terminationGracePeriodSeconds: 0
+  containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: report, namespace: web }
+spec:
+  schedule: "0 0 1 1 *"
+  suspend: true
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: ["true"] }]
+---
+# Enough of Argo CD's Application for the API server to take the patch; no
+# controller acts on it.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: { name: applications.argoproj.io }
+spec:
+  group: argoproj.io
+  scope: Namespaced
+  names: { kind: Application, plural: applications, singular: application }
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema: { type: object, x-kubernetes-preserve-unknown-fields: true }

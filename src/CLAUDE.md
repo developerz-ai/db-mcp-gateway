@@ -13,7 +13,8 @@ One reason to change per layer. Don't blur.
 | Auth | OIDC, JWT, session cache, service tokens, OAuth state (`src/auth/oauth/`) | `src/auth/` |
 | Authz | (user, groups, server, db, action) → allow + constraints; per-replica cache, admin commits reach other replicas via LISTEN/NOTIFY, SIGHUP reloads YAML | `src/authz/` |
 | Tools | MCP tool dispatch | `src/tools/` |
-| Exec | Per-DB pool, statement timeout, row cap, cancellation (`pg/`, `mongo/`, `redis/`) | `src/exec/` |
+| Exec | Per-DB pool, statement timeout, row cap, cancellation (`pg/`, `mongo/`, `redis/`); one cluster's HTTPS API, Secret redaction, confined queries (`k8s/`) | `src/exec/` |
+| Mint | Ending minted credentials: release, the sweep (spec 15) | `src/mint/` |
 | Audit | Append-only writes, retention, archive, sinks | `src/audit/` |
 | Config | YAML parse + validate + secrets resolve + hot reload | `src/config/` |
 | State DB | Sessions, audit log, denylist, permissions store (`state/permissions/pg.rs`, `state/permissions/mysql/`). No central `errors.rs` — each layer owns its typed error | `src/state/` |

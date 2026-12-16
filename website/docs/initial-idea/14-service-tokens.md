@@ -63,7 +63,7 @@ Every headless call attributes to the service identity, through the same
   **reserved** (case-insensitively): an IdP login whose `sub` starts with it is
   refused, and a session or refresh chain minted for one before that check
   existed no longer authenticates or rotates. Otherwise an SSO user could read
-  the service account's query history and be audited as it;
+  the service account's query history and be audited as it. `dbmcp-system:` is reserved the same way, for what the gateway does on its own account (the sweep of minted credentials, [15](15-clusters-and-minting.md#minting)); it is not a service identity, holds no grant and cannot log in;
 - `user_email` = `<name>@service-accounts.invalid` — the audit column is
   `NOT NULL`, and the `.invalid` TLD (RFC 2606) marks the address as
   synthesized;
@@ -140,6 +140,8 @@ not *which run* or *for whom*. Two request headers carry that:
   `x-request-id` header and every error body its `request_id`; while a
   statement is still running, `db_activity` with the run's header lists its
   `request_id` — the id `cancel_query` takes.
+
+- **Required for cluster changes and minting.** The `cluster_act` and `mint` tools refuse a call without `x-dbmcp-run-id`, whatever `require_upstream` says, and `release_mints` ends only what was minted under the claimed run id **and** the calling account ([15](15-clusters-and-minting.md)). The run id still authorizes nothing: the grant does.
 
 ### Per-account concurrency
 

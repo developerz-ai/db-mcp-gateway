@@ -7,6 +7,7 @@ pub mod authz;
 pub mod config;
 pub mod exec;
 pub mod mcp;
+pub mod mint;
 pub mod state;
 pub mod tools;
 pub mod transport;

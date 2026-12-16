@@ -1,0 +1,219 @@
+//! `metrics_query`: Prometheus behind the gateway. With a `namespace` the
+//! gateway writes the query from its parts, so it cannot read outside that
+//! namespace; free PromQL needs a `cluster_wide` grant
+//! (`exec::k8s::selector`).
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::authz::CLUSTER_WIDE_TARGET;
+use crate::exec::Access;
+use crate::exec::k8s::get_backend_json;
+use crate::exec::k8s::selector::{Aggregate, Matcher, MetricParts, RangeFunction, metric_query};
+use crate::mcp::jsonrpc::Response;
+use crate::tools::ToolCtx;
+use crate::tools::args::parse_arguments;
+use crate::tools::audit_dispatch::{OutcomeCode, reject_arguments};
+
+use super::call::{Answer, Call, RESULT_MAX_BYTES, Refused, audited, budget, fit, header};
+use super::failure::refused;
+
+const TOOL: &str = crate::mcp::protocol::METRICS_QUERY_TOOL;
+const DEFAULT_SERIES: u32 = 100;
+const MAX_SERIES: u32 = 1000;
+const MAX_SINCE_S: u32 = 7 * 24 * 3600;
+const DEFAULT_WINDOW_S: u32 = 300;
+const MAX_WINDOW_S: u32 = 24 * 3600;
+/// Points per series a range answer may hold.
+const MAX_POINTS: u32 = 500;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    server: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    metric: Option<String>,
+    #[serde(default)]
+    matchers: Vec<Matcher>,
+    #[serde(default)]
+    function: Option<RangeFunction>,
+    #[serde(default)]
+    window_seconds: Option<u32>,
+    #[serde(default)]
+    aggregate: Option<Aggregate>,
+    #[serde(default)]
+    by: Vec<String>,
+    /// Free PromQL, instead of a namespace and its parts.
+    #[serde(default)]
+    query: Option<String>,
+    /// A range from this many seconds ago; absent → the current value.
+    #[serde(default)]
+    since_seconds: Option<u32>,
+    #[serde(default)]
+    step_seconds: Option<u32>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl Arguments {
+    /// The confined query, when the call names a namespace.
+    fn build(&self) -> Result<Option<String>, &'static str> {
+        let Some(namespace) = &self.namespace else {
+            return Ok(None);
+        };
+        let window_s = self.window_seconds.unwrap_or(DEFAULT_WINDOW_S);
+        if window_s == 0 || window_s > MAX_WINDOW_S {
+            return Err("`window_seconds` must be from 1 to 86400");
+        }
+        let parts = MetricParts {
+            metric: self.metric.as_deref().unwrap_or_default(),
+            matchers: &self.matchers,
+            function: self.function,
+            window_s,
+            aggregate: self.aggregate,
+            by: &self.by,
+        };
+        metric_query(namespace, parts).map(Some)
+    }
+}
+
+pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
+    let args: Arguments = match parse_arguments(arguments) {
+        Ok(args) => args,
+        Err(message) => return reject_arguments(ctx, id, TOOL, &message).await,
+    };
+    let built = args.build();
+    let query = match (&args.query, &built) {
+        (Some(query), _) | (None, Ok(Some(query))) => query.clone(),
+        _ => String::new(),
+    };
+    let scope = args.namespace.as_deref().unwrap_or(CLUSTER_WIDE_TARGET);
+    let header = header(
+        ctx,
+        TOOL,
+        &args.server,
+        scope,
+        &query,
+        args.reason.as_deref(),
+    );
+    let (args, query) = (&args, query.as_str());
+    audited(ctx, id, header, |call| async move {
+        compute(call, args, scope, query, built.err()).await
+    })
+    .await
+}
+
+async fn compute(
+    call: Call<'_>,
+    args: &Arguments,
+    scope: &str,
+    query: &str,
+    bad_part: Option<&'static str>,
+) -> Answer {
+    let cluster = call.read(&args.server, scope)?;
+    if args.namespace.is_some() && args.query.is_some() {
+        return Err(not_confined());
+    }
+    if let Some(message) = bad_part {
+        return Err(call.invalid(message));
+    }
+    if args.namespace.is_none() && (args.query.is_none() || args.metric.is_some()) {
+        return Err(call.invalid("pass `namespace` with `metric`, or `query` alone"));
+    }
+    if args
+        .since_seconds
+        .is_some_and(|s| s == 0 || s > MAX_SINCE_S)
+    {
+        return Err(call.invalid("`since_seconds` must be from 1 to 604800"));
+    }
+    if args.step_seconds == Some(0) {
+        return Err(call.invalid("`step_seconds` must be at least 1"));
+    }
+    let grant = &cluster.constraints;
+    let limit = call.limit("limit", args.limit, DEFAULT_SERIES, grant, MAX_SERIES)? as usize;
+    let Some(base) = &cluster.target.prometheus_url else {
+        return Err(not_configured("prometheus_url"));
+    };
+    call.intent(cluster.server, Access::ReadOnly).await?;
+    let wait = budget(&cluster.constraints);
+    // Prometheus stops the query itself when the gateway stops waiting.
+    let timeout = format!("{}ms", wait.as_millis());
+    let end = chrono::Utc::now();
+    let mut params = vec![("query", query.to_owned()), ("timeout", timeout)];
+    let path = match args.since_seconds {
+        None => "api/v1/query",
+        Some(since) => {
+            let start = end - chrono::Duration::seconds(i64::from(since));
+            let step = args
+                .step_seconds
+                .unwrap_or(60)
+                .max(since.div_ceil(MAX_POINTS));
+            params.push(("start", start.timestamp().to_string()));
+            params.push(("end", end.timestamp().to_string()));
+            params.push(("step", step.to_string()));
+            "api/v1/query_range"
+        }
+    };
+    let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let url = endpoint(base, path);
+    let mut answer = get_backend_json(cluster.target, url, &params, wait, 4 * RESULT_MAX_BYTES)
+        .await
+        .map_err(|err| call.failed(err))?;
+    let kind = answer["data"]["resultType"].take();
+    let mut series = match answer["data"]["result"].take() {
+        Value::Array(series) if kind == "vector" || kind == "matrix" => series,
+        // `scalar` and `string` answer one value, not a list of series.
+        Value::Null => Vec::new(),
+        single => vec![single],
+    };
+    let truncated = series.len() > limit;
+    series.truncate(limit);
+    let truncated = fit(&mut series) || truncated;
+    let rows = series.len();
+    let payload = json!({
+        "query": query, "result_type": kind, "series": series, "truncated": truncated,
+    });
+    Ok(call.ok(&payload, Some(rows), Some(truncated)))
+}
+
+/// `path` under `base`, whose own path prefix is kept.
+pub(super) fn endpoint(base: &Url, path: &str) -> Url {
+    let mut url = base.clone();
+    url.set_path(&format!("{}/{path}", base.path().trim_end_matches('/')));
+    url
+}
+
+/// Query text next to a namespace: the gateway cannot prove it stays there.
+pub(super) fn not_confined() -> Refused {
+    refused(
+        OutcomeCode::Forbidden,
+        "free `query` text cannot be confined to a namespace; it needs a cluster_wide grant and \
+         no `namespace`",
+        "pass the query's parts instead; the gateway builds it for your namespace",
+    )
+}
+
+pub(super) fn not_configured(field: &str) -> Refused {
+    refused(
+        OutcomeCode::UnsupportedBackend,
+        &format!("this server has no `{field}` configured"),
+        "use k8s_logs, k8s_top or another server",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_endpoint_keeps_the_base_path() {
+        let at = |base: &str| endpoint(&base.parse().unwrap(), "api/v1/query").to_string();
+        assert_eq!(at("http://prom:9090"), "http://prom:9090/api/v1/query");
+        assert_eq!(at("http://gw/prom/"), "http://gw/prom/api/v1/query");
+    }
+}

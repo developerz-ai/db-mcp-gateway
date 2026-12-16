@@ -27,6 +27,7 @@ mod oauth_slow_body;
 mod permissions_shipped_yml;
 mod proptests_inputs;
 mod proptests_rejectors;
+mod rbac_rules;
 mod redis_tls;
 mod tls_reload;
 mod transport;

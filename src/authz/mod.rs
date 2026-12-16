@@ -31,6 +31,8 @@ mod evaluate_tests;
 pub mod loader;
 #[cfg(test)]
 mod merge_proptests;
+#[cfg(test)]
+mod named_only_tests;
 pub mod patch;
 #[cfg(test)]
 mod patch_proptests;
@@ -53,7 +55,9 @@ pub use patch::ConstraintsPatch;
 
 use crate::auth::{Identity, IdentityKind};
 use crate::config::schema::Subject;
-use crate::config::{Action, Constraints, Grant, Permission, Server};
+use crate::config::{Action, Constraints, Grant, Permission, Server, ServerKind};
+
+pub use crate::config::schema::CLUSTER_WIDE_TARGET;
 
 /// Outcome of an `evaluate` call. `Allow` carries the merged constraints the
 /// executor must enforce (statement timeout, row limit, reason requirement).
@@ -96,7 +100,13 @@ pub fn evaluate(
 /// Helper: check if a grant allows viewing a server (used by both
 /// can_see_server variants). Verifies server name matches and database
 /// exists on that server.
+///
+/// A cluster is visible only through a grant that names it: a wildcard meant
+/// for databases reveals nothing about it.
 pub fn grant_can_see(grant: &Grant, server: &Server) -> bool {
+    if grant.action.is_named_only() || server.kind == ServerKind::Kubernetes {
+        return grant.action.is_named_only() && grant.server == server.name;
+    }
     let server_match = grant.server == "*" || grant.server == server.name;
     if !server_match {
         return false;
@@ -112,10 +122,30 @@ pub fn grant_can_see(grant: &Grant, server: &Server) -> bool {
 
 /// Helper: check if a grant applies to an action on a server/database pair.
 /// Used by both evaluate variants.
+///
+/// For the cluster actions `database` is the namespace asked about, or
+/// [`CLUSTER_WIDE_TARGET`]; see [`named_grant_applies`].
 pub fn grant_applies(grant: &Grant, action: Action, server: &str, database: &str) -> bool {
+    if action.is_named_only() || grant.action.is_named_only() {
+        return named_grant_applies(grant, action, server, database);
+    }
     (grant.server == "*" || grant.server == server)
         && grant.covers_database(database)
         && grant.action.includes(action)
+}
+
+/// `cluster_read`, `cluster_act`, `mint`: the grant must name this very action
+/// and server, and its scope must reach the target. No `*` on either side of
+/// the comparison is a wildcard here: a grant on server `*` covers nothing,
+/// even should a config get past boot with one.
+fn named_grant_applies(grant: &Grant, action: Action, server: &str, target: &str) -> bool {
+    let Some(scope) = &grant.scope else {
+        return false;
+    };
+    grant.action == action
+        && grant.server == server
+        && server != "*"
+        && scope.covers_namespace(target)
 }
 
 /// Does a `permissions:` block's subject cover `identity`? A group block

@@ -14,6 +14,7 @@ fn grant(action: Action, constraints: Constraints) -> Grant {
         except: Vec::new(),
         profile: None,
         expires_at: None,
+        scope: None,
         server: "prod".into(),
         database: "app".into(),
         action,

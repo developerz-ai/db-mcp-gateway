@@ -64,6 +64,7 @@ pub(super) fn any_grant() -> impl Strategy<Value = Grant> {
             except: Vec::new(),
             profile: None,
             expires_at: None,
+            scope: None,
             server,
             database,
             action,

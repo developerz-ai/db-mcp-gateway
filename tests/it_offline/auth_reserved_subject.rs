@@ -55,6 +55,18 @@ async fn reserved_prefix_check_ignores_case() {
     assert!(matches!(result, Err(AuthError::IdToken)), "got {result:?}");
 }
 
+/// The gateway's own background work is audited under this prefix.
+#[tokio::test]
+async fn idp_subject_with_the_system_prefix_is_refused() {
+    for sub in ["dbmcp-system:mint-sweep", "DBMCP-System:x"] {
+        let result = login_as(sub).await;
+        assert!(
+            matches!(result, Err(AuthError::IdToken)),
+            "{sub}: {result:?}"
+        );
+    }
+}
+
 /// Only the prefix is reserved: an ordinary subject containing it still logs in.
 #[tokio::test]
 async fn subject_merely_containing_the_prefix_logs_in() {

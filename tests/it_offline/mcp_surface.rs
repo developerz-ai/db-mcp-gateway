@@ -114,6 +114,51 @@ async fn read_only_caller_hints_match_fixture() {
     assert_matches_fixture("tools_list_read_only_hints.json", &Value::Object(hints));
 }
 
+/// What cluster and mint grants add to the list above, and that they only add.
+/// One grant per action on one server; the tools come in the actions' order.
+#[tokio::test]
+async fn cluster_caller_additions_match_fixture() {
+    let grants = ["cluster_read", "cluster_act", "mint"]
+        .map(|action| format!("      - {{ server: k, action: {action}, scope: cluster_wide }}\n"))
+        .concat();
+    let cluster = format!(
+        "servers:\n  - name: k\n    kind: kubernetes\n    host: k8s.invalid\n    \
+         kubernetes: {{ ca_file: {}/Cargo.toml, token_file: /run/token }}\n",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let yaml = SERVICE_YAML
+        .replace("servers: []\n", &cluster)
+        .replace("    grants: []\n", &format!("    grants:\n{grants}"));
+    let url = spawn_offline(Config::default(), &yaml).await;
+    let mut own = post(&url, SERVICE_TOKEN, "tools/list").await;
+    let own_tools = own["tools"].as_array_mut().expect("tools array");
+
+    let plain = spawn_offline(Config::default(), SERVICE_YAML).await;
+    let shared = post(&plain, SERVICE_TOKEN, "tools/list").await;
+    let shared_tools = shared["tools"].as_array().expect("tools array");
+    let added = own_tools.split_off(shared_tools.len());
+    assert_eq!(own_tools, shared_tools, "the database tools are unchanged");
+    for tool in &added {
+        let name = tool["name"].as_str().expect("tool name");
+        let reads = tool["annotations"]["readOnlyHint"] == true;
+        let expected = matches!(
+            name,
+            "k8s_get"
+                | "k8s_logs"
+                | "k8s_events"
+                | "k8s_top"
+                | "rollout_status"
+                | "logs_query"
+                | "metrics_query"
+        );
+        assert_eq!(reads, expected, "{name}");
+    }
+    assert_matches_fixture(
+        "tools_list_cluster_additions.json",
+        &json!({ "tools": added }),
+    );
+}
+
 /// The hints describe enforcement, so for a caller who may write (or who is
 /// unknown, as here) the tools that can change something must never
 /// claim to be read-only.

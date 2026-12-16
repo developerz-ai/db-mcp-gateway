@@ -72,6 +72,7 @@ pub fn server(flavor: Flavor) -> Server {
         port: flavor.port(),
         tls: Tls::Insecure,
         tls_ca_file: None,
+        kubernetes: None,
         pool: None,
         databases: vec![database()],
     }

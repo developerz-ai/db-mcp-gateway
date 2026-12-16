@@ -34,6 +34,7 @@ pub(super) enum ErrorDetail<'a> {
     Limit(HitLimit),
     Rejection(&'a RejectionDetail),
     Location(SqlLocation),
+    Hint(&'static str),
 }
 
 impl<'a> ErrorDetail<'a> {
@@ -43,6 +44,7 @@ impl<'a> ErrorDetail<'a> {
             Reply::LimitHit(limit) => Self::Limit(*limit),
             Reply::Rejected(rejection) => Self::Rejection(rejection),
             Reply::Unparsed(location) => Self::Location(*location),
+            Reply::Hinted(hint) => Self::Hint(hint),
         }
     }
 }
@@ -68,6 +70,12 @@ pub(super) fn tool_error(id: Value, request_id: Uuid, body: ToolErrorBody<'_>) -
     }
     match body.detail {
         ErrorDetail::None => {}
+        // What a write left behind outranks advice about the call.
+        ErrorDetail::Hint(hint) => {
+            if write_hint(body.write).is_none() {
+                wire["hint"] = hint.into();
+            }
+        }
         ErrorDetail::Limit(limit) => wire["limit"] = serde_json::json!(limit),
         ErrorDetail::Location(location) => wire["location"] = serde_json::json!(location),
         ErrorDetail::Rejection(rejection) => {
@@ -149,6 +157,9 @@ fn hint(code: OutcomeCode) -> &'static str {
         OutcomeCode::StaleFence => {
             "another holder owns this work now; stop, and do not resend this write"
         }
+        OutcomeCode::NotFound => "check the name; nothing by it exists there",
+        OutcomeCode::Conflict => "read the object again before deciding to retry",
+        OutcomeCode::UnsafeOperation => "the gateway never does this; do not retry",
         OutcomeCode::Internal | OutcomeCode::Abandoned => {
             "a gateway fault: report the request_id to the gateway operator"
         }

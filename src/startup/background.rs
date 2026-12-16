@@ -1,5 +1,5 @@
-//! Supervised background loops: the audit pruner, the auth state GC and the
-//! write-fence sweep.
+//! Supervised background loops: the audit pruner, the auth state GC, the
+//! write-fence sweep and the minted-credential sweep.
 //!
 //! Each loop stops when the shutdown token fires and is restarted if it
 //! panics — a panicking prune must not end retention for the life of the pod.
@@ -20,6 +20,8 @@ use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::audit::stream::StreamSinks;
 use db_mcp_gateway::auth::SessionStore;
 use db_mcp_gateway::auth::oauth::{AuthCodes, ClientRegistry, PendingFlows, RefreshTokens};
+use db_mcp_gateway::config::ConfigFile;
+use db_mcp_gateway::mint;
 use db_mcp_gateway::state::fences;
 
 use super::metrics::held::{held, unix_now_secs};
@@ -92,6 +94,26 @@ pub(crate) fn spawn_fence_sweeper(pool: PgPool, shutdown: CancellationToken) {
                     _ = shutdown.cancelled() => return,
                     _ = ticker.tick() => sweep_fences_once(&pool).await,
                 }
+            }
+        }
+    });
+}
+
+/// The sweep that ends overdue minted credentials (`mint::sweep`). It works at
+/// once: what a stopped gateway left behind is already late.
+pub(crate) fn spawn_mint_sweeper(
+    pool: PgPool,
+    config: Arc<ArcSwap<ConfigFile>>,
+    sinks: Arc<ArcSwap<StreamSinks>>,
+    tasks: DetachedTasks,
+    shutdown: CancellationToken,
+) {
+    supervise("mint_sweeper", shutdown, move |shutdown| {
+        let sweep = mint::sweep::run(pool.clone(), config.clone(), sinks.clone(), tasks.clone());
+        async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {}
+                _ = sweep => {}
             }
         }
     });

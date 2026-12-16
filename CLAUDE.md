@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Self-hosted MCP gateway. AI agents get audited, SSO-gated, read-only DB access. Never holds a DB credential on the client side. Spec: `website/docs/initial-idea/`. Behavior change → update spec in the same PR.
+Self-hosted MCP gateway. AI agents get audited, SSO-gated, read-only DB access; cluster reads, acts and short-lived credentials only by named grant (spec 15). Never holds a DB credential on the client side. Spec: `website/docs/initial-idea/`. Behavior change → update spec in the same PR.
 
 Scoped rules load with their directory and bind like this file: [`src/CLAUDE.md`](src/CLAUDE.md) (layers, conventions), [`tests/CLAUDE.md`](tests/CLAUDE.md) (testing), [`bin/CLAUDE.md`](bin/CLAUDE.md) (every other command), [`.github/CLAUDE.md`](.github/CLAUDE.md) (CI), [`third_party/CLAUDE.md`](third_party/CLAUDE.md) (dependency graph).
 
@@ -40,7 +40,7 @@ Secrets and local config: copy `.env.example` → `.env` (gitignored; shell env 
 
 ## Concurrency
 
-Many agents share one box. Build and test only through the `bin/` wrappers (`bin/test`, `bin/test-yugabyte`, `bin/lint`, `bin/check`, `bin/ci`): they queue on `.git/dbmcp-heavy.lock` (plus `.git/dbmcp-db.lock` for the shared dev DBs), print `queued: waiting for …`, and run under `heavy` when it is on `PATH`. Never raw `cargo test` against the DB suites. Never `bin/dev up`/`down` or `docker compose up` the dev stack while others use it — `up` under different env recreates containers. Stop `target-yugabyte` only with a 120 s grace (`docker stop -t 120`) — a SIGKILL wedges its tablets. `DBMCP_NO_QUEUE=1` opts out.
+Many agents share one box. Build and test only through the `bin/` wrappers (`bin/test`, `bin/test-yugabyte`, `bin/test-k8s`, `bin/lint`, `bin/check`, `bin/ci`): they queue on `.git/dbmcp-heavy.lock` (plus `.git/dbmcp-db.lock` for the shared dev DBs), print `queued: waiting for …`, and run under `heavy` when it is on `PATH`. Never raw `cargo test` against the DB suites. Never `bin/dev up`/`down` or `docker compose up` the dev stack while others use it — `up` under different env recreates containers. Stop `target-yugabyte` only with a 120 s grace (`docker stop -t 120`) — a SIGKILL wedges its tablets. `DBMCP_NO_QUEUE=1` opts out.
 
 ## Conventions
 
@@ -63,7 +63,7 @@ Touching any of these requires the `security review required` label on the PR: `
 ```
 src/                # layers: src/CLAUDE.md
 migrations/         # state-DB schema (sqlx, Postgres); migrations-mysql/ = MySQL permissions store
-tests/              # it_db/ (real DBs), it_offline/, it_global/ (process-global installs); standalone *.rs
+tests/              # it_db/ (real DBs), it_k8s/ (real cluster), it_offline/, it_global/ (process-global installs); standalone *.rs
 benchmarks/         # load harness (feature-gated, never shipped)
 config/             # example.yaml (commented), permissions.yml (deployable), dev.yaml
 docs/               # internal notes, plans
@@ -83,6 +83,7 @@ bin/                # dev scripts
 | Promote a request from one user's session to another. | The session identity is the audit subject (MUST #2). |
 | Run as DB superuser. Per-DB read-only roles, full stop. | The per-DB role is the blast radius. |
 | Serve a write path without an explicit per-grant opt-in **and** a target-DB role holding write privileges. | Read-only by default; the gateway will NOT provision write grants (MUST #3). |
+| Let a wildcard grant cover `cluster_read`, `cluster_act` or `mint`, send a cluster change or mint before its intent row, or show a Secret value. | Named grants, audit first (spec 15). |
 | Force-push `main`. | History is auditable; a force-push rewrites what reviewers read. |
 | `--no-verify` on commits — fix the hook. | The hook is the gate. |
 

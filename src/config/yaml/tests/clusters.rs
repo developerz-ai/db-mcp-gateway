@@ -1,0 +1,128 @@
+//! `kind: kubernetes` and the grants only a name can give.
+
+use crate::config::yaml::{ConfigFile, ConfigFileError};
+use crate::config::{Action, GrantScope, ServerKind};
+
+/// One cluster `k` (its `kubernetes:` block plus `extra`), one
+/// database `pg/app`, and `grant`.
+fn yaml(extra: &str, grant: &str) -> String {
+    // Any readable file passes the boot check of `ca_file`.
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    format!(
+        r#"
+servers:
+  - name: k
+    kind: kubernetes
+    host: k8s.internal
+    kubernetes: {{ ca_file: {ca}, token_file: /run/token{extra} }}
+  - name: pg
+    kind: postgres
+    host: a
+    databases:
+      - {{ name: app, role: ro, password: x }}
+permissions:
+  - group: agents
+    grants:
+      - {{ {grant} }}
+"#
+    )
+}
+
+const READ: &str = "server: k, action: cluster_read, scope: cluster_wide";
+
+fn refused(raw: &str) -> String {
+    match ConfigFile::from_yaml_str(raw).expect_err(raw) {
+        ConfigFileError::Invalid(message) => message,
+        other => other.to_string(),
+    }
+}
+
+#[test]
+fn a_cluster_and_its_grants_load() {
+    let config = ConfigFile::from_yaml_str(&yaml("", READ)).unwrap();
+    assert_eq!(
+        (config.servers[0].kind, config.servers[0].port),
+        (ServerKind::Kubernetes, 443)
+    );
+    let grant = &config.permissions[0].grants[0];
+    assert_eq!(
+        (grant.action, &grant.scope),
+        (Action::ClusterRead, &Some(GrantScope::ClusterWide))
+    );
+    for grant in [
+        "server: k, action: cluster_act, scope: { namespaces: [web, api] }",
+        "server: k, action: mint, scope: { namespaces: [web] }",
+    ] {
+        ConfigFile::from_yaml_str(&yaml("", grant)).unwrap_or_else(|err| panic!("{grant}: {err}"));
+    }
+}
+
+#[test]
+fn a_wildcard_or_unscoped_grant_of_the_three_fails_boot() {
+    for action in ["cluster_read", "cluster_act", "mint"] {
+        for grant in [
+            format!("server: \"*\", action: {action}, scope: cluster_wide"),
+            format!("server: \"*\", database: \"*\", action: {action}"),
+            format!("server: k, action: {action}"),
+            format!("server: k, action: {action}, scope: {{ namespaces: [] }}"),
+            format!("server: k, action: {action}, scope: {{ namespaces: [\"*\"] }}"),
+            format!("server: k, database: web, action: {action}, scope: cluster_wide"),
+            format!("server: nope, action: {action}, scope: cluster_wide"),
+            format!("server: pg, database: app, action: {action}, scope: cluster_wide"),
+        ] {
+            let message = refused(&yaml("", &grant));
+            assert!(message.contains(action), "{grant}: {message}");
+        }
+    }
+    for grant in [
+        // A database action takes no scope and no cluster.
+        "server: pg, database: app, action: query_read, scope: cluster_wide",
+        "server: k, database: web, action: query_read",
+        "server: \"*\", database: \"*\", action: \"*\"",
+    ] {
+        refused(&yaml("", grant));
+    }
+}
+
+#[test]
+fn a_cluster_block_is_checked_at_boot() {
+    for extra in [
+        ", loki_url: \"http://user:hunter2@loki\"",
+        ", loki_url: \"file:///etc/passwd\"",
+        ", prometheus_url: \"http://prom/?x=1\"",
+        ", exec: [{ namespace: web }]",
+        ", exec: [{ namespace: web, commands: [[a]], any_command: true }]",
+        ", exec: [{ namespace: web, commands: [[]] }]",
+        ", job_run: [{ namespace: \"*\", cronjob: a }]",
+        ", mint_service_accounts: [{ namespace: web, name: \"*\" }]",
+        ", insecure_skip_tls_verify: true",
+    ] {
+        let message = refused(&yaml(extra, READ));
+        assert!(!message.contains("hunter2"), "{message}");
+    }
+    let base = yaml("", READ);
+    for (from, to) in [
+        ("host: k8s.internal", "host: \"k8s.internal/evil\""),
+        ("host: k8s.internal", "host: \"u:p@k8s.internal\""),
+        ("/Cargo.toml", "/no-such-file"),
+        ("kind: kubernetes", "kind: postgres"),
+    ] {
+        refused(&base.replace(from, to));
+    }
+}
+
+/// Minting is for clusters. The refusal says so, whatever the grant's shape.
+#[test]
+fn a_database_server_refuses_mint_and_says_why() {
+    for grant in [
+        "server: pg, database: app, action: mint",
+        "server: pg, database: app, action: mint, scope: cluster_wide",
+        "server: pg, action: mint, scope: { namespaces: [web] }",
+    ] {
+        let message = refused(&yaml("", grant));
+        assert!(
+            message.contains("`pg`") && message.contains("kubernetes servers only"),
+            "{grant}: {message}"
+        );
+    }
+}

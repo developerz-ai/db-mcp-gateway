@@ -56,7 +56,7 @@
           "minimum": 0
         }
       },
-      "description": "Spec 12 \u00a7Admin API."
+      "description": "Spec 12 §Admin API."
     },
     "permissions_store": {
       "type": "object",
@@ -132,9 +132,10 @@
             "mysql",
             "mssql",
             "mongo",
-            "redis"
+            "redis",
+            "kubernetes"
           ],
-          "description": "Query adapters exist for postgres, mongo and redis."
+          "description": "Query adapters exist for postgres, mongo and redis. `kubernetes` is a cluster, not a database."
         },
         "description": {
           "type": "string"
@@ -146,7 +147,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 65535,
-          "description": "Default 6379 for redis, else 5432."
+          "description": "Default 6379 for redis, 443 for kubernetes, else 5432."
         },
         "tls": {
           "enum": [
@@ -185,6 +186,9 @@
               }
             ]
           }
+        },
+        "kubernetes": {
+          "$ref": "#/$defs/kubernetes"
         }
       },
       "required": [
@@ -273,18 +277,21 @@
       "properties": {
         "server": {
           "type": "string",
-          "description": "A server name or `*`."
+          "description": "A server name or `*`; `cluster_read`, `cluster_act` and `mint` take a name only."
         },
         "database": {
           "type": "string",
-          "description": "A database name or `*`."
+          "description": "A database name or `*`; absent on a kubernetes server."
         },
         "action": {
           "enum": [
             "schema_read",
             "query_read",
             "query_write",
-            "history_read"
+            "history_read",
+            "cluster_read",
+            "cluster_act",
+            "mint"
           ]
         },
         "constraints": {
@@ -300,11 +307,36 @@
             "type": "string"
           },
           "description": "Only with `database: \"*\"`: databases the wildcard leaves out."
+        },
+        "scope": {
+          "description": "Required for `cluster_read`, `cluster_act` and `mint`; refused for the rest.",
+          "oneOf": [
+            {
+              "const": "cluster_wide",
+              "description": "Every namespace and cluster-scoped objects."
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "These namespaces and nothing cluster-scoped.",
+              "properties": {
+                "namespaces": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "namespaces"
+              ]
+            }
+          ]
         }
       },
       "required": [
         "server",
-        "database",
         "action"
       ]
     },
@@ -422,6 +454,111 @@
             "port"
           ]
         }
+      ]
+    },
+    "kubernetes": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Required on, and only on, `kind: kubernetes`.",
+      "properties": {
+        "ca_file": {
+          "type": "string",
+          "description": "PEM bundle the API server's certificate must chain to."
+        },
+        "token_file": {
+          "type": "string",
+          "description": "The gateway's service-account token; read again for every call."
+        },
+        "loki_url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Loki base URL behind `logs_query`."
+        },
+        "prometheus_url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Prometheus base URL behind `metrics_query`."
+        },
+        "argocd_namespace": {
+          "type": "string",
+          "default": "argocd"
+        },
+        "exec": {
+          "type": "array",
+          "description": "What `k8s_exec` may run; absent: nothing.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "namespace": {
+                "type": "string"
+              },
+              "commands": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "description": "Whole argv lists; a call must match one exactly."
+              },
+              "any_command": {
+                "type": "boolean",
+                "default": false,
+                "description": "Any argv in this namespace; excludes `commands`."
+              }
+            },
+            "required": [
+              "namespace"
+            ]
+          }
+        },
+        "job_run": {
+          "type": "array",
+          "description": "CronJobs `job_run` may start; absent: none.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "namespace": {
+                "type": "string"
+              },
+              "cronjob": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "namespace",
+              "cronjob"
+            ]
+          }
+        },
+        "mint_service_accounts": {
+          "type": "array",
+          "description": "Service accounts `mint_kube_token` may issue for; absent: none.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "namespace": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "namespace",
+              "name"
+            ]
+          }
+        }
+      },
+      "required": [
+        "ca_file",
+        "token_file"
       ]
     }
   }

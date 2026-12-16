@@ -102,6 +102,33 @@ With `x-dbmcp-run-id` both cover only that run. Without it they cover every run 
 - A gateway too old to know the argument refuses it the same way, so send it without checking versions. Treat the refusal as final: do not retry without `run_scoped`.
 - The run id is a claim, so this is a filter, not isolation. Runs that must not reach each other's statements need separate service accounts.
 
+## Clusters and short-lived credentials
+
+`list_servers` shows a `capabilities` entry for each cluster or mint grant your token holds: the server, the namespaces (`scope`) and the tools. `tools/list` offers those tools only if you hold the grant. They are never part of a `"*"` grant, so ask your platform team for each by name.
+
+- **Send `x-dbmcp-run-id`.** Every tool that changes a cluster or mints a credential refuses a call without it. Acting also always needs a `reason`.
+- **Look before you act.** `k8s_events`, `k8s_logs` with `previous: true` and `rollout_status` usually name the cause. Then rehearse with `dry_run: true`.
+
+  ```json
+  {"name": "k8s_restart", "arguments": {
+    "server": "prod-cluster", "namespace": "web", "kind": "deployment", "name": "api",
+    "dry_run": true, "reason": "INC-311 stuck workers"}}
+  ```
+
+- **Query one namespace by parts.** Give `logs_query` / `metrics_query` a `namespace` and the parts; the gateway writes the query. Free LogQL or PromQL needs a `cluster_wide` grant.
+
+  ```json
+  {"name": "metrics_query", "arguments": {
+    "server": "prod-cluster", "namespace": "web", "metric": "http_requests_total",
+    "matchers": [{"label": "code", "op": "=~", "value": "5.."}],
+    "function": "rate", "aggregate": "sum", "by": ["pod"], "since_seconds": 3600}}
+  ```
+
+- **Mint late, release early.** `mint_kube_token` shows the token once and never again. Use it, keep it out of logs and commits, and call `release_mints` when the run ends. It ends only what your own run id was given. A run may hold 10 live tokens; the next mint is refused `conflict`. If it answers an error, something may still be live: call it again.
+- **`unsafe_operation` and `conflict` are not transient.** Do not retry them unchanged. The first is something the gateway never does, the second means the object is no longer as you read it.
+
+Every tool and argument: [spec 03](../initial-idea/03-mcp-tools.md#cluster-and-minting-tools).
+
 ## See also
 
 - [Other MCP-aware agents](other-agents.md) — client config shapes

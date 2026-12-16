@@ -13,7 +13,8 @@ subject  ⨯  (server, database)  ⨯  action  ⨯  constraints  →  allowed
 | **Group** | An SSO group claim (e.g. `backend-engineers`, `oncall`, `data-platform`). Synced from IdP. A `permissions:` block names it with `group:`. |
 | **User** | One SSO subject (`user: <sub>`), for the grant that fits one person and no group. Matches only an SSO session with exactly that `sub` — never a service token (whose authority is exactly its one YAML group, [14](14-service-tokens.md)). A block names exactly one of `group:` / `user:`. |
 | **Server / database** | Logical names from the config — never raw hosts. On a `redis` server the database is the numeric logical DB index (`prod-cache/0`). |
-| **Action** | `schema_read`, `query_read`, `query_write`, `history_read`. |
+| **Action** | `schema_read`, `query_read`, `query_write`, `history_read`; by name only: `cluster_read`, `cluster_act`, `mint` ([15](15-clusters-and-minting.md)). |
+| **`scope:`** | On those three only, and required there: `cluster_wide` or `{ namespaces: [..] }`. |
 | **Constraint** | Per-grant overrides: `require_reason`, `row_limit`, `statement_timeout_ms`. A grant may name a `profile:` from top-level `constraint_profiles:`; the profile is merged into the grant's own values most-restrictively at parse time, so a profile can tighten a grant, never loosen it. A business-hours `time_window` is roadmap ([11](11-roadmap.md)). |
 | **`except:`** | On a `database: "*"` grant only: databases the wildcard does not cover. Each entry must name a declared database (boot error otherwise). |
 | **Expiry** | DB-backed grants may carry `expires_at` ([12](12-dynamic-permissions.md)); from that instant on (inclusive) evaluation ignores the grant. YAML grants never expire. |
@@ -33,7 +34,11 @@ The same holds for keys on a Redis target: there is no `allowed_keys` constraint
 | `query_write` | `run_query` data writes (single `INSERT` / `UPDATE` / `DELETE`, optionally `dry_run`) and `explain` of them, run as the database's `write_role` — which must exist in config and hold write privileges. Postgres only. Mongo and Redis targets have no write path: `write_role` on them fails boot, so a YAML `query_write` grant matching one fails boot, and a DB-backed one is refused with `forbidden` |
 | `history_read` | Read your *own* query history via the `get_query_history` tool ([#169](https://github.com/developerz-ai/db-mcp-gateway/issues/169)). Scoping is on the SSO-verified identity, never a client-supplied user field. Admin-only history access remains via the state DB. |
 
-`query_read` implies `schema_read`. `query_write` implies `query_read`.
+| `cluster_read` | The read tools of a `kubernetes` server, inside `scope` |
+| `cluster_act` | Restart, scale, delete a pod, sync, run a listed CronJob, run a listed command; a run id and a `reason` on every call |
+| `mint` | Short-lived cluster tokens, new Secret values, and `release_mints`; a run id on every call |
+
+`query_read` implies `schema_read`. `query_write` implies `query_read`. `cluster_read`, `cluster_act` and `mint` imply nothing and nothing implies them. **No wildcard covers them**: `server: "*"` or a database server with one of them fails boot, and an existing `"*"` grant gives none of them when a cluster is added to the config.
 
 **Read-only is enforced by the target database, not only by the gateway's parser.** Every read — including a `query_write` caller's `SELECT` — connects as the database's read `role` inside a `READ ONLY` transaction; only a data write under `query_write` connects as `write_role`. Two tiers can therefore share one `servers:` entry, and the read tier never reaches a write-capable role; the SQL guard and its function denylist are the layers behind it. **Zero is not a constraint value:** a `statement_timeout_ms` or `row_limit` of `0` is rejected by config validation and the admin API, and the exec layer clamps the timeout to at least 1 ms as belt and braces (Postgres reads `statement_timeout = 0` as "no limit").
 
@@ -75,6 +80,14 @@ The same holds for keys on a Redis target: there is no `allowed_keys` constraint
         require_reason: true
 ```
 
+**Incident agents:** read the whole cluster, act in one namespace.
+```yaml
+- group: svc-incident-agents
+  grants:
+    - { server: prod-cluster, action: cluster_read, scope: cluster_wide }
+    - { server: prod-cluster, action: cluster_act, scope: { namespaces: [web] } }
+```
+
 **New hires:** no entry → no access. The default is *nothing*.
 
 **Shared-cluster rollout (issue `#19`).** Rule: rollout stays contract-only and scan-friendly.
@@ -93,7 +106,7 @@ For a request `(user, groups, server, db, action)`:
 
 1. Resolve groups from the session.
 2. Collect every grant the caller holds on the target `(server, db)`: the YAML grants of each of the user's groups and of a `user:` block naming the caller's SSO `sub`, plus the subject's live, unexpired DB-backed grants ([12](12-dynamic-permissions.md)) — none of the last two for a `service:<name>` identity, whose authority is exactly its YAML group. A `database: "*"` grant matches every database the config declares on that server, minus its `except:` list.
-3. Keep only the grants whose action **includes the requested action** (`query_write ⊇ query_read ⊇ schema_read`; a grant includes its own action). These are the *matching* grants. None left → `forbidden`. `history_read` is outside the chain: it neither grants nor is granted by any of them.
+3. Keep only the grants whose action **includes the requested action** (`query_write ⊇ query_read ⊇ schema_read`; a grant includes its own action). These are the *matching* grants. None left → `forbidden`. `history_read`, `cluster_read`, `cluster_act` and `mint` are outside the chain: none grants or is granted by another. For the last three the target is the namespace (or the whole cluster, which only `scope: cluster_wide` matches).
 4. Merge constraints across the matching grants, and only those: take the **most restrictive** value for each (lowest `row_limit`, lowest `statement_timeout_ms`, `require_reason` = true wins). Zero is a bound, the tightest one — never "unset". The merge scope is therefore the requested action, not the caller's whole grant set:
    - a grant that does not include the requested action contributes nothing. A `query_read` grant's `row_limit` or `require_reason` never binds a `query_write` call — cap the write grant itself;
    - the inclusion runs one way. A `query_write` grant includes `query_read`, so it is a matching grant for a read and its constraints do merge into that read (and into a `schema_read` call).

@@ -9,12 +9,43 @@
 //! is consulted when a call runs.
 
 use crate::auth::{Identity, IdentityKind};
-use crate::config::ConfigFile;
-use crate::mcp::protocol::{READ_ONLY_TOOLS_LIST, TOOLS_LIST, ToolsListResult};
+use crate::authz::subject_matches;
+use crate::config::{Action, ConfigFile};
+use crate::mcp::protocol::{
+    CLUSTER_ACT_TOOLS, CLUSTER_READ_TOOLS, MINT_TOOLS, READ_ONLY_TOOLS_LIST, TOOLS_LIST,
+    ToolsListResult, ToolsListView,
+};
 
 use super::list_databases::can_write;
 
-/// The `tools/list` payload for `identity`. Pure: no I/O, so it cannot fail
+/// What `identity` is answered: [`advertised`], then the cluster and minting
+/// tools its YAML grants unlock. Those grants live nowhere else, so this is
+/// exact for an SSO caller too. A caller without one gets the very list it
+/// got before those tools existed.
+pub fn advertised_extra(identity: Option<&Identity>, config: &ConfigFile) -> ToolsListView {
+    let mut tools: Vec<_> = advertised(identity, config).tools.iter().collect();
+    let extra: [(Action, &'static ToolsListResult); 3] = [
+        (Action::ClusterRead, &CLUSTER_READ_TOOLS),
+        (Action::ClusterAct, &CLUSTER_ACT_TOOLS),
+        (Action::Mint, &MINT_TOOLS),
+    ];
+    for (action, list) in extra {
+        let holds = |caller: &Identity| {
+            config
+                .permissions
+                .iter()
+                .filter(|permission| subject_matches(&permission.subject, caller))
+                .flat_map(|permission| &permission.grants)
+                .any(|grant| grant.action == action)
+        };
+        if identity.is_some_and(holds) {
+            tools.extend(&list.tools);
+        }
+    }
+    ToolsListView { tools }
+}
+
+/// The database tools' part of `tools/list` for `identity`. Pure: no I/O, so it cannot fail
 /// or wait.
 pub fn advertised(identity: Option<&Identity>, config: &ConfigFile) -> &'static ToolsListResult {
     match identity {

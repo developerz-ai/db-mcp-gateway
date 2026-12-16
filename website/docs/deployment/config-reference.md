@@ -54,9 +54,9 @@ a test pins its keys to the parser's.
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `name` | string | **yes** | — | Stable identifier used in grants, audit, and `list_servers`. |
-| `kind` | `postgres` \| `mongo` \| `redis` \| `mysql` \| `mssql` | **yes** | — | `postgres`, `mongo` and `redis` work today; `mysql` / `mssql` parse but are **rejected by boot validation** — the process refuses to start (`ServerKind::has_adapter`). YugabyteDB (YSQL) is `postgres`; Dragonfly, Valkey and KeyDB are `redis` — see [multi-db.md](../usage/multi-db.md). Unrelated to `permissions_store.driver: mysql`, which is supported. |
+| `kind` | `postgres` \| `mongo` \| `redis` \| `kubernetes` \| `mysql` \| `mssql` | **yes** | — | `postgres`, `mongo` and `redis` work today; `kubernetes` is a cluster, see [Kubernetes](#kubernetes); `mysql` / `mssql` parse but are **rejected by boot validation** — the process refuses to start (`ServerKind::has_adapter`). YugabyteDB (YSQL) is `postgres`; Dragonfly, Valkey and KeyDB are `redis` — see [multi-db.md](../usage/multi-db.md). Unrelated to `permissions_store.driver: mysql`, which is supported. |
 | `host` | string | **yes** | — | DNS or IP of the target DB. |
-| `port` | u16 | no | `6379` for `redis`, else `5432` | Set it for Mongo (`27017`) and YugabyteDB YSQL (`5433`) — the default is the Postgres port. |
+| `port` | u16 | no | `6379` for `redis`, `443` for `kubernetes`, else `5432` | Set it for Mongo (`27017`) and YugabyteDB YSQL (`5433`) — the default is the Postgres port. |
 | `tls` | `required` \| `verify_full` \| `insecure` | no | `required` | `required` encrypts; on Postgres it does **not** verify the certificate (boot warns), on Mongo and Redis it verifies chain + hostname. `verify_full` verifies chain + hostname. `insecure` is plaintext (boot warns). No client certificates (mTLS) on any target. |
 | `tls_ca_file` | path | no | system roots | CA bundle (PEM) for `verify_full`. Boot error when set without `verify_full` or when unreadable. |
 | `pool` | [Pool](#pool) | no | built-in defaults | Applies to every database on the server; a database's own `pool` wins per field. |
@@ -64,6 +64,39 @@ a test pins its keys to the parser's.
 | `password` | [secret ref](#secret-references) | no | none | Default `password` for those entries. Same forms and production-literal rule. A database that ends up with no `role` or no `password` (neither its own nor the server's) aborts boot, naming the database. |
 | `description` | string | no | `""` | Human-readable purpose; surfaced by `list_servers`. |
 | `databases` | list of [Database](#database) | no | `[]` | Per-DB definitions. An entry may be a bare name — `databases: [app, billing]` (Redis: `[0, 1]`) — which takes `role` / `password` from the server; mappings and names mix freely. |
+
+### Kubernetes
+
+A `kind: kubernetes` server ([spec 15](../initial-idea/15-clusters-and-minting.md)) sets `name`, `host`, `port` and the block below. It takes no `databases`, `role`, `password`, `pool` or `tls_ca_file`; the connection is always verified TLS. RBAC for the token: [Kubernetes §Cluster access](kubernetes.md#cluster-access).
+
+```yaml
+servers:
+  - name: prod-cluster
+    kind: kubernetes
+    host: k8s.example.internal        # port: 443 by default
+    kubernetes:
+      ca_file: /run/secrets/cluster/ca.crt
+      token_file: /run/secrets/cluster/token
+      loki_url: http://loki.example.internal:3100
+      prometheus_url: http://prometheus.example.internal:9090
+      exec:
+        - { namespace: web, commands: [[bin/status, --short]] }
+      job_run:
+        - { namespace: web, cronjob: nightly-report }
+      mint_service_accounts:
+        - { namespace: web, name: deployer }
+```
+
+| Key | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `ca_file` | path | **yes** | | PEM bundle the API server's certificate must chain to; system roots are not used. Unreadable is a boot error. |
+| `token_file` | path | **yes** | | The gateway's service-account token. Read again for every call, so a rotated token needs no reload. Missing or empty is a boot error. |
+| `loki_url` | URL | no | none | Behind `logs_query`; without it the tool answers `unsupported_backend`. http(s), no credentials, query or fragment. Never receives the cluster token. |
+| `prometheus_url` | URL | no | none | Behind `metrics_query`, same rules. |
+| `argocd_namespace` | string | no | `argocd` | Where `argocd_sync` looks for Applications. |
+| `exec` | list of `{ namespace, commands \| any_command }` | no | `[]` | What `k8s_exec` may run. `commands` lists whole argv arrays, matched exactly; `any_command: true` allows any argv, which hands the caller everything that namespace's containers can reach. Set one of the two. |
+| `job_run` | list of `{ namespace, cronjob }` | no | `[]` | The CronJobs `job_run` may start. |
+| `mint_service_accounts` | list of `{ namespace, name }` | no | `[]` | The service accounts `mint_kube_token` may issue a token for. |
 
 ## Database
 
@@ -306,11 +339,25 @@ Tagged by `kind`; unknown keys and unshipped kinds (`otlp`, `kafka`) abort boot.
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `server` | string | **yes** | — | Must match a `servers[].name`, or `"*"` for all visible servers. |
-| `database` | string | **yes** | — | Must match a `databases[].name` somewhere, or `"*"`. Catches typos at boot. |
-| `action` | `schema_read` \| `query_read` \| `query_write` \| `history_read` | **yes** | — | Misspelled variants (e.g. `query_reed`) fail at boot with the expected list. |
+| `database` | string | **yes**, except on a `kubernetes` server, which takes none | — | Must match a `databases[].name` somewhere, or `"*"`. Catches typos at boot. |
+| `action` | `schema_read` \| `query_read` \| `query_write` \| `history_read` \| `cluster_read` \| `cluster_act` \| `mint` | **yes** | — | Misspelled variants (e.g. `query_reed`) fail at boot with the expected list. |
 | `constraints` | [Constraints](#constraints) | no | empty | Most-restrictive-merged across all matching grants (spec 06). |
 | `profile` | string | no | none | Name of a `constraint_profiles:` entry, merged with `constraints` most-restrictively when the config is parsed. An unknown name aborts boot. |
 | `except` | list of string | no | `[]` | Only with `database: "*"`: databases the wildcard leaves out. Each must name a declared database (on `server`, or on any server for `server: "*"`); otherwise boot fails. A `query_write` wildcard needs a `write_role` only on the databases it still covers. |
+| `scope` | `cluster_wide` \| `{ namespaces: [..] }` | with `cluster_read`, `cluster_act`, `mint`; refused elsewhere | | How far the grant reaches on its server. |
+
+### Actions granted by name only
+
+`cluster_read`, `cluster_act` and `mint` need a named `kubernetes` server: a `"*"` or a database server there is a boot error, and no existing `"*"` grant gives any of them. They cannot be granted through the admin API. What each unlocks: [spec 15](../initial-idea/15-clusters-and-minting.md#three-actions-by-name-only).
+
+```yaml
+permissions:
+  - group: svc-incident-agents
+    grants:
+      - { server: prod-cluster, action: cluster_read, scope: cluster_wide }
+      - { server: prod-cluster, action: cluster_act, scope: { namespaces: [web] } }
+      - { server: prod-cluster, action: mint, scope: { namespaces: [web] } }
+```
 
 ### Action hierarchy
 

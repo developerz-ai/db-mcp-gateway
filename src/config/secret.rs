@@ -129,6 +129,8 @@ pub enum SecretSite {
     ReadPassword { server: String, database: String },
     /// `servers[].databases[].write_password` — the write tier's role.
     WritePassword { server: String, database: String },
+    /// `servers[].kubernetes.token_file`: the gateway's own cluster token.
+    ClusterToken { server: String },
     /// `service_accounts[].token` / `tokens[index]`.
     ServiceToken { account: String, index: usize },
 }
@@ -144,6 +146,9 @@ impl std::fmt::Display for SecretSite {
                 f,
                 "servers[{server}].databases[{database}].write_password (write tier)"
             ),
+            Self::ClusterToken { server } => {
+                write!(f, "servers[{server}].kubernetes.token_file")
+            }
             Self::ServiceToken { account, index } => {
                 write!(f, "service_accounts[{account}].tokens[{index}]")
             }

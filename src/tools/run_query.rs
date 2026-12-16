@@ -176,7 +176,7 @@ async fn compute_outcome(
             Ok(access) => access,
             Err(rejected) => return *rejected,
         },
-        ServerKind::Mysql | ServerKind::Mssql => Access::ReadOnly,
+        ServerKind::Mysql | ServerKind::Mssql | ServerKind::Kubernetes => Access::ReadOnly,
     };
     if args.dry_run && access != Access::ReadWrite {
         return invalid_arguments(id, DRY_RUN_NEEDS_WRITE);

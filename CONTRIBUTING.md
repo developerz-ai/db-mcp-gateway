@@ -69,13 +69,15 @@ Just want to try the gateway, no Rust toolchain? `cd examples/demo && docker com
 
 YugabyteDB is **not** in the default stack (it boots in ~21 s and takes ~0.5–0.9 GiB RAM). It sits behind the compose profile `yugabyte`: `bin/test-yugabyte` starts it with the state DB, YSQL on `localhost:5435` (`TARGET_YB_PORT`).
 
+Neither is the Kubernetes cluster (k3s, ~0.7 GiB RAM), behind the profile `k8s`: `bin/test-k8s` starts it with the state DB, its API on `localhost:6444` (`TARGET_K3S_PORT`).
+
 **Run the gateway:** `bin/run` starts `state-db` and `target-db` if they are not running, mints a dev service token once into `target/dev/service-token`, and runs `cargo run` with the committed [`config/dev.yaml`](config/dev.yaml) — dev-only defaults for `STATE_DB_URL`, `TLS_DISABLED`, `OIDC_*` and the signing-key waiver, overridden by `.env` and then by your shell. Extra flags go to `cargo run` (`bin/run --release`). A root `config.yml` (the quickstart's) is gitignored.
 
 **Call a tool:** `bin/mcp-call <tool> [json-arguments]` POSTs one `tools/call` as that service token (`bin/mcp-call --list` for `tools/list`); `MCP_URL` and `DBMCP_TOKEN` point it at another gateway, such as the demo. It exits 1 on a JSON-RPC error or an `isError` result.
 
 **SSO path:** `bin/run --idp` also starts Dex (compose profile `idp`, [`config/dex.yaml`](config/dex.yaml)) at `http://localhost:5556`, the `OIDC_ISSUER` in `.env.example`. Sign in as `dev@example.com` / `dev-only-password` (group `devs`). The demo's `sso` profile uses the same port, so run one at a time.
 
-**Shared box:** `bin/test`, `bin/test-yugabyte`, `bin/lint` (clippy) and `bin/check` queue behind each other on this checkout (`flock` on `.git/dbmcp-heavy.lock`; suites that touch the dev databases also take `.git/dbmcp-db.lock` — in git's dir, so `cargo clean` never unlinks a held lock). A waiting run prints `queued: waiting for <pid: command> (lock <path>)`. Full-suite runs go through the machine-wide `heavy` ledger when it is on `PATH`. Run DB-backed suites through these wrappers, never raw `cargo test`, so two suites never share the dev databases at once. `DBMCP_NO_QUEUE=1` opts out.
+**Shared box:** `bin/test`, `bin/test-yugabyte`, `bin/test-k8s`, `bin/lint` (clippy) and `bin/check` queue behind each other on this checkout (`flock` on `.git/dbmcp-heavy.lock`; suites that touch the dev databases also take `.git/dbmcp-db.lock` — in git's dir, so `cargo clean` never unlinks a held lock). A waiting run prints `queued: waiting for <pid: command> (lock <path>)`. Full-suite runs go through the machine-wide `heavy` ledger when it is on `PATH`. Run DB-backed suites through these wrappers, never raw `cargo test`, so two suites never share the dev databases at once. `DBMCP_NO_QUEUE=1` opts out.
 
 **`.env` vs your shell:** every `bin/` script loads `.env` but only fills in variables your shell has not exported, so `TARGET_DB_PORT=5444 bin/test` wins over the file.
 
@@ -176,6 +178,13 @@ bin/test-yugabyte    # Postgres query-path suite against YugabyteDB (YSQL); need
 ```
 
 It starts the state DB and `target-yugabyte` (compose profile `yugabyte`), waits for health, and runs nextest's `yugabyte` profile — `.config/nextest.toml` holds the suite filter and each YugabyteDB exclusion. The tests read `TARGET_DB_PORT` and `TARGET_FLAVOR=yugabyte`. CI runs the same suite as the `yugabyte` job. Plain `bin/test` never touches YugabyteDB.
+
+**Run the cluster and minting tools against a real Kubernetes API:**
+```bash
+bin/test-k8s    # k3s in docker; needs cargo-nextest
+```
+
+It starts the state DB and `target-k3s` (compose profile `k8s`), which applies `tests/it_k8s/fixtures.yaml`, takes a token for the fixture's gateway service account, and runs the `#[ignore]`d tests of `tests/it_k8s/`. CI runs it as the `k8s` job. After editing the fixtures, recreate the container: `docker compose -f docker-compose.dev.yml --profile k8s rm -sf target-k3s`.
 
 **Run a single test:**
 ```bash

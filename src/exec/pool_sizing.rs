@@ -224,6 +224,7 @@ mod tests {
             port: 5432,
             tls: Tls::Required,
             tls_ca_file: None,
+            kubernetes: None,
             pool: server,
             databases: vec![],
         };

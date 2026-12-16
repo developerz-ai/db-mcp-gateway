@@ -145,7 +145,7 @@ fn hint(by: TruncatedBy, kind: ServerKind) -> String {
             "with run_query: sort on `_id` and filter `{\"_id\": {\"$gt\": <last _id>}}`"
         }
         ServerKind::Redis => "with the reply's SCAN cursor, or a narrower range",
-        ServerKind::Postgres | ServerKind::Mysql | ServerKind::Mssql => {
+        ServerKind::Postgres | ServerKind::Mysql | ServerKind::Mssql | ServerKind::Kubernetes => {
             "with run_query by key: ORDER BY a unique key, then WHERE key > the last row's key"
         }
     };
