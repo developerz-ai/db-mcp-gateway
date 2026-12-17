@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::exec::Access;
-use crate::exec::k8s::token::issue_token;
+use crate::exec::k8s::token::{VERIFIER_LEEWAY, issue_token};
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
@@ -66,7 +66,9 @@ async fn compute(call: Call<'_>, args: &Arguments, ttl_secs: u32) -> Answer {
     let issued = issue_token(&client, namespace, account, ttl_secs)
         .await
         .map_err(|err| call.failed_write(err))?;
-    if issued.lifetime > TimeDelta::seconds(MAX_TTL_SECS.into()) {
+    // The longest life asked for, and the minute the API server allows past
+    // any token's end.
+    if issued.lifetime > TimeDelta::seconds(MAX_TTL_SECS.into()) + VERIFIER_LEEWAY {
         return Err(call.unsafe_operation(
             "the cluster issued a token that lives longer than 900 seconds, so it was not handed \
              out",

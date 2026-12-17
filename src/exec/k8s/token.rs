@@ -1,5 +1,5 @@
 //! One short-lived service-account token from the TokenRequest API. The API
-//! server stores nothing for it and refuses it from its expiry on, so there is
+//! server stores nothing for it and refuses it from its end on, so there is
 //! nothing to end and nothing to clean up.
 
 use base64::Engine;
@@ -12,13 +12,20 @@ use serde_json::json;
 use super::resource::object_path;
 use super::{ClusterClient, ClusterError, Write};
 
+/// How long past its `exp` the API server still takes a token: the
+/// service-account authenticator checks `exp` with go-jose's default leeway,
+/// one minute, for clocks that disagree.
+pub const VERIFIER_LEEWAY: TimeDelta = TimeDelta::seconds(60);
+
 #[derive(Debug)]
 pub struct IssuedToken {
     pub token: SecretString,
-    /// From the token's own `exp`, which is what ends it. The answer's
-    /// `expirationTimestamp` may name an earlier time.
+    /// When the API server takes the token no more: its own `exp`, plus
+    /// [`VERIFIER_LEEWAY`]. The answer's `expirationTimestamp` may name an
+    /// earlier time.
     pub expires_at: DateTime<Utc>,
-    /// From the token's `iat` to its `exp`, both of the issuer's clock.
+    /// From the token's `iat` to [`Self::expires_at`], both of the issuer's
+    /// clock: how long it can be used.
     pub lifetime: TimeDelta,
 }
 
@@ -49,10 +56,11 @@ pub async fn issue_token(
     let token = issued["status"]["token"].as_str();
     let token = token.ok_or(ClusterError::Malformed)?;
     let Claims { iat, exp } = claims(token).ok_or(ClusterError::Malformed)?;
+    let expires_at = exp + VERIFIER_LEEWAY;
     Ok(IssuedToken {
         token: SecretString::from(token),
-        expires_at: exp,
-        lifetime: exp - iat,
+        expires_at,
+        lifetime: expires_at - iat,
     })
 }
 

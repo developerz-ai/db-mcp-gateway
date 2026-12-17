@@ -17,7 +17,7 @@ One reason to change per layer. Don't blur.
 | Audit | Append-only writes, retention, archive, sinks | `src/audit/` |
 | Config | YAML parse + validate + secrets resolve + hot reload | `src/config/` |
 | State DB | Sessions, audit log, denylist, permissions store (`state/permissions/pg.rs`, `state/permissions/mysql/`). No central `errors.rs` — each layer owns its typed error | `src/state/` |
-| Scrubbing | the one credential masker (`src/scrub.rs`); GlitchTip events and cluster event messages pass it | `src/scrub.rs`, `src/sentry_scrub/` |
+| Scrubbing | the one credential masker (`src/scrub.rs`); GlitchTip events pass it | `src/scrub.rs`, `src/sentry_scrub/` |
 
 ## Conventions
 

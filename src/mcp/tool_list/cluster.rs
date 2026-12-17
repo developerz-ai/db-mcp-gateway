@@ -71,7 +71,7 @@ fn k8s_get() -> Tool {
         "One object by name, or a list, cut down to the fields its kind names: names, labels, \
          annotation keys, owners, images, ports, resources, volume names and types, counts, \
          phases, and condition type, status and reason. No free text: no message, command, \
-         env value or path (an Event's message alone is shown, masked). A Secret and a ConfigMap answer their key names, never a value; \
+         env value or path. A Secret and a ConfigMap answer their key names, never a value; \
          a Secret is read by `name` only, never listed. A list with more to it answers \
          `continue`. Needs cluster_read.",
         &["resource"],
@@ -110,8 +110,7 @@ fn k8s_events() -> Tool {
     read(
         K8S_EVENTS_TOOL,
         "Kubernetes events",
-        "Recent events, newest first: type, reason, object, count and the message, with \
-         anything that reads as a credential masked. \
+        "Recent events, newest first: type, reason, object and count, never the message. \
          `scan_complete: false` means there were too many to read all, so newer ones may be \
          missing. Needs cluster_read.",
         &[],

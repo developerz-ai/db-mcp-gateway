@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-use crate::cluster::{RUN, ca_file, gateway, ok, port, token_file, web};
+use crate::cluster::{RUN, ca_file, gateway, ok, port, web};
 
 fn client() -> reqwest::Client {
     let ca = std::fs::read(ca_file()).unwrap();
@@ -23,20 +23,6 @@ pub async fn as_token(token: &str, path: &str) -> u16 {
     response.unwrap().status().as_u16()
 }
 
-/// A merge patch of `path` as the gateway's own service account, to set up
-/// what no tool may do; the HTTP status.
-pub async fn as_gateway(path: &str, patch: &Value) -> u16 {
-    let token = std::fs::read_to_string(token_file()).unwrap();
-    let response = client()
-        .patch(url(path))
-        .bearer_auth(token.trim())
-        .header("content-type", "application/merge-patch+json")
-        .body(patch.to_string())
-        .send()
-        .await;
-    response.unwrap().status().as_u16()
-}
-
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
 async fn a_minted_token_works_where_its_account_may_and_ends_by_itself() {
@@ -46,20 +32,11 @@ async fn a_minted_token_works_where_its_account_may_and_ends_by_itself() {
     let minted = ok(&agent, "mint_kube_token", args).await;
     let expires_at: chrono::DateTime<chrono::Utc> =
         minted["expires_at"].as_str().unwrap().parse().unwrap();
+    // Ten minutes asked for, and the minute of leeway past them (the end
+    // itself: `a_minted_token_ends_at_its_reported_end`).
     let life = (expires_at - before).num_seconds();
-    assert!((540..=660).contains(&life), "{life} s");
+    assert!((600..=720).contains(&life), "{life} s");
     let token = minted["token"].as_str().unwrap();
-    // The end reported is the one the token carries, which the API server
-    // checks on every request.
-    let claims = URL_SAFE_NO_PAD
-        .decode(token.split('.').nth(1).unwrap())
-        .unwrap();
-    let claims: Value = serde_json::from_slice(&claims).unwrap();
-    assert_eq!(
-        claims["exp"].as_i64(),
-        Some(expires_at.timestamp()),
-        "{claims}"
-    );
     assert_eq!(as_token(token, "/api/v1/namespaces/web/pods").await, 200);
     for outside in [
         "/api/v1/namespaces/web/secrets",
@@ -89,39 +66,45 @@ fn signed_as_cluster(claims: &Value, like: &str) -> String {
     jsonwebtoken::encode(&header, claims, &key).unwrap()
 }
 
-/// After its `exp`, which is the `expires_at` reported, the API server takes
-/// the token no more. TokenRequest refuses a life under ten minutes and the
-/// authenticator allows a minute of clock skew, so the real end is eleven
-/// minutes away: the same claims, signed again with the cluster's own key and
-/// moved two minutes past their end, stand in for the wait. Signed again
-/// unmoved they are taken, so the clock is what the server refused.
+/// The API server's service-account authenticator takes a token until a
+/// minute past its `exp` (go-jose's default leeway). `expires_at` is that
+/// later end, so the token is refused from `expires_at` on and taken just
+/// inside it. TokenRequest refuses a life under ten minutes, so waiting for
+/// the real end would hold the suite eleven: the token's own claims, signed
+/// again with the cluster's key and moved back in time, stand in for the wait.
+/// Signed again unmoved they are taken, so the clock is what the server judged.
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
-async fn a_minted_token_is_refused_after_its_reported_end() {
+async fn a_minted_token_ends_at_its_reported_end() {
+    const LEEWAY_S: i64 = 60;
+    const MARGIN_S: i64 = 10;
     let agent = gateway("{ namespaces: [web] }").await;
-    let minted = ok(
-        &agent,
-        "mint_kube_token",
-        web(json!({ "service_account": "reader" })),
-    )
-    .await;
+    let args = web(json!({ "service_account": "reader" }));
+    let minted = ok(&agent, "mint_kube_token", args).await;
     let token = minted["token"].as_str().unwrap();
     let claims = claims_of(token);
     let expires_at: chrono::DateTime<chrono::Utc> =
         minted["expires_at"].as_str().unwrap().parse().unwrap();
-    assert_eq!(claims["exp"].as_i64(), Some(expires_at.timestamp()));
+    let exp = claims["exp"].as_i64().unwrap();
+    assert_eq!(expires_at.timestamp(), exp + LEEWAY_S, "{claims}");
     let pods = "/api/v1/namespaces/web/pods";
-    assert_eq!(
-        as_token(&signed_as_cluster(&claims, token), pods).await,
-        200
-    );
+    let as_cluster = |claims: &Value| signed_as_cluster(claims, token);
+    assert_eq!(as_token(&as_cluster(&claims), pods).await, 200);
 
-    let back = expires_at.timestamp() - chrono::Utc::now().timestamp() + 120;
-    let mut ended = claims.clone();
-    for field in ["iat", "nbf", "exp"] {
-        ended[field] = json!(claims[field].as_i64().unwrap() - back);
-    }
-    assert_eq!(as_token(&signed_as_cluster(&ended, token), pods).await, 401);
+    // The same claims, moved so that `expires_at` falls `to_end` seconds from
+    // now.
+    let moved = |to_end: i64| {
+        let back = expires_at.timestamp() - chrono::Utc::now().timestamp() - to_end;
+        let mut moved = claims.clone();
+        for field in ["iat", "nbf", "exp"] {
+            moved[field] = json!(claims[field].as_i64().unwrap() - back);
+        }
+        moved
+    };
+    // Past `exp`, inside the leeway: still taken.
+    assert_eq!(as_token(&as_cluster(&moved(MARGIN_S)), pods).await, 200);
+    // Past `expires_at`: refused.
+    assert_eq!(as_token(&as_cluster(&moved(-MARGIN_S)), pods).await, 401);
 }
 
 #[tokio::test]

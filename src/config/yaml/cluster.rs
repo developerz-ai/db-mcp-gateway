@@ -3,6 +3,8 @@
 //! one written here is a boot error rather than a grant that silently does
 //! nothing.
 
+use std::collections::BTreeMap;
+
 use crate::config::schema::{
     ClusterSelector, Grant, GrantScope, KubernetesTarget, Server, ServerKind, Subject,
 };
@@ -77,41 +79,64 @@ fn backends(
     ]
 }
 
-/// Servers that share a Loki or a Prometheus each need a selector there, each
-/// its own: a namespace alone would read every cluster's pods of that name.
+/// Servers that share a Loki or a Prometheus are judged together: each needs
+/// a selector there, all on one label, each with a value of its own. A
+/// namespace alone would read every cluster's pods of that name, and two equal
+/// values would read each other's.
 pub(super) fn validate_shared_backends(servers: &[Server]) -> Vec<ConfigFileError> {
-    let mut errors = Vec::new();
-    for backend in 0..2 {
-        let users: Vec<(&str, &'static str, String, Option<&ClusterSelector>)> = servers
-            .iter()
-            .filter_map(|server| {
-                let (field, url, selector) = backends(server.kubernetes.as_ref()?)[backend];
-                let endpoint = url?.as_str().trim_end_matches('/').to_owned();
-                Some((server.name.as_str(), field, endpoint, selector))
-            })
-            .collect();
-        for (at, (name, field, endpoint, selector)) in users.iter().enumerate() {
-            let shared = users
-                .iter()
-                .enumerate()
-                .find_map(|(other, user)| (other != at && user.2 == *endpoint).then_some(user));
-            let Some((other, _, _, theirs)) = shared else {
-                continue;
-            };
-            let message = match (selector, theirs) {
-                (None, _) => format!("shares its `{field}_url` with"),
-                (Some(mine), Some(theirs)) if mine == theirs => {
-                    format!("has the same `{field}_selector` as")
-                }
-                _ => continue,
-            };
-            errors.push(invalid(format!(
-                "kubernetes server `{name}` {message} `{other}`: give each its own \
-                 `{field}_selector`"
-            )));
+    let mut groups: BTreeMap<(&'static str, String), Vec<Member<'_>>> = BTreeMap::new();
+    for server in servers {
+        let Some(target) = &server.kubernetes else {
+            continue;
+        };
+        for (field, url, selector) in backends(target) {
+            if let Some(url) = url {
+                let endpoint = url.as_str().trim_end_matches('/').to_owned();
+                let group = groups.entry((field, endpoint)).or_default();
+                group.push((server.name.as_str(), selector));
+            }
         }
     }
-    errors
+    groups
+        .into_iter()
+        .filter(|(_, members)| members.len() > 1)
+        .filter_map(|((field, _), members)| {
+            shared_fault(&members).map(|what| (field, members, what))
+        })
+        .map(|(field, members, what)| {
+            let names: Vec<String> = members
+                .iter()
+                .map(|(name, _)| format!("`{name}`"))
+                .collect();
+            invalid(format!(
+                "kubernetes servers {} share one `{field}_url`: {what}; give each a \
+                 `{field}_selector` on one common label with a value of its own",
+                names.join(", ")
+            ))
+        })
+        .collect()
+}
+
+/// One server on a shared backend: its name and its selector there.
+type Member<'a> = (&'a str, Option<&'a ClusterSelector>);
+
+/// What is wrong with the selectors of servers that share one backend.
+fn shared_fault(members: &[Member<'_>]) -> Option<&'static str> {
+    let mut selectors = Vec::with_capacity(members.len());
+    for (_, selector) in members {
+        let Some(selector) = selector else {
+            return Some("not every one has a selector");
+        };
+        selectors.push(*selector);
+    }
+    let label = &selectors[0].label;
+    if selectors.iter().any(|selector| &selector.label != label) {
+        return Some("their selectors name different labels");
+    }
+    let mut values: Vec<&str> = selectors.iter().map(|s| s.value.as_str()).collect();
+    values.sort_unstable();
+    let distinct = values.windows(2).all(|pair| pair[0] != pair[1]);
+    (!distinct).then_some("two of them have the same selector value")
 }
 
 /// A Prometheus and Loki label name: `[a-zA-Z_][a-zA-Z0-9_]*`.

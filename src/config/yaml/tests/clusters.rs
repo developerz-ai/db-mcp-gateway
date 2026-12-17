@@ -227,3 +227,50 @@ fn a_shared_prometheus_needs_a_selector_of_each_servers_own() {
         READ,
     ));
 }
+
+/// Every server on one Loki or Prometheus is judged with all the others on
+/// it: one common label, a value of its own each. Pairs alone pass `eu`, `us`,
+/// `us`, whose last two would read the same data.
+#[test]
+fn a_shared_backend_is_checked_as_one_group() {
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let group = |backend: &str, selectors: &[Option<(&str, &str)>]| {
+        let mut yaml = String::from("servers:\n");
+        for (at, selector) in selectors.iter().enumerate() {
+            let selector = selector.map_or(String::new(), |(label, value)| {
+                format!(", {backend}_selector: {{ label: {label}, value: {value} }}")
+            });
+            yaml.push_str(&format!(
+                "  - name: k{}\n    kind: kubernetes\n    host: k8s.internal\n    \
+                 kubernetes: {{ ca_file: {ca}, token_file: /run/token, \
+                 {backend}_url: \"http://shared:3100\"{selector} }}\n",
+                // `k` first: the grant names it.
+                if at == 0 {
+                    String::new()
+                } else {
+                    at.to_string()
+                }
+            ));
+        }
+        yaml.push_str(&format!(
+            "permissions:\n  - group: agents\n    grants:\n      - {{ {READ} }}\n"
+        ));
+        yaml
+    };
+    let on = |value| Some(("cluster", value));
+    for backend in ["loki", "prometheus"] {
+        for selectors in [
+            vec![on("eu"), on("us"), on("us")],
+            vec![on("eu"), on("us"), None],
+            vec![on("eu"), Some(("region", "us"))],
+        ] {
+            let message = refused(&group(backend, &selectors));
+            assert!(
+                message.contains(&format!("{backend}_selector")),
+                "{backend} {selectors:?}: {message}"
+            );
+        }
+        let distinct = group(backend, &[on("eu"), on("us"), on("ap")]);
+        ConfigFile::from_yaml_str(&distinct).unwrap_or_else(|err| panic!("{backend}: {err}"));
+    }
+}

@@ -1,25 +1,34 @@
 //! The rest of the kinds served.
 
-use super::Shape::{self, Each, Fields, Keys, Masked, Value as V};
+use super::Shape::{self, Each, Fields, Keys, OneOf, Value as V};
 use super::{CONDITIONS, LIST, NAMED, REF, SELECTOR, VALUES};
 
 /// Key names only: no value, and nothing that could be a copy of one.
+/// The types Kubernetes itself defines. Any other is somebody's own word,
+/// and could be anything.
+const SECRET_TYPES: &[&str] = &[
+    "Opaque",
+    "kubernetes.io/service-account-token",
+    "kubernetes.io/dockercfg",
+    "kubernetes.io/dockerconfigjson",
+    "kubernetes.io/basic-auth",
+    "kubernetes.io/ssh-auth",
+    "kubernetes.io/tls",
+    "bootstrap.kubernetes.io/token",
+];
+
 pub(super) const NAMES_ONLY: &[(&str, Shape)] = &[
-    ("type", V),
+    ("type", OneOf(SECRET_TYPES)),
     ("immutable", V),
     ("data", Keys("data_keys")),
     ("binaryData", Keys("binary_data_keys")),
 ];
 
-/// Bytes of an event's message shown; kubelet's run to a few hundred.
-const EVENT_TEXT_MAX: usize = 1024;
-
-/// Type, reason, object, and the message the component wrote, masked.
+/// Type, reason and object, never the message: a kubelet's can quote what a
+/// probe printed.
 pub(super) const EVENT: &[(&str, Shape)] = &[
     ("type", V),
     ("reason", V),
-    ("message", Masked(EVENT_TEXT_MAX)),
-    ("note", Masked(EVENT_TEXT_MAX)),
     ("involvedObject", REF),
     ("source", Fields(&[("component", V)])),
     ("reportingController", V),

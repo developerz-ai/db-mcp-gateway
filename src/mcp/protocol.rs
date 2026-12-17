@@ -38,7 +38,6 @@ pub const K8S_TOP_TOOL: &str = "k8s_top";
 pub const ROLLOUT_STATUS_TOOL: &str = "rollout_status";
 pub const LOGS_QUERY_TOOL: &str = "logs_query";
 pub const METRICS_QUERY_TOOL: &str = "metrics_query";
-pub const K8S_RESTART_TOOL: &str = "k8s_restart";
 pub const JOB_RUN_TOOL: &str = "job_run";
 pub const MINT_KUBE_TOKEN_TOOL: &str = "mint_kube_token";
 pub const MINT_SECRET_TOOL: &str = "mint_secret";

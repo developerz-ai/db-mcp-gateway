@@ -12,7 +12,6 @@ const RUN: Option<&str> = Some("run-1");
 /// Every act and mint tool with arguments that would pass for a grant holder.
 fn changes() -> Vec<(&'static str, Value)> {
     let mut calls = vec![
-        ("k8s_restart", json!({ "name": "a" })),
         ("job_run", json!({ "cronjob": "report" })),
         ("mint_kube_token", json!({ "service_account": "reader" })),
         ("mint_secret", json!({ "secret": "s", "key": "k" })),
@@ -46,7 +45,7 @@ async fn a_cluster_read_token_is_refused_every_act_and_mint_tool() {
     let grant = "      - { server: k, action: cluster_read, scope: cluster_wide }\n";
     let agent = booted(&stub, grant).await;
     let calls = changes();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 3);
     for (tool, args) in calls {
         let (code, body) = agent.call(RUN, tool, args).await;
         assert_eq!(code, "forbidden", "{tool}: {body}");
@@ -188,10 +187,7 @@ async fn jobs_and_tokens_need_more_than_a_grant() {
         !offered("job_run") && !offered("mint_kube_token"),
         "{listed:?}"
     );
-    assert!(
-        offered("k8s_restart") && offered("mint_secret"),
-        "{listed:?}"
-    );
+    assert!(offered("mint_secret"), "{listed:?}");
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
@@ -223,7 +219,7 @@ async fn a_change_needs_a_run_and_an_act_a_reason() {
                   { require_reason: true } }\n";
     let strict = booted(&stub, strict).await;
     let before = stub.seen().len();
-    for (tool, mut args) in changes().into_iter().skip(2) {
+    for (tool, mut args) in changes().into_iter().skip(1) {
         args["reason"] = Value::Null;
         let (code, body) = strict.call(RUN, tool, args).await;
         assert_eq!(code, "reason_required", "{tool}: {body}");
@@ -243,7 +239,7 @@ async fn tools_and_capabilities_follow_the_grants() {
     let agent = booted(&stub, grant).await;
     let listed = tool_names(&agent).await;
     assert!(listed.contains(&"k8s_get".into()) && listed.contains(&"logs_query".into()));
-    assert!(!listed.contains(&"k8s_restart".into()) && !listed.contains(&"mint_secret".into()));
+    assert!(!listed.contains(&"job_run".into()) && !listed.contains(&"mint_secret".into()));
 
     let (_, body) = agent.call(RUN, "list_servers", json!({})).await;
     let expected = json!([{
@@ -292,10 +288,11 @@ async fn capabilities_name_the_tools_the_operator_enabled() {
         tools.map(|c| c["tools"].clone()).collect::<Vec<_>>(),
         [
             json!(read),
-            json!(["k8s_restart"]),
+            // No CronJob listed: an act grant there has nothing to run.
+            json!([]),
             json!(["mint_secret"]),
             json!([&read[..], &["logs_query", "metrics_query"]].concat()),
-            json!(["k8s_restart", "job_run"]),
+            json!(["job_run"]),
             json!(["mint_kube_token", "mint_secret"]),
         ],
         "{body}"

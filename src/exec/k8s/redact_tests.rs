@@ -240,9 +240,7 @@ proptest! {
                 let shown = scrub(kind, planted).to_string();
                 prop_assert!(!shown.contains(&secret), "{kind} {at}");
             }
-            // An event's message and note are shown, masked: see below.
-            let masked = |at: &str| kind == "Event" && matches!(at, "/message" | "/note");
-            for at in strings.into_iter().filter(|at| is_free_text(at) && !masked(at)) {
+            for at in strings.into_iter().filter(|at| is_free_text(at)) {
                 let mut planted = object.clone();
                 *planted.pointer_mut(&at).unwrap() = secret.clone().into();
                 let shown = scrub(kind, planted).to_string();
@@ -401,42 +399,47 @@ fn a_kind_without_a_shape_shows_nothing() {
     assert_eq!(scrub("Widget", object("Pod")), json!({ "kind": "Widget" }));
 }
 
-/// Kubernetes components write an event's message, and it is what says why:
-/// it is shown, with whatever reads as a credential masked, and clipped.
+/// A kubelet event can quote a probe's output, and a probe can print a
+/// password no pattern knows: an event shows its type, reason, object, count
+/// and times, never its message or note.
 #[test]
-fn an_event_message_is_masked_not_withheld() {
-    let event = |message: &str, note: &str| {
+fn an_event_message_is_never_shown() {
+    for text in [
+        "Back-off restarting failed container",
+        "Readiness probe failed: s3cr3t-opaque-value",
+    ] {
         let mut event = object("Event");
-        event["message"] = message.into();
-        event["note"] = note.into();
-        scrub("Event", event)
-    };
-    let plain = "Back-off restarting failed container";
-    let shown = event(plain, plain);
-    assert_eq!(
-        (&shown["message"], &shown["note"]),
-        (&json!(plain), &json!(plain))
-    );
+        event["message"] = text.into();
+        event["note"] = text.into();
+        let shown = scrub("Event", event);
+        assert!(
+            shown.get("message").is_none() && shown.get("note").is_none(),
+            "{shown}"
+        );
+        assert_eq!(shown["reason"], "Failed", "{shown}");
+    }
+}
 
-    let shown = event(
-        "dial postgres://app:hunter2@db:5432/app: connection refused",
-        "probe sent Authorization: Bearer abc123tokenvalue",
-    );
-    let text = shown.to_string();
-    assert!(
-        !text.contains("hunter2") && !text.contains("abc123tokenvalue"),
-        "{text}"
-    );
-    assert!(
-        shown["message"]
-            .as_str()
-            .unwrap()
-            .contains("connection refused"),
-        "{text}"
-    );
-    assert!(text.contains("REDACTED"), "{text}");
-
-    let long = "x".repeat(10_000);
-    let clipped = event(&long, "").to_string();
-    assert!(clipped.len() < 2_000, "{}", clipped.len());
+/// A Secret's type names a built-in kind of Secret, or it is somebody's own
+/// word, which could be anything.
+#[test]
+fn a_secret_type_is_a_built_in_one_or_custom() {
+    for (stored, shown) in [
+        ("Opaque", "Opaque"),
+        ("kubernetes.io/tls", "kubernetes.io/tls"),
+        (
+            "kubernetes.io/service-account-token",
+            "kubernetes.io/service-account-token",
+        ),
+        (
+            "bootstrap.kubernetes.io/token",
+            "bootstrap.kubernetes.io/token",
+        ),
+        ("example.com/db", "custom"),
+        ("!!map {password: hunter2}", "custom"),
+    ] {
+        let mut secret = object("Secret");
+        secret["type"] = stored.into();
+        assert_eq!(scrub("Secret", secret)["type"], shown, "{stored}");
+    }
 }

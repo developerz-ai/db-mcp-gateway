@@ -1,6 +1,6 @@
 //! The cluster and minting tools (spec 15). Read: `k8s_get`, `k8s_logs`,
 //! `k8s_events`, `k8s_top`, `rollout_status`, `logs_query`, `metrics_query`.
-//! Act: `k8s_restart`, `job_run`. Mint: `mint_kube_token`, `mint_secret`.
+//! Act: `job_run`. Mint: `mint_kube_token`, `mint_secret`.
 //!
 //! Every one runs the same steps in the same order: authorize on the named
 //! server and namespace, check what the action demands (a run, a reason, an
@@ -19,7 +19,6 @@ mod logs_query;
 mod metrics_query;
 mod mint_kube_token;
 mod mint_secret;
-mod restart;
 mod rollout;
 mod top;
 
@@ -43,7 +42,7 @@ pub const READ_TOOLS: [&str; 7] = [
     names::METRICS_QUERY_TOOL,
 ];
 /// Tools a `cluster_act` grant unlocks.
-pub const ACT_TOOLS: [&str; 2] = [names::K8S_RESTART_TOOL, names::JOB_RUN_TOOL];
+pub const ACT_TOOLS: [&str; 1] = [names::JOB_RUN_TOOL];
 /// Tools a `mint` grant unlocks.
 pub const MINT_TOOLS: [&str; 2] = [names::MINT_KUBE_TOKEN_TOOL, names::MINT_SECRET_TOOL];
 
@@ -66,7 +65,6 @@ pub(super) fn start<'a>(
         names::ROLLOUT_STATUS_TOOL => Box::pin(rollout::run(ctx, id, args)),
         names::LOGS_QUERY_TOOL => Box::pin(logs_query::run(ctx, id, args)),
         names::METRICS_QUERY_TOOL => Box::pin(metrics_query::run(ctx, id, args)),
-        names::K8S_RESTART_TOOL => Box::pin(restart::run(ctx, id, args)),
         names::JOB_RUN_TOOL => Box::pin(job_run::run(ctx, id, args)),
         names::MINT_KUBE_TOKEN_TOOL => Box::pin(mint_kube_token::run(ctx, id, args)),
         names::MINT_SECRET_TOOL => Box::pin(mint_secret::run(ctx, id, args)),

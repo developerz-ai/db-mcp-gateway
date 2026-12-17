@@ -154,3 +154,14 @@ async fn the_gateways_own_token_opens_no_tunnel() {
         assert_eq!(status, 403, "{path}");
     }
 }
+
+/// The controller gave the Deployment five seconds and stopped trying: a
+/// verdict as final as `complete`.
+#[tokio::test]
+#[ignore = "needs a cluster: bin/test-k8s"]
+async fn a_rollout_past_its_deadline_has_failed() {
+    let agent = gateway("{ namespaces: [web] }").await;
+    let status = web(json!({ "name": "stalled" }));
+    let failed = until(&agent, "rollout_status", status, |b| b["failed"] == true).await;
+    assert_eq!(failed["complete"], false, "{failed}");
+}

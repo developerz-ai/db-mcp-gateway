@@ -131,7 +131,9 @@ async fn a_minted_token_is_shown_once_and_recorded_nowhere() {
         json!({
             "token": jwt(&json!({ "iat": ISSUED_AT, "exp": ISSUED_AT + 600 })),
             "service_account": "web/reader",
-            "expires_at": "2026-01-01T00:10:00Z",
+            // The token's `exp`, plus the minute the API server still takes
+            // it after that.
+            "expires_at": "2026-01-01T00:11:00Z",
         })
     );
     // One request, and nothing stored in the cluster beside it.
@@ -187,7 +189,7 @@ async fn a_token_the_gateway_cannot_vouch_for_is_not_handed_out() {
     let (code, body) = agent.call(RUN, "mint_kube_token", token("longest")).await;
     assert_eq!(
         (code.as_str(), &body["expires_at"]),
-        ("ok", &json!("2026-01-01T00:15:00Z")),
+        ("ok", &json!("2026-01-01T00:16:00Z")),
         "{body}"
     );
     assert!(!agent.stored_text().await.contains(MINTED));

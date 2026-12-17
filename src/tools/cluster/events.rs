@@ -124,7 +124,6 @@ fn brief(event: &Value) -> Value {
         "reason": event["reason"],
         "object": { "kind": about["kind"], "name": about["name"], "namespace": about["namespace"] },
         "count": event["count"],
-        "message": event["message"],
     })
 }
 

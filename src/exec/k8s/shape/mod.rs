@@ -8,10 +8,8 @@
 pub enum Shape {
     /// A number, a boolean or a string; an object or a list here is dropped.
     Value,
-    /// Text a Kubernetes component wrote (an event's message): shown with
-    /// whatever reads as a credential masked (`crate::scrub`), then cut to this
-    /// many bytes. Never for text a workload or a person writes.
-    Masked(usize),
+    /// A string that is one of these names; any other string is `custom`.
+    OneOf(&'static [&'static str]),
     /// Present or not, nothing of what it holds: `{}` (a volume or a probe of
     /// this type).
     Present,

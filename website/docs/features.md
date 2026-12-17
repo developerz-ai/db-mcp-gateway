@@ -135,7 +135,6 @@ Comprehensive feature breakdown of db-mcp-gateway with technical benefits and im
   - `rollout_status` - Whether a Deployment finished rolling out, or failed to
   - `logs_query` - Loki, confined to a namespace and, in a shared Loki, to the cluster
   - `metrics_query` - Prometheus, confined to a namespace and, in a shared Prometheus, to the cluster
-  - `k8s_restart` - Rolling restart of a Deployment
   - `job_run` - Start a listed CronJob now
   - `mint_kube_token` - A cluster token for a listed service account, 10 to 15 minutes
   - `mint_secret` - A random value written into a Secret, answered by fingerprint

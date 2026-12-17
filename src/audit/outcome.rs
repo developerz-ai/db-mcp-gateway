@@ -35,8 +35,8 @@ pub enum OutcomeCode {
     NotFound,
     /// The object changed since it was read, or is already there.
     Conflict,
-    /// Granted, but its effect is one the gateway never causes (a deleted
-    /// claim, a restart that replaces nothing, a token that lives too long).
+    /// Granted, but its effect is one the gateway never causes (a write into
+    /// a Secret another controller owns, a token that lives too long).
     UnsafeOperation,
 }
 

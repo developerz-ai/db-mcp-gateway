@@ -2,7 +2,7 @@
 
 Implementation: `src/exec/k8s/`, `src/tools/cluster/`.
 
-An agent that answers an incident needs more than a database: pod status, logs, a restart, a credential for one deploy. Handed a cluster credential, it would hold all of that for good, and nothing would say what it did with it. This spec puts those needs behind the same gateway: one audited door, one grant model, and credentials that end within minutes.
+An agent that answers an incident needs more than a database: pod status, logs, a run of a maintenance job, a credential for one deploy. Handed a cluster credential, it would hold all of that for good, and nothing would say what it did with it. This spec puts those needs behind the same gateway: one audited door, one grant model, and credentials that end within minutes.
 
 ## Servers
 
@@ -11,7 +11,7 @@ An agent that answers an incident needs more than a database: pod status, logs, 
 - **`ca_file`** is the only trust root. It is read once, when the config is loaded: a regular file of at most 1 MiB. System roots are not consulted, redirects are not followed and no proxy from the environment is used, so the token reaches that API server only.
 - **`token_file`** is read again for every call. A projected token the kubelet rotates is in use at once, with no reload.
 - **`loki_url`**, **`prometheus_url`** are optional backends for `logs_query` and `metrics_query`. They never receive the cluster token.
-- **`loki_selector`**, **`prometheus_selector`** (`{ label, value }`) are the label that sets this cluster's data apart in a Loki or Prometheus other clusters write to. Two servers with the same URL must each have one, and not the same: otherwise a boot error.
+- **`loki_selector`**, **`prometheus_selector`** (`{ label, value }`) are the label that sets this cluster's data apart in a Loki or Prometheus other clusters write to. All servers with the same URL are checked as one group: each must have a selector, all on the same label, each with a value no other has; otherwise a boot error.
 
 Config keys: [config reference §Kubernetes](../deployment/config-reference.md#kubernetes). RBAC: [Kubernetes §Cluster access](../deployment/kubernetes.md#cluster-access).
 
@@ -20,7 +20,7 @@ Config keys: [config reference §Kubernetes](../deployment/config-reference.md#k
 | Action | On | Unlocks |
 |---|---|---|
 | `cluster_read` | a `kubernetes` server | `k8s_get`, `k8s_logs`, `k8s_events`, `k8s_top`, `rollout_status`, `logs_query`, `metrics_query` |
-| `cluster_act` | a `kubernetes` server | `k8s_restart`, `job_run` |
+| `cluster_act` | a `kubernetes` server | `job_run` |
 | `mint` | a `kubernetes` server | `mint_kube_token`, `mint_secret` |
 
 - **A wildcard covers none of them.** `server: "*"` with one of these actions is a boot error, and so is one on a database server. The evaluator does not rely on that: a wildcard grant never matches these actions, whatever put it there.
@@ -50,7 +50,7 @@ A change whose answer was lost may have happened. The call then answers `write: 
 
 **What is offered is what can be used.** `tools/list` and `capabilities` leave out the act and mint tools for a signed-in person, who could never call one, `logs_query` and `metrics_query` without their backend, and `job_run` and `mint_kube_token` without an entry in their list that the grant reaches.
 
-The audit row of a cluster call holds the server, the namespace in `database_name` (`*` when the call spans the cluster), `db_type` `kubernetes`, and in `sql` what was asked, for example `restart deployment/web dry_run=false`.
+The audit row of a cluster call holds the server, the namespace in `database_name` (`*` when the call spans the cluster), `db_type` `kubernetes`, and in `sql` what was asked, for example `run cronjob/report as job/report-m0a1b2c3d4 dry_run=false`.
 
 ## Reading
 
@@ -64,13 +64,10 @@ The audit row of a cluster call holds the server, the namespace in `database_nam
 | Containers: name, image, ports, resource requests and limits; probes by type and port, with their timings | `command`, `args`, `env`, `envFrom`, working directory, every probe path, header and exec command, lifecycle hooks |
 | Volumes: name and type; a claim's, ConfigMap's or Secret's name; a CSI driver | every other volume field |
 | Status: counts, phase, reason, condition type, status, reason and time; a container's state with its reason and exit code | every `message`, a container's termination message |
-| Events: type, reason, object, count, times, and `message` and `note`, masked and cut to 1 KiB | |
+| Events: type, reason, object, count, times | the message and the note: a kubelet's can quote what a probe printed |
 | ControllerRevision: its revision number | `data`, a whole pod template |
 
-**An event's message is the one free text shown.** Kubernetes components write it (the kubelet, the scheduler, controllers), not a workload, and it is what says why a pod is not running. It passes through the gateway's one credential masker (`src/scrub.rs`, the same one GlitchTip events pass): URL userinfo, bearer values, JWTs, service tokens and `password=`-style assignments become `***REDACTED***`, and the rest stays as written. Masked first, then cut to 1 KiB, so no cut hides a credential from the patterns. A container's termination message and every condition message stay absent: those a workload writes.
-| Ingress: hosts, backends, TLS Secret names | paths |
-
-**A Secret and a ConfigMap answer key names, never values.** The kind is the one asked for, not what the object says of itself: name, namespace, creation time, label and annotation keys, type, `data_keys` (and a ConfigMap's `binary_data_keys`). A ConfigMap is treated alike because it may hold a Secret's manifest or a packed release that holds one. **A Secret is read by name only, never listed**: a list would read every value of every Secret to show their key names. The read RBAC therefore grants `get` on secrets and not `list`.
+**A Secret and a ConfigMap answer key names, never values.** The kind is the one asked for, not what the object says of itself: name, namespace, creation time, label and annotation keys, type (a type Kubernetes defines, else `custom`), `data_keys` (and a ConfigMap's `binary_data_keys`). A ConfigMap is treated alike because it may hold a Secret's manifest or a packed release that holds one. **A Secret is read by name only, never listed**: a list would read every value of every Secret to show their key names. The read RBAC therefore grants `get` on secrets and not `list`.
 
 An API error that quotes the object is never passed on: the gateway's wording is keyed by HTTP status.
 
@@ -101,41 +98,28 @@ An answer of Loki or Prometheus that is not in their format is an error, not an 
 
 ## Acting
 
-There is no tool that applies a manifest, scales, deletes a pod or runs a command, and none that deletes a PersistentVolumeClaim, a namespace, a database or a backup.
+There is no tool that applies a manifest, scales, restarts or deletes a pod or runs a command, and none that deletes a PersistentVolumeClaim, a namespace, a database or a backup.
 
 | Tool | Worst case |
 |---|---|
-| `k8s_restart` | Restarts every Deployment in the granted namespaces, again and again |
 | `job_run` | Whatever the listed CronJob's own template does, at a time nobody planned. The caller cannot change the template |
-
-**A restart that would lose data or do nothing is refused** `unsafe_operation`, unsent:
-
-- The pod template mounts a PersistentVolumeClaim of any kind. An `ephemeral` volume's claim is deleted with its pod, and so is any claim whose owner reference names the pod; the template cannot tell one from another, so every claim counts.
-- Pods of an earlier template still run: the controller has not seen the current spec, or fewer replicas are updated than run. The template checked would then not be the one those pods were made from. Wait until `rollout_status` shows every replica updated.
-- The Deployment is being deleted (`deletionTimestamp`), paused or has zero replicas: the API would take the change and no pod would be replaced.
-
-The gateway reads the Deployment alone; it does not scan pods or ReplicaSets.
-
-Only Deployments: a StatefulSet's partition or a DaemonSet's `OnDelete` strategy each make a restart that replaces fewer pods than it says.
-
-The patch carries the `resourceVersion` that was judged, so a workload that changed meanwhile answers `conflict`.
 
 **`job_run` runs code with the CronJob's identity**, so its allowlist is a list of things an agent may cause, not only of names. Whoever can edit the CronJob decides what that is. The gateway names the Job (`<cronjob>-m<10 hex>`) before anything is sent and writes the name into the intent row (`run cronjob/report as job/report-m0a1b2c3d4 dry_run=false`); an answer that was lost still names it, so two runs of one CronJob can each find their own.
 
-Both take `dry_run: true`: the API server validates and admits the change and stores nothing; the outcome is `dry_run`.
+It takes `dry_run: true`: the API server validates and admits the change and stores nothing; the outcome is `dry_run`.
 
 ## Minting
 
 | Tool | Gives | Ends |
 |---|---|---|
-| `mint_kube_token` | A token for a service account named in `mint_service_accounts`, 10 to 15 minutes (`ttl_seconds` 600 to 900, default 600) | By itself, at `expires_at` |
+| `mint_kube_token` | A token for a service account named in `mint_service_accounts`, 10 to 15 minutes (`ttl_seconds` 600 to 900, default 600), plus the API server's minute of leeway | By itself, at `expires_at` |
 | `mint_secret` | 32 random bytes written into a key of a Secret. The answer is the name and a fingerprint | Never: it is a stored value |
 
 **The audit row** of a mint holds the service account or Secret key, the namespace and the life asked for (`mint kube_token subject=deployer scope=web ttl_seconds=600`). The value is in no row, log line or error; tests search for it. The reason is required where the grant sets `require_reason`.
 
 ### `mint_kube_token`
 
-The gateway asks the TokenRequest API and hands the token on, once. `expires_at` is the token's own `exp` claim, which is what the API server checks; the date written beside the token may differ. An API server may be set up to issue longer tokens than asked. If the token's `exp` is more than 900 seconds after its `iat`, both of the issuer's clock, the call is refused `unsafe_operation` and the token is not handed out; a token whose claims cannot be read is not handed out either. Nothing is stored, at the gateway or in the cluster.
+The gateway asks the TokenRequest API and hands the token on, once. `expires_at` is the token's own `exp` claim plus one minute: the API server's service-account authenticator checks `exp` with go-jose's default leeway of 60 seconds, so it takes the token until then and refuses it from then on (`tests/it_k8s/mint.rs` checks both sides on k3s). The date written beside the token may differ. An API server may be set up to issue longer tokens than asked. If `expires_at` is more than 960 seconds (the longest life asked for, plus the leeway) after the token's `iat`, both of the issuer's clock, the call is refused `unsafe_operation` and the token is not handed out; a token whose claims cannot be read is not handed out either. Nothing is stored, at the gateway or in the cluster.
 
 **There is no revoking one token.** The gateway keeps none, and Kubernetes has no list of issued tokens to strike one from. What ends a leaked token before its `exp` is deleting the service account it was issued for: the API server then refuses every token of that account, including those of other runs and of pods that mount it. Recreating the account under the same name does not bring the old tokens back, because its uid changes. That is the reason to mint only for accounts made for this purpose. The token can do what the service account's RBAC allows, so keep that account as narrow as the work, and do not list one that can read Secrets or create tokens.
 
@@ -147,7 +131,7 @@ The fingerprint is checked against what the API server answers it stored: a muta
 
 ## The promise, restated
 
-[05](05-credentials.md#the-promise) says no database credential ever leaves the gateway, and minting changes nothing about it. A minted cluster token is not one the gateway holds: it did not exist before the call, was made for the caller, and ends within 15 minutes. It is handed out once, over the same authenticated channel, under a grant that names the server and the namespace, for a service account the operator listed.
+[05](05-credentials.md#the-promise) says no database credential ever leaves the gateway, and minting changes nothing about it. A minted cluster token is not one the gateway holds: it did not exist before the call, was made for the caller, and ends within 16 minutes (15, plus the API server's minute of leeway). It is handed out once, over the same authenticated channel, under a grant that names the server and the namespace, for a service account the operator listed.
 
 ## Not here
 

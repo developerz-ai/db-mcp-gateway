@@ -17,8 +17,8 @@ fn objects(seen: &Seen) -> (u16, Value) {
     if seen.method != "GET" {
         let job = seen.body["metadata"]["name"].as_str().unwrap_or_default();
         return match seen.path.as_str() {
-            path if path.contains("broken") => status(500, "boom"),
-            path if path.contains("changed") => status(409, "changed"),
+            _ if job.starts_with("broken-") => status(500, "boom"),
+            _ if job.starts_with("changed-") => status(409, "changed"),
             // The create reached the server; its answer did not come back.
             _ if job.starts_with("lost-") => status(504, "gone"),
             path if path.ends_with("/token") => {
@@ -31,41 +31,23 @@ fn objects(seen: &Seen) -> (u16, Value) {
             _ => (200, json!({})),
         };
     }
-    let name = seen.path.rsplit_once('/').unwrap_or_default().1;
-    let mut spec = json!({ "replicas": 3, "selector": { "matchLabels": { "app": name } } });
-    // Every replica of the current template, as after a finished rollout.
-    let mut status = json!({ "observedGeneration": 4, "replicas": 3, "updatedReplicas": 3 });
-    let mut metadata = json!({ "uid": "u-1", "resourceVersion": "7", "generation": 4 });
-    let volumes = |volume: Value| json!({ "spec": { "volumes": [{ "name": "a" }, volume] } });
-    match name {
-        "report" | "lost" => {
+    match seen.path.rsplit_once('/').unwrap_or_default().1 {
+        "report" | "lost" | "broken" | "changed" => {
             let template = json!({ "spec": { "template": { "a": 1 } } });
             let spec = json!({ "jobTemplate": template });
-            return (200, json!({ "metadata": { "uid": "u-2" }, "spec": spec }));
+            (200, json!({ "metadata": { "uid": "u-2" }, "spec": spec }))
         }
-        "web" | "broken" | "changed" => {}
-        "scratchy" => spec["template"] = volumes(json!({ "name": "s", "ephemeral": {} })),
-        "claimed" => {
-            let claim = json!({ "name": "d", "persistentVolumeClaim": { "claimName": "data" } });
-            spec["template"] = volumes(claim);
-        }
-        "deleting" => metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z".into(),
-        "rolling" => status["updatedReplicas"] = 1.into(),
-        "unseen" => status["observedGeneration"] = 3.into(),
-        "zero" => spec["replicas"] = 0.into(),
-        "paused" => spec["paused"] = true.into(),
-        _ => return (404, json!({})),
+        _ => (404, json!({})),
     }
-    (
-        200,
-        json!({ "metadata": metadata, "spec": spec, "status": status }),
-    )
 }
 
 async fn booted() -> (ClusterStub, AgentGateway) {
     let stub = ClusterStub::spawn(objects).await;
-    let lists =
-        ["job_run: [{ namespace: web, cronjob: report }, { namespace: web, cronjob: lost }]"];
+    let cronjobs = ["report", "lost", "broken", "changed", "missing"]
+        .map(|name| format!("{{ namespace: web, cronjob: {name} }}"))
+        .join(", ");
+    let lists = [format!("job_run: [{cronjobs}]")];
+    let lists: Vec<&str> = lists.iter().map(String::as_str).collect();
     let grant = "      - { server: k, action: cluster_act, scope: cluster_wide }\n";
     let agent = boot(&stub.server_yaml("k", &lists), grant).await;
     (stub, agent)
@@ -78,71 +60,34 @@ fn on_web(mut args: Value) -> Value {
     args
 }
 
-fn deployment(name: &str) -> Value {
-    on_web(json!({ "name": name }))
+fn cronjob(name: &str) -> Value {
+    on_web(json!({ "cronjob": name }))
 }
 
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn each_tool_sends_its_one_change() {
+async fn a_run_sends_its_one_change() {
     let (stub, agent) = booted().await;
-    let job = on_web(json!({ "cronjob": "report" }));
-    for (tool, args, method, path) in [
-        (
-            "k8s_restart",
-            deployment("web"),
-            "PATCH",
-            "/apis/apps/v1/namespaces/web/deployments/web",
-        ),
-        ("job_run", job, "POST", "/apis/batch/v1/namespaces/web/jobs"),
-    ] {
-        for dry_run in [true, false] {
-            let mut args = args.clone();
-            args["dry_run"] = dry_run.into();
-            let before = stub.writes().len();
-            let (code, body) = agent.call(RUN, tool, args).await;
-            assert_eq!(code, "ok", "{tool}: {body}");
-            let writes = stub.writes();
-            assert_eq!(writes.len(), before + 1, "{tool}");
-            let sent = writes.last().unwrap();
-            assert_eq!((sent.method.as_str(), sent.path.as_str()), (method, path));
-            let query = if dry_run { "dryRun=All" } else { "" };
-            assert_eq!(sent.query, query, "{tool}");
-            let row = latest_audit(&agent.gw.state_db, &agent.subject, tool, tool).await;
-            assert_eq!(row.outcome, if dry_run { "dry_run" } else { "success" });
-            assert_eq!(row.upstream_run_id.as_deref(), RUN);
-        }
+    for dry_run in [true, false] {
+        let mut args = cronjob("report");
+        args["dry_run"] = dry_run.into();
+        let before = stub.writes().len();
+        let (code, body) = agent.call(RUN, "job_run", args).await;
+        assert_eq!(code, "ok", "{body}");
+        let writes = stub.writes();
+        assert_eq!(writes.len(), before + 1);
+        let sent = writes.last().unwrap();
+        assert_eq!(
+            (sent.method.as_str(), sent.path.as_str()),
+            ("POST", "/apis/batch/v1/namespaces/web/jobs")
+        );
+        assert_eq!(sent.query, if dry_run { "dryRun=All" } else { "" });
+        // The Job is the CronJob's own template.
+        assert_eq!(sent.body["spec"], json!({ "template": { "a": 1 } }));
+        let row = latest_audit(&agent.gw.state_db, &agent.subject, "job_run", "job_run").await;
+        assert_eq!(row.outcome, if dry_run { "dry_run" } else { "success" });
+        assert_eq!(row.upstream_run_id.as_deref(), RUN);
     }
-    // The restart is tied to the object that was judged, the job to its template.
-    let writes = stub.writes();
-    assert_eq!(writes[0].body["metadata"]["resourceVersion"], "7");
-    assert_eq!(writes[2].body["spec"], json!({ "template": { "a": 1 } }));
-    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
-}
-
-/// A pod replaced can take its claim with it, and the template is the one
-/// judged only once no pod of an earlier one is left.
-#[tokio::test]
-#[serial_test::parallel(world)]
-async fn a_restart_that_loses_a_claim_or_replaces_nothing_is_refused_unsent() {
-    let (stub, agent) = booted().await;
-    for (name, why) in [
-        ("scratchy", "PersistentVolumeClaims"),
-        ("claimed", "PersistentVolumeClaims"),
-        ("rolling", "earlier template"),
-        ("unseen", "earlier template"),
-        ("deleting", "being deleted"),
-        ("zero", "scaled to zero"),
-        ("paused", "paused"),
-    ] {
-        let (code, body) = agent.call(RUN, "k8s_restart", deployment(name)).await;
-        assert_eq!(code, "unsafe_operation", "{name}: {body}");
-        assert_eq!(body["write"], json!("not_applied"), "{body}");
-        assert!(body["message"].as_str().unwrap().contains(why), "{body}");
-    }
-    assert!(stub.writes().is_empty(), "{:?}", stub.writes());
-    // The Deployment is all that was read: no pod scan stands in for it.
-    assert!(stub.seen().iter().all(|s| s.path.contains("/deployments/")));
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
@@ -152,7 +97,7 @@ async fn a_restart_that_loses_a_claim_or_replaces_nothing_is_refused_unsent() {
 #[serial_test::parallel(world)]
 async fn a_job_whose_answer_is_lost_is_named_before_it_is_sent() {
     let (stub, agent) = booted().await;
-    let params = json!({ "name": "job_run", "arguments": on_web(json!({ "cronjob": "lost" })) });
+    let params = json!({ "name": "job_run", "arguments": cronjob("lost") });
     let (request_id, answer) = agent.send(RUN, "tools/call", params).await;
     let text = answer["result"]["content"][0]["text"].as_str().unwrap();
     let body: Value = serde_json::from_str(text).unwrap();
@@ -187,7 +132,7 @@ async fn a_failed_change_says_whether_it_may_have_happened() {
         ("changed", "conflict", "not_applied"),
         ("missing", "not_found", "not_applied"),
     ] {
-        let (code, body) = agent.call(RUN, "k8s_restart", deployment(name)).await;
+        let (code, body) = agent.call(RUN, "job_run", cronjob(name)).await;
         assert_eq!(
             (code.as_str(), &body["write"]),
             (expected, &json!(write)),
@@ -198,7 +143,7 @@ async fn a_failed_change_says_whether_it_may_have_happened() {
         assert_eq!(hint.contains("check the target state"), unknown, "{hint}");
         assert!(!(unknown && body["retryable"] == true), "{body}");
         let pool = &agent.gw.state_db;
-        let row = latest_audit(pool, &agent.subject, "k8s_restart", name).await;
+        let row = latest_audit(pool, &agent.subject, "job_run", name).await;
         let recorded = row.error_message.unwrap();
         assert_eq!(
             recorded.contains("may have committed"),
@@ -221,8 +166,7 @@ async fn able() -> (ClusterStub, AgentGateway, Vec<(&'static str, Value)>) {
     let agent = boot(&stub.server_yaml("k", &lists), grants).await;
     let account = json!({ "service_account": "reader" });
     let calls = vec![
-        ("k8s_restart", deployment("web")),
-        ("job_run", on_web(json!({ "cronjob": "report" }))),
+        ("job_run", cronjob("report")),
         ("mint_kube_token", on_web(account)),
         ("mint_secret", on_web(json!({ "secret": "s", "key": "k" }))),
     ];
@@ -287,7 +231,7 @@ async fn a_change_made_but_not_recorded_says_so() {
         assert!(hint.contains("do not resend"), "{hint}");
         assert!(!text.contains("token\":"), "{text}");
     }
-    assert_eq!((answers.len(), stub.writes().len()), (4, 4));
+    assert_eq!((answers.len(), stub.writes().len()), (3, 3));
     delete_audit_calls(pool, &agent.subject).await;
 }
 

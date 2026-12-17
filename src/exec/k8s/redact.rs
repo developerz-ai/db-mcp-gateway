@@ -3,13 +3,12 @@
 //!
 //! An allowlist, not a filter: each kind shows the fields its [`shape`] names
 //! and nothing else, so a field nobody listed is absent rather than trusted.
-//! The one free text shown is what a Kubernetes component wrote about an event,
-//! masked. A Secret and a ConfigMap answer their key names, never a value.
+//! No free text is shown. A Secret and a ConfigMap answer their key names,
+//! never a value.
 
 use serde_json::{Map, Value};
 
 use super::shape::{self, Shape};
-use crate::scrub::shared as masker;
 
 /// What may be shown of `value`, one object of `kind`: the kind that was asked
 /// for, not the one the object claims. A kind without a shape shows its kind
@@ -44,7 +43,10 @@ fn project_into(out: &mut Map<String, Value>, fields: &[(&str, Shape)], map: &Ma
 fn project(shape: &Shape, value: &Value) -> Option<Value> {
     match (shape, value) {
         (Shape::Value, Value::Bool(_) | Value::Number(_) | Value::String(_)) => Some(value.clone()),
-        (Shape::Masked(max), Value::String(text)) => masked(text, *max),
+        (Shape::OneOf(names), Value::String(name)) => {
+            let known = names.contains(&name.as_str());
+            Some(if known { name.as_str() } else { "custom" }.into())
+        }
         (Shape::Present, Value::Object(_)) => Some(Value::Object(Map::new())),
         (Shape::Keys(_), _) => keys(value),
         (Shape::Fields(fields), Value::Object(map)) => {
@@ -62,18 +64,6 @@ fn project(shape: &Shape, value: &Value) -> Option<Value> {
         )),
         _ => None,
     }
-}
-
-/// `text` with every credential the gateway's masker knows replaced, then cut
-/// to `max` bytes. Masked before it is cut, so no cut hides a credential from
-/// the patterns. Without a masker, nothing.
-fn masked(text: &str, max: usize) -> Option<Value> {
-    let mut text = masker().ok()?.scrub_str(text);
-    if text.len() > max {
-        text.truncate(text.floor_char_boundary(max));
-        text.push('…');
-    }
-    Some(text.into())
 }
 
 fn keys(value: &Value) -> Option<Value> {

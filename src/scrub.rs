@@ -1,8 +1,7 @@
 //! The gateway's one credential masker: compiled patterns and the string and
 //! JSON passes over them. GlitchTip events go through it (`sentry_scrub`, in
-//! the binary), and so does text a cluster component wrote that a tool shows
-//! (`exec::k8s::redact`). Built once per process by [`shared`]; the boot calls
-//! it first and refuses to start when it cannot be built.
+//! the binary). Built once per process by [`shared`]; the boot calls it first
+//! and refuses to start when it cannot be built.
 
 use std::sync::LazyLock;
 

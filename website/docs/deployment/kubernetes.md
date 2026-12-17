@@ -126,9 +126,6 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: { name: dbmcp-gateway-act }         # cluster_act
 rules:
-  - apiGroups: [apps]
-    resources: [deployments]                                              # k8s_restart
-    verbs: [patch]
   - { apiGroups: [batch], resources: [jobs], verbs: [create] }            # job_run
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -143,7 +140,7 @@ rules:
 ```
 
 - Name every resource, as above, and do not use `"*"`: it also matches subresources such as `nodes/proxy`, which are far more than a read. The gateway reads no other kind, so a wider rule only widens what a fault could reach.
-- `k8s_restart` and `job_run` read the object, and a restart its ReplicaSets and pods, before they change anything, so the act role needs the read role beside it.
+- `job_run` reads the CronJob before it creates the Job, so the act role needs the read role beside it.
 - Bind `dbmcp-gateway-mint` with a `RoleBinding` in each namespace that mints, never cluster-wide: it can read and write every Secret where it is bound.
 - Where every grant is capped to some namespaces, bind the read and act roles with `RoleBinding`s there too. A fault in the gateway then still cannot reach further.
 - The gateway's own service account must not be in `mint_service_accounts`.

@@ -41,9 +41,6 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: { name: dbmcp-gateway-act }
 rules:
-  - apiGroups: [apps]
-    resources: [deployments]
-    verbs: [patch]
   - apiGroups: [batch]
     resources: [jobs]
     verbs: [create]
@@ -139,36 +136,21 @@ kind: ConfigMap
 metadata: { name: settings, namespace: web }
 data: { password: k3s-canary-secret-value }
 ---
-# Its first revision gives its pod an ephemeral claim, which no storage class
-# binds, so the pod stays pending. The test then drops the claim from the
-# template and makes the new pod never ready: with maxUnavailable 0 the old pod
-# stays, owned by the earlier ReplicaSet.
+# Never ready, with five seconds to become so: the controller reports
+# ProgressDeadlineExceeded.
 apiVersion: apps/v1
 kind: Deployment
-metadata: { name: scratchy, namespace: web }
+metadata: { name: stalled, namespace: web }
 spec:
   replicas: 1
-  strategy: { type: RollingUpdate, rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } }
-  selector: { matchLabels: { app: scratchy } }
+  progressDeadlineSeconds: 5
+  selector: { matchLabels: { app: stalled } }
   template:
-    metadata: { labels: { app: scratchy } }
+    metadata: { labels: { app: stalled } }
     spec:
       terminationGracePeriodSeconds: 0
-      containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
-      volumes:
-        - name: scratch
-          ephemeral:
-            volumeClaimTemplate:
-              spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Mi } } }
----
-# Scaled to zero: a restart would replace nothing.
-apiVersion: apps/v1
-kind: Deployment
-metadata: { name: idle, namespace: web }
-spec:
-  replicas: 0
-  selector: { matchLabels: { app: idle } }
-  template:
-    metadata: { labels: { app: idle } }
-    spec:
-      containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sleep, "86400"]
+          readinessProbe: { exec: { command: ["false"] }, periodSeconds: 1 }
