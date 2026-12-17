@@ -4,7 +4,6 @@
 //! nothing.
 
 use crate::config::schema::{Grant, GrantScope, KubernetesTarget, Server, ServerKind, Subject};
-use crate::exec::k8s::is_ca_bundle;
 use crate::exec::k8s::name::{is_label, is_subdomain};
 
 use super::ConfigFileError;
@@ -21,16 +20,6 @@ pub(super) fn validate_kubernetes(server: &Server) -> Result<(), ConfigFileError
     };
     if crate::exec::k8s::base_url(server).is_err() {
         return fail("`host` must be a bare host name or address".into());
-    }
-    let path = target.ca_file.display();
-    match std::fs::read(&target.ca_file) {
-        Err(source) => return fail(format!("`ca_file` `{path}` is not readable: {source}")),
-        Ok(pem) if !is_ca_bundle(&pem) => {
-            return fail(format!(
-                "`ca_file` `{path}` is not a PEM bundle of certificates"
-            ));
-        }
-        Ok(_) => {}
     }
     for (field, url) in [
         ("loki_url", &target.loki_url),

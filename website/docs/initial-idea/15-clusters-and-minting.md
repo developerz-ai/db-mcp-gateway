@@ -8,7 +8,7 @@ An agent that answers an incident needs more than a database: pod status, logs, 
 
 `kind: kubernetes` is a server like any other: a name in `servers:` that grants address. It has no databases. The gateway talks to the API server over HTTPS as its own service account:
 
-- **`ca_file`** is the only trust root. System roots are not consulted, redirects are not followed and no proxy from the environment is used, so the token reaches that API server only.
+- **`ca_file`** is the only trust root. It is read once, when the config is loaded: a regular file of at most 1 MiB. System roots are not consulted, redirects are not followed and no proxy from the environment is used, so the token reaches that API server only.
 - **`token_file`** is read again for every call. A projected token the kubelet rotates is in use at once, with no reload.
 - **`loki_url`**, **`prometheus_url`** are optional backends for `logs_query` and `metrics_query`. They never receive the cluster token.
 
@@ -53,20 +53,21 @@ The audit row of a cluster call holds the server, the namespace in `database_nam
 
 ## Reading
 
-**A Secret and a ConfigMap answer key names, never values.** `k8s_get` takes the kind from the cluster's own discovery, not from the object, and replaces the whole object by a short view: name, namespace, type, label and annotation keys, data keys. A ConfigMap is treated alike because it may hold a Secret's manifest, in any spelling, or a packed release that holds one. The roads a value could take back, and what closes each:
+**`k8s_get` serves a closed list of kinds**, those the Kubernetes API itself defines and whose fields could be judged: pods, services, endpoints, configmaps, secrets, events, nodes, namespaces, persistentvolumeclaims, persistentvolumes, serviceaccounts, replicationcontrollers, resourcequotas, limitranges, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs, horizontalpodautoscalers, poddisruptionbudgets, ingresses and networkpolicies. Any other `resource` is `invalid_arguments`. No custom resource is served: nobody can say which field of somebody else's kind is a password.
 
-| Road | Closed by |
+**A Secret and a ConfigMap answer key names, never values.** The kind is the one asked for, not what the object says of itself, and the whole object is replaced by a short view: name, namespace, type, label and annotation keys, data keys. A ConfigMap is treated alike because it may hold a Secret's manifest, in any spelling, or a packed release that holds one.
+
+**Of every other kind, free text is withheld by its shape**, never by a key name, because a name is the one thing a value's author chooses. Each such string becomes `"[withheld]"`; the keys around it stay:
+
+| Withheld | Because |
 |---|---|
-| `data`, `stringData`, `binaryData` | The view is built from an allowlist of fields, so a new field is hidden by default |
-| `managedFields` | Removed from every object |
-| The `last-applied-configuration` annotation | Removed from every object; of a Secret or ConfigMap no annotation value is shown |
-| A list, whose items carry no `kind` | The kind discovered for the resource applies to each item |
-| A list inside another object | Built anew from its kind and its checked items; nothing that stands beside them is shown |
-| A Secret inside another object, or a template of one | Every nested object is checked: `kind: Secret` or `ConfigMap`, `stringData`, or values beside `metadata`, whatever it calls itself |
-| A Secret's manifest as text in a field | A text that holds both `kind` and `Secret` is withheld whole |
-| An API error that quotes the object | No text of the cluster is passed on; the gateway's wording is keyed by HTTP status |
+| Every annotation value | Free text by design, and where tools keep whole copies of objects (`last-applied-configuration`) |
+| The `value` of a name-value pair: env, probe headers, sysctls | Where literal credentials are written |
+| `command` and `args`, everywhere | A credential passed on a command line |
+| Any string of several lines, or that starts with `{` or `[` | It could be a document, a Secret's manifest in YAML or JSON in any spelling or escape, and is not read to find out |
+| `managedFields` | Removed: it repeats the object |
 
-What this does not cover: a plain value kept anywhere else is shown as it is. That is a literal in a pod's environment, a log line, and a field of a custom resource: the gateway cannot tell which field of somebody else's kind is a password. Where such a kind holds plain credentials, leave it out of the gateway's RBAC.
+Names, labels, images, references (`secretKeyRef` names a Secret and a key, not the value), counts, conditions on one line and timestamps are shown. An API error that quotes the object is never passed on: the gateway's wording is keyed by HTTP status.
 
 **A namespaced grant cannot look outside.** The namespace the grant was judged on is the one in the request path. Object and namespace names are checked before they enter a path, a kind that belongs to no namespace is refused with a `namespace`, and a call without a namespace needs `cluster_wide`.
 
@@ -85,7 +86,9 @@ What this does not cover: a plain value kept anywhere else is shown as it is. Th
 
 An answer of Loki or Prometheus that is not in their format is an error, not an empty result.
 
-**`rollout_status`** gives the verdict of `kubectl rollout status`. For a StatefulSet with a partition, only the pods from the partition on must be new. For a DaemonSet the gateway also counts the pods: while a surge lasts, a node has an old pod that is available and a new one that is not, and the status alone looks finished.
+**`rollout_status`** takes a Deployment and gives the verdict of `kubectl rollout status`: the controller has seen the current spec, every desired replica is updated, every replica is available, and no old one is left. A cut list or a pause of a list is not a verdict on a StatefulSet or a DaemonSet, whose rules differ, so neither is served.
+
+**Paging.** A list over the 1 MiB answer, or over the 8 MiB read in all its pages, is cut there and still answers `continue`: it leads on from the last object shown, so nothing is skipped. The token is the API server's own and opaque: send it back unchanged with the same arguments. An expired one is `invalid_arguments`; start the list again.
 
 ## Acting
 
@@ -93,13 +96,15 @@ There is no tool that applies a manifest, scales, deletes a pod or runs a comman
 
 | Tool | Worst case |
 |---|---|
-| `k8s_restart` | Restarts every workload in the granted namespaces, again and again |
+| `k8s_restart` | Restarts every Deployment in the granted namespaces, again and again |
 | `job_run` | Whatever the listed CronJob's own template does, at a time nobody planned. The caller cannot change the template |
 
 **A restart that would lose data or do nothing is refused** `unsafe_operation`, unsent:
 
-- A pod the restart would remove has an `ephemeral` volume, whose claim is deleted with it. The gateway reads the live pods as well as the template, which may have changed since they were made. With more than 5,000 pods it cannot check them all, and refuses.
-- The update strategy is `OnDelete` or the Deployment is paused: the API would take the change and no pod would be replaced.
+- A pod the restart would remove has an `ephemeral` volume, whose claim is deleted with it. The gateway reads the live pods as well as the template, which may have changed since they were made. A pod counts when a ReplicaSet the Deployment controls controls it, not when its labels match. With more than 5,000 pods or ReplicaSets it cannot check them all, and refuses.
+- The Deployment is paused or has zero replicas: the API would take the change and no pod would be replaced.
+
+Only Deployments: a StatefulSet's partition or a DaemonSet's `OnDelete` strategy each make a restart that replaces fewer pods than it says.
 
 The patch carries the `resourceVersion` that was judged, so a workload that changed meanwhile answers `conflict`.
 
@@ -118,7 +123,9 @@ Both take `dry_run: true`: the API server validates and admits the change and st
 
 ### `mint_kube_token`
 
-The gateway asks the TokenRequest API and hands the token on, once, with the expiry exactly as the API server stated it. Nothing is stored, at the gateway or in the cluster, and there is no way to end a token sooner: the short life is the limit on a lost one. An API server may be set up to answer another expiry than asked. If that is more than 900 seconds away, plus a minute for clocks that differ, the call is refused `unsafe_operation` and the token is not handed out. The token can do what the service account's RBAC allows, so keep that account as narrow as the work, and do not list one that can read Secrets or create tokens.
+The gateway asks the TokenRequest API and hands the token on, once. `expires_at` is the token's own `exp` claim, which is what the API server checks; the date written beside the token may differ. An API server may be set up to issue longer tokens than asked. If the token's `exp` is more than 900 seconds after its `iat`, both of the issuer's clock, the call is refused `unsafe_operation` and the token is not handed out; a token whose claims cannot be read is not handed out either. Nothing is stored, at the gateway or in the cluster.
+
+**There is no revoking one token.** The gateway keeps none, and Kubernetes has no list of issued tokens to strike one from. What ends a leaked token before its `exp` is deleting the service account it was issued for: the API server then refuses every token of that account, including those of other runs and of pods that mount it. Recreating the account under the same name does not bring the old tokens back, because its uid changes. That is the reason to mint only for accounts made for this purpose. The token can do what the service account's RBAC allows, so keep that account as narrow as the work, and do not list one that can read Secrets or create tokens.
 
 ### `mint_secret`
 

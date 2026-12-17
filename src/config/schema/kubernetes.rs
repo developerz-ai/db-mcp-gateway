@@ -2,8 +2,10 @@
 //! named things its riskier tools may touch there. Everything absent is
 //! refused: no `job_run:` entry means no CronJob can be started.
 
+use std::io::Read;
 use std::path::PathBuf;
 
+use reqwest::Certificate;
 use serde::Deserialize;
 use url::Url;
 
@@ -14,6 +16,10 @@ pub struct KubernetesTarget {
     /// PEM bundle the API server's certificate must chain to. The only trust
     /// root: system roots are never consulted.
     pub ca_file: PathBuf,
+    /// What `ca_file` held when the config was loaded; the file is not read
+    /// again.
+    #[serde(skip)]
+    pub ca: Vec<Certificate>,
     /// The gateway's own service-account token. Read again for every call, so
     /// a token the kubelet rotated is in use at once.
     pub token_file: PathBuf,
@@ -45,7 +51,42 @@ pub struct ServiceAccountRef {
     pub name: String,
 }
 
+/// Far more than any cluster's CA bundle.
+const CA_MAX_BYTES: u64 = 1024 * 1024;
+
 impl KubernetesTarget {
+    /// Read `ca_file` into `ca`. A device or a pipe could block the start or
+    /// never end, so only a regular file is opened and only so much is read.
+    pub(super) fn read_ca(mut self) -> Result<Self, String> {
+        let path = self.ca_file.display().to_string();
+        let unreadable = |err: std::io::Error| format!("`ca_file` `{path}` is not readable: {err}");
+        if !std::fs::metadata(&self.ca_file)
+            .map_err(unreadable)?
+            .is_file()
+        {
+            return Err(format!("`ca_file` `{path}` is not a regular file"));
+        }
+        let file = std::fs::File::open(&self.ca_file).map_err(unreadable)?;
+        let mut pem = Vec::new();
+        file.take(CA_MAX_BYTES + 1)
+            .read_to_end(&mut pem)
+            .map_err(unreadable)?;
+        if pem.len() as u64 > CA_MAX_BYTES {
+            return Err(format!("`ca_file` `{path}` is larger than 1 MiB"));
+        }
+        let certs = Certificate::from_pem_bundle(&pem).unwrap_or_default();
+        // Only building a client reads the certificates themselves. No
+        // certificate at all would leave the system roots as the only trust.
+        let builder = reqwest::Client::builder().tls_certs_only(certs.clone());
+        if certs.is_empty() || builder.build().is_err() {
+            return Err(format!(
+                "`ca_file` `{path}` is not a PEM bundle of certificates"
+            ));
+        }
+        self.ca = certs;
+        Ok(self)
+    }
+
     pub fn allows_job(&self, namespace: &str, cronjob: &str) -> bool {
         self.job_run
             .iter()

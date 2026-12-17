@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use crate::exec::k8s::{ClusterClient, ClusterError, scrub};
+use crate::exec::k8s::{BODY_MAX_BYTES, ClusterClient, ClusterError, scrub};
 
 /// Most objects asked for in one request.
 const PAGE_ITEMS: usize = 500;
@@ -21,7 +21,8 @@ pub(super) struct Listed<T> {
 }
 
 /// Up to `want` objects from `from` on, each scrubbed, then cut down by
-/// `view`, so what is not needed is not held.
+/// `view`, so what is not needed is not held. All pages together stay within
+/// [`BODY_MAX_BYTES`]: a page that would pass it is left for the next call.
 pub(super) async fn list<T>(
     client: &ClusterClient,
     (path, kind): (&str, &str),
@@ -32,13 +33,16 @@ pub(super) async fn list<T>(
 ) -> Result<Listed<T>, ClusterError> {
     let mut items = Vec::new();
     let mut next = from.map(str::to_owned);
+    let mut room = BODY_MAX_BYTES;
     for page in 0..SCAN_PAGES {
         let left = want - items.len();
         let limit = left.min(PAGE_ITEMS).to_string();
         let mut query = vec![("limit", limit.as_str())];
         query.extend(selectors.iter().filter_map(|(k, v)| Some((*k, (*v)?))));
         query.extend(next.as_deref().map(|token| ("continue", token)));
-        let mut answer = match client.get(path, &query).await {
+        let (mut answer, size) = match client.get_page(path, &query, room).await {
+            // `next` still leads to the page that was not taken.
+            Err(ClusterError::TooLarge) if page > 0 => break,
             // What was read stays good; the rest is out of reach.
             Err(ClusterError::Expired) if page > 0 => {
                 return Ok(Listed {
@@ -47,8 +51,9 @@ pub(super) async fn list<T>(
                     next: None,
                 });
             }
-            answer => answer?,
+            page => page?,
         };
+        room -= size;
         let token = answer["metadata"]["continue"].as_str();
         next = token.filter(|t| !t.is_empty()).map(str::to_owned);
         let Some(Value::Array(found)) = answer.get_mut("items").map(Value::take) else {

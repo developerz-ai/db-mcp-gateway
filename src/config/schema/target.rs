@@ -74,6 +74,8 @@ impl TryFrom<ServerSpec> for Server {
 
     fn try_from(spec: ServerSpec) -> Result<Self, String> {
         check_kind_fields(&spec)?;
+        let kubernetes = spec.kubernetes.map(KubernetesTarget::read_ca).transpose();
+        let kubernetes = kubernetes.map_err(|what| format!("server `{}`: {what}", spec.name))?;
         let defaults = DatabaseDefaults {
             server: &spec.name,
             role: spec.role.as_deref(),
@@ -94,7 +96,7 @@ impl TryFrom<ServerSpec> for Server {
             tls_ca_file: spec.tls_ca_file,
             pool: spec.pool,
             databases,
-            kubernetes: spec.kubernetes,
+            kubernetes,
         })
     }
 }

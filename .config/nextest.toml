@@ -49,6 +49,7 @@ binary(it_global) | (binary(it_db) & (
   | test(=client_registry_real_db::expired_registration_is_swept_and_not_returned)
   | test(=client_registry_real_db::re_register_updates_redirect_uris)
   | test(=client_registry_real_db::registration_survives_a_restart)
+  | test(=cluster_act_e2e::a_change_made_but_not_recorded_says_so)
   | test(=cluster_act_e2e::without_an_intent_row_nothing_is_sent)
   | test(=exec_run_query::read_access_cannot_write_on_a_write_capable_role)
   | test(=oauth_client_adopt_cap_real_db::a_client_that_lapsed_while_promotion_waited_is_not_renewed)

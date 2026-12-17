@@ -45,30 +45,23 @@ fn objects(seen: &Seen) -> (u16, Value) {
             let map = json!({ "metadata": { "name": "c" }, "data": data });
             (200, json!({ "items": [map] }))
         }
-        // Objects of another kind that carry Secrets inside.
+        // Another kind, with the value wherever its free text can hold one.
         "/apis/apps/v1/namespaces/web/deployments" => {
-            let mut bare = secret();
-            bare.as_object_mut().unwrap().remove("kind");
-            let nested =
-                json!({ "kind": "List", "metadata": { "copy": secret() }, "items": [bare] });
-            let object = json!({ "metadata": { "name": "bundle" }, "spec": nested });
+            // `Secret`, as JSON may also spell it.
+            let escaped = secret().to_string().replace("Secret", "\\u0053ecret");
+            let map = json!({ "kind": "ConfigMap", "data": { "password": VALUE } }).to_string();
+            let container = json!({
+                "name": "main", "image": "web:1", "command": ["run", VALUE], "args": [VALUE],
+                "env": [{ "name": "PASSWORD", "value": VALUE }],
+            });
+            let object = json!({
+                "metadata": { "name": "bundle", "annotations": { "password": VALUE } },
+                "spec": { "template": { "spec": { "containers": [container] } } },
+                "status": { "conditions": [{ "message": escaped }, { "message": map }] },
+            });
             (200, json!({ "items": [object] }))
         }
         "/api/v1/namespaces/web/events" => events(&seen.query),
-        "/apis/apps/v1/namespaces/web/daemonsets/surging" => (
-            200,
-            json!({
-                "metadata": { "uid": "ds", "generation": 1 },
-                "spec": { "selector": { "matchLabels": { "app": "surging" } },
-                          "updateStrategy": { "rollingUpdate": { "maxSurge": 1 } } },
-                "status": { "observedGeneration": 1, "desiredNumberScheduled": 1,
-                            "updatedNumberScheduled": 1, "numberAvailable": 1 },
-            }),
-        ),
-        "/api/v1/namespaces/web/pods" if seen.query.contains("surging") => {
-            let pod = json!({ "metadata": { "ownerReferences": [{ "uid": "ds" }] } });
-            (200, json!({ "items": [pod, pod] }))
-        }
         "/api/v1/namespaces/web/pods" if seen.query.contains("paged") => paged_pods(&seen.query),
         // A server that pays no attention to `limit`, as the metrics API.
         "/api/v1/namespaces/web/pods" => {
@@ -115,24 +108,46 @@ fn events(query: &str) -> (u16, Value) {
     )
 }
 
+/// Where the stub's lists go on. Nothing but the API server reads it, so it
+/// must come back as it is, whatever it holds.
+const NEXT: &str = "eyJ2IjoibWV0YSJ9+/=&limit=0 %";
+
 /// Three pods, two to a page whatever the limit.
 fn paged_pods(query: &str) -> (u16, Value) {
     let pod = |name: &str| json!({ "metadata": { "name": name } });
-    if query.contains("heavy") {
-        let heavy = json!({ "metadata": { "name": "h" }, "status": "x".repeat(600 * 1024) });
+    let page = |items: Vec<Value>, next: &str| {
         (
             200,
-            json!({ "items": [heavy, heavy], "metadata": { "continue": "past-both" } }),
+            json!({ "items": items, "metadata": { "continue": next } }),
         )
+    };
+    let from = url::form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "continue");
+    let from = from.map(|(_, token)| token.into_owned());
+    if query.contains("heavy") {
+        // Two of these are more than one answer holds.
+        let heavy =
+            |name: &str| json!({ "metadata": { "name": name }, "status": "x".repeat(600 * 1024) });
+        match (from.as_deref(), query.contains("limit=1&")) {
+            (None, true) => page(vec![heavy("h1")], "h2"),
+            (None, false) => page(vec![heavy("h1"), heavy("h2")], "h3"),
+            (Some("h2"), _) => page(vec![heavy("h2"), pod("h3")], ""),
+            (Some(_), _) => page(vec![pod("h3")], ""),
+        }
+    } else if query.contains("bulky") {
+        // Three MiB that are read and not shown.
+        let fields = "x".repeat(3 * 1024 * 1024);
+        let bulky = |name: &str| json!({ "metadata": { "name": name, "managedFields": fields } });
+        match from.as_deref() {
+            None => page(vec![bulky("b1")], "b2"),
+            Some("b2") => page(vec![bulky("b2")], "b3"),
+            Some(_) => page(vec![bulky("b3")], ""),
+        }
     } else if query.contains("continue=expired") {
         status(410, VALUE)
-    } else if query.contains("continue=next") {
+    } else if from.as_deref() == Some(NEXT) {
         (200, json!({ "items": [pod("c")] }))
     } else {
-        (
-            200,
-            json!({ "items": [pod("a"), pod("b")], "metadata": { "continue": "next" } }),
-        )
+        page(vec![pod("a"), pod("b")], NEXT)
     }
 }
 
@@ -172,10 +187,7 @@ async fn no_road_returns_a_secret_value() {
             !text.contains(VALUE) && !text.contains(&encoded()),
             "{resource}: {text}"
         );
-        assert!(
-            text.contains("data_keys") && text.contains("password"),
-            "{text}"
-        );
+        assert!(text.to_lowercase().contains("password"), "{text}");
     }
     let stored = agent.stored_text().await;
     assert!(!stored.contains(VALUE) && !stored.contains(&encoded()));
@@ -230,13 +242,21 @@ async fn a_rotated_token_is_used_at_once() {
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
-/// Another CA: the handshake fails, so the token is never sent.
+/// Another CA: the handshake fails, so the token is never sent. The CA is the
+/// one read at the start, whatever is in the file since.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_server_of_another_ca_gets_nothing() {
-    let (stub, agent) = booted(GRANT).await;
-    let other = ClusterStub::spawn(objects).await;
-    std::fs::copy(other.ca_file(), stub.ca_file()).unwrap();
+    let (stub, other) = (
+        ClusterStub::spawn(objects).await,
+        ClusterStub::spawn(objects).await,
+    );
+    let path = |stub: &ClusterStub| stub.ca_file().display().to_string();
+    let servers = stub
+        .server_yaml("k", &[])
+        .replace(&path(&stub), &path(&other));
+    let agent = boot(&servers, GRANT).await;
+    std::fs::copy(stub.ca_file(), other.ca_file()).unwrap();
     let (code, body) = agent.call(None, "k8s_get", get("pods", None)).await;
     assert_eq!(code, "unavailable", "{body}");
     assert!(stub.seen().is_empty());
@@ -348,29 +368,8 @@ async fn the_newest_event_is_found_on_a_later_page() {
 
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_surge_is_not_complete_while_both_pods_are_there() {
-    let (_stub, agent) = booted(GRANT).await;
-    let args = json!({ "server": "k", "namespace": "web", "kind": "daemonset", "name": "surging" });
-    let (code, body) = agent.call(None, "rollout_status", args).await;
-    assert_eq!(
-        (code.as_str(), &body["complete"]),
-        ("ok", &json!(false)),
-        "{body}"
-    );
-    assert_eq!(body["total"], 2);
-    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
-}
-
-#[tokio::test]
-#[serial_test::parallel(world)]
 async fn a_list_is_read_to_its_end_call_by_call() {
     let (stub, agent) = booted(GRANT).await;
-    let names = |body: &Value| -> Vec<String> {
-        let items = body["items"].as_array().unwrap().iter();
-        items
-            .map(|i| i["metadata"]["name"].as_str().unwrap().to_owned())
-            .collect()
-    };
     let mut args = get("pods", None);
     args["limit"] = json!(2);
     args["label_selector"] = json!("app=paged");
@@ -378,9 +377,9 @@ async fn a_list_is_read_to_its_end_call_by_call() {
     assert_eq!(names(&first), ["a", "b"]);
     assert_eq!(
         (&first["truncated"], &first["continue"]),
-        (&json!(true), &json!("next"))
+        (&json!(true), &json!(NEXT))
     );
-    assert_eq!(stub.seen()[1].query, "limit=2&labelSelector=app%3Dpaged");
+    assert_eq!(stub.seen()[0].query, "limit=2&labelSelector=app%3Dpaged");
 
     args["continue"] = first["continue"].clone();
     let (_, rest) = agent.call(None, "k8s_get", args.clone()).await;
@@ -396,15 +395,6 @@ async fn a_list_is_read_to_its_end_call_by_call() {
     let (_, whole) = agent.call(None, "k8s_get", args.clone()).await;
     assert_eq!(names(&whole), ["a", "b", "c"]);
 
-    // The token leads past what did not fit in the answer, so it is no use.
-    let mut heavy = args.clone();
-    heavy["field_selector"] = "heavy".into();
-    heavy["limit"] = json!(2);
-    let (_, body) = agent.call(None, "k8s_get", heavy).await;
-    assert_eq!((names(&body).len(), &body["truncated"]), (1, &json!(true)));
-    assert!(body.get("continue").is_none());
-    assert_eq!(body["hint"], "1 MiB holds 1 of these; send that as `limit`");
-
     args["continue"] = "expired".into();
     let (code, body) = agent.call(None, "k8s_get", args).await;
     assert_eq!(code, "invalid_arguments", "{body}");
@@ -412,6 +402,40 @@ async fn a_list_is_read_to_its_end_call_by_call() {
         body["message"].as_str().unwrap().contains("expired"),
         "{body}"
     );
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+fn names(body: &Value) -> Vec<String> {
+    let items = body["items"].as_array().unwrap().iter();
+    items
+        .map(|i| i["metadata"]["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Cut short by the size of the answer or of what was read for it, a list still
+/// leads on to every object it left out.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_list_cut_for_its_size_skips_nothing() {
+    let (stub, agent) = booted(GRANT).await;
+    for (kind, calls) in [
+        ("heavy", vec![vec!["h1"], vec!["h2", "h3"]]),
+        ("bulky", vec![vec!["b1", "b2"], vec!["b3"]]),
+    ] {
+        let mut args = get("pods", None);
+        args["label_selector"] = json!("app=paged");
+        args["field_selector"] = kind.into();
+        for (at, expected) in calls.iter().enumerate() {
+            let (code, body) = agent.call(None, "k8s_get", args.clone()).await;
+            assert_eq!(code, "ok", "{kind}: {}", body["message"]);
+            assert_eq!(names(&body), *expected, "{kind}");
+            let more = at + 1 < calls.len();
+            assert_eq!(body["truncated"], more, "{kind}");
+            assert_eq!(body["continue"].is_string(), more, "{kind}");
+            args["continue"] = body["continue"].clone();
+        }
+    }
+    drop(stub);
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 

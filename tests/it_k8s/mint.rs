@@ -1,17 +1,40 @@
 use serde_json::{Value, json};
 
-use crate::cluster::{RUN, ca_file, gateway, ok, port, web};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+use crate::cluster::{RUN, ca_file, gateway, ok, port, token_file, web};
+
+fn client() -> reqwest::Client {
+    let ca = std::fs::read(ca_file()).unwrap();
+    reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(&ca).unwrap()])
+        .build()
+        .unwrap()
+}
+
+fn url(path: &str) -> String {
+    format!("https://127.0.0.1:{}{path}", port())
+}
 
 /// GET `path` at the API server as `token`; the HTTP status.
 pub async fn as_token(token: &str, path: &str) -> u16 {
-    let ca = std::fs::read(ca_file()).unwrap();
-    let client = reqwest::Client::builder()
-        .tls_certs_only([reqwest::Certificate::from_pem(&ca).unwrap()])
-        .build()
-        .unwrap();
-    let url = format!("https://127.0.0.1:{}{path}", port());
-    let response = client.get(url).bearer_auth(token).send().await.unwrap();
-    response.status().as_u16()
+    let response = client().get(url(path)).bearer_auth(token).send().await;
+    response.unwrap().status().as_u16()
+}
+
+/// A merge patch of `path` as the gateway's own service account, to set up
+/// what no tool may do; the HTTP status.
+pub async fn as_gateway(path: &str, patch: &Value) -> u16 {
+    let token = std::fs::read_to_string(token_file()).unwrap();
+    let response = client()
+        .patch(url(path))
+        .bearer_auth(token.trim())
+        .header("content-type", "application/merge-patch+json")
+        .body(patch.to_string())
+        .send()
+        .await;
+    response.unwrap().status().as_u16()
 }
 
 #[tokio::test]
@@ -26,6 +49,17 @@ async fn a_minted_token_works_where_its_account_may_and_ends_by_itself() {
     let life = (expires_at - before).num_seconds();
     assert!((540..=660).contains(&life), "{life} s");
     let token = minted["token"].as_str().unwrap();
+    // The end reported is the one the token carries, which the API server
+    // checks on every request.
+    let claims = URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1).unwrap())
+        .unwrap();
+    let claims: Value = serde_json::from_slice(&claims).unwrap();
+    assert_eq!(
+        claims["exp"].as_i64(),
+        Some(expires_at.timestamp()),
+        "{claims}"
+    );
     assert_eq!(as_token(token, "/api/v1/namespaces/web/pods").await, 200);
     for outside in [
         "/api/v1/namespaces/web/secrets",

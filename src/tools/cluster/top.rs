@@ -5,8 +5,6 @@ use serde_json::{Value, json};
 
 use crate::authz::CLUSTER_WIDE_TARGET;
 use crate::exec::Access;
-use crate::exec::k8s::ClusterError;
-use crate::exec::k8s::name::ApiVersion;
 use crate::exec::k8s::resource::object_path;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
@@ -66,8 +64,7 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
         }
         What::Nodes => ("nodes", "NodeMetrics"),
     };
-    let api = ApiVersion::parse(METRICS_API).ok_or_else(|| call.failed(ClusterError::Malformed))?;
-    let path = object_path(&api, args.namespace.as_deref(), plural, None)
+    let path = object_path(METRICS_API, args.namespace.as_deref(), plural, None)
         .map_err(|err| call.failed(err))?;
     let limit = call.limit(
         "limit",

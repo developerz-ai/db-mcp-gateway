@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::exec::Access;
 use crate::exec::k8s::name::is_label;
-use crate::exec::k8s::resource::namespaced_path;
+use crate::exec::k8s::resource::object_path;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
@@ -73,7 +73,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
             MAX_LINES,
         )?
         .to_string();
-    let pod = namespaced_path("v1", &args.namespace, "pods", Some(&args.pod))
+    let pod = object_path("v1", Some(&args.namespace), "pods", Some(&args.pod))
         .map_err(|err| call.failed(err))?;
     let client = call.open(&cluster, Access::ReadOnly).await?;
     let since = args.since_seconds.map(|s| s.to_string());

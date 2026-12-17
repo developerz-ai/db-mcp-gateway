@@ -11,7 +11,7 @@ pub fn is_label(s: &str) -> bool {
     s.len() <= LABEL_MAX_BYTES && is_dns_part(s)
 }
 
-/// An RFC 1123 subdomain: most object names, and an API group.
+/// An RFC 1123 subdomain: most object names.
 pub fn is_subdomain(s: &str) -> bool {
     s.len() <= SUBDOMAIN_MAX_BYTES && s.split('.').all(is_dns_part)
 }
@@ -24,15 +24,6 @@ pub fn is_object_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
         && s.bytes().any(|b| b.is_ascii_alphanumeric())
-}
-
-/// A plural resource name (`pods`). Never `pods/log`: a subresource is its
-/// own tool or none.
-pub fn is_resource(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= LABEL_MAX_BYTES
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 /// A Secret's data key.
@@ -49,31 +40,6 @@ fn is_dns_part(s: &str) -> bool {
         && !s.ends_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-/// `apiVersion` split into its path: `v1` is the core group, anything else
-/// `group/version`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApiVersion(String);
-
-impl ApiVersion {
-    pub fn parse(s: &str) -> Option<Self> {
-        let valid = match s.split_once('/') {
-            None => is_label(s),
-            Some((group, version)) => is_subdomain(group) && is_label(version),
-        };
-        valid.then(|| Self(s.to_owned()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// `/api/v1` or `/apis/<group>/<version>`.
-    pub fn path(&self) -> String {
-        let root = if self.0.contains('/') { "apis" } else { "api" };
-        format!("/{root}/{}", self.0)
-    }
 }
 
 #[cfg(test)]
@@ -102,14 +68,10 @@ mod tests {
             assert!(!is_label(s), "{s:?}");
             assert!(!is_subdomain(s), "{s:?}");
             assert!(!is_object_name(s), "{s:?}");
-            assert!(!is_resource(s), "{s:?}");
             assert!(!is_data_key(s), "{s:?}");
         }
         for s in ["*", "A", "-a", "a-", "a.b"] {
             assert!(!is_label(s), "{s:?}");
-        }
-        for s in ["", "..", "/v1", "apps/", "apps/v1/x", "../v1", "apps/../v1"] {
-            assert_eq!(ApiVersion::parse(s), None, "{s:?}");
         }
     }
 
@@ -117,11 +79,6 @@ mod tests {
     fn real_names_pass() {
         assert!(is_label("web-1") && is_subdomain("app.kubernetes.io"));
         assert!(is_object_name("system:node:a") && is_object_name("web-7d9f.x"));
-        assert!(is_resource("deployments") && is_data_key("tls.crt"));
-        assert_eq!(ApiVersion::parse("v1").unwrap().path(), "/api/v1");
-        assert_eq!(
-            ApiVersion::parse("apps/v1").unwrap().path(),
-            "/apis/apps/v1"
-        );
+        assert!(is_data_key("tls.crt"));
     }
 }

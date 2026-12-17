@@ -183,10 +183,6 @@ impl ErrorObject {
         Self::new(METHOD_NOT_FOUND, format!("Method not found: {method}"))
     }
 
-    pub fn invalid_params(message: impl Into<String>) -> Self {
-        Self::new(INVALID_PARAMS, message)
-    }
-
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(INTERNAL_ERROR, message)
     }

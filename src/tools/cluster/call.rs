@@ -161,7 +161,13 @@ impl<'a> Call<'a> {
     /// Commit the intent row. On `Err` the cluster MUST NOT be called.
     pub async fn intent(&self, server: &Server, access: Access) -> Result<(), Refused> {
         let scope = self.header.database.unwrap_or(CLUSTER_WIDE_TARGET);
-        record_intent_on(self.ctx, &self.header, server, scope, access, None).await
+        let written = record_intent_on(self.ctx, &self.header, server, scope, access, None).await;
+        written.map_err(|mut refused| {
+            if matches!(access, Access::ReadWrite) {
+                with_state(&mut refused, WriteState::NotApplied);
+            }
+            refused
+        })
     }
 
     /// The intent, then a client whose requests share the call's budget.

@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 
 use super::REASON_DESCRIPTION;
+use crate::exec::k8s::resource::SERVED;
 use crate::mcp::protocol::{
     K8S_EVENTS_TOOL, K8S_GET_TOOL, K8S_LOGS_TOOL, K8S_TOP_TOOL, LOGS_QUERY_TOOL,
     METRICS_QUERY_TOOL, ROLLOUT_STATUS_TOOL, Tool, ToolAnnotations,
@@ -63,17 +64,17 @@ pub(super) fn schema(required: &[&str], mut properties: Value, reason: &str) -> 
 }
 
 fn k8s_get() -> Tool {
+    let served: Vec<&str> = SERVED.iter().map(|resource| resource.plural).collect();
     read(
         K8S_GET_TOOL,
         "Get Kubernetes objects",
-        "One object by name, or a list. `resource` is the plural (`pods`, `deployments`); \
-         give `api_version` for anything outside the common kinds. A Secret and a ConfigMap \
-         answer their key names, never a value. A list with more to it answers `continue`. \
-         Needs cluster_read.",
+        "One object by name, or a list. A Secret and a ConfigMap answer their key names, never \
+         a value. Elsewhere `[withheld]` stands for annotations, env values, commands and any \
+         text that could hold a document. A list with more to it answers `continue`. Needs \
+         cluster_read.",
         &["resource"],
         json!({
-            "resource":  { "type": "string" },
-            "api_version": { "type": "string", "description": "`v1` or `group/version`." },
+            "resource":  { "type": "string", "enum": served },
             "namespace": { "type": "string", "description": NAMESPACE_OR_ALL },
             "name":      { "type": "string" },
             "label_selector": { "type": "string" },
@@ -139,13 +140,12 @@ fn rollout_status() -> Tool {
     read(
         ROLLOUT_STATUS_TOOL,
         "Rollout status",
-        "Whether a workload finished rolling out: desired, updated and available pod counts, \
+        "Whether a Deployment finished rolling out: desired, updated and available pod counts, \
          conditions and a `complete` verdict. Answers at once, does not wait. Needs \
          cluster_read on the namespace.",
-        &["namespace", "kind", "name"],
+        &["namespace", "name"],
         json!({
             "namespace": { "type": "string" },
-            "kind":      { "type": "string", "enum": ["deployment", "statefulset", "daemonset"] },
             "name":      { "type": "string" }
         }),
     )

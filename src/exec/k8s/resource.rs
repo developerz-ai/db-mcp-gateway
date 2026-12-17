@@ -1,70 +1,71 @@
-//! Which object a caller means: discovery says whether a resource exists and
-//! whether it belongs to a namespace, and the path is built from that answer
-//! and checked names.
+//! The kinds `k8s_get` serves, and API paths built from checked names only.
 
 use serde_json::Value;
 
-use super::name::{ApiVersion, is_label, is_object_name};
-use super::{ClusterClient, ClusterError};
+use super::ClusterError;
+use super::name::{is_label, is_object_name};
 
-/// A resource as the API server's own discovery describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One kind the gateway reads.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Resource {
-    version: ApiVersion,
-    plural: String,
-    pub kind: String,
+    pub plural: &'static str,
+    pub kind: &'static str,
+    version: &'static str,
     pub namespaced: bool,
 }
 
-/// The versions a caller may leave out, for the resources an incident starts
-/// with. Anything else names its `api_version`.
-const WELL_KNOWN: [(&str, &[&str]); 5] = [
-    (
-        "apps/v1",
-        &["deployments", "statefulsets", "daemonsets", "replicasets"],
-    ),
-    ("batch/v1", &["jobs", "cronjobs"]),
-    ("networking.k8s.io/v1", &["ingresses", "networkpolicies"]),
-    ("autoscaling/v2", &["horizontalpodautoscalers"]),
-    ("policy/v1", &["poddisruptionbudgets"]),
-];
-
-/// The API version of `plural` when the caller gives none: the core group
-/// unless it is listed above.
-pub fn default_version(plural: &str) -> &'static str {
-    WELL_KNOWN
-        .iter()
-        .find(|(_, plurals)| plurals.contains(&plural))
-        .map_or("v1", |(version, _)| version)
+const fn kind(plural: &'static str, kind: &'static str, version: &'static str) -> Resource {
+    Resource {
+        plural,
+        kind,
+        version,
+        namespaced: true,
+    }
 }
 
+const fn cluster_kind(plural: &'static str, name: &'static str) -> Resource {
+    Resource {
+        namespaced: false,
+        ..kind(plural, name, "v1")
+    }
+}
+
+/// Closed: what `redact` may show was decided for these, whose fields the
+/// Kubernetes API itself defines. Nobody can say that of a custom resource.
+pub const SERVED: [Resource; 24] = [
+    kind("pods", "Pod", "v1"),
+    kind("services", "Service", "v1"),
+    kind("endpoints", "Endpoints", "v1"),
+    kind("configmaps", "ConfigMap", "v1"),
+    kind("secrets", "Secret", "v1"),
+    kind("events", "Event", "v1"),
+    cluster_kind("nodes", "Node"),
+    cluster_kind("namespaces", "Namespace"),
+    kind("persistentvolumeclaims", "PersistentVolumeClaim", "v1"),
+    cluster_kind("persistentvolumes", "PersistentVolume"),
+    kind("serviceaccounts", "ServiceAccount", "v1"),
+    kind("replicationcontrollers", "ReplicationController", "v1"),
+    kind("resourcequotas", "ResourceQuota", "v1"),
+    kind("limitranges", "LimitRange", "v1"),
+    kind("deployments", "Deployment", "apps/v1"),
+    kind("statefulsets", "StatefulSet", "apps/v1"),
+    kind("daemonsets", "DaemonSet", "apps/v1"),
+    kind("replicasets", "ReplicaSet", "apps/v1"),
+    kind("jobs", "Job", "batch/v1"),
+    kind("cronjobs", "CronJob", "batch/v1"),
+    kind(
+        "horizontalpodautoscalers",
+        "HorizontalPodAutoscaler",
+        "autoscaling/v2",
+    ),
+    kind("poddisruptionbudgets", "PodDisruptionBudget", "policy/v1"),
+    kind("ingresses", "Ingress", "networking.k8s.io/v1"),
+    kind("networkpolicies", "NetworkPolicy", "networking.k8s.io/v1"),
+];
+
 impl Resource {
-    /// Look `plural` up in the group's discovery document. `NotFound` when the
-    /// cluster serves no such resource; a subresource (`pods/log`) is never
-    /// matched, because `plural` cannot hold a `/`.
-    pub async fn discover(
-        client: &ClusterClient,
-        version: ApiVersion,
-        plural: &str,
-    ) -> Result<Self, ClusterError> {
-        let document = client.get(&version.path(), &[]).await?;
-        let found = document["resources"]
-            .as_array()
-            .and_then(|all| all.iter().find(|r| r["name"] == plural))
-            .ok_or(ClusterError::NotFound)?;
-        let (Some(kind), Some(namespaced)) =
-            (found["kind"].as_str(), found["namespaced"].as_bool())
-        else {
-            return Err(ClusterError::Malformed);
-        };
-        Ok(Self {
-            version,
-            plural: plural.to_owned(),
-            // Whatever an aggregated API calls it, a resource named `secrets`
-            // is treated as one.
-            kind: if plural == "secrets" { "Secret" } else { kind }.to_owned(),
-            namespaced,
-        })
+    pub fn served(plural: &str) -> Option<&'static Self> {
+        SERVED.iter().find(|resource| resource.plural == plural)
     }
 
     pub fn path(
@@ -72,19 +73,22 @@ impl Resource {
         namespace: Option<&str>,
         name: Option<&str>,
     ) -> Result<String, ClusterError> {
-        object_path(&self.version, namespace, &self.plural, name)
+        object_path(self.version, namespace, self.plural, name)
     }
 }
 
-/// `<version>[/namespaces/<ns>]/<plural>[/<name>]`. Every part is checked
-/// here once more, so no caller can forget to.
+/// `/api/v1` or `/apis/<group>/<version>`, then
+/// `[/namespaces/<ns>]/<plural>[/<name>]`. `version` and `plural` are the
+/// gateway's own words; the caller's two are checked here, so no tool can
+/// forget to.
 pub fn object_path(
-    version: &ApiVersion,
+    version: &'static str,
     namespace: Option<&str>,
-    plural: &str,
+    plural: &'static str,
     name: Option<&str>,
 ) -> Result<String, ClusterError> {
-    let mut path = version.path();
+    let root = if version.contains('/') { "apis" } else { "api" };
+    let mut path = format!("/{root}/{version}");
     if let Some(namespace) = namespace {
         if !is_label(namespace) {
             return Err(ClusterError::Invalid);
@@ -104,17 +108,6 @@ pub fn object_path(
     Ok(path)
 }
 
-/// The path of one object in a namespace, for the tools that know their kind.
-pub fn namespaced_path(
-    version: &str,
-    namespace: &str,
-    plural: &str,
-    name: Option<&str>,
-) -> Result<String, ClusterError> {
-    let version = ApiVersion::parse(version).ok_or(ClusterError::Invalid)?;
-    object_path(&version, Some(namespace), plural, name)
-}
-
 /// PersistentVolumeClaims that go with a pod of this spec: an `ephemeral`
 /// volume's claim is owned by its pod and deleted with it.
 pub fn has_pod_owned_claims(pod_spec: &Value) -> bool {
@@ -130,9 +123,11 @@ mod tests {
     #[test]
     fn paths_hold_checked_names_only() {
         assert_eq!(
-            namespaced_path("v1", "web", "pods", Some("a-1")).as_deref(),
+            object_path("v1", Some("web"), "pods", Some("a-1")).as_deref(),
             Ok("/api/v1/namespaces/web/pods/a-1")
         );
+        let jobs = Resource::served("jobs").unwrap().path(None, None);
+        assert_eq!(jobs.as_deref(), Ok("/apis/batch/v1/jobs"));
         for (namespace, name) in [
             ("web/secrets", "a"),
             ("..", "a"),
@@ -142,7 +137,7 @@ mod tests {
             ("web", ""),
         ] {
             assert_eq!(
-                namespaced_path("v1", namespace, "pods", Some(name)),
+                object_path("v1", Some(namespace), "pods", Some(name)),
                 Err(ClusterError::Invalid),
                 "{namespace} {name}"
             );

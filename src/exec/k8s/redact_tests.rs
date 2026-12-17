@@ -1,191 +1,299 @@
-//! Every road a Secret's or ConfigMap's value could take back to the caller. Each case holds
-//! the value in plain and base64 form and searches the whole answer for both.
+//! Every place a Secret's or ConfigMap's value could take back to the caller:
+//! one full object of each kind served, with the value planted in each string
+//! of it in turn.
 
-use base64::Engine;
+use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::exec::k8s::resource::SERVED;
 
-const VALUE: &str = "s3cr3t-canary-value";
-
-fn encoded() -> String {
-    base64::engine::general_purpose::STANDARD.encode(VALUE)
-}
-
-fn secret() -> Value {
+fn pod_spec() -> Value {
     json!({
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": {
-            "name": "db", "namespace": "web", "creationTimestamp": "2026-01-01T00:00:00Z",
-            "labels": { "copy": VALUE },
-            "annotations": {
-                "kubectl.kubernetes.io/last-applied-configuration":
-                    format!("{{\"kind\":\"Secret\",\"data\":{{\"password\":\"{}\"}}}}", encoded()),
-                "example.com/copy": VALUE,
-            },
-            "managedFields": [{ "fieldsV1": { "f:data": { "f:password": {} }, "v:": VALUE } }],
-        },
-        "type": "Opaque",
-        "data": { "password": encoded() },
-        "stringData": { "extra": VALUE },
+        "serviceAccountName": "web", "nodeName": "n1", "restartPolicy": "Always",
+        "nodeSelector": { "disk": "ssd" },
+        "tolerations": [{ "key": "gpu", "operator": "Equal", "value": "yes" }],
+        "imagePullSecrets": [{ "name": "registry" }],
+        "securityContext": { "sysctls": [{ "name": "kernel.shm", "value": "1" }] },
+        "dnsConfig": { "options": [{ "name": "ndots", "value": "2" }], "searches": ["a.local"] },
+        "initContainers": [{ "name": "init", "image": "init:1", "args": ["--password", "x"] }],
+        "containers": [{
+            "name": "main", "image": "web:1", "workingDir": "/srv",
+            "command": ["sh", "-c", "run"], "args": ["--token", "x"],
+            "env": [
+                { "name": "PASSWORD", "value": "x" },
+                { "name": "FROM", "valueFrom": { "secretKeyRef": { "name": "db", "key": "p" } } },
+            ],
+            "envFrom": [{ "configMapRef": { "name": "settings" } }],
+            "livenessProbe": { "exec": { "command": ["check", "x"] } },
+            "readinessProbe": { "httpGet": {
+                "path": "/ready", "port": "http",
+                "httpHeaders": [{ "name": "Authorization", "value": "x" }],
+            }},
+            "lifecycle": { "preStop": { "exec": { "command": ["stop", "x"] } } },
+            "ports": [{ "name": "http", "containerPort": 80, "protocol": "TCP" }],
+            "resources": { "limits": { "memory": "1Gi" } },
+            "volumeMounts": [{ "name": "data", "mountPath": "/data" }],
+            "terminationMessagePath": "/dev/log",
+        }],
+        "volumes": [
+            { "name": "data", "persistentVolumeClaim": { "claimName": "data" } },
+            { "name": "csi", "csi": { "driver": "d", "volumeAttributes": { "a": "b" } } },
+            { "name": "scratch", "ephemeral": { "volumeClaimTemplate": {
+                "metadata": { "annotations": { "copy": "x" } },
+                "spec": { "storageClassName": "fast" },
+            }}},
+        ],
     })
 }
 
-#[track_caller]
-fn assert_clean(answer: &Value) {
-    let text = answer.to_string();
-    assert!(!text.contains(VALUE), "plain value in {text}");
-    assert!(!text.contains(&encoded()), "encoded value in {text}");
+/// A workload of one pod template.
+fn workload() -> Value {
+    json!({
+        "replicas": 2,
+        "selector": { "matchLabels": { "app": "web" } },
+        "template": {
+            "metadata": { "labels": { "app": "web" }, "annotations": { "copy": "x" } },
+            "spec": pod_spec(),
+        },
+    })
+}
+
+/// The fields of `kind` beside its metadata and its conditions.
+fn fields(kind: &str) -> Value {
+    let hop = json!([{ "ip": "10.0.0.1", "hostname": "a", "targetRef": { "name": "p" } }]);
+    let peer = json!([{ "podSelector": { "matchLabels": { "app": "b" } } }]);
+    match kind {
+        "Pod" => json!({ "spec": pod_spec(), "status": {
+            "phase": "Running", "message": "m", "podIP": "10.0.0.1",
+            "containerStatuses": [{ "name": "main", "state": {
+                "terminated": { "reason": "Error", "message": "m" },
+            }}],
+        }}),
+        "Service" => json!({ "spec": {
+            "type": "ExternalName", "externalName": "a.example", "clusterIP": "10.0.0.1",
+            "selector": { "app": "web" }, "ports": [{ "name": "http", "targetPort": "http" }],
+        }}),
+        "Endpoints" => json!({ "subsets": [{ "addresses": hop, "ports": [{ "name": "http" }] }] }),
+        "ConfigMap" => json!({ "data": { "k": "x" }, "binaryData": { "b": "eA==" } }),
+        "Secret" => {
+            json!({ "type": "Opaque", "data": { "k": "eA==" }, "stringData": { "s": "x" } })
+        }
+        "Event" => json!({
+            "reason": "Failed", "message": "m", "type": "Warning", "note": "m",
+            "involvedObject": { "kind": "Pod", "name": "p", "fieldPath": "spec" },
+            "source": { "component": "kubelet", "host": "n1" },
+            "lastTimestamp": "2026-01-01T00:00:00Z",
+        }),
+        "Node" => json!({
+            "spec": { "providerID": "p", "taints": [{ "key": "gpu", "value": "yes" }] },
+            "status": {
+                "images": [{ "names": ["web:1"] }], "nodeInfo": { "osImage": "linux" },
+                "addresses": [{ "type": "Hostname", "address": "n1" }],
+            },
+        }),
+        "Namespace" => json!({ "spec": { "finalizers": ["kubernetes"] } }),
+        "PersistentVolumeClaim" => json!({ "spec": {
+            "storageClassName": "fast", "volumeName": "pv", "accessModes": ["ReadWriteOnce"],
+            "resources": { "requests": { "storage": "1Gi" } },
+        }}),
+        "PersistentVolume" => json!({ "spec": {
+            "hostPath": { "path": "/data" }, "mountOptions": ["ro"],
+            "csi": { "driver": "d", "volumeHandle": "h", "volumeAttributes": { "a": "b" } },
+        }}),
+        "ServiceAccount" => {
+            json!({ "secrets": [{ "name": "t" }], "imagePullSecrets": [{ "name": "r" }] })
+        }
+        "ResourceQuota" => json!({ "spec": { "hard": { "pods": "4" }, "scopes": ["BestEffort"] } }),
+        "LimitRange" => {
+            json!({ "spec": { "limits": [{ "type": "Container", "max": { "cpu": "1" } }] } })
+        }
+        "ReplicationController"
+        | "Deployment"
+        | "StatefulSet"
+        | "DaemonSet"
+        | "ReplicaSet"
+        | "Job" => json!({ "spec": workload() }),
+        "CronJob" => json!({ "spec": {
+            "schedule": "0 0 * * *", "timeZone": "Etc/UTC",
+            "jobTemplate": { "metadata": { "annotations": { "c": "x" } }, "spec": workload() },
+        }}),
+        "HorizontalPodAutoscaler" => json!({ "spec": {
+            "scaleTargetRef": { "kind": "Deployment", "name": "web" },
+            "metrics": [{ "type": "External", "external": {
+                "metric": { "name": "q", "selector": { "matchLabels": { "q": "a" } } },
+                "target": { "type": "Value", "value": "30" },
+            }}],
+        }}),
+        "PodDisruptionBudget" => json!({ "spec": {
+            "minAvailable": "50%", "selector": { "matchLabels": { "app": "web" } },
+        }}),
+        "Ingress" => json!({ "spec": {
+            "ingressClassName": "nginx", "tls": [{ "hosts": ["a.example"], "secretName": "tls" }],
+            "rules": [{ "host": "a.example", "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": "web", "port": { "name": "http" } } },
+            }]}}],
+        }}),
+        "NetworkPolicy" => json!({ "spec": {
+            "policyTypes": ["Egress"],
+            "egress": [{ "to": peer, "ports": [{ "protocol": "TCP", "port": "http" }] }],
+            "ingress": [{ "from": [{ "ipBlock": { "cidr": "10.0.0.0/8", "except": ["10.1.0.0/16"] } }] }],
+        }}),
+        unknown => panic!("{unknown} is served: write a full object of it here"),
+    }
+}
+
+/// A full object of `kind`.
+fn object(kind: &str) -> Value {
+    let mut object = fields(kind);
+    object["apiVersion"] = "v1".into();
+    object["kind"] = kind.into();
+    object["metadata"] = json!({
+        "name": "a", "generateName": "a-", "namespace": "web", "uid": "u", "resourceVersion": "7",
+        "creationTimestamp": "2026-01-01T00:00:00Z",
+        "labels": { "app": "web" }, "annotations": { "team": "web" }, "finalizers": ["f"],
+        "ownerReferences": [{ "kind": "ReplicaSet", "name": "r", "uid": "u", "controller": true }],
+        "managedFields": [{ "manager": "m", "fieldsV1": { "f:data": "x" } }],
+    });
+    if !matches!(kind, "Secret" | "ConfigMap" | "Event") {
+        object["status"]["conditions"] =
+            json!([{ "type": "Ready", "status": "True", "reason": "R", "message": "m" }]);
+    }
+    object
+}
+
+/// The JSON pointer of every string in `value`.
+fn strings(value: &Value, at: &str, found: &mut Vec<String>) {
+    match value {
+        Value::String(_) => found.push(at.to_owned()),
+        Value::Object(map) => {
+            for (key, value) in map {
+                let key = key.replace('~', "~0").replace('/', "~1");
+                strings(value, &format!("{at}/{key}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for (index, value) in items.iter().enumerate() {
+                strings(value, &format!("{at}/{index}"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether any text at `at` of `kind` is free, so that even one plain word of
+/// it is withheld.
+fn is_free_text(kind: &str, at: &str) -> bool {
+    let steps: Vec<&str> = at.split('/').collect();
+    let within = |name: &str| steps.contains(&name);
+    let pair = ["env", "httpHeaders", "sysctls", "options"];
+    if matches!(kind, "Secret" | "ConfigMap") {
+        return !matches!(at, "/type" | "/metadata/name" | "/metadata/namespace")
+            && at != "/metadata/creationTimestamp";
+    }
+    within("annotations")
+        || within("command")
+        || within("args")
+        || within("managedFields")
+        || (steps.last() == Some(&"value") && pair.iter().any(|name| within(name)))
+}
+
+/// Spellings of an object that holds `secret`.
+fn documents(secret: &str) -> Vec<String> {
+    let json = json!({ "kind": "Secret", "data": { "password": secret } }).to_string();
+    vec![
+        // `\u0053` is an S, in JSON and in a quoted YAML scalar.
+        json.replace("Secret", "\\u0053ecret"),
+        json!({ "kind": "ConfigMap", "data": { "password": secret } }).to_string(),
+        format!("  {json}"),
+        format!("[{json}]"),
+        format!("{{kind: Secret, stringData: {{password: {secret}}}}}"),
+        format!("kind: Secret\nstringData:\n  password: {secret}\n"),
+        format!("stringData: {{password: {secret}}}\rkind: !!str Secret"),
+        format!("kind: ConfigMap\u{2028}data: {{password: {secret}}}"),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Planted as a document in every string of every kind served, and as a
+    /// plain word wherever the text is free, the value never comes back.
+    #[test]
+    fn no_string_of_any_served_kind_carries_a_secret(secret in "[A-Za-z0-9]{20,40}") {
+        for kind in SERVED.iter().map(|resource| resource.kind) {
+            let object = object(kind);
+            let mut places = Vec::new();
+            strings(&object, "", &mut places);
+            prop_assert!(places.len() > 10, "{kind}: {places:?}");
+            for at in places {
+                let mut texts = documents(&secret);
+                if is_free_text(kind, &at) {
+                    texts.push(secret.clone());
+                }
+                for text in texts {
+                    let mut planted = object.clone();
+                    *planted.pointer_mut(&at).unwrap() = text.clone().into();
+                    let shown = scrub(kind, planted).to_string();
+                    prop_assert!(!shown.contains(&secret), "{kind} {at}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// What names and describes an object is there to be read.
+#[test]
+fn what_is_not_free_text_is_shown() {
+    for kind in SERVED.iter().map(|resource| resource.kind) {
+        if matches!(kind, "Secret" | "ConfigMap") {
+            continue;
+        }
+        let object = object(kind);
+        let shown = scrub(kind, object.clone());
+        let mut places = Vec::new();
+        strings(&object, "", &mut places);
+        for at in places {
+            let expected = match is_free_text(kind, &at) {
+                true if at.contains("/managedFields/") => None,
+                true => Some(json!("[withheld]")),
+                false => object.pointer(&at).cloned(),
+            };
+            assert_eq!(shown.pointer(&at).cloned(), expected, "{kind} {at}");
+        }
+    }
 }
 
 #[test]
-fn a_secret_answers_its_key_names_only() {
-    let view = scrub("Secret", secret());
-    assert_clean(&view);
-    assert_eq!(view["data_keys"], json!(["extra", "password"]));
-    assert_eq!(view["metadata"]["name"], "db");
-    assert_eq!(view["metadata"]["label_keys"], json!(["copy"]));
-    assert!(view.get("data").is_none() && view["metadata"].get("managedFields").is_none());
+fn a_secret_and_a_config_map_answer_their_key_names_only() {
+    assert_eq!(
+        scrub("Secret", object("Secret")),
+        json!({
+            "kind": "Secret",
+            "metadata": {
+                "name": "a", "namespace": "web", "creationTimestamp": "2026-01-01T00:00:00Z",
+                "label_keys": ["app"], "annotation_keys": ["team"],
+            },
+            "type": "Opaque",
+            "immutable": null,
+            "data_keys": ["k", "s"],
+        })
+    );
+    let map = scrub("ConfigMap", object("ConfigMap"));
+    assert_eq!(map["data_keys"], json!(["b", "k"]));
 }
 
-/// The kind comes from discovery: an object that calls itself something else
-/// is still the Secret that was read.
+/// The kind is the one that was asked for: an object that calls itself
+/// something else, or a list's item without one, is what was read.
 #[test]
 fn a_secret_that_lies_about_its_kind_is_still_one() {
-    for kind in [json!("ConfigMap"), json!("List"), Value::Null] {
-        let mut lying = secret();
+    for kind in [json!("Pod"), json!("List"), Value::Null] {
+        let mut lying = object("Secret");
         lying["kind"] = kind;
-        assert_clean(&scrub("Secret", lying));
-    }
-}
-
-#[test]
-fn list_items_without_a_kind_are_secrets_too() {
-    let mut item = secret();
-    item.as_object_mut().unwrap().remove("kind");
-    let list = json!({ "kind": "SecretList", "metadata": {}, "items": [item, secret()] });
-    assert_clean(&scrub("Other", json!({ "wrapped": list })));
-    assert_clean(&scrub("Secret", item));
-}
-
-/// A list is built anew from its items: what stands beside them is dropped.
-#[test]
-fn a_nested_list_answers_its_items_and_nothing_beside_them() {
-    let pod = json!({ "kind": "Pod", "metadata": { "name": "p" } });
-    let list = json!({
-        "kind": "PodList",
-        "metadata": { "annotations": { "copy": VALUE }, "inner": secret() },
-        "extra": VALUE,
-        "items": [pod, secret()],
-    });
-    let answer = scrub("Widget", json!({ "kind": "Widget", "spec": list }));
-    assert_clean(&answer);
-    let spec = answer["spec"].as_object().unwrap();
-    assert_eq!(spec.keys().collect::<Vec<_>>(), ["kind", "items"]);
-    assert_eq!(spec["items"][0]["metadata"]["name"], "p");
-}
-
-/// What looks like a Secret is treated as one, whatever it is called.
-#[test]
-fn values_beside_metadata_are_named_not_shown() {
-    let template = json!({ "metadata": { "name": "t" }, "data": { "password": VALUE } });
-    let bare = json!({ "stringData": { "password": VALUE } });
-    for inner in [template, bare] {
-        let answer = scrub("ExternalSecret", json!({ "spec": { "template": inner } }));
-        assert_clean(&answer);
-        assert_eq!(answer["spec"]["template"]["data_keys"], json!(["password"]));
+        assert_eq!(scrub("Secret", lying)["data_keys"], json!(["k", "s"]));
     }
     // Nor does a field the view shows carry more than a name.
-    let odd = json!({ "metadata": { "name": { "x": VALUE } }, "type": [VALUE], "data": {} });
-    assert_clean(&scrub("ConfigMap", odd));
-}
-
-#[test]
-fn a_secret_embedded_in_another_object_is_found_at_any_depth() {
-    let wrapper = json!({ "kind": "Bundle", "spec": { "objects": [{ "inner": secret() }] } });
-    let answer = scrub("Bundle", wrapper);
-    assert_clean(&answer);
-    assert_eq!(
-        answer["spec"]["objects"][0]["inner"]["data_keys"],
-        json!(["extra", "password"])
-    );
-}
-
-/// No text of a ConfigMap is read, so no spelling of a manifest matters.
-#[test]
-fn a_config_map_answers_its_key_names_only() {
-    let map = json!({
-        "metadata": { "name": "c" },
-        "data": { "all.yaml": format!("kind: >-\n  Secret\nstringData: {{p: {VALUE}}}") },
-        "binaryData": { "release": encoded() },
-    });
-    let answer = scrub("ConfigMap", map);
-    assert_clean(&answer);
-    assert_eq!(answer["data_keys"], json!(["all.yaml", "release"]));
-}
-
-#[test]
-fn manifest_text_in_any_other_string_is_withheld_whole() {
-    let compact = secret().to_string();
-    let twice = Value::String(compact.clone()).to_string();
-    let block = format!("stringData:\n  password: {VALUE}\nkind: >-\n  Secret\n");
-    for text in [
-        format!("apiVersion: v1\nkind: Secret\nstringData:\n  password: {VALUE}\n"),
-        format!("a: 1\n---\n- kind: 'Secret'\n  x: {VALUE}"),
-        format!("kind: !!str Secret\nx: {VALUE}"),
-        json!({ "manifest": block }).to_string(),
-        block,
-        compact,
-        twice,
-        format!("kind: SecretList\nitems: [{VALUE}]"),
-    ] {
-        let answer = scrub("Widget", json!({ "spec": { "manifest": text } }));
-        assert_eq!(answer["spec"]["manifest"], TEXT_WITHHELD);
-    }
-}
-
-#[test]
-fn applied_copies_and_managed_fields_go_from_every_kind() {
-    let object = json!({ "metadata": {
-        "name": "d", "managedFields": [{ "manager": "x" }],
-        "annotations": {
-            "kubectl.kubernetes.io/last-applied-configuration": "{}",
-            "objectset.rio.cattle.io/applied": "H4sI",
-            "team": "web",
-        },
-    }});
-    let answer = scrub("Deployment", object);
-    assert_eq!(
-        answer["metadata"],
-        json!({ "name": "d", "annotations": { "team": "web" } })
-    );
-}
-
-/// A reference to a Secret names it and is how a reader finds it.
-#[test]
-fn references_and_lookalikes_are_untouched() {
-    let object = json!({
-        "metadata": { "name": "x" },
-        "status": { "resources": [{ "kind": "Secret", "name": "db" }] },
-        "note": "kind: SecretStore",
-        "env": [{ "valueFrom": { "secretKeyRef": { "name": "db", "key": "password" } } }],
-    });
-    assert_eq!(scrub("Application", object.clone()), object);
-}
-
-proptest::proptest! {
-    /// Wherever a Secret sits in nested objects and lists, its value is gone.
-    #[test]
-    fn no_nesting_hides_a_secret_from_the_scrubber(
-        path in proptest::collection::vec(0u8..3, 0..8),
-        kind in "[A-Z][a-z]{0,8}",
-    ) {
-        let nested = path.into_iter().fold(secret(), |inner, step| match step {
-            0 => json!({ "spec": inner }),
-            1 => json!([{ "a": 1 }, inner]),
-            _ => json!({ "kind": "List", "items": [inner] }),
-        });
-        assert_clean(&scrub(&kind, nested));
-    }
+    let odd = json!({ "metadata": { "name": { "x": "v4lue" } }, "type": ["v4lue"], "data": {} });
+    assert!(!scrub("ConfigMap", odd).to_string().contains("v4lue"));
 }

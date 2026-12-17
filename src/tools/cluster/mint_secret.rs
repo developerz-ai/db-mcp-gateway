@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::exec::Access;
 use crate::exec::k8s::name::{is_data_key, is_subdomain};
-use crate::exec::k8s::resource::namespaced_path;
+use crate::exec::k8s::resource::object_path;
 use crate::exec::k8s::{ClusterError, Write};
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
@@ -61,7 +61,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         return Err(call.invalid("`key` must match ^[A-Za-z0-9._-]+$"));
     }
     let path = |name| {
-        namespaced_path("v1", &args.namespace, "secrets", name).map_err(|err| call.unsent(err))
+        object_path("v1", Some(&args.namespace), "secrets", name).map_err(|err| call.unsent(err))
     };
     let (secret_path, secrets_path) = (path(Some(args.secret.as_str()))?, path(None)?);
     let Some(value) = random_value() else {
@@ -73,7 +73,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     };
     let encoded = base64::engine::general_purpose::STANDARD.encode(value.expose_secret());
     let client = call.open(&cluster, Access::ReadWrite).await?;
-    let created = match client.get(&secret_path, &[]).await {
+    let created = match client.get(&secret_path).await {
         Err(ClusterError::NotFound) => {
             // A Secret that appears meanwhile makes this a conflict.
             let secret = json!({

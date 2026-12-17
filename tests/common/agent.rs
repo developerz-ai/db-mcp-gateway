@@ -44,7 +44,7 @@ impl AgentGateway {
     }
 
     /// The answer, after the id the gateway gave the request.
-    async fn send(&self, run: Option<&str>, method: &str, params: Value) -> (String, Value) {
+    pub async fn send(&self, run: Option<&str>, method: &str, params: Value) -> (String, Value) {
         let mut request = reqwest::Client::new()
             .post(format!("{}/mcp", self.gw.url))
             .bearer_auth(&self.token)
@@ -61,11 +61,21 @@ impl AgentGateway {
 
     /// Call `tool` for `run`: `(code, payload)`, `code` being `ok`, a tool
     /// error's, or `invalid_arguments` for a JSON-RPC refusal. Asserts that
-    /// this very request has one audit row, which tells the same.
+    /// this very request has one audit row, which tells the same, and that a
+    /// refusal says what to do next.
     pub async fn call(&self, run: Option<&str>, tool: &str, args: Value) -> (String, Value) {
         let params = json!({ "name": tool, "arguments": args });
         let (request_id, answer) = self.send(run, "tools/call", params).await;
         let (code, payload) = read_answer(&answer);
+        if code != "ok" {
+            let hint = payload["hint"]
+                .as_str()
+                .or(payload["data"]["hint"].as_str());
+            assert!(
+                hint.is_some_and(|hint| !hint.is_empty()),
+                "{tool}: {payload}"
+            );
+        }
         let rows = calls_for_request(&self.gw.state_db, &request_id).await;
         let [(outcome, _)] = &rows[..] else {
             panic!("{tool} {request_id}: {} audit rows", rows.len());

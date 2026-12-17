@@ -1,13 +1,12 @@
 //! `mint_kube_token`: a token for one listed service account, for at most 15
 //! minutes. It ends by itself; the gateway keeps no trace of its value.
 
-use chrono::{DateTime, Utc};
+use chrono::TimeDelta;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::exec::Access;
-use crate::exec::k8s::ClusterError;
 use crate::exec::k8s::token::issue_token;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
@@ -19,10 +18,8 @@ use super::failure::refused;
 
 const TOOL: &str = crate::mcp::protocol::MINT_KUBE_TOKEN_TOOL;
 /// The API server issues no token below ten minutes.
-pub(crate) const MIN_TTL_SECS: u32 = 600;
-pub(crate) const MAX_TTL_SECS: u32 = 900;
-/// How far the cluster's clock may be ahead of the gateway's.
-const CLOCK_SKEW_SECS: u32 = 60;
+const MIN_TTL_SECS: u32 = 600;
+const MAX_TTL_SECS: u32 = 900;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,15 +63,10 @@ async fn compute(call: Call<'_>, args: &Arguments, ttl_secs: u32) -> Answer {
         ));
     }
     let client = call.open(&cluster, Access::ReadWrite).await?;
-    let latest = Utc::now() + chrono::Duration::seconds((MAX_TTL_SECS + CLOCK_SKEW_SECS).into());
     let issued = issue_token(&client, namespace, account, ttl_secs)
         .await
         .map_err(|err| call.failed_write(err))?;
-    let expires_at: DateTime<Utc> = issued
-        .expires_at
-        .parse()
-        .map_err(|_| call.failed_write(ClusterError::Malformed))?;
-    if expires_at > latest {
+    if issued.lifetime > TimeDelta::seconds(MAX_TTL_SECS.into()) {
         return Err(call.unsafe_operation(
             "the cluster issued a token that lives longer than 900 seconds, so it was not handed \
              out",

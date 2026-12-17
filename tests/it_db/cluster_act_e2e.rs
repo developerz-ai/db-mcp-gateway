@@ -1,11 +1,13 @@
 //! The act tools against a stub cluster: what is sent, what is refused before
 //! anything is, and what a failure says about the change.
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::common::agent::{AgentGateway, boot};
-use crate::common::audit::latest_audit;
+use crate::common::audit::{calls_for_request, find_intent, latest_audit};
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::cluster_stub::{ClusterStub, Seen, status};
 
@@ -16,23 +18,46 @@ fn objects(seen: &Seen) -> (u16, Value) {
         return match seen.path.as_str() {
             path if path.contains("broken") => status(500, "boom"),
             path if path.contains("changed") => status(409, "changed"),
+            path if path.ends_with("/token") => {
+                let claims = URL_SAFE_NO_PAD.encode(json!({ "iat": 0, "exp": 600 }).to_string());
+                (
+                    201,
+                    json!({ "status": { "token": format!("h.{claims}.s") } }),
+                )
+            }
             _ => (200, json!({})),
         };
     }
     let scratch = json!({ "volumes": [{ "name": "a" }, { "ephemeral": {} }] });
     let name = seen.path.rsplit_once('/').unwrap_or_default().1;
     let mut spec = json!({ "replicas": 3, "selector": { "matchLabels": { "app": name } } });
+    let owned = |uid: &str| json!([{ "uid": "other" }, { "uid": uid, "controller": true }]);
     match name {
+        // The current and an earlier revision of every Deployment here, and a
+        // ReplicaSet of another that carries the same labels.
+        "replicasets" => {
+            let set = |uid: &str, of: &str| json!({ "metadata": { "uid": uid, "ownerReferences": owned(of) } });
+            let sets = [
+                set("now", "u-1"),
+                set("before", "u-1"),
+                set("foreign", "u-9"),
+            ];
+            return (200, json!({ "items": sets }));
+        }
         "pods" => {
-            let pod = |spec: &Value| json!({ "metadata": { "name": "p" }, "spec": spec });
-            let mut pods = vec![pod(&json!({}))];
+            let pod = |spec: &Value, of: &str| json!({ "metadata": { "ownerReferences": owned(of) }, "spec": spec });
+            let mut pods = vec![pod(&json!({}), "now")];
             if seen.query.contains("app%3Dearlier") {
-                pods.push(pod(&scratch));
+                pods.push(pod(&scratch, "before"));
             }
             if seen.query.contains("app%3Dleaving") {
-                let mut leaving = pod(&scratch);
+                let mut leaving = pod(&scratch, "before");
                 leaving["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z".into();
                 pods.push(leaving);
+            }
+            if seen.query.contains("app%3Dshared") {
+                pods.push(pod(&scratch, "foreign"));
+                pods.push(json!({ "metadata": {}, "spec": scratch }));
             }
             let more = seen.query.contains("app%3Dendless");
             let metadata = json!({ "continue": if more { "more" } else { "" } });
@@ -43,13 +68,13 @@ fn objects(seen: &Seen) -> (u16, Value) {
             let spec = json!({ "jobTemplate": template });
             return (200, json!({ "metadata": { "uid": "u-2" }, "spec": spec }));
         }
-        "web" | "broken" | "changed" | "earlier" | "leaving" | "endless" => {}
+        "web" | "broken" | "changed" | "earlier" | "leaving" | "shared" | "endless" => {}
         "scratchy" => spec["template"] = json!({ "spec": scratch }),
-        "manual" => spec["updateStrategy"] = json!({ "type": "OnDelete" }),
+        "zero" => spec["replicas"] = 0.into(),
         "paused" => spec["paused"] = true.into(),
         _ => return (404, json!({})),
     }
-    let metadata = json!({ "resourceVersion": "7", "generation": 1 });
+    let metadata = json!({ "uid": "u-1", "resourceVersion": "7" });
     (200, json!({ "metadata": metadata, "spec": spec }))
 }
 
@@ -69,7 +94,7 @@ fn on_web(mut args: Value) -> Value {
 }
 
 fn deployment(name: &str) -> Value {
-    on_web(json!({ "kind": "deployment", "name": name }))
+    on_web(json!({ "name": name }))
 }
 
 #[tokio::test]
@@ -116,13 +141,11 @@ async fn each_tool_sends_its_one_change() {
 #[serial_test::parallel(world)]
 async fn a_restart_that_loses_a_claim_or_replaces_nothing_is_refused_unsent() {
     let (stub, agent) = booted().await;
-    let of = |kind: &str, name: &str| on_web(json!({ "kind": kind, "name": name }));
     for (args, why) in [
         (deployment("scratchy"), "PersistentVolumeClaims"),
         (deployment("earlier"), "PersistentVolumeClaims"),
         (deployment("endless"), "PersistentVolumeClaims"),
-        (of("statefulset", "manual"), "OnDelete"),
-        (of("daemonset", "manual"), "OnDelete"),
+        (deployment("zero"), "scaled to zero"),
         (deployment("paused"), "paused"),
     ] {
         let (code, body) = agent.call(RUN, "k8s_restart", args.clone()).await;
@@ -131,8 +154,11 @@ async fn a_restart_that_loses_a_claim_or_replaces_nothing_is_refused_unsent() {
         assert!(body["message"].as_str().unwrap().contains(why), "{body}");
     }
     assert!(stub.writes().is_empty(), "{:?}", stub.writes());
-    let (code, body) = agent.call(RUN, "k8s_restart", deployment("leaving")).await;
-    assert_eq!(code, "ok", "a pod on its way out does not count: {body}");
+    // A pod on its way out does not count, nor one that only has the labels.
+    for name in ["leaving", "shared"] {
+        let (code, body) = agent.call(RUN, "k8s_restart", deployment(name)).await;
+        assert_eq!(code, "ok", "{name}: {body}");
+    }
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
@@ -167,11 +193,8 @@ async fn a_failed_change_says_whether_it_may_have_happened() {
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
-/// The intent row is the record of a change whose completion never comes: no
-/// row, no change.
-#[tokio::test]
-#[serial_test::serial(world)]
-async fn without_an_intent_row_nothing_is_sent() {
+/// A gateway with every act and mint tool, and one good call for each.
+async fn able() -> (ClusterStub, AgentGateway, Vec<(&'static str, Value)>) {
     let stub = ClusterStub::spawn(objects).await;
     let grants = "      - { server: k, action: cluster_act, scope: cluster_wide }\n      \
                   - { server: k, action: mint, scope: cluster_wide }\n";
@@ -180,46 +203,103 @@ async fn without_an_intent_row_nothing_is_sent() {
         "mint_service_accounts: [{ namespace: web, name: reader }]",
     ];
     let agent = boot(&stub.server_yaml("k", &lists), grants).await;
-    let pool = agent.gw.state_db.clone();
-    let trigger = format!("refuse_{}", uuid::Uuid::new_v4().simple());
-    execute(
-        &pool,
-        format!(
-            "CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN RAISE EXCEPTION 'intent refused by test'; END $$"
-        ),
-    )
-    .await;
-    execute(
-        &pool,
-        format!(
-            "CREATE TRIGGER {trigger} BEFORE INSERT ON audit_call_intents FOR EACH ROW \
-         WHEN (NEW.user_sub = '{}') EXECUTE FUNCTION {trigger}()",
-            agent.subject
-        ),
-    )
-    .await;
-    let mut codes = Vec::new();
-    for (tool, args) in [
+    let account = json!({ "service_account": "reader" });
+    let calls = vec![
         ("k8s_restart", deployment("web")),
         ("job_run", on_web(json!({ "cronjob": "report" }))),
-        (
-            "mint_kube_token",
-            on_web(json!({ "service_account": "reader" })),
-        ),
+        ("mint_kube_token", on_web(account)),
         ("mint_secret", on_web(json!({ "secret": "s", "key": "k" }))),
-    ] {
-        codes.push(agent.call(RUN, tool, args).await.0);
+    ];
+    (stub, agent, calls)
+}
+
+/// The intent row is the record of a change whose completion never comes: no
+/// row, no change.
+#[tokio::test]
+#[serial_test::serial(world)]
+async fn without_an_intent_row_nothing_is_sent() {
+    let (stub, agent, calls) = able().await;
+    let pool = &agent.gw.state_db;
+    let trigger = refuse_rows(pool, "audit_call_intents", &agent.subject).await;
+    let mut answers = Vec::new();
+    for (tool, args) in calls {
+        answers.push(agent.call(RUN, tool, args).await);
     }
+    accept_rows(pool, "audit_call_intents", &trigger).await;
+    for (code, body) in answers {
+        assert_eq!(code, "audit_unavailable", "{body}");
+        assert_eq!(body["write"], "not_applied", "{body}");
+    }
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+    delete_audit_calls(pool, &agent.subject).await;
+}
+
+/// Made, but its outcome could not be recorded: the same code as for a change
+/// refused before it was made, and the rest of the answer tells the two apart.
+#[tokio::test]
+#[serial_test::serial(world)]
+async fn a_change_made_but_not_recorded_says_so() {
+    let (stub, agent, calls) = able().await;
+    let pool = &agent.gw.state_db;
+    let trigger = refuse_rows(pool, "audit_calls", &agent.subject).await;
+    let mut answers = Vec::new();
+    for (tool, arguments) in calls {
+        let params = json!({ "name": tool, "arguments": arguments });
+        answers.push(agent.send(RUN, "tools/call", params).await);
+    }
+    accept_rows(pool, "audit_calls", &trigger).await;
+    for (request_id, answer) in &answers {
+        // The record of the change is its intent row; the completion row
+        // could not be written, and none says it went well.
+        let intent = find_intent(pool, request_id).await;
+        assert_eq!(intent.as_deref(), Some("write"), "{request_id}");
+        let rows = calls_for_request(pool, request_id).await;
+        assert!(
+            rows.iter()
+                .all(|(outcome, _)| outcome == "audit_unavailable"),
+            "{rows:?}"
+        );
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["code"], "audit_unavailable", "{body}");
+        assert_eq!(
+            (&body["write"], &body["retryable"]),
+            (&json!("applied"), &json!(false)),
+            "{body}"
+        );
+        let hint = body["hint"].as_str().unwrap();
+        assert!(hint.contains("do not resend"), "{hint}");
+        assert!(!text.contains("token\":"), "{text}");
+    }
+    assert_eq!((answers.len(), stub.writes().len()), (4, 4));
+    delete_audit_calls(pool, &agent.subject).await;
+}
+
+/// Make every insert into `table` for `subject` fail; the trigger's name.
+async fn refuse_rows(pool: &PgPool, table: &str, subject: &str) -> String {
+    let trigger = format!("refuse_{}", uuid::Uuid::new_v4().simple());
     execute(
-        &pool,
-        format!("DROP TRIGGER {trigger} ON audit_call_intents"),
+        pool,
+        format!(
+            "CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'row refused by test'; END $$"
+        ),
     )
     .await;
-    execute(&pool, format!("DROP FUNCTION {trigger}()")).await;
-    assert_eq!(codes, ["audit_unavailable"; 4]);
-    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
-    delete_audit_calls(&pool, &agent.subject).await;
+    execute(
+        pool,
+        format!(
+            "CREATE TRIGGER {trigger} BEFORE INSERT ON {table} FOR EACH ROW \
+             WHEN (NEW.user_sub = '{subject}') EXECUTE FUNCTION {trigger}()"
+        ),
+    )
+    .await;
+    trigger
+}
+
+async fn accept_rows(pool: &PgPool, table: &str, trigger: &str) {
+    execute(pool, format!("DROP TRIGGER {trigger} ON {table}")).await;
+    execute(pool, format!("DROP FUNCTION {trigger}()")).await;
 }
 
 async fn execute(pool: &PgPool, sql: String) {

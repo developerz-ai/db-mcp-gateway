@@ -3,9 +3,10 @@
 //! line; a secret value appears nowhere.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -29,13 +30,18 @@ fn cluster(store: &Store, seen: &Seen) -> (u16, Value) {
         .path
         .strip_prefix("/api/v1/namespaces/web/serviceaccounts/");
     if let Some(account) = account {
-        let until = match account {
-            "eternal/token" => "2999-01-01T00:00:00Z".to_owned(),
+        let token = match account {
             "lost/token" => return status(504, MINTED),
-            "garbled/token" => format!("soon {MINTED}"),
-            _ => expiry(),
+            "garbled/token" => MINTED.to_owned(),
+            "undated/token" => jwt(&json!({ "exp": ISSUED_AT + 600 })),
+            "longer/token" => jwt(&json!({ "iat": ISSUED_AT, "exp": ISSUED_AT + 901 })),
+            "longest/token" => jwt(&json!({ "iat": ISSUED_AT, "exp": ISSUED_AT + 900 })),
+            _ => jwt(&json!({ "iat": ISSUED_AT, "exp": ISSUED_AT + 600 })),
         };
-        let issued = json!({ "token": MINTED, "expirationTimestamp": until });
+        // Right beside a token that says otherwise, as an API server set up to
+        // extend tokens answers.
+        let expiry = "2026-01-01T00:10:00Z";
+        let issued = json!({ "token": token, "expirationTimestamp": expiry });
         return (201, json!({ "status": issued }));
     }
     let mut secrets = store.lock().unwrap();
@@ -63,19 +69,25 @@ fn cluster(store: &Store, seen: &Seen) -> (u16, Value) {
     }
 }
 
-/// What the stub's issuer answers for `reader`: its own spelling, a minute
-/// past the longest life, as a clock ahead of the gateway's would have it.
-fn expiry() -> String {
-    static AT: OnceLock<String> = OnceLock::new();
-    let at = || (chrono::Utc::now() + chrono::Duration::seconds(950)).format("%FT%T+00:00");
-    AT.get_or_init(|| at().to_string()).clone()
+/// When the stub's issuer signs, by its own clock: 2026-01-01T00:00:00Z. The
+/// gateway's clock plays no part.
+const ISSUED_AT: i64 = 1_767_225_600;
+
+/// A token with `claims`; its signature is what the tests search for.
+fn jwt(claims: &Value) -> String {
+    let part = |value: &Value| URL_SAFE_NO_PAD.encode(value.to_string());
+    format!(
+        "{}.{}.{MINTED}",
+        part(&json!({ "alg": "RS256" })),
+        part(claims)
+    )
 }
 
 async fn booted() -> (ClusterStub, Store, AgentGateway) {
     let store = Store::default();
     let behind = Arc::clone(&store);
     let stub = ClusterStub::spawn(move |seen| cluster(&behind, seen)).await;
-    let accounts = ["reader", "eternal", "lost", "garbled"]
+    let accounts = ["reader", "longest", "longer", "undated", "garbled", "lost"]
         .map(|name| format!("{{ namespace: web, name: {name} }}"))
         .join(", ");
     let lists = format!("mint_service_accounts: [{accounts}]");
@@ -109,7 +121,11 @@ async fn a_minted_token_is_shown_once_and_recorded_nowhere() {
     assert_eq!(code, "ok", "{body}");
     assert_eq!(
         body,
-        json!({ "token": MINTED, "service_account": "web/reader", "expires_at": expiry() })
+        json!({
+            "token": jwt(&json!({ "iat": ISSUED_AT, "exp": ISSUED_AT + 600 })),
+            "service_account": "web/reader",
+            "expires_at": "2026-01-01T00:10:00Z",
+        })
     );
     // One request, and nothing stored in the cluster beside it.
     let writes = stub.writes();
@@ -139,15 +155,17 @@ async fn a_minted_token_is_shown_once_and_recorded_nowhere() {
     delete_audit_calls(pool, &agent.subject).await;
 }
 
-/// A token that lives longer than agreed, one whose end nobody can read, and
-/// an answer that never came: nobody gets a value, in the answer or elsewhere.
+/// A token that lives longer than agreed, whatever the answer beside it says,
+/// one whose life nobody can read, and an answer that never came: nobody gets a
+/// value, in the answer or elsewhere.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_token_the_gateway_cannot_vouch_for_is_not_handed_out() {
     let (logs, _guard) = capture();
     let (_stub, _store, agent) = booted().await;
     for (account, expected, write) in [
-        ("eternal", "unsafe_operation", "not_applied"),
+        ("longer", "unsafe_operation", "not_applied"),
+        ("undated", "internal", "unknown"),
         ("garbled", "internal", "unknown"),
         ("lost", "timeout", "unknown"),
     ] {
@@ -159,6 +177,12 @@ async fn a_token_the_gateway_cannot_vouch_for_is_not_handed_out() {
         );
         assert!(!body.to_string().contains(MINTED), "{body}");
     }
+    let (code, body) = agent.call(RUN, "mint_kube_token", token("longest")).await;
+    assert_eq!(
+        (code.as_str(), &body["expires_at"]),
+        ("ok", &json!("2026-01-01T00:15:00Z")),
+        "{body}"
+    );
     assert!(!agent.stored_text().await.contains(MINTED));
     assert!(!logs.contents().contains(MINTED));
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;

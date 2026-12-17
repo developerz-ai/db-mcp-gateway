@@ -127,7 +127,7 @@ fn write_hint(write: Option<WriteState>) -> Option<&'static str> {
 }
 
 /// The next step for each code, short enough to act on without the spec.
-fn hint(code: OutcomeCode) -> &'static str {
+pub(super) fn hint(code: OutcomeCode) -> &'static str {
     match code {
         OutcomeCode::Forbidden => {
             "see list_servers / list_databases for the servers and databases you can use"

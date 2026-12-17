@@ -21,6 +21,10 @@ pub fn ca_file() -> String {
     file("TARGET_K8S_CA_FILE")
 }
 
+pub fn token_file() -> String {
+    file("TARGET_K8S_TOKEN_FILE")
+}
+
 /// Server `k` with `scope` granted for all three actions.
 pub async fn gateway(scope: &str) -> AgentGateway {
     let server = format!(
@@ -29,7 +33,7 @@ pub async fn gateway(scope: &str) -> AgentGateway {
          mint_service_accounts: [{{ namespace: web, name: reader }}]\n",
         port(),
         ca_file(),
-        file("TARGET_K8S_TOKEN_FILE"),
+        token_file(),
     );
     let grants: String = ["cluster_read", "cluster_act", "mint"]
         .iter()
@@ -89,7 +93,7 @@ pub async fn web_pods(agent: &AgentGateway) -> Vec<String> {
 }
 
 pub async fn settled(agent: &AgentGateway) {
-    let args = web(json!({ "kind": "deployment", "name": "web" }));
+    let args = web(json!({ "name": "web" }));
     until(agent, "rollout_status", args, |body| {
         body["complete"] == true
     })

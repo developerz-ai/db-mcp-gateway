@@ -22,7 +22,6 @@ mod mint_secret;
 mod restart;
 mod rollout;
 mod top;
-mod workload;
 
 use std::pin::Pin;
 

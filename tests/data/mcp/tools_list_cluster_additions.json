@@ -3,7 +3,7 @@
     {
       "name": "k8s_get",
       "title": "Get Kubernetes objects",
-      "description": "One object by name, or a list. `resource` is the plural (`pods`, `deployments`); give `api_version` for anything outside the common kinds. A Secret and a ConfigMap answer their key names, never a value. A list with more to it answers `continue`. Needs cluster_read.",
+      "description": "One object by name, or a list. A Secret and a ConfigMap answer their key names, never a value. Elsewhere `[withheld]` stands for annotations, env values, commands and any text that could hold a document. A list with more to it answers `continue`. Needs cluster_read.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -12,11 +12,33 @@
             "description": "Logical server name from list_servers."
           },
           "resource": {
-            "type": "string"
-          },
-          "api_version": {
             "type": "string",
-            "description": "`v1` or `group/version`."
+            "enum": [
+              "pods",
+              "services",
+              "endpoints",
+              "configmaps",
+              "secrets",
+              "events",
+              "nodes",
+              "namespaces",
+              "persistentvolumeclaims",
+              "persistentvolumes",
+              "serviceaccounts",
+              "replicationcontrollers",
+              "resourcequotas",
+              "limitranges",
+              "deployments",
+              "statefulsets",
+              "daemonsets",
+              "replicasets",
+              "jobs",
+              "cronjobs",
+              "horizontalpodautoscalers",
+              "poddisruptionbudgets",
+              "ingresses",
+              "networkpolicies"
+            ]
           },
           "namespace": {
             "type": "string",
@@ -198,7 +220,7 @@
     {
       "name": "rollout_status",
       "title": "Rollout status",
-      "description": "Whether a workload finished rolling out: desired, updated and available pod counts, conditions and a `complete` verdict. Answers at once, does not wait. Needs cluster_read on the namespace.",
+      "description": "Whether a Deployment finished rolling out: desired, updated and available pod counts, conditions and a `complete` verdict. Answers at once, does not wait. Needs cluster_read on the namespace.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -208,14 +230,6 @@
           },
           "namespace": {
             "type": "string"
-          },
-          "kind": {
-            "type": "string",
-            "enum": [
-              "deployment",
-              "statefulset",
-              "daemonset"
-            ]
           },
           "name": {
             "type": "string"
@@ -228,7 +242,6 @@
         "required": [
           "server",
           "namespace",
-          "kind",
           "name"
         ],
         "additionalProperties": false
@@ -484,8 +497,8 @@
     },
     {
       "name": "k8s_restart",
-      "title": "Restart a workload",
-      "description": "Rolling restart of a workload; its own strategy replaces the pods. Refused unsafe_operation where that would replace no pod (OnDelete, paused) or delete an ephemeral volume's claim. Follow it with rollout_status. Needs cluster_act and the x-dbmcp-run-id header.",
+      "title": "Restart a Deployment",
+      "description": "Rolling restart of a Deployment; its own strategy replaces the pods. Refused unsafe_operation where that would replace no pod (paused, no replicas) or delete an ephemeral volume's claim. Follow it with rollout_status. Needs cluster_act and the x-dbmcp-run-id header.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -495,14 +508,6 @@
           },
           "namespace": {
             "type": "string"
-          },
-          "kind": {
-            "type": "string",
-            "enum": [
-              "deployment",
-              "statefulset",
-              "daemonset"
-            ]
           },
           "name": {
             "type": "string"
@@ -520,7 +525,6 @@
         "required": [
           "server",
           "namespace",
-          "kind",
           "name",
           "reason"
         ],

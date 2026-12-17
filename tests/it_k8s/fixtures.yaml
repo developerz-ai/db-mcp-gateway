@@ -40,7 +40,7 @@ kind: ClusterRole
 metadata: { name: dbmcp-gateway-act }
 rules:
   - apiGroups: [apps]
-    resources: [deployments, statefulsets, daemonsets]
+    resources: [deployments]
     verbs: [patch]
   - apiGroups: [batch]
     resources: [jobs]
@@ -137,65 +137,36 @@ kind: ConfigMap
 metadata: { name: settings, namespace: web }
 data: { password: k3s-canary-secret-value }
 ---
+# Its first revision gives its pod an ephemeral claim, which no storage class
+# binds, so the pod stays pending. The test then drops the claim from the
+# template and makes the new pod never ready: with maxUnavailable 0 the old pod
+# stays, owned by the earlier ReplicaSet.
 apiVersion: apps/v1
 kind: Deployment
 metadata: { name: scratchy, namespace: web }
 spec:
+  replicas: 1
+  strategy: { type: RollingUpdate, rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } }
   selector: { matchLabels: { app: scratchy } }
   template:
     metadata: { labels: { app: scratchy } }
     spec:
       terminationGracePeriodSeconds: 0
       containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
+      volumes:
+        - name: scratch
+          ephemeral:
+            volumeClaimTemplate:
+              spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Mi } } }
 ---
-# Stands for a pod of an earlier revision of `scratchy`: its selector picks it,
-# the template does not name the claim it owns. No storage class binds that
-# claim, so the pod stays pending.
-apiVersion: v1
-kind: Pod
-metadata: { name: scratchy-earlier, namespace: web, labels: { app: scratchy } }
-spec:
-  containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
-  volumes:
-    - name: scratch
-      ephemeral:
-        volumeClaimTemplate:
-          spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Mi } } }
----
+# Scaled to zero: a restart would replace nothing.
 apiVersion: apps/v1
-kind: DaemonSet
-metadata: { name: manual, namespace: web }
+kind: Deployment
+metadata: { name: idle, namespace: web }
 spec:
-  updateStrategy: { type: OnDelete }
-  selector: { matchLabels: { app: manual } }
+  replicas: 0
+  selector: { matchLabels: { app: idle } }
   template:
-    metadata: { labels: { app: manual } }
+    metadata: { labels: { app: idle } }
     spec:
-      terminationGracePeriodSeconds: 0
-      containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
----
-apiVersion: apps/v1
-kind: DaemonSet
-metadata: { name: surging, namespace: web }
-spec:
-  updateStrategy: { type: RollingUpdate, rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } }
-  selector: { matchLabels: { app: surging } }
-  template:
-    metadata: { labels: { app: surging } }
-    spec:
-      terminationGracePeriodSeconds: 0
-      containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata: { name: parted, namespace: web }
-spec:
-  replicas: 2
-  serviceName: parted
-  updateStrategy: { type: RollingUpdate, rollingUpdate: { partition: 1 } }
-  selector: { matchLabels: { app: parted } }
-  template:
-    metadata: { labels: { app: parted } }
-    spec:
-      terminationGracePeriodSeconds: 0
       containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]

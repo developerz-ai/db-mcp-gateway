@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::exec::Access;
-use crate::exec::k8s::resource::namespaced_path;
+use crate::exec::k8s::resource::object_path;
 use crate::exec::k8s::{ClusterError, Write};
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
@@ -55,7 +55,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         ));
     }
     let path = |plural, name| {
-        namespaced_path("batch/v1", &args.namespace, plural, name).map_err(|err| call.unsent(err))
+        object_path("batch/v1", Some(&args.namespace), plural, name).map_err(|err| call.unsent(err))
     };
     let (cronjob_path, jobs_path) = (
         path("cronjobs", Some(args.cronjob.as_str()))?,
@@ -63,7 +63,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     );
     let client = call.open(&cluster, Access::ReadWrite).await?;
     let cronjob = client
-        .get(&cronjob_path, &[])
+        .get(&cronjob_path)
         .await
         .map_err(|err| call.unsent(err))?;
     let job =

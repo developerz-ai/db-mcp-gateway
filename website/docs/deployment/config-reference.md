@@ -87,7 +87,7 @@ servers:
 
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `ca_file` | path | **yes** | | PEM bundle the API server's certificate must chain to; system roots are not used. Read and parsed at boot: a missing file, or one without a usable certificate, is a boot error. |
+| `ca_file` | path | **yes** | | PEM bundle the API server's certificate must chain to; system roots are not used. Read once, when the config is loaded, and not again: a missing file, one that is not a regular file, one over 1 MiB, or one without a usable certificate is a boot error. A new CA takes a reload. |
 | `token_file` | path | **yes** | | The gateway's service-account token. Read again for every call, so a rotated token needs no reload. Missing or empty is a boot error. |
 | `loki_url` | URL | no | none | Behind `logs_query`; without it the tool answers `unsupported_backend`. http(s), no credentials, query or fragment. Never receives the cluster token. |
 | `prometheus_url` | URL | no | none | Behind `metrics_query`, same rules. |

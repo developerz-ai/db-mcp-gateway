@@ -7,8 +7,7 @@ use serde_json::{Value, json};
 
 use crate::authz::CLUSTER_WIDE_TARGET;
 use crate::exec::Access;
-use crate::exec::k8s::ClusterError;
-use crate::exec::k8s::name::{ApiVersion, is_object_name};
+use crate::exec::k8s::name::is_object_name;
 use crate::exec::k8s::resource::object_path;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
@@ -71,8 +70,7 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
     {
         return Err(call.invalid("`object` is not an object name"));
     }
-    let core = ApiVersion::parse("v1").ok_or_else(|| call.failed(ClusterError::Malformed))?;
-    let path = object_path(&core, args.namespace.as_deref(), "events", None)
+    let path = object_path("v1", args.namespace.as_deref(), "events", None)
         .map_err(|err| call.failed(err))?;
     let mut fields = Vec::new();
     if let Some(object) = &args.object {

@@ -1,12 +1,12 @@
 use std::time::Instant;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
 use crate::exec::adapter::effective_timeout_ms;
 use crate::exec::sql_guard::GuardError;
 use crate::exec::{DbRejection, ExecError, ExecResult, RejectionKind};
-use crate::mcp::jsonrpc::{ErrorObject, Response};
+use crate::mcp::jsonrpc::{ErrorObject, INVALID_PARAMS, Response};
 use crate::mcp::protocol::{CallToolResult, TextContent};
 
 use super::types::RejectionDetail;
@@ -46,10 +46,11 @@ pub(in crate::tools) fn error_outcome(code: OutcomeCode, message: &str) -> Outco
 /// a tool result — while the audit row records `invalid_arguments`, so a
 /// caller probing the argument boundary still leaves a trail.
 pub(in crate::tools) fn invalid_arguments(id: Value, message: &str) -> Outcome {
+    let hint = super::error_body::hint(OutcomeCode::InvalidArguments);
     Outcome {
         reply: Reply::Response(Box::new(Response::error(
             id,
-            ErrorObject::invalid_params(message),
+            ErrorObject::with_data(INVALID_PARAMS, message, json!({ "hint": hint })),
         ))),
         code: OutcomeCode::InvalidArguments,
         elapsed_ms: None,

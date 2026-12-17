@@ -12,7 +12,7 @@ const RUN: Option<&str> = Some("run-1");
 /// Every act and mint tool with arguments that would pass for a grant holder.
 fn changes() -> Vec<(&'static str, Value)> {
     let mut calls = vec![
-        ("k8s_restart", json!({ "kind": "deployment", "name": "a" })),
+        ("k8s_restart", json!({ "name": "a" })),
         ("job_run", json!({ "cronjob": "report" })),
         ("mint_kube_token", json!({ "service_account": "reader" })),
         ("mint_secret", json!({ "secret": "s", "key": "k" })),
@@ -113,7 +113,7 @@ async fn a_namespaced_read_grant_cannot_look_outside_its_namespace() {
         ("k8s_top", json!({})),
         (
             "rollout_status",
-            json!({ "namespace": "other", "kind": "deployment", "name": "a" }),
+            json!({ "namespace": "other", "name": "a" }),
         ),
         ("logs_query", json!({ "namespace": "other" })),
         ("logs_query", json!({ "query": "{namespace=\"web\"}" })),
@@ -146,6 +146,8 @@ async fn a_namespaced_read_grant_cannot_look_outside_its_namespace() {
         ),
         ("k8s_get", json!({ "resource": "pods/../secrets" })),
         ("k8s_get", json!({ "resource": "nodes", "name": "n1" })),
+        ("k8s_get", json!({ "resource": "widgets" })),
+        ("k8s_get", json!({ "resource": "roles" })),
         ("k8s_logs", json!({ "pod": "../../other/pods/a" })),
         (
             "logs_query",
@@ -158,11 +160,7 @@ async fn a_namespaced_read_grant_cannot_look_outside_its_namespace() {
         let (code, body) = agent.call(RUN, tool, args.clone()).await;
         assert_eq!(code, "invalid_arguments", "{tool} {args}: {body}");
     }
-    let read: Vec<String> = stub.seen().into_iter().map(|s| s.path).collect();
-    assert!(
-        read.iter().all(|path| path == "/api/v1"),
-        "discovery only: {read:?}"
-    );
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
@@ -257,6 +255,51 @@ async fn tools_and_capabilities_follow_the_grants() {
     assert_eq!(body["servers"][0]["capabilities"], expected, "{body}");
     let (_, body) = agent.call(RUN, "whoami", json!({})).await;
     assert_eq!(body["capabilities"], expected, "{body}");
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// The same grants on two clusters: what the operator set up behind each one
+/// decides which tools it has.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn capabilities_name_the_tools_the_operator_enabled() {
+    let stub = stub().await;
+    let full = [
+        "loki_url: http://127.0.0.1:9",
+        "prometheus_url: http://127.0.0.1:9",
+        "job_run: [{ namespace: web, cronjob: report }]",
+        "mint_service_accounts: [{ namespace: web, name: reader }]",
+    ];
+    let servers = stub.server_yaml("bare", &[]) + &stub.server_yaml("full", &full);
+    let mut grants = String::new();
+    for server in ["bare", "full"] {
+        for action in ["cluster_read", "cluster_act", "mint"] {
+            grants +=
+                &format!("      - {{ server: {server}, action: {action}, scope: cluster_wide }}\n");
+        }
+    }
+    let agent = boot(&servers, &grants).await;
+    let (_, body) = agent.call(RUN, "whoami", json!({})).await;
+    let tools = body["capabilities"].as_array().unwrap().iter();
+    let read = [
+        "k8s_get",
+        "k8s_logs",
+        "k8s_events",
+        "k8s_top",
+        "rollout_status",
+    ];
+    assert_eq!(
+        tools.map(|c| c["tools"].clone()).collect::<Vec<_>>(),
+        [
+            json!(read),
+            json!(["k8s_restart"]),
+            json!(["mint_secret"]),
+            json!([&read[..], &["logs_query", "metrics_query"]].concat()),
+            json!(["k8s_restart", "job_run"]),
+            json!(["mint_kube_token", "mint_secret"]),
+        ],
+        "{body}"
+    );
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 

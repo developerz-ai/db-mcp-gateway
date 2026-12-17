@@ -112,6 +112,27 @@ fn a_cluster_block_is_checked_at_boot() {
     }
 }
 
+/// A device or a pipe may never end, and a file may have no end in sight.
+#[test]
+fn the_ca_file_is_a_regular_file_of_bounded_size() {
+    let base = yaml("", READ);
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let message = refused(&base.replace(ca, "/dev/null"));
+    assert!(message.contains("not a regular file"), "{message}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let padded = dir.path().join("ca.pem");
+    let mut pem = std::fs::read(ca).unwrap();
+    let load = |pem: &[u8]| {
+        std::fs::write(&padded, pem).unwrap();
+        base.replace(ca, &padded.display().to_string())
+    };
+    ConfigFile::from_yaml_str(&load(&pem)).unwrap();
+    pem.resize(1024 * 1024 + 1, b'\n');
+    let message = refused(&load(&pem));
+    assert!(message.contains("larger than 1 MiB"), "{message}");
+}
+
 /// Minting is for clusters. The refusal says so, whatever the grant's shape.
 #[test]
 fn a_database_server_refuses_mint_and_says_why() {

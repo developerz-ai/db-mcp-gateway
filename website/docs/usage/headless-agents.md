@@ -111,11 +111,11 @@ With `x-dbmcp-run-id` both cover only that run. Without it they cover every run 
 
   ```json
   {"name": "k8s_restart", "arguments": {
-    "server": "prod-cluster", "namespace": "web", "kind": "deployment", "name": "api",
+    "server": "prod-cluster", "namespace": "web", "name": "api",
     "dry_run": true, "reason": "INC-311 stuck workers"}}
   ```
 
-- **Read a list to its end.** A `k8s_get` list with `truncated: true` carries `continue`: send it back with the same arguments. `k8s_events` with `scan_complete: false` had too many to read; name an `object` or set `warnings_only`.
+- **Read a list to its end.** A `k8s_get` list with `truncated: true` carries `continue`: send it back unchanged, with the same arguments. `k8s_events` with `scan_complete: false` had too many to read; name an `object` or set `warnings_only`.
 
 - **Query one namespace by parts.** Give `logs_query` / `metrics_query` a `namespace` and the parts; the gateway writes the query. Free LogQL or PromQL needs a `cluster_wide` grant.
 
@@ -126,8 +126,11 @@ With `x-dbmcp-run-id` both cover only that run. Without it they cover every run 
     "function": "rate", "aggregate": "sum", "by": ["pod"], "since_seconds": 3600}}
   ```
 
-- **Mint late.** `mint_kube_token` shows the token once and never again, and it ends by itself at `expires_at`, 10 to 15 minutes later. Nothing ends it sooner, so keep it out of logs and commits, and mint another when the work outlives it.
+- **Mint late.** `mint_kube_token` shows the token once and never again, and it ends by itself at `expires_at`, 10 to 15 minutes later. The gateway cannot revoke one token: deleting its service account ends it sooner, with every other token of that account. Keep it out of logs and commits, and mint another when the work outlives it.
 - **`write: "unknown"` means look first.** The answer was lost, not necessarily the change: read the object before you send the call again.
+- **`audit_unavailable` says by `write` what happened.** `not_applied`: the record could not be started and nothing was sent; call again after a backoff. `applied`: the change was made and only its record failed; do not send it again.
+- **Every refusal names a next step**: `hint` in a tool error, `error.data.hint` in a JSON-RPC `invalid_params` error.
+- **`capabilities`** (in `whoami` and `list_servers`) lists, per grant, the tools this server offers: `logs_query` and `metrics_query` only with their backend, `job_run` and `mint_kube_token` only with an operator list the grant reaches.
 - **`unsafe_operation` and `conflict` are not transient.** Do not retry them unchanged. The first is something the gateway never does, the second means the object is no longer as you read it.
 
 Every tool and argument: [spec 03](../initial-idea/03-mcp-tools.md#cluster-and-minting-tools).

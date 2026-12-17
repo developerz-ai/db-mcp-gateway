@@ -2,6 +2,10 @@ use serde_json::{Value, json};
 
 use crate::cluster::{RUN, gateway, ok, settled, until, web, web_pods};
 use crate::common::agent::AgentGateway;
+use crate::mint::as_gateway;
+
+const IMAGE: &str =
+    "busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028";
 
 /// Object `name` as the API server holds it right now.
 async fn read(agent: &AgentGateway, resource: &str, name: &str) -> Value {
@@ -18,7 +22,7 @@ async fn a_workload_is_restarted() {
     let before = web_pods(&agent).await;
     let template = read(&agent, "deployments", "web").await["spec"]["template"].clone();
 
-    let mut restart = web(json!({ "kind": "deployment", "name": "web", "dry_run": true }));
+    let mut restart = web(json!({ "name": "web", "dry_run": true }));
     ok(&agent, "k8s_restart", restart.clone()).await;
     // Read at once: the controller may not have acted on a change yet.
     let after = read(&agent, "deployments", "web").await;
@@ -30,14 +34,32 @@ async fn a_workload_is_restarted() {
     assert_ne!(web_pods(&agent).await, before);
 }
 
-/// The template of `scratchy` names no claim; one of its pods owns one.
+/// A new revision of `scratchy` names no claim and never becomes ready, so
+/// the pod of its first revision stays, owning one.
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
 async fn a_restart_that_loses_a_claim_or_replaces_nothing_is_refused() {
     let agent = gateway("{ namespaces: [web] }").await;
-    read(&agent, "pods", "scratchy-earlier").await;
-    for (kind, name) in [("deployment", "scratchy"), ("daemonset", "manual")] {
-        let args = web(json!({ "kind": kind, "name": name }));
+    let revised = json!({ "spec": { "template": { "spec": {
+        "volumes": null,
+        "containers": [{
+            "name": "main", "image": IMAGE, "command": ["sleep", "86400"],
+            "readinessProbe": { "exec": { "command": ["false"] }, "periodSeconds": 1 },
+        }],
+    }}}});
+    let path = "/apis/apps/v1/namespaces/web/deployments/scratchy";
+    assert_eq!(as_gateway(path, &revised).await, 200);
+    // Both revisions have a pod: the earlier one is still there.
+    let args = web(json!({ "resource": "pods", "label_selector": "app=scratchy" }));
+    let pods = until(&agent, "k8s_get", args, |b| {
+        b["items"].as_array().unwrap().len() == 2
+    });
+    let pods = pods.await;
+    let template = read(&agent, "deployments", "scratchy").await["spec"]["template"].clone();
+    assert!(template["spec"].get("volumes").is_none(), "{template}");
+    assert!(pods.to_string().contains("ephemeral"), "{pods}");
+    for name in ["scratchy", "idle"] {
+        let args = web(json!({ "name": name }));
         let (code, body) = agent.call(RUN, "k8s_restart", args).await;
         assert_eq!(code, "unsafe_operation", "{name}: {body}");
     }

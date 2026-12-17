@@ -17,14 +17,13 @@ pub(super) fn tools() -> Vec<Tool> {
 fn k8s_restart() -> Tool {
     act(
         K8S_RESTART_TOOL,
-        "Restart a workload",
-        "Rolling restart of a workload; its own strategy replaces the pods. Refused \
-         unsafe_operation where that would replace no pod (OnDelete, paused) or delete an \
+        "Restart a Deployment",
+        "Rolling restart of a Deployment; its own strategy replaces the pods. Refused \
+         unsafe_operation where that would replace no pod (paused, no replicas) or delete an \
          ephemeral volume's claim. Follow it with rollout_status.",
-        &["namespace", "kind", "name", "reason"],
+        &["namespace", "name", "reason"],
         json!({
             "namespace": { "type": "string" },
-            "kind": { "type": "string", "enum": ["deployment", "statefulset", "daemonset"] },
             "name": { "type": "string" },
             "dry_run": dry_run()
         }),

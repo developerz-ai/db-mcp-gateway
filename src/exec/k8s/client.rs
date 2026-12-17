@@ -1,8 +1,7 @@
 //! HTTPS to one cluster's API server, for one tool call.
 //!
-//! A client lives as long as the call it serves: the CA bundle and the
-//! gateway's token are read again each time, so a rotated token or a reloaded
-//! config is in use at once and nothing has to be invalidated. The API
+//! A client lives as long as the call it serves: the gateway's token is read
+//! again each time, so a rotated one is in use at once. The API
 //! server's certificate must chain to the configured CA, no redirect is
 //! followed and no proxy from the environment is used, so the token reaches
 //! that server only.
@@ -10,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
-use reqwest::{Certificate, Method, RequestBuilder, Response};
+use reqwest::{Method, RequestBuilder, Response};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use url::Url;
@@ -19,9 +18,8 @@ use crate::config::{KubernetesTarget, Password, Server};
 
 use super::ClusterError;
 
-/// Most bytes read from one API answer. A list is asked for in bounded pages,
-/// so only a pathological object passes this.
-const BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Most bytes read from one API answer, or from all the pages of one list.
+pub const BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How a change is written.
@@ -76,9 +74,8 @@ impl ClusterClient {
             .kubernetes
             .as_ref()
             .ok_or(ClusterError::Config("kubernetes"))?;
-        let certs = ca_bundle(target).await?;
         let http = plain_builder()
-            .tls_certs_only(certs)
+            .tls_certs_only(target.ca.clone())
             .https_only(true)
             .build()
             .map_err(|_| ClusterError::Config("ca_file"))?;
@@ -117,11 +114,22 @@ impl ClusterClient {
             .timeout(remaining))
     }
 
-    pub async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, ClusterError> {
+    pub async fn get(&self, path: &str) -> Result<Value, ClusterError> {
+        let (body, _) = self.get_page(path, &[], BODY_MAX_BYTES).await?;
+        Ok(body)
+    }
+
+    /// One page of a list in at most `max` bytes, and how many it took.
+    pub async fn get_page(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        max: usize,
+    ) -> Result<(Value, usize), ClusterError> {
         let request = self
             .request(Method::GET, path, query)?
             .header(ACCEPT, "application/json");
-        read_json(send(request).await?, BODY_MAX_BYTES).await
+        read_json(send(request).await?, max).await
     }
 
     /// A body that is not JSON (a container log), read up to `max` bytes; the
@@ -152,7 +160,7 @@ impl ClusterClient {
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, write.content_type())
             .body(body.to_string());
-        read_json(send(request).await?, BODY_MAX_BYTES).await
+        Ok(read_json(send(request).await?, BODY_MAX_BYTES).await?.0)
     }
 }
 
@@ -167,7 +175,7 @@ pub async fn get_backend_json(
     max: usize,
 ) -> Result<Value, ClusterError> {
     let http = plain_builder()
-        .tls_certs_merge(ca_bundle(target).await?)
+        .tls_certs_merge(target.ca.clone())
         .build()
         .map_err(|_| ClusterError::Config("ca_file"))?;
     let request = http
@@ -175,7 +183,7 @@ pub async fn get_backend_json(
         .query(query)
         .header(ACCEPT, HeaderValue::from_static("application/json"))
         .timeout(budget);
-    read_json(send(request).await?, max).await
+    Ok(read_json(send(request).await?, max).await?.0)
 }
 
 fn plain_builder() -> reqwest::ClientBuilder {
@@ -183,25 +191,6 @@ fn plain_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
-}
-
-async fn ca_bundle(target: &KubernetesTarget) -> Result<Vec<Certificate>, ClusterError> {
-    let pem = tokio::fs::read(&target.ca_file).await.ok();
-    pem.and_then(|pem| parse_ca(&pem))
-        .ok_or(ClusterError::Config("ca_file"))
-}
-
-/// The certificates of a PEM bundle; `None` when it holds none, which merged
-/// would trust nothing but the system roots.
-fn parse_ca(pem: &[u8]) -> Option<Vec<Certificate>> {
-    let certs = Certificate::from_pem_bundle(pem).ok()?;
-    (!certs.is_empty()).then_some(certs)
-}
-
-/// Whether every cluster call could trust `pem`. Building a client is what
-/// reads the certificates themselves.
-pub fn is_ca_bundle(pem: &[u8]) -> bool {
-    parse_ca(pem).is_some_and(|certs| plain_builder().tls_certs_only(certs).build().is_ok())
 }
 
 /// Send, and turn a refusal into its typed error. The refusal's body is never
@@ -219,12 +208,14 @@ async fn send(request: RequestBuilder) -> Result<Response, ClusterError> {
     }
 }
 
-async fn read_json(response: Response, max: usize) -> Result<Value, ClusterError> {
+/// The body as JSON, and its size.
+async fn read_json(response: Response, max: usize) -> Result<(Value, usize), ClusterError> {
     let (bytes, cut) = read_capped(response, max).await?;
     if cut {
         return Err(ClusterError::TooLarge);
     }
-    serde_json::from_slice(&bytes).map_err(|_| ClusterError::Malformed)
+    let body = serde_json::from_slice(&bytes).map_err(|_| ClusterError::Malformed)?;
+    Ok((body, bytes.len()))
 }
 
 /// At most `max` bytes of the body, and whether there was more.

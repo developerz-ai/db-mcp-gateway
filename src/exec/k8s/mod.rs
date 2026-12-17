@@ -14,7 +14,6 @@ pub mod resource;
 pub mod selector;
 pub mod token;
 
-pub use client::{ClusterClient, Write, base_url, get_backend_json, is_ca_bundle};
+pub use client::{BODY_MAX_BYTES, ClusterClient, Write, base_url, get_backend_json};
 pub use error::ClusterError;
 pub use redact::scrub;
-pub use resource::Resource;

@@ -20,6 +20,27 @@ async fn secrets_and_config_maps_answer_key_names_only() {
     }
 }
 
+/// A Deployment's command and annotations are free text; its image is not.
+#[tokio::test]
+#[ignore = "needs a cluster: bin/test-k8s"]
+async fn free_text_of_other_kinds_is_withheld() {
+    let agent = gateway("{ namespaces: [web] }").await;
+    let args = web(json!({ "resource": "deployments", "name": "web" }));
+    let object = ok(&agent, "k8s_get", args).await["object"].clone();
+    let container = &object["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(
+        container["command"],
+        json!(vec!["[withheld]"; 3]),
+        "{container}"
+    );
+    assert!(container["image"].as_str().unwrap().starts_with("busybox"));
+    let annotations = object["metadata"]["annotations"].as_object().unwrap();
+    assert!(
+        annotations.values().all(|v| v == "[withheld]"),
+        "{annotations:?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
 async fn a_workload_can_be_followed() {
@@ -50,7 +71,7 @@ async fn a_workload_can_be_followed() {
 
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
-async fn discovery_decides_what_a_resource_is() {
+async fn only_the_served_kinds_are_read() {
     let agent = gateway("cluster_wide").await;
     let nodes = ok(
         &agent,
@@ -61,7 +82,8 @@ async fn discovery_decides_what_a_resource_is() {
     assert_eq!(nodes["kind"], "Node");
     for (args, expected) in [
         (web(json!({ "resource": "nodes" })), "invalid_arguments"),
-        (web(json!({ "resource": "widgets" })), "not_found"),
+        (web(json!({ "resource": "widgets" })), "invalid_arguments"),
+        (web(json!({ "resource": "roles" })), "invalid_arguments"),
         (
             web(json!({ "resource": "pods", "name": "nope" })),
             "not_found",
@@ -69,11 +91,6 @@ async fn discovery_decides_what_a_resource_is() {
         (
             json!({ "server": "k", "resource": "pods", "name": "bare" }),
             "invalid_arguments",
-        ),
-        // The gateway's RBAC does not cover it.
-        (
-            web(json!({ "resource": "roles", "api_version": "rbac.authorization.k8s.io/v1" })),
-            "permission_denied",
         ),
     ] {
         let (code, body) = agent.call(RUN, "k8s_get", args.clone()).await;
@@ -111,18 +128,6 @@ async fn a_list_is_read_to_its_end_call_by_call() {
         names.len() > 4 && names.contains(&"\"web\"".to_owned()),
         "{names:?}"
     );
-}
-
-#[tokio::test]
-#[ignore = "needs a cluster: bin/test-k8s"]
-async fn a_partitioned_and_a_daemon_rollout_are_judged_by_their_own_rules() {
-    let agent = gateway("{ namespaces: [web] }").await;
-    for (kind, name, to_update) in [("statefulset", "parted", 1), ("daemonset", "surging", 1)] {
-        let args = web(json!({ "kind": kind, "name": name }));
-        let body = until(&agent, "rollout_status", args, |b| b["complete"] == true).await;
-        assert_eq!(body["to_update"], to_update, "{body}");
-        assert_eq!(body["total"], body["desired"], "{body}");
-    }
 }
 
 /// `get` on a proxy subresource reaches into pods and nodes.
