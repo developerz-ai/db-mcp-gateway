@@ -44,8 +44,8 @@ Every target call writes an intent — reads and writes alike (owner decision, p
 | `user_sub`, `user_email`, `groups` | From the session (see [04-auth-sso](04-auth-sso.md)); `groups` is a JSONB snapshot at request time |
 | `agent_client` | Self-reported MCP client banner: `User-Agent`, else `x-mcp-client`, cut to the 128-byte upstream-header cap on a character boundary — one oversized banner must not make a huge row in the store or the SIEM export |
 | `ip` | Request socket, as text |
-| `server_name`, `database_name` | Logical names; NULL for tools that address neither, or when the arguments never parsed |
-| `db_type` | `postgres` / `mongo` / `redis` (the configured `server.kind`, so a YugabyteDB target records `postgres`); NULL when no backend kind was resolved: tools that take no server, and a `run_scoped: true` refusal ([03](03-mcp-tools.md#run_scoped)), which comes before the server is looked up |
+| `server_name`, `database_name` | Logical names (for a cluster tool, `database_name` is the namespace, `*` when the call spans the cluster); NULL for tools that address neither, or when the arguments never parsed |
+| `db_type` | `postgres` / `mongo` / `redis` / `kubernetes` (the configured `server.kind`, so a YugabyteDB target records `postgres`); NULL when no backend kind was resolved: tools that take no server, and a `run_scoped: true` refusal ([03](03-mcp-tools.md#run_scoped)), which comes before the server is looked up |
 | `tool` | `run_query`, `describe_schema`, …; `unknown` for an unknown or missing tool name |
 | `sql` | What the call read: the agent's `sql` argument for `run_query` / `explain` — a SQL statement on Postgres, the JSON command document on Mongo, the JSON argv array on Redis (e.g. `["HGETALL","user:1"]`), as sent; `schema.table` for `sample_table` / `table_stats` (on Mongo, `sample_table` stores the `find` it runs, e.g. `{"find":"events","filter":{}}`); `schema` or `schema.table` for `describe_schema` (`database[.collection]` on Mongo); the target `request_id` for `cancel_query`; NULL for tools that read no table |
 | `sql_truncated` | `sql` was cut at the 64 KiB stored-SQL cap (on a character boundary) — one huge statement must not make a huge row in the store or the SIEM export |
@@ -64,7 +64,7 @@ Every target call writes an intent — reads and writes alike (owner decision, p
 
 ### Outcomes
 
-`audit_calls.outcome` holds exactly one of these 17 values (`src/audit/outcome.rs`; spec [03](03-mcp-tools.md) §Errors for the client-facing ones):
+`audit_calls.outcome` holds exactly one of these 20 values (`src/audit/outcome.rs`; spec [03](03-mcp-tools.md) §Errors for the client-facing ones):
 
 | Outcome | Written by | Meaning |
 |---|---|---|
@@ -84,6 +84,9 @@ Every target call writes an intent — reads and writes alike (owner decision, p
 | `cancelled` | drop guard / tool | Client disconnected, or another call's `cancel_query` stopped it |
 | `audit_unavailable` | dispatch | The audit store refused a write; the drop-guard retry records it |
 | `stale_fence` | tool | A `run_query` write or `advance_fence` whose write-fence epoch is below the recorded one ([03 §Write fences](03-mcp-tools.md#write-fences)); nothing reached the target |
+| `not_found` | tool | The cluster holds no such object or resource |
+| `conflict` | tool | The object changed or already holds the value; nothing was overwritten |
+| `unsafe_operation` | tool | Allowed by the grant, refused for its effect ([15 §Acting](15-clusters-and-minting.md#acting)); nothing changed |
 | `abandoned` | reaper | An intent never got a completion row |
 
 `rate_limited` and `service_overloaded` are HTTP rejections before dispatch and never reach this column (see the carve-out above).
@@ -171,6 +174,7 @@ order by occurred_at desc;
 ## What is *not* in the audit log
 
 - The DB password / connection string. Never.
+- A minted token or secret value. A mint's row holds the service account, the namespace and the life asked for.
 - Result row contents. Counts only.
 - Anything that would re-identify a user beyond what's already in the session.
 

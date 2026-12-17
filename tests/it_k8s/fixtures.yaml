@@ -1,0 +1,156 @@
+# What `tests/it_k8s/` finds in its cluster: k3s applies this file at boot.
+# The `dbmcp-gateway-*` roles are the RBAC website/docs/deployment/kubernetes.md
+# gives an operator, so the suite proves those rules are enough.
+apiVersion: v1
+kind: Namespace
+metadata: { name: web }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: other }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: dbmcp }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: gateway, namespace: dbmcp }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: dbmcp-gateway-read }
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, services, endpoints, configmaps, events, nodes, namespaces,
+      persistentvolumeclaims, persistentvolumes, serviceaccounts, resourcequotas, limitranges]
+    verbs: [get, list]
+  # One Secret by name, its key names only; k8s_get never lists Secrets. May be
+  # left out: k8s_get then answers permission_denied.
+  - { apiGroups: [""], resources: [secrets], verbs: [get] }
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, replicasets, controllerrevisions]
+    verbs: [get, list]
+  - { apiGroups: [batch], resources: [jobs, cronjobs], verbs: [get, list] }
+  - { apiGroups: [autoscaling], resources: [horizontalpodautoscalers], verbs: [get, list] }
+  - { apiGroups: [policy], resources: [poddisruptionbudgets], verbs: [get, list] }
+  - { apiGroups: [networking.k8s.io], resources: [ingresses, networkpolicies], verbs: [get, list] }
+  - { apiGroups: [metrics.k8s.io], resources: [pods, nodes], verbs: [get, list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: dbmcp-gateway-act }
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: dbmcp-gateway-mint }
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, patch]
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    resourceNames: [reader]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: dbmcp-gateway-read }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: dbmcp-gateway-read }
+subjects: [{ kind: ServiceAccount, name: gateway, namespace: dbmcp }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: dbmcp-gateway-act }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: dbmcp-gateway-act }
+subjects: [{ kind: ServiceAccount, name: gateway, namespace: dbmcp }]
+---
+# Bound in `web` alone: nothing can be minted in another namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: dbmcp-gateway-mint, namespace: web }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: dbmcp-gateway-mint }
+subjects: [{ kind: ServiceAccount, name: gateway, namespace: dbmcp }]
+---
+# The service account tokens are minted for: reads `web`, no Secrets.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: reader, namespace: web }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: reader, namespace: web }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view }
+subjects: [{ kind: ServiceAccount, name: reader, namespace: web }]
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db
+  namespace: web
+  annotations: { example.com/copy: k3s-canary-secret-value }
+type: Opaque
+stringData: { password: k3s-canary-secret-value }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: web, namespace: web }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: web } }
+  template:
+    metadata: { labels: { app: web } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sh, -c, "echo started; sleep 86400"]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: bare, namespace: web }
+spec:
+  terminationGracePeriodSeconds: 0
+  containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: report, namespace: web }
+spec:
+  schedule: "0 0 1 1 *"
+  suspend: true
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: ["true"] }]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: settings, namespace: web }
+data: { password: k3s-canary-secret-value }
+---
+# Never ready, with five seconds to become so: the controller reports
+# ProgressDeadlineExceeded.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: stalled, namespace: web }
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 5
+  selector: { matchLabels: { app: stalled } }
+  template:
+    metadata: { labels: { app: stalled } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sleep, "86400"]
+          readinessProbe: { exec: { command: ["false"] }, periodSeconds: 1 }

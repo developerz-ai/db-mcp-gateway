@@ -25,7 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use db_mcp_gateway::config::ConfigFile;
-use db_mcp_gateway::mcp::protocol::TOOLS_LIST;
+use db_mcp_gateway::mcp::protocol::{CLUSTER_TOOLS_LIST, TOOLS_LIST};
 use regex::Regex;
 
 /// The default `MCP_PATH`, which every client URL in the docs must carry.
@@ -475,9 +475,9 @@ fn shipped_text_drops_block_comments_but_not_strings() {
 
 #[test]
 fn tool_lists_name_the_advertised_tools() {
-    let tools: BTreeSet<String> = TOOLS_LIST
-        .tools
+    let tools: BTreeSet<String> = [&TOOLS_LIST, &CLUSTER_TOOLS_LIST]
         .iter()
+        .flat_map(|list| &list.tools)
         .map(|tool| tool.name.to_string())
         .collect();
     assert!(tools.len() >= 10, "tools/list shrank: {tools:?}");
@@ -486,7 +486,7 @@ fn tool_lists_name_the_advertised_tools() {
         .lines()
         .find(|l| l.starts_with("- **MCP tool surface**"))
         .expect("README tool line");
-    let listed = captures(r"`([a-z_]+)`", line.split(". ").next().unwrap());
+    let listed = captures(r"`([a-z0-9_]+)`", line.split(". ").next().unwrap());
     assert_eq!(listed, tools, "README tool surface drifted");
 
     let features = read("website/docs/features.md");
@@ -497,7 +497,7 @@ fn tool_lists_name_the_advertised_tools() {
         ..features[start..]
             .find("\n\n")
             .map_or(features.len(), |e| start + e)];
-    let listed = captures(r"(?m)^\s+- `([a-z_]+)`", bullets);
+    let listed = captures(r"(?m)^\s+- `([a-z0-9_]+)`", bullets);
     assert_eq!(listed, tools, "features.md tool list drifted");
 }
 

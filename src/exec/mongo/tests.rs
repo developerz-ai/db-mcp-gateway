@@ -12,6 +12,7 @@ fn server_for(host: &str, port: u16, tls: Tls) -> Server {
         port,
         tls,
         tls_ca_file: None,
+        kubernetes: None,
         pool: None,
         databases: vec![],
     }

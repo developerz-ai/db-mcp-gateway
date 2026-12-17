@@ -102,6 +102,39 @@ With `x-dbmcp-run-id` both cover only that run. Without it they cover every run 
 - A gateway too old to know the argument refuses it the same way, so send it without checking versions. Treat the refusal as final: do not retry without `run_scoped`.
 - The run id is a claim, so this is a filter, not isolation. Runs that must not reach each other's statements need separate service accounts.
 
+## Clusters and short-lived credentials
+
+`list_servers` shows a `capabilities` entry for each cluster or mint grant your token holds: the server, the namespaces (`scope`) and the tools. `tools/list` offers those tools only if you hold the grant and the server is set up for them. They are never part of a `"*"` grant, so ask your platform team for each by name.
+
+- **Send `x-dbmcp-run-id`.** Every tool that changes a cluster or mints a credential refuses a call without it. Acting also always needs a `reason`; minting does where the grant says so (`require_reason` in `capabilities`).
+- **Look before you act.** `k8s_events`, `k8s_logs` with `previous: true` and `rollout_status` usually name the cause; `k8s_get` and `k8s_events` show reasons and counts, never free-text messages, so the log is where the words are. Stop waiting on `rollout_status` at `complete` or at `failed`. Then rehearse with `dry_run: true`.
+
+  ```json
+  {"name": "job_run", "arguments": {
+    "server": "prod-cluster", "namespace": "web", "cronjob": "nightly-report",
+    "dry_run": true, "reason": "INC-311 report missing"}}
+  ```
+
+- **Read a list to its end.** A `k8s_get` list with `truncated: true` carries `continue`: send it back unchanged, with the same arguments. `k8s_events` with `scan_complete: false` had too many to read; name an `object` or set `warnings_only`.
+
+- **Query one namespace by parts.** Give `logs_query` / `metrics_query` a `namespace` and the parts; the gateway writes the query. Free LogQL or PromQL needs a `cluster_wide` grant.
+
+  ```json
+  {"name": "metrics_query", "arguments": {
+    "server": "prod-cluster", "namespace": "web", "metric": "http_requests_total",
+    "matchers": [{"label": "code", "op": "=~", "value": "5.."}],
+    "function": "rate", "aggregate": "sum", "by": ["pod"], "since_seconds": 3600}}
+  ```
+
+- **Mint late.** `mint_kube_token` shows the token once and never again, and it ends by itself at `expires_at`, 11 to 16 minutes later (the life asked for plus the API server's minute of leeway). The gateway cannot revoke one token: deleting its service account ends it sooner, with every other token of that account. Keep it out of logs and commits, and mint another when the work outlives it.
+- **`write: "unknown"` means look first.** The answer was lost, not necessarily the change: read the object before you send the call again. A `job_run` failure names the Job it may have made.
+- **`audit_unavailable` says by `write` what happened.** `not_applied`: the record could not be started and nothing was sent; call again after a backoff. `applied`: the change was made and only its record failed; do not send it again.
+- **Every refusal names a next step**: `hint` in a tool error, `error.data.hint` in a JSON-RPC `invalid_params` error.
+- **`capabilities`** (in `whoami` and `list_servers`) lists, per grant, the tools this server offers: `logs_query` and `metrics_query` only with their backend, `job_run` and `mint_kube_token` only with an operator list the grant reaches.
+- **`unsafe_operation` and `conflict` are not transient.** Do not retry them unchanged. The first is something the gateway never does, the second means the object is no longer as you read it.
+
+Every tool and argument: [spec 03](../initial-idea/03-mcp-tools.md#cluster-and-minting-tools).
+
 ## See also
 
 - [Other MCP-aware agents](other-agents.md) — client config shapes

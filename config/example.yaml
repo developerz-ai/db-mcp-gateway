@@ -120,6 +120,25 @@ servers:
   #       password: ${FILE:/run/secrets/redis-gateway-ro-password}
   #       pool: { max_connections: 4 }
 
+  # A Kubernetes cluster (spec 15): no databases, its own tools, its own
+  # actions. `ca_file` is the only trust root; `token_file` is read again for
+  # every call. Without a `job_run` / `mint_service_accounts` entry the
+  # matching tool runs nothing. Commented out: boot reads the files.
+  # - name: prod-cluster
+  #   kind: kubernetes
+  #   host: k8s.example.internal        # port: 443 by default
+  #   kubernetes:
+  #     ca_file: /run/secrets/cluster/ca.crt
+  #     token_file: /run/secrets/cluster/token
+  #     loki_url: http://loki.example.internal:3100
+  #     loki_selector: { label: cluster, value: prod }  # Loki shared with other clusters
+  #     prometheus_url: http://prometheus.example.internal:9090
+  #     prometheus_selector: { label: cluster, value: prod }  # Prometheus shared with other clusters
+  #     job_run:
+  #       - { namespace: web, cronjob: nightly-report }
+  #     mint_service_accounts:
+  #       - { namespace: web, name: deployer }
+
 # Spec 12 §"Admin API". Default off — turn on only when you need the
 # SSO-gated runtime CRUD over `/admin/v1/*`. Required when on:
 #   group — the SSO claim that authorizes admin calls.
@@ -174,6 +193,15 @@ permissions:
         action: query_write
         constraints:
           require_reason: true
+
+  # Cluster and mint grants (spec 15) name their server and carry a `scope`;
+  # a "*" never covers them. Act and mint tools also need the caller's
+  # `x-dbmcp-run-id`, so they serve service tokens only.
+  # - group: svc-incident-agents
+  #   grants:
+  #     - { server: prod-cluster, action: cluster_read, scope: cluster_wide }
+  #     - { server: prod-cluster, action: cluster_act, scope: { namespaces: [web] } }
+  #     - { server: prod-cluster, action: mint, scope: { namespaces: [web] } }
 
   # Service-token group (spec 14). Each entry is the single permissions
   # group a `service_accounts:` token acts as. Empty `grants:` is valid —

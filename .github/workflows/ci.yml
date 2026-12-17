@@ -37,7 +37,7 @@ jobs:
   #
   #   code     the PR or push touches more than docs. Docs = `website/`,
   #            `docs/`, `.claude/` (its hooks are tested by workflow-lint.yml)
-  #            and `*.md`.
+  #            and `*.md`, but for the RBAC example the tests read.
   #            PRs only: a `main` push always runs the Rust jobs, because
   #            `build` publishes this commit's image and the previous commit's
   #            run may have failed (nothing here proves it passed).
@@ -108,8 +108,10 @@ jobs:
           git diff --name-only -z --no-renames "$base" HEAD > "$changed" || everything
           code=true deps=false image=false msrv=false website=false deploy=true
           # Docs-only skips on a PR alone (see `code` above). An empty diff is
-          # not docs-only: it runs everything.
+          # not docs-only: it runs everything. Nor is the RBAC an operator
+          # copies: it_offline holds it to what the cluster suite runs with.
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -s "$changed" ] \
+              && ! matches '^website/docs/deployment/kubernetes\.md$' \
               && ! grep -qvzE '^(website/|docs/|\.claude/)|\.md$' "$changed"; then
             code=false
           fi
@@ -407,6 +409,83 @@ jobs:
           path: target/nextest/ci-yugabyte/junit.xml
           if-no-files-found: ignore
 
+  # The cluster and minting tools against a real Kubernetes API server: k3s in
+  # docker (docker-compose.dev.yml `target-k3s`, profile `k8s`), which needs
+  # nothing a GitHub-hosted runner lacks. `bin/test-k8s` is the same run
+  # locally. Same shape as `yugabyte`.
+  k8s:
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # the cache lookup in `week`
+    # As `yugabyte`: the cold compile bounds it, the cluster boots meanwhile.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: start state-db + target-k3s in the background
+        run: |
+          (rc=0
+            docker compose -f docker-compose.dev.yml --profile k8s \
+              up -d --wait state-db target-k3s \
+              > "$RUNNER_TEMP/stack.log" 2>&1 || rc=$?
+            echo "$rc" > "$RUNNER_TEMP/stack.rc") &
+      - name: install pinned toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install --no-self-update
+          if rustup toolchain list | grep -q '^stable'; then
+            rustup toolchain uninstall stable
+          fi
+      # Never saves, so it may always fall back to last week's entry (see `test`).
+      - id: week
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          week=$(date -u +%G-W%V)
+          if ! found=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=v0-rust-ci-$week-&per_page=1" --jq .total_count); then
+            echo "::warning::cache lookup failed; keeping ci-$week"
+          elif [ "$found" = 0 ]; then
+            week=$(date -u -d '7 days ago' +%G-W%V)
+          fi
+          echo "week=$week" >> "$GITHUB_OUTPUT"
+      # Restores `test`'s entry; never saves (see the cache note above clippy).
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          shared-key: ci-${{ steps.week.outputs.week }}
+          save-if: false
+      - name: install cargo-nextest
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
+        with:
+          tool: cargo-nextest@0.9.151
+      - run: cargo nextest run --profile ci --cargo-profile ci --all-features --test it_k8s --no-run
+      - name: wait for the stack
+        run: |
+          for _ in $(seq 180); do
+            [ -s "$RUNNER_TEMP/stack.rc" ] && break
+            sleep 1
+          done
+          rc=$(cat "$RUNNER_TEMP/stack.rc" 2>/dev/null || echo 'still starting after 180 s')
+          if [ "$rc" != 0 ]; then
+            echo "::error::state-db + target-k3s did not come up healthy (rc=$rc)"
+            cat "$RUNNER_TEMP/stack.log"
+            docker compose -f docker-compose.dev.yml --profile k8s ps -a
+            docker compose -f docker-compose.dev.yml --profile k8s logs --tail 100 target-k3s
+            exit 1
+          fi
+      - run: bin/test-k8s --cargo-profile ci
+        env:
+          NEXTEST_PROFILE: ci
+      - name: upload JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-k8s
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+
   # deploy/ against the real tools: promtool, helm lint, kubeconform on the
   # rendered chart and kustomize base (bin/check-deploy, digest-pinned images,
   # no Rust). Only when `deploy` says so: a PR touching the manifests, the
@@ -619,7 +698,7 @@ jobs:
   # when every job succeeded or was skipped by a `changes` filter that said
   # `false` (.github/scripts/ci_gate.py, pinned by test_ci_gate.py).
   gate:
-    needs: [changes, fmt, clippy, test, yugabyte, deploy, audit, image-check, msrv, website, secret-scan, scripts, public-tree]
+    needs: [changes, fmt, clippy, test, yugabyte, k8s, deploy, audit, image-check, msrv, website, secret-scan, scripts, public-tree]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -742,7 +821,7 @@ jobs:
   # so the short-SHA + main tags are pullable from whichever Image Updater (or
   # any external client) is configured to read.
   merge:
-    needs: [build, gate, changes, fmt, clippy, test, yugabyte, deploy, audit, image-check, msrv, website, secret-scan, scripts, public-tree]
+    needs: [build, gate, changes, fmt, clippy, test, yugabyte, deploy, audit, image-check, k8s, msrv, website, secret-scan, scripts, public-tree]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.gate.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

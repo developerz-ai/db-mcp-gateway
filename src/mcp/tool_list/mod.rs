@@ -4,6 +4,8 @@
 //! website/docs/initial-idea/03-mcp-tools.md.
 
 mod catalog;
+mod cluster;
+mod cluster_act;
 mod query;
 
 use super::protocol::{EXPLAIN_TOOL, RUN_QUERY_TOOL, ToolAnnotations, ToolsListResult};
@@ -41,6 +43,12 @@ impl ToolsListResult {
                 catalog::whoami(),
             ],
         }
+    }
+
+    pub(super) fn build_cluster() -> Self {
+        let mut tools = cluster::tools();
+        tools.extend(cluster_act::tools());
+        Self { tools }
     }
 
     /// [`Self::build`] for a service account that cannot write. Derived from the same

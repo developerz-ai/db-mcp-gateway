@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use crate::config::schema::{Permission, Server, StreamSinkConfig, SyslogTransportKind};
 
+use super::cluster::{validate_database_grant, validate_named_grant};
 use super::limits::validate_constraint_values;
 use super::service_accounts::validate_service_accounts;
 use super::targets::validate_servers;
@@ -131,6 +132,11 @@ fn validate_grants(
     server_names: &HashSet<&str>,
 ) -> Result<(), ConfigFileError> {
     for grant in &permission.grants {
+        if grant.action.is_named_only() {
+            validate_named_grant(&permission.subject, grant, servers)?;
+            continue;
+        }
+        validate_database_grant(&permission.subject, grant, servers)?;
         // Empty/whitespace `server`/`database` would otherwise surface as
         // a cryptic "unknown server ``" from the existence checks below;
         // reject up front for a clear boot error. (`*` is the wildcard.)

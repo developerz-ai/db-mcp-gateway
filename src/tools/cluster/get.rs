@@ -1,0 +1,161 @@
+//! `k8s_get`: one object, or a bounded list, of a kind in
+//! `exec::k8s::resource::SERVED`, each cut down to the fields its kind's shape
+//! names (`exec::k8s::redact`). A Secret and a ConfigMap answer their key
+//! names only, and a Secret is never listed.
+//!
+//! Action: `cluster_read` on the namespace; without one the call spans the
+//! cluster (or reads a kind that belongs to no namespace) and needs
+//! `cluster_wide`.
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::authz::CLUSTER_WIDE_TARGET;
+use crate::exec::Access;
+use crate::exec::k8s::name::{is_label, is_object_name};
+use crate::exec::k8s::resource::{Resource, SERVED};
+use crate::exec::k8s::{ClusterError, scrub};
+use crate::mcp::jsonrpc::Response;
+use crate::tools::ToolCtx;
+use crate::tools::args::parse_arguments;
+use crate::tools::audit_dispatch::reject_arguments;
+
+use super::call::{Answer, Call, RESULT_MAX_BYTES, audited, fit, header};
+use super::list::list;
+
+const TOOL: &str = crate::mcp::protocol::K8S_GET_TOOL;
+const DEFAULT_ITEMS: u32 = 100;
+pub(super) const MAX_ITEMS: u32 = 500;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    server: String,
+    /// Plural: `pods`, `deployments`.
+    resource: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    label_selector: Option<String>,
+    #[serde(default)]
+    field_selector: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+    /// The `continue` of the answer before.
+    #[serde(default, rename = "continue")]
+    from: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
+    let args: Arguments = match parse_arguments(arguments) {
+        Ok(args) => args,
+        Err(message) => return reject_arguments(ctx, id, TOOL, &message).await,
+    };
+    let what = describe(&args);
+    let scope = args.namespace.as_deref().unwrap_or(CLUSTER_WIDE_TARGET);
+    let reason = args.reason.as_deref();
+    let header = header(ctx, TOOL, &args.server, scope, &what, reason);
+    let args = &args;
+    audited(ctx, id, header, |call| compute(call, args, scope)).await
+}
+
+fn describe(args: &Arguments) -> String {
+    let mut what = format!("get {}", args.resource);
+    for (label, value) in [
+        ("/", &args.name),
+        (" labels=", &args.label_selector),
+        (" fields=", &args.field_selector),
+        (" continue=", &args.from),
+    ] {
+        if let Some(value) = value {
+            what.push_str(label);
+            what.push_str(value);
+        }
+    }
+    what
+}
+
+async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
+    let cluster = call.read(&args.server, scope)?;
+    let Some(resource) = Resource::served(&args.resource) else {
+        let served: Vec<&str> = SERVED.iter().map(|resource| resource.plural).collect();
+        return Err(call.invalid(&format!("`resource` must be one of {}", served.join(", "))));
+    };
+    if args.namespace.as_deref().is_some_and(|ns| !is_label(ns)) {
+        return Err(call.invalid("`namespace` is not a namespace name"));
+    }
+    if args
+        .name
+        .as_deref()
+        .is_some_and(|name| !is_object_name(name))
+    {
+        return Err(call.invalid("`name` is not an object name"));
+    }
+    let grant = &cluster.constraints;
+    let limit = call.limit("limit", args.limit, DEFAULT_ITEMS, grant, MAX_ITEMS)?;
+    // The grant was judged on the namespace the caller named. A kind outside
+    // namespaces must not be read on the strength of one.
+    match (&args.namespace, resource.namespaced, &args.name) {
+        (Some(_), false, _) => {
+            return Err(call.invalid("this kind belongs to no namespace; drop `namespace`"));
+        }
+        (None, true, Some(_)) => return Err(call.invalid("`name` needs its `namespace`")),
+        // A list of Secrets is every value of them in one answer; only its
+        // key names would be shown, but all of it would be read.
+        (_, _, None) if resource.kind == "Secret" => {
+            return Err(call.invalid("Secrets are never listed; name one with `name`"));
+        }
+        _ => {}
+    }
+    let path = resource
+        .path(args.namespace.as_deref(), args.name.as_deref())
+        .map_err(|err| call.failed(err))?;
+    if args.name.is_some() {
+        if args.from.is_some() {
+            return Err(call.invalid("`continue` goes on with a list; drop `name`"));
+        }
+        let client = call.open(&cluster, Access::ReadOnly).await?;
+        let object = client.get(&path).await.map_err(|err| call.failed(err))?;
+        let object = scrub(resource.kind, object);
+        if object.to_string().len() > RESULT_MAX_BYTES {
+            return Err(call.failed(ClusterError::TooLarge));
+        }
+        return Ok(call.ok(&json!({ "object": object }), Some(1), Some(false)));
+    }
+    let client = call.open(&cluster, Access::ReadOnly).await?;
+    let selectors = [
+        ("labelSelector", args.label_selector.as_deref()),
+        ("fieldSelector", args.field_selector.as_deref()),
+    ];
+    let (from, want) = (args.from.as_deref(), limit as usize);
+    let target = (path.as_str(), resource.kind);
+    let mut listed = list(&client, target, &selectors, from, want, |item| item)
+        .await
+        .map_err(|err| call.failed(err))?;
+    // The token leads past everything that was read. Where the answer holds
+    // less, ask again for what it holds, so that nothing is skipped.
+    while fit(&mut listed.items) {
+        let want = listed.items.len();
+        if want == 0 {
+            return Err(call.failed(ClusterError::TooLarge));
+        }
+        listed = list(&client, target, &selectors, from, want, |item| item)
+            .await
+            .map_err(|err| call.failed(err))?;
+    }
+    let (count, truncated) = (listed.items.len(), listed.more);
+    let mut payload = json!({
+        "kind": resource.kind, "items": listed.items, "truncated": truncated,
+    });
+    if let Some(next) = listed.next {
+        payload["continue"] = next.into();
+        payload["hint"] = "send `continue` back with the same arguments for the rest".into();
+    } else if truncated {
+        payload["hint"] = "narrow with namespace, name or a selector".into();
+    }
+    Ok(call.ok(&payload, Some(count), Some(truncated)))
+}

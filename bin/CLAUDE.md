@@ -9,6 +9,7 @@ The everyday commands and the concurrency rules are in the root [`CLAUDE.md`](..
 | Task | Command |
 |---|---|
 | Postgres query-path suite against YugabyteDB (starts `state-db` + `target-yugabyte`, nextest profile `yugabyte`) | `bin/test-yugabyte` |
+| Cluster and minting tools against a real Kubernetes API (starts `state-db` + `target-k3s`, compose profile `k8s`; the `#[ignore]`d tests of `tests/it_k8s/`) | `bin/test-k8s` |
 | Regenerate nextest's run-alone list after adding/removing `#[serial_test::serial(world)]` | `bin/regen-serial` |
 | Validate `deploy/` (promtool, helm lint, kubeconform; Docker only) | `bin/check-deploy` |
 | Assert scrubber regex features in the shipping graph | `bin/check-scrub-features` |

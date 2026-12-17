@@ -1,6 +1,8 @@
 //! Resolve every secret reference in a parsed config and report each failure
 //! with the server/database/tier it belongs to.
 
+use std::borrow::Cow;
+
 use crate::config::secret::{Password, SecretSite, SiteSecretError};
 
 use super::{ConfigFile, ConfigLoadError};
@@ -30,7 +32,7 @@ impl ConfigFile {
             .collect()
     }
 
-    fn secret_refs(&self) -> impl Iterator<Item = (SecretSite, &Password)> {
+    fn secret_refs(&self) -> impl Iterator<Item = (SecretSite, Cow<'_, Password>)> {
         let databases = self.servers.iter().flat_map(|server| {
             server.databases.iter().flat_map(move |db| {
                 let read = SecretSite::ReadPassword {
@@ -42,10 +44,17 @@ impl ConfigFile {
                         server: server.name.clone(),
                         database: db.name.clone(),
                     };
-                    (site, password)
+                    (site, Cow::Borrowed(password))
                 });
-                std::iter::once((read, &db.password)).chain(write)
+                std::iter::once((read, Cow::Borrowed(&db.password))).chain(write)
             })
+        });
+        let clusters = self.servers.iter().filter_map(|server| {
+            let site = SecretSite::ClusterToken {
+                server: server.name.clone(),
+            };
+            let token = server.kubernetes.as_ref()?.token_file.clone();
+            Some((site, Cow::Owned(Password::File(token))))
         });
         let tokens = self.service_accounts.iter().flat_map(|account| {
             account.tokens.iter().enumerate().map(|(index, token)| {
@@ -53,9 +62,9 @@ impl ConfigFile {
                     account: account.name.clone(),
                     index,
                 };
-                (site, token)
+                (site, Cow::Borrowed(token))
             })
         });
-        databases.chain(tokens)
+        databases.chain(clusters).chain(tokens)
     }
 }

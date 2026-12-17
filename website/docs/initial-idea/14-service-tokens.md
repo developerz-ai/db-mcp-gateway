@@ -141,6 +141,8 @@ not *which run* or *for whom*. Two request headers carry that:
   statement is still running, `db_activity` with the run's header lists its
   `request_id` — the id `cancel_query` takes.
 
+- **Required for cluster changes and minting.** The `cluster_act` and `mint` tools refuse a call without `x-dbmcp-run-id`, whatever `require_upstream` says ([15](15-clusters-and-minting.md)). The run id still authorizes nothing: the grant does.
+
 ### Per-account concurrency
 
 `max_concurrent_requests` (≥ 1) replaces the per-identity cap (default 16)

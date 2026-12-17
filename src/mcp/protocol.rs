@@ -29,6 +29,19 @@ pub const DB_ACTIVITY_TOOL: &str = "db_activity";
 pub const CANCEL_QUERY_TOOL: &str = "cancel_query";
 pub const WHOAMI_TOOL: &str = "whoami";
 
+/// The cluster and minting tools (spec 15), advertised only to a caller whose
+/// grants unlock them.
+pub const K8S_GET_TOOL: &str = "k8s_get";
+pub const K8S_LOGS_TOOL: &str = "k8s_logs";
+pub const K8S_EVENTS_TOOL: &str = "k8s_events";
+pub const K8S_TOP_TOOL: &str = "k8s_top";
+pub const ROLLOUT_STATUS_TOOL: &str = "rollout_status";
+pub const LOGS_QUERY_TOOL: &str = "logs_query";
+pub const METRICS_QUERY_TOOL: &str = "metrics_query";
+pub const JOB_RUN_TOOL: &str = "job_run";
+pub const MINT_KUBE_TOKEN_TOOL: &str = "mint_kube_token";
+pub const MINT_SECRET_TOOL: &str = "mint_secret";
+
 /// Response to `initialize` — the MCP handshake greeting.
 #[derive(Debug, Serialize)]
 pub struct InitializeResult {
@@ -146,6 +159,17 @@ pub static TOOLS_LIST: LazyLock<ToolsListResult> = LazyLock::new(ToolsListResult
 /// `crate::tools::advertised` picks between the two.
 pub static READ_ONLY_TOOLS_LIST: LazyLock<ToolsListResult> =
     LazyLock::new(ToolsListResult::build_read_only);
+
+/// Every tool a `cluster_read`, `cluster_act` or `mint` grant can add to a
+/// caller's `tools/list`.
+pub static CLUSTER_TOOLS_LIST: LazyLock<ToolsListResult> =
+    LazyLock::new(ToolsListResult::build_cluster);
+
+/// Entries of the static lists answered as one `tools/list`.
+#[derive(Debug, Serialize)]
+pub struct ToolsListView {
+    pub tools: Vec<&'static Tool>,
+}
 
 #[derive(Debug, Serialize)]
 pub struct CallToolResult {

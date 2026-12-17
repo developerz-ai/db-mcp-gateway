@@ -23,6 +23,7 @@ SKIP_ONLY_WHEN = {
     "clippy": "code",
     "test": "code",
     "yugabyte": "code",
+    "k8s": "code",
     "deploy": "deploy",
     "audit": "deps",
     "image-check": "image",

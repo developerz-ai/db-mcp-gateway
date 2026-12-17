@@ -10,11 +10,27 @@
 
 use crate::auth::{Identity, IdentityKind};
 use crate::config::ConfigFile;
-use crate::mcp::protocol::{READ_ONLY_TOOLS_LIST, TOOLS_LIST, ToolsListResult};
+use crate::mcp::protocol::{
+    CLUSTER_TOOLS_LIST, READ_ONLY_TOOLS_LIST, TOOLS_LIST, Tool, ToolsListResult, ToolsListView,
+};
 
+use super::capabilities::capabilities;
 use super::list_databases::can_write;
 
-/// The `tools/list` payload for `identity`. Pure: no I/O, so it cannot fail
+/// What `identity` is answered: [`advertised`], then the cluster and minting
+/// tools its YAML grants unlock. Those grants live nowhere else, so this is
+/// exact for an SSO caller too. A caller without one gets the very list it
+/// got before those tools existed.
+pub fn advertised_extra(identity: Option<&Identity>, config: &ConfigFile) -> ToolsListView {
+    let mut tools: Vec<_> = advertised(identity, config).tools.iter().collect();
+    let held = identity.map(|caller| capabilities(caller, config));
+    let held = held.unwrap_or_default();
+    let holds = |tool: &&Tool| held.iter().any(|held| held.tools.contains(&tool.name));
+    tools.extend(CLUSTER_TOOLS_LIST.tools.iter().filter(holds));
+    ToolsListView { tools }
+}
+
+/// The database tools' part of `tools/list` for `identity`. Pure: no I/O, so it cannot fail
 /// or wait.
 pub fn advertised(identity: Option<&Identity>, config: &ConfigFile) -> &'static ToolsListResult {
     match identity {

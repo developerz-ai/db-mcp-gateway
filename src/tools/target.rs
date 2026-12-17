@@ -65,15 +65,36 @@ pub(super) async fn record_intent(
     access: Access,
     params: Option<&[serde_json::Value]>,
 ) -> Result<(), Box<Outcome>> {
+    record_intent_on(
+        ctx,
+        header,
+        target.server,
+        &target.database.name,
+        access,
+        params,
+    )
+    .await
+}
+
+/// [`record_intent`] for a target that is not a configured database:
+/// `scope` (a cluster's namespace) takes the database column.
+pub(super) async fn record_intent_on(
+    ctx: ToolCtx<'_>,
+    header: &AuditHeader<'_>,
+    server: &Server,
+    scope: &str,
+    access: Access,
+    params: Option<&[serde_json::Value]>,
+) -> Result<(), Box<Outcome>> {
     let tool = header.tool;
     let intent = CallIntent {
         request_id: ctx.request.request_id,
         user_sub: &ctx.identity.user_sub,
         user_email: &ctx.identity.user_email,
         tool,
-        server: &target.server.name,
-        database: &target.database.name,
-        db_type: Some(super::db_type_label(target.server.kind)),
+        server: &server.name,
+        database: scope,
+        db_type: Some(super::db_type_label(server.kind)),
         access,
         sql: header.sql,
         reason: header.reason,

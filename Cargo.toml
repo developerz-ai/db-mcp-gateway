@@ -132,7 +132,7 @@ redis = { version = "1.8", default-features = false, features = ["tokio-rustls-c
 # into the shipping graph. aws-lc-rs is already here via rustls and mongodb.
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form", "query"] }
-url = "2"
+url = { version = "2", features = ["serde"] }
 # PKCE S256 for the MCP OAuth bridge: base64url-no-pad(sha256(verifier))
 # compared against the client's code_challenge.
 sha2 = "0.11"

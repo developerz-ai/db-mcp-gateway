@@ -193,6 +193,30 @@ services:
       retries: 60
       start_period: 120s
 
+  # A real Kubernetes API server (k3s, one node) for the cluster and minting
+  # tools. k3s applies tests/it_k8s/fixtures.yaml at boot. Behind the `k8s`
+  # profile: `bin/test-k8s` starts it, `bin/dev up` and `bin/test` never do.
+  # Privileged because it runs its own containerd; no volume, so every new
+  # container is a fresh cluster.
+  target-k3s:
+    image: rancher/k3s:v1.34.3-k3s1@sha256:71abd3a56f57884c62732e0e0d87606052cb5f8555b7db7e8e33c04570b8175c
+    profiles: ["k8s"]
+    privileged: true
+    command: ["server", "--disable=traefik,servicelb,local-storage", "--disable-network-policy", "--disable-helm-controller", "--tls-san=127.0.0.1"]
+    tmpfs: [/run, /var/run]
+    ports:
+      # Bind to localhost only (see state-db above).
+      - "127.0.0.1:${TARGET_K3S_PORT:-6444}:6443"
+    volumes:
+      - ./tests/it_k8s/fixtures.yaml:/var/lib/rancher/k3s/server/manifests/dbmcp-fixtures.yaml:ro
+    healthcheck:
+      # Ready once the fixtures' workload runs, images pulled.
+      test: ["CMD-SHELL", "kubectl -n web rollout status deployment/web --timeout=1s && kubectl -n web get pod bare -o jsonpath='{.status.phase}' | grep -qx Running"]
+      interval: 3s
+      timeout: 10s
+      retries: 60
+      start_period: 120s
+
   # Dev-only OIDC IdP for the SSO path (`bin/run --idp`), at the OIDC_ISSUER
   # .env.example sets. Static user dev@example.com / dev-only-password in group
   # `devs` (config/dex.yaml). Behind the `idp` profile — `bin/dev up` and

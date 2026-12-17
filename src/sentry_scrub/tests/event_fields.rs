@@ -1,6 +1,6 @@
 //! Per-field coverage of `scrub_event`: breadcrumbs, tags, user, request.
 
-use super::scrubber;
+use super::{scrub_event, scrubber};
 
 #[test]
 fn scrubs_breadcrumb_data() {
@@ -24,9 +24,7 @@ fn scrubs_breadcrumb_data() {
     let mut event = sentry::protocol::Event::default();
     event.breadcrumbs.values.push(bc);
 
-    let scrubbed = scrubber()
-        .scrub_event(event)
-        .expect("scrubber always returns Some");
+    let scrubbed = scrub_event(&scrubber(), event).expect("scrubber always returns Some");
     let out = &scrubbed.breadcrumbs.values[0];
 
     // `message` redacted.
@@ -112,9 +110,7 @@ fn scrubs_tags_user_and_request() {
     );
     event.request = Some(request);
 
-    let scrubbed = scrubber()
-        .scrub_event(event)
-        .expect("scrubber always returns Some");
+    let scrubbed = scrub_event(&scrubber(), event).expect("scrubber always returns Some");
 
     // Serialize the whole event: proves no secret leaks through *any* of the
     // newly-scrubbed fields, and that redaction actually fired.

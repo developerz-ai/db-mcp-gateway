@@ -255,7 +255,10 @@ fn tools_for(kind: ServerKind, action: Action) -> &'static [&'static str] {
     };
     match (action, kind) {
         (Action::HistoryRead, _) => &[GET_QUERY_HISTORY],
-        (_, ServerKind::Mysql | ServerKind::Mssql) | (Action::QueryWrite, _) => &[],
+        // `capabilities` lists what these unlock.
+        (Action::ClusterRead | Action::ClusterAct | Action::Mint, _) => &[],
+        (_, ServerKind::Mysql | ServerKind::Mssql | ServerKind::Kubernetes)
+        | (Action::QueryWrite, _) => &[],
         (Action::SchemaRead, ServerKind::Postgres) => &[DESCRIBE_SCHEMA, TABLE_STATS, DB_ACTIVITY],
         (Action::SchemaRead, ServerKind::Mongo) => &[DESCRIBE_SCHEMA],
         (Action::SchemaRead, ServerKind::Redis) => &[],
@@ -269,12 +272,7 @@ fn tools_for(kind: ServerKind, action: Action) -> &'static [&'static str] {
 
 /// The YAML spelling of `action`.
 pub(super) fn action_label(action: Action) -> &'static str {
-    match action {
-        Action::SchemaRead => "schema_read",
-        Action::QueryRead => "query_read",
-        Action::QueryWrite => "query_write",
-        Action::HistoryRead => "history_read",
-    }
+    action.as_str()
 }
 
 #[cfg(test)]

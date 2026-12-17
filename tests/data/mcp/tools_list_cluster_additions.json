@@ -1,0 +1,620 @@
+{
+  "tools": [
+    {
+      "name": "k8s_get",
+      "title": "Get Kubernetes objects",
+      "description": "One object by name, or a list, cut down to the fields its kind names: names, labels, annotation keys, owners, images, ports, resources, volume names and types, counts, phases, and condition type, status and reason. No free text: no message, command, env value or path. A Secret and a ConfigMap answer their key names, never a value; a Secret is read by `name` only, never listed. A list with more to it answers `continue`. Needs cluster_read.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "resource": {
+            "type": "string",
+            "enum": [
+              "pods",
+              "services",
+              "endpoints",
+              "configmaps",
+              "secrets",
+              "events",
+              "nodes",
+              "namespaces",
+              "persistentvolumeclaims",
+              "persistentvolumes",
+              "serviceaccounts",
+              "resourcequotas",
+              "limitranges",
+              "deployments",
+              "statefulsets",
+              "daemonsets",
+              "replicasets",
+              "controllerrevisions",
+              "jobs",
+              "cronjobs",
+              "horizontalpodautoscalers",
+              "poddisruptionbudgets",
+              "ingresses",
+              "networkpolicies"
+            ]
+          },
+          "namespace": {
+            "type": "string",
+            "description": "Omit to span the cluster; that needs a cluster_wide grant."
+          },
+          "name": {
+            "type": "string"
+          },
+          "label_selector": {
+            "type": "string"
+          },
+          "field_selector": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 100
+          },
+          "continue": {
+            "type": "string",
+            "description": "The last answer's `continue`, with the same arguments."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server",
+          "resource"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "k8s_logs",
+      "title": "Container logs",
+      "description": "The tail of one container's log, with timestamps, up to 256 KiB. `previous` reads the instance before the last restart. Needs cluster_read on the namespace.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "pod": {
+            "type": "string"
+          },
+          "container": {
+            "type": "string"
+          },
+          "tail_lines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5000,
+            "default": 200
+          },
+          "since_seconds": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "previous": {
+            "type": "boolean",
+            "default": false
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server",
+          "namespace",
+          "pod"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "k8s_events",
+      "title": "Kubernetes events",
+      "description": "Recent events, newest first: type, reason, object kind and count, never the message or the object's name. `scan_complete: false` means there were too many to read all, so newer ones may be missing. Needs cluster_read.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "namespace": {
+            "type": "string",
+            "description": "Omit to span the cluster; that needs a cluster_wide grant."
+          },
+          "object": {
+            "type": "string",
+            "description": "Only events about this name."
+          },
+          "warnings_only": {
+            "type": "boolean",
+            "default": false
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 50
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "k8s_top",
+      "title": "Resource usage",
+      "description": "Current CPU and memory of pods, or of nodes (cluster_wide only). Needs the metrics API in the cluster, and cluster_read.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "resource": {
+            "type": "string",
+            "enum": [
+              "pods",
+              "nodes"
+            ],
+            "default": "pods"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "Omit to span the cluster; that needs a cluster_wide grant."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "rollout_status",
+      "title": "Rollout status",
+      "description": "Whether a Deployment finished rolling out: desired, updated and available pod counts, conditions, and `complete` or `failed` (the controller gave up: progress deadline exceeded), either of which ends a wait. Answers at once, does not wait. Needs cluster_read on the namespace.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server",
+          "namespace",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "logs_query",
+      "title": "Query logs (Loki)",
+      "description": "Log lines of a namespace, newest first: `matchers` pick the streams, `contains` and `excludes` filter the lines. Or free LogQL in `query` and none of these, which needs a cluster_wide grant and a Loki this cluster does not share with others. Range at most 24 h. Needs cluster_read.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "matchers": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "op": {
+                  "type": "string",
+                  "enum": [
+                    "=",
+                    "!=",
+                    "=~",
+                    "!~"
+                  ],
+                  "default": "="
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "label",
+                "value"
+              ],
+              "additionalProperties": false
+            },
+            "description": "Label matchers added to the namespace's."
+          },
+          "contains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "excludes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "query": {
+            "type": "string",
+            "description": "LogQL; cluster_wide grants only."
+          },
+          "since_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400,
+            "default": 3600
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5000,
+            "default": 100
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server"
+        ],
+        "additionalProperties": false,
+        "if": {
+          "required": [
+            "query"
+          ]
+        },
+        "then": {
+          "properties": {
+            "namespace": false,
+            "matchers": false,
+            "contains": false,
+            "excludes": false
+          }
+        },
+        "else": {
+          "required": [
+            "namespace"
+          ]
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "metrics_query",
+      "title": "Query metrics (Prometheus)",
+      "description": "One metric of a namespace, now or over `since_seconds`: `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Or free PromQL in `query` and none of these, which needs a cluster_wide grant and a Prometheus this cluster does not share with others. Range at most 7 days, 500 points a series. Needs cluster_read.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "metric": {
+            "type": "string"
+          },
+          "matchers": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "op": {
+                  "type": "string",
+                  "enum": [
+                    "=",
+                    "!=",
+                    "=~",
+                    "!~"
+                  ],
+                  "default": "="
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "label",
+                "value"
+              ],
+              "additionalProperties": false
+            },
+            "description": "Label matchers added to the namespace's."
+          },
+          "function": {
+            "type": "string",
+            "enum": [
+              "rate",
+              "increase",
+              "avg_over_time",
+              "max_over_time",
+              "min_over_time"
+            ]
+          },
+          "window_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400,
+            "default": 300
+          },
+          "aggregate": {
+            "type": "string",
+            "enum": [
+              "sum",
+              "avg",
+              "max",
+              "min",
+              "count"
+            ]
+          },
+          "by": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "query": {
+            "type": "string",
+            "description": "PromQL; cluster_wide grants only."
+          },
+          "since_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 604800
+          },
+          "step_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 60
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 100,
+            "description": "Series returned."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server"
+        ],
+        "additionalProperties": false,
+        "if": {
+          "required": [
+            "query"
+          ]
+        },
+        "then": {
+          "properties": {
+            "namespace": false,
+            "metric": false,
+            "matchers": false,
+            "function": false,
+            "window_seconds": false,
+            "aggregate": false,
+            "by": false
+          }
+        },
+        "else": {
+          "required": [
+            "namespace",
+            "metric"
+          ]
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "job_run",
+      "title": "Run a CronJob now",
+      "description": "Start one Job from a CronJob the operator listed, with its own template. The Job's name is chosen before the create and is in the answer, failed or not. Needs cluster_act and the x-dbmcp-run-id header.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "cronjob": {
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false,
+            "description": "The API validates the change and stores nothing."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why; always required, kept in the audit log."
+          }
+        },
+        "required": [
+          "server",
+          "namespace",
+          "cronjob",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mint_kube_token",
+      "title": "Mint a cluster token",
+      "description": "A token for a service account the operator listed, asked for 10 to 15 minutes and usable for at most 16 (900 s plus the API server's 60 s leeway). Shown once; it ends by itself at `expires_at`. The gateway cannot revoke one token; an operator can end every token of the account early by deleting or recreating the service account. Needs mint and the x-dbmcp-run-id header.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "service_account": {
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "minimum": 600,
+            "maximum": 900,
+            "default": 600
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server",
+          "namespace",
+          "service_account"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mint_secret",
+      "title": "Mint a secret value",
+      "description": "Write a new random value (64 hex characters) into a key of a Secret, creating the Secret if needed. Answers a fingerprint, never the value. A key that exists is refused conflict; so is a value the cluster stored changed (write: applied). Needs mint and the x-dbmcp-run-id header.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Logical server name from list_servers."
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you are making this call; required when the grant sets require_reason."
+          }
+        },
+        "required": [
+          "server",
+          "namespace",
+          "secret",
+          "key"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+//! `k8s_top`: current CPU and memory of pods or nodes, from the metrics API.
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::authz::CLUSTER_WIDE_TARGET;
+use crate::exec::Access;
+use crate::exec::k8s::resource::object_path;
+use crate::mcp::jsonrpc::Response;
+use crate::tools::ToolCtx;
+use crate::tools::args::parse_arguments;
+use crate::tools::audit_dispatch::reject_arguments;
+
+use super::call::{Answer, Call, audited, fit, header};
+use super::get::MAX_ITEMS;
+use super::list::list;
+
+const TOOL: &str = crate::mcp::protocol::K8S_TOP_TOOL;
+const METRICS_API: &str = "metrics.k8s.io/v1beta1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum What {
+    #[default]
+    Pods,
+    Nodes,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    server: String,
+    #[serde(default)]
+    resource: What,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
+    let args: Arguments = match parse_arguments(arguments) {
+        Ok(args) => args,
+        Err(message) => return reject_arguments(ctx, id, TOOL, &message).await,
+    };
+    let what = match args.resource {
+        What::Pods => "top pods",
+        What::Nodes => "top nodes",
+    };
+    let scope = args.namespace.as_deref().unwrap_or(CLUSTER_WIDE_TARGET);
+    let header = header(ctx, TOOL, &args.server, scope, what, args.reason.as_deref());
+    let args = &args;
+    audited(ctx, id, header, |call| compute(call, args, scope)).await
+}
+
+async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
+    let cluster = call.read(&args.server, scope)?;
+    let (plural, kind) = match args.resource {
+        What::Pods => ("pods", "PodMetrics"),
+        What::Nodes if args.namespace.is_some() => {
+            return Err(call.invalid("nodes belong to no namespace; drop `namespace`"));
+        }
+        What::Nodes => ("nodes", "NodeMetrics"),
+    };
+    let path = object_path(METRICS_API, args.namespace.as_deref(), plural, None)
+        .map_err(|err| call.failed(err))?;
+    let limit = call.limit(
+        "limit",
+        args.limit,
+        MAX_ITEMS,
+        &cluster.constraints,
+        MAX_ITEMS,
+    )?;
+    let client = call.open(&cluster, Access::ReadOnly).await?;
+    let (target, want) = ((path.as_str(), kind), limit as usize);
+    let listed = list(&client, target, &[], None, want, |item| brief(&item))
+        .await
+        .map_err(|err| call.failed(err))?;
+    let mut usage = listed.items;
+    let truncated = fit(&mut usage) || listed.more;
+    let rows = usage.len();
+    let payload = json!({ "usage": usage, "truncated": truncated });
+    Ok(call.ok(&payload, Some(rows), Some(truncated)))
+}
+
+fn brief(item: &Value) -> Value {
+    let metadata = &item["metadata"];
+    match item["containers"].as_array() {
+        Some(containers) => json!({
+            "name": metadata["name"],
+            "namespace": metadata["namespace"],
+            "containers": containers.iter()
+                .map(|c| json!({ "name": c["name"], "usage": c["usage"] }))
+                .collect::<Vec<_>>(),
+        }),
+        None => json!({ "name": metadata["name"], "usage": item["usage"] }),
+    }
+}

@@ -23,6 +23,7 @@ use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, elapsed_ms_since, error_outcome, reject_arguments,
     run_audited, success_outcome,
 };
+use super::capabilities::{Capability, capabilities};
 use super::list_databases::{SafeDatabaseView, database_view};
 
 const TOOL_NAME: &str = "whoami";
@@ -45,6 +46,9 @@ struct WhoamiResult<'a> {
     session_expires_at: Option<DateTime<Utc>>,
     /// Every `(server, database)` the caller holds any action on.
     grants: Vec<SafeDatabaseView>,
+    /// Every cluster and mint grant the caller holds; absent without any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    capabilities: Vec<Capability>,
 }
 
 pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
@@ -124,6 +128,7 @@ fn compute_outcome(
         groups: &identity.groups,
         session_expires_at,
         grants,
+        capabilities: capabilities(identity, config),
     };
     let Ok(text) = serde_json::to_string(&result) else {
         return error_outcome(OutcomeCode::Internal, "failed to serialize result");

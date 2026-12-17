@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use super::super::pool::PoolConfig;
 use super::super::secret::Password;
+use super::KubernetesTarget;
 use super::database::{DatabaseDefaults, DatabaseEntry};
 
 pub use super::database::Database;
@@ -30,6 +31,8 @@ pub struct Server {
     /// `pool:` wins per field.
     pub pool: Option<PoolConfig>,
     pub databases: Vec<Database>,
+    /// Set exactly when `kind` is [`ServerKind::Kubernetes`].
+    pub kubernetes: Option<KubernetesTarget>,
 }
 
 /// The `servers:` entry as written. `deny_unknown_fields` turns a misspelled
@@ -62,12 +65,17 @@ pub(crate) struct ServerSpec {
     password: Option<Password>,
     #[serde(default)]
     databases: Vec<DatabaseEntry>,
+    #[serde(default)]
+    kubernetes: Option<KubernetesTarget>,
 }
 
 impl TryFrom<ServerSpec> for Server {
     type Error = String;
 
     fn try_from(spec: ServerSpec) -> Result<Self, String> {
+        check_kind_fields(&spec)?;
+        let kubernetes = spec.kubernetes.map(KubernetesTarget::read_ca).transpose();
+        let kubernetes = kubernetes.map_err(|what| format!("server `{}`: {what}", spec.name))?;
         let defaults = DatabaseDefaults {
             server: &spec.name,
             role: spec.role.as_deref(),
@@ -88,8 +96,48 @@ impl TryFrom<ServerSpec> for Server {
             tls_ca_file: spec.tls_ca_file,
             pool: spec.pool,
             databases,
+            kubernetes,
         })
     }
+}
+
+/// A cluster is reached through its `kubernetes:` block alone. A database
+/// field beside it would be silently unused, so it is refused, and so is the
+/// block on any other kind.
+fn check_kind_fields(spec: &ServerSpec) -> Result<(), String> {
+    let name = &spec.name;
+    if spec.kind != ServerKind::Kubernetes {
+        return match spec.kubernetes {
+            Some(_) => Err(format!(
+                "server `{name}` sets `kubernetes:`, which only `kind: kubernetes` takes"
+            )),
+            None => Ok(()),
+        };
+    }
+    if spec.kubernetes.is_none() {
+        return Err(format!(
+            "server `{name}` is `kind: kubernetes` and needs a `kubernetes:` block"
+        ));
+    }
+    let unused = [
+        ("databases", !spec.databases.is_empty()),
+        ("role", spec.role.is_some()),
+        ("password", spec.password.is_some()),
+        ("pool", spec.pool.is_some()),
+        ("tls_ca_file", spec.tls_ca_file.is_some()),
+    ];
+    if let Some((field, _)) = unused.into_iter().find(|(_, set)| *set) {
+        return Err(format!(
+            "server `{name}` is `kind: kubernetes`, which does not take `{field}:`"
+        ));
+    }
+    if spec.tls == Tls::Insecure {
+        return Err(format!(
+            "server `{name}` is `kind: kubernetes` with `tls: insecure`; the API is only \
+             ever reached over verified TLS"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -107,6 +155,9 @@ pub enum ServerKind {
     /// dispatched to `RedisAdapter`. `databases[].name` is the numeric
     /// logical database index (`"0"`, `"1"`, …).
     Redis,
+    /// A Kubernetes cluster, reached over its HTTPS API. It holds no database:
+    /// the cluster tools serve it, never an `exec` adapter.
+    Kubernetes,
 }
 
 impl ServerKind {
@@ -122,7 +173,7 @@ impl ServerKind {
     pub fn has_adapter(self) -> bool {
         match self {
             ServerKind::Postgres | ServerKind::Mongo | ServerKind::Redis => true,
-            ServerKind::Mysql | ServerKind::Mssql => false,
+            ServerKind::Mysql | ServerKind::Mssql | ServerKind::Kubernetes => false,
         }
     }
 
@@ -132,6 +183,7 @@ impl ServerKind {
     pub fn default_port(self) -> u16 {
         match self {
             ServerKind::Redis => 6379,
+            ServerKind::Kubernetes => 443,
             ServerKind::Postgres | ServerKind::Mysql | ServerKind::Mssql | ServerKind::Mongo => {
                 5432
             }
@@ -167,6 +219,7 @@ mod tests {
         assert!(ServerKind::Redis.has_adapter());
         assert!(!ServerKind::Mysql.has_adapter());
         assert!(!ServerKind::Mssql.has_adapter());
+        assert!(!ServerKind::Kubernetes.has_adapter());
     }
 
     #[test]

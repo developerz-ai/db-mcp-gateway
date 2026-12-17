@@ -16,6 +16,7 @@
 pub mod adapter;
 mod budget;
 pub mod ident;
+pub mod k8s;
 pub mod mongo;
 pub mod pg;
 mod pool_sizing;

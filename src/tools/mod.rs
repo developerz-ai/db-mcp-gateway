@@ -13,6 +13,8 @@ mod advertised;
 mod args;
 pub mod audit_dispatch;
 pub mod cancel_query;
+mod capabilities;
+pub mod cluster;
 mod context;
 pub mod db_activity;
 pub mod describe_schema;
@@ -50,6 +52,7 @@ pub(crate) fn db_type_label(kind: ServerKind) -> &'static str {
         ServerKind::Mssql => "mssql",
         ServerKind::Mongo => "mongo",
         ServerKind::Redis => "redis",
+        ServerKind::Kubernetes => "kubernetes",
     }
 }
 
@@ -81,7 +84,7 @@ pub(crate) fn db_type_for_server(config: &ConfigFile, server_name: &str) -> Opti
 /// connection* from being pinned by an oversized ask.
 pub(crate) const GATEWAY_ROW_LIMIT_CEILING: u32 = 100_000;
 
-pub use advertised::advertised;
+pub use advertised::{advertised, advertised_extra};
 pub use audit_dispatch::{RequestContext, Upstream, UpstreamClaim};
 pub use context::ToolCtx;
 
@@ -214,6 +217,10 @@ pub async fn dispatch_call(id: Value, ctx: ToolCtx<'_>, params: Option<Value>) -
             CANCEL_QUERY => cancel_query::run(ctx, id, args).await,
             WHOAMI => whoami::run(ctx, id, args).await,
             other => {
+                let id = match cluster::start(other, ctx, id, args) {
+                    Ok(running) => return running.await,
+                    Err(id) => id,
+                };
                 let name = prefix_at_char_boundary(other, UNKNOWN_TOOL_NAME_MAX_BYTES);
                 let message = format!("unknown tool: {name}");
                 audit_dispatch::reject_arguments(ctx, id, UNKNOWN_TOOL, &message).await
@@ -231,10 +238,11 @@ fn audited_tool_name(name: &str) -> &'static str {
         .iter()
         .find(|tool| **tool == name)
         .copied()
+        .or_else(|| cluster::find(name))
         .unwrap_or(UNKNOWN_TOOL)
 }
 
-/// Every tool `dispatch_call` routes.
+/// Every database tool `dispatch_call` routes; `cluster` lists its own.
 const ALL_TOOLS: [&str; 12] = [
     LIST_SERVERS,
     LIST_DATABASES,
@@ -263,6 +271,11 @@ fn span_targets(call: &CallParams) -> (&str, &str) {
         None => return ("", ""),
     };
     let server = args.get("server").and_then(Value::as_str).unwrap_or("");
-    let database = args.get("database").and_then(Value::as_str).unwrap_or("");
+    // A cluster call's namespace stands where a database would.
+    let database = args
+        .get("database")
+        .or_else(|| args.get("namespace"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     (server, database)
 }

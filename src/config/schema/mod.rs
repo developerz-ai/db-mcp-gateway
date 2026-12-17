@@ -16,13 +16,17 @@ use serde::Deserialize;
 use super::secret::Password;
 
 mod database;
+mod kubernetes;
 #[cfg(test)]
 mod o13_tests;
 mod permission;
 mod profiles;
+mod scope;
 mod service_account;
 mod target;
 
+pub use kubernetes::{ClusterSelector, CronJobRef, KubernetesTarget, ServiceAccountRef};
+pub use scope::{CLUSTER_WIDE_TARGET, GrantScope};
 pub(crate) use service_account::ServiceAccountSpec;
 
 pub(crate) use permission::PermissionSpec;
@@ -85,6 +89,8 @@ pub struct Constraints {
 }
 
 /// Hierarchical: `query_write` implies `query_read` implies `schema_read`.
+/// `cluster_read`, `cluster_act` and `mint` stand apart: none implies another,
+/// and no wildcard covers them ([`Action::is_named_only`]).
 /// See `Action::includes` and website/docs/initial-idea/06-permissions.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +99,9 @@ pub enum Action {
     QueryRead,
     QueryWrite,
     HistoryRead,
+    ClusterRead,
+    ClusterAct,
+    Mint,
 }
 
 impl Action {
@@ -103,7 +112,16 @@ impl Action {
             Self::QueryRead => "query_read",
             Self::QueryWrite => "query_write",
             Self::HistoryRead => "history_read",
+            Self::ClusterRead => "cluster_read",
+            Self::ClusterAct => "cluster_act",
+            Self::Mint => "mint",
         }
+    }
+
+    /// Actions a grant must name together with its server and scope: a
+    /// wildcard server or database never covers them.
+    pub fn is_named_only(self) -> bool {
+        matches!(self, Self::ClusterRead | Self::ClusterAct | Self::Mint)
     }
 
     /// Does a grant of `self` cover a request for `requested`?
@@ -114,6 +132,7 @@ impl Action {
             (QueryRead, QueryRead | SchemaRead) => true,
             (SchemaRead, SchemaRead) => true,
             (HistoryRead, HistoryRead) => true,
+            (ClusterRead, ClusterRead) | (ClusterAct, ClusterAct) | (Mint, Mint) => true,
             _ => false,
         }
     }
@@ -188,5 +207,28 @@ mod tests {
         assert!(Action::HistoryRead.includes(Action::HistoryRead));
         assert!(!Action::QueryWrite.includes(Action::HistoryRead));
         assert!(!Action::HistoryRead.includes(Action::SchemaRead));
+    }
+
+    /// The three cluster actions neither grant nor are granted by anything
+    /// else, each other included.
+    #[test]
+    fn named_only_actions_include_only_themselves() {
+        use Action::*;
+        let all = [
+            SchemaRead,
+            QueryRead,
+            QueryWrite,
+            HistoryRead,
+            ClusterRead,
+            ClusterAct,
+            Mint,
+        ];
+        for held in all {
+            for asked in all {
+                if held.is_named_only() || asked.is_named_only() {
+                    assert_eq!(held.includes(asked), held == asked, "{held:?} {asked:?}");
+                }
+            }
+        }
     }
 }

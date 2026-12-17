@@ -36,6 +36,7 @@ fn server(name: &str) -> Server {
         port: 5432,
         tls: Tls::Required,
         tls_ca_file: None,
+        kubernetes: None,
         pool: None,
         databases: vec![database("app")],
     }
@@ -46,6 +47,7 @@ fn grant(server: &str, database: &str, action: Action) -> Grant {
         except: Vec::new(),
         profile: None,
         expires_at: None,
+        scope: None,
         server: server.to_string(),
         database: database.to_string(),
         action,
@@ -58,6 +60,7 @@ fn grant_with(server: &str, database: &str, action: Action, constraints: Constra
         except: Vec::new(),
         profile: None,
         expires_at: None,
+        scope: None,
         server: server.to_string(),
         database: database.to_string(),
         action,

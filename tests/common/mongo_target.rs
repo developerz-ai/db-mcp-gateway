@@ -41,6 +41,7 @@ pub fn server(name: &str) -> Server {
         port: target_port(),
         tls: Tls::Insecure,
         tls_ca_file: None,
+        kubernetes: None,
         pool: None,
         databases: vec![database()],
     }

@@ -17,6 +17,8 @@ use db_mcp_gateway::config::Config;
 use db_mcp_gateway::transport;
 use serde_json::{Value, json};
 
+use crate::json_schema::accepts;
+
 const UPDATE_ENV: &str = "UPDATE_MCP_FIXTURES";
 /// Stands in for `serverInfo.version`, which moves with every release.
 const VERSION_PLACEHOLDER: &str = "<crate version>";
@@ -112,6 +114,96 @@ async fn read_only_caller_hints_match_fixture() {
     }
     assert_eq!(own, shared, "only annotations may depend on the caller");
     assert_matches_fixture("tools_list_read_only_hints.json", &Value::Object(hints));
+}
+
+/// What cluster and mint grants add to the list above, and that they only add.
+/// One grant per action on one server; the tools come in the actions' order.
+#[tokio::test]
+async fn cluster_caller_additions_match_fixture() {
+    let grants = ["cluster_read", "cluster_act", "mint"]
+        .map(|action| format!("      - {{ server: k, action: {action}, scope: cluster_wide }}\n"))
+        .concat();
+    let cluster = format!(
+        "servers:\n  - name: k\n    kind: kubernetes\n    host: k8s.invalid\n    \
+         kubernetes:\n      ca_file: {}/tests/data/test_ca.pem\n      \
+         token_file: /run/token\n      loki_url: http://loki.invalid\n      \
+         prometheus_url: http://prometheus.invalid\n      \
+         job_run: [{{ namespace: web, cronjob: report }}]\n      \
+         mint_service_accounts: [{{ namespace: web, name: reader }}]\n",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let yaml = SERVICE_YAML
+        .replace("servers: []\n", &cluster)
+        .replace("    grants: []\n", &format!("    grants:\n{grants}"));
+    let url = spawn_offline(Config::default(), &yaml).await;
+    let mut own = post(&url, SERVICE_TOKEN, "tools/list").await;
+    let own_tools = own["tools"].as_array_mut().expect("tools array");
+
+    let plain = spawn_offline(Config::default(), SERVICE_YAML).await;
+    let shared = post(&plain, SERVICE_TOKEN, "tools/list").await;
+    let shared_tools = shared["tools"].as_array().expect("tools array");
+    let added = own_tools.split_off(shared_tools.len());
+    assert_eq!(own_tools, shared_tools, "the database tools are unchanged");
+    for tool in &added {
+        let name = tool["name"].as_str().expect("tool name");
+        let reads = tool["annotations"]["readOnlyHint"] == true;
+        let expected = matches!(
+            name,
+            "k8s_get"
+                | "k8s_logs"
+                | "k8s_events"
+                | "k8s_top"
+                | "rollout_status"
+                | "logs_query"
+                | "metrics_query"
+        );
+        assert_eq!(reads, expected, "{name}");
+    }
+    for tool in &added {
+        let schema = &tool["inputSchema"];
+        // Some clients refuse a whole tool list for one of these.
+        for keyword in ["oneOf", "anyOf", "allOf"] {
+            assert!(schema.get(keyword).is_none(), "{}", tool["name"]);
+        }
+    }
+    let modes = |name: &str| {
+        let tool = added.iter().find(|tool| tool["name"] == name).expect(name);
+        move |args: Value| accepts(&tool["inputSchema"], &args)
+    };
+    let (logs, metrics) = (modes("logs_query"), modes("metrics_query"));
+    for (args, for_logs, for_metrics) in [
+        (json!({ "server": "k" }), false, false),
+        (json!({ "server": "k", "query": "q" }), true, true),
+        (
+            json!({ "server": "k", "query": "q", "since_seconds": 60, "limit": 1 }),
+            true,
+            true,
+        ),
+        (
+            json!({ "server": "k", "query": "q", "matchers": [] }),
+            false,
+            false,
+        ),
+        (
+            json!({ "server": "k", "query": "q", "namespace": "web" }),
+            false,
+            false,
+        ),
+        (json!({ "server": "k", "namespace": "web" }), true, false),
+        (json!({ "server": "k", "metric": "up" }), false, false),
+        (
+            json!({ "server": "k", "namespace": "web", "metric": "up" }),
+            true,
+            true,
+        ),
+    ] {
+        assert_eq!(logs(args.clone()), for_logs, "logs_query {args}");
+        assert_eq!(metrics(args.clone()), for_metrics, "metrics_query {args}");
+    }
+    assert_matches_fixture(
+        "tools_list_cluster_additions.json",
+        &json!({ "tools": added }),
+    );
 }
 
 /// The hints describe enforcement, so for a caller who may write (or who is

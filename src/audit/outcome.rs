@@ -31,10 +31,17 @@ pub enum OutcomeCode {
     /// A fenced write whose epoch is below the one recorded for its key:
     /// another holder owns the work now (spec 03 §Write fences).
     StaleFence,
+    /// The cluster holds no such object.
+    NotFound,
+    /// The object changed since it was read, or is already there.
+    Conflict,
+    /// Granted, but its effect is one the gateway never causes (a write into
+    /// a Secret another controller owns, a token that lives too long).
+    UnsafeOperation,
 }
 
 impl OutcomeCode {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 20] = [
         Self::Success,
         Self::DryRun,
         Self::Forbidden,
@@ -52,6 +59,9 @@ impl OutcomeCode {
         Self::Abandoned,
         Self::AuditUnavailable,
         Self::StaleFence,
+        Self::NotFound,
+        Self::Conflict,
+        Self::UnsafeOperation,
     ];
 
     /// The wire / `audit_calls.outcome` spelling (spec 03 §Errors).
@@ -74,6 +84,9 @@ impl OutcomeCode {
             Self::Abandoned => "abandoned",
             Self::AuditUnavailable => "audit_unavailable",
             Self::StaleFence => "stale_fence",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::UnsafeOperation => "unsafe_operation",
         }
     }
 
@@ -122,6 +135,9 @@ mod tests {
             (OutcomeCode::Abandoned, "abandoned"),
             (OutcomeCode::AuditUnavailable, "audit_unavailable"),
             (OutcomeCode::StaleFence, "stale_fence"),
+            (OutcomeCode::NotFound, "not_found"),
+            (OutcomeCode::Conflict, "conflict"),
+            (OutcomeCode::UnsafeOperation, "unsafe_operation"),
         ];
         assert_eq!(expected.len(), OutcomeCode::ALL.len());
         for (code, spelling) in expected {

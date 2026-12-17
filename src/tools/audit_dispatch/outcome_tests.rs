@@ -66,7 +66,7 @@ fn indeterminate_commit_is_unavailable_and_says_the_write_may_have_landed() {
 }
 
 #[test]
-fn invalid_arguments_uses_the_invalid_params_envelope() {
+fn invalid_arguments_uses_the_invalid_params_envelope_and_a_hint() {
     let outcome = invalid_arguments(Value::from(3), "`limit` must be at least 1");
     assert_eq!(outcome.code, OutcomeCode::InvalidArguments);
     let Reply::Response(response) = &outcome.reply else {
@@ -74,6 +74,11 @@ fn invalid_arguments_uses_the_invalid_params_envelope() {
     };
     let value = serde_json::to_value(response).unwrap();
     assert_eq!(value["error"]["code"], -32602);
+    // A refusal says what to do next, as every tool error does.
+    assert_eq!(
+        value["error"]["data"]["hint"],
+        "fix the named argument and call again"
+    );
     assert_eq!(
         outcome.error_message.as_deref(),
         Some("`limit` must be at least 1")

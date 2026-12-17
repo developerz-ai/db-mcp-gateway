@@ -225,6 +225,7 @@ fn config_with_timeout(statement_timeout_ms: Option<u32>) -> ConfigFile {
                 except: Vec::new(),
                 profile: None,
                 expires_at: None,
+                scope: None,
                 server: SERVER_NAME.to_string(),
                 database: TARGET_DB.to_string(),
                 action: Action::QueryRead,

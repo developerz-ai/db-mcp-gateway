@@ -12,7 +12,7 @@ No visual SQL editor. No "drag a table onto a canvas." The agent writes the SQL;
 
 ## Not a credential vault
 
-We *use* a secret manager; we don't *replace* one. The gateway is not Vault, not 1Password, not AWS Secrets Manager. Today it reads credentials from env vars and mounted files (`${ENV:…}` / `${FILE:…}`) that your orchestrator fills from the secret manager; native `vault:` / `aws-sm:` / `gcp-sm:` refs are recognised but abort boot until those backends ship. If you have no secret manager, get one first.
+We *use* a secret manager; we don't *replace* one. The gateway is not Vault, not 1Password, not AWS Secrets Manager. Today it reads credentials from env vars and mounted files (`${ENV:…}` / `${FILE:…}`) that your orchestrator fills from the secret manager; native `vault:` / `aws-sm:` / `gcp-sm:` refs are recognised but abort boot until those backends ship. If you have no secret manager, get one first. Minting does not change that: the gateway issues a cluster token and forgets it ([15](15-clusters-and-minting.md)).
 
 ## Not a SaaS
 
@@ -30,7 +30,7 @@ Writes are possible (see [06-permissions](06-permissions.md)): a `query_write` g
 - **Multi-statement or explicit transactions** — one call is one statement; `BEGIN`/`COMMIT` across calls would pin a connection to an agent.
 - **Writes on non-SQL targets** — Mongo and Redis targets are read-only whatever the grant: no `write_role`, and their allowlists hold read commands only. A cache is not a place for an agent to write, and a Redis write cannot be dry-run or rolled back.
 - **In-band approval UI** — no "queue this write for someone to approve" screen (MUST #5: permissions are YAML or the audited admin API).
-- **In-band token minting** — service tokens are config edits plus a rollout ([14](14-service-tokens.md)).
+- **In-band minting of gateway credentials** — service tokens are config edits plus a rollout ([14](14-service-tokens.md)). What the `mint` tools issue is not one: a short-lived cluster token for work elsewhere, which opens nothing at the gateway ([15](15-clusters-and-minting.md#minting)).
 
 Data corrections and bulk updates belong in your existing runbooks, not in an agent's tool call.
 
@@ -53,6 +53,10 @@ We don't run agents. We don't host agents. We don't coordinate agents. We expose
 ## Not a network proxy
 
 We don't tunnel arbitrary DB protocol traffic. We expose specific MCP tools that internally run specific queries. "Just let me connect to the DB through you" is the thing this product *replaces*; it's not a feature we add later.
+
+## Not a cluster admin tool
+
+A few incident verbs on named namespaces ([15](15-clusters-and-minting.md)), no more: no apply, no edit, no delete of anything that holds data. Changes to what runs in a cluster go through git and its own review.
 
 ## Not an admin UI
 

@@ -26,6 +26,7 @@ use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, elapsed_ms_since, error_outcome, run_audited,
     success_outcome,
 };
+use super::capabilities::{Capability, capabilities_on};
 use super::list_databases::{SafeDatabaseView, visible_databases};
 
 const TOOL_NAME: &str = "list_servers";
@@ -37,6 +38,9 @@ pub struct SafeServerView {
     pub kind: &'static str,
     pub description: String,
     pub databases: Vec<SafeDatabaseView>,
+    /// What cluster and mint grants allow here; absent without any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<Capability>,
 }
 
 #[derive(Debug, Serialize)]
@@ -76,6 +80,7 @@ fn compute_outcome(
             kind: super::db_type_label(server.kind),
             description: server.description.clone(),
             databases: visible_databases(identity, config, db_grants, server),
+            capabilities: capabilities_on(identity, config, server),
         })
         .collect();
     let row_count = i64::try_from(servers.len()).unwrap_or(i64::MAX);

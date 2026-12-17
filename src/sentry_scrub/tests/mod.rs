@@ -12,6 +12,9 @@ mod event_fields;
 mod patterns;
 mod protocol_fields;
 
+use db_mcp_gateway::scrub::Scrubber;
+
+use super::event::scrub_event;
 use super::*;
 
 fn scrubber() -> Scrubber {
@@ -33,9 +36,7 @@ fn scrubs_postgres_dsn_in_event_message() {
         serde_json::json!({ "url": format!("postgresql://app:{secret}@db:5432/x") }),
     );
 
-    let scrubbed = scrubber()
-        .scrub_event(event)
-        .expect("scrubber always returns Some");
+    let scrubbed = scrub_event(&scrubber(), event).expect("scrubber always returns Some");
     let msg = scrubbed.message.as_deref().expect("message preserved");
     assert!(msg.contains("***REDACTED***"), "message redacted: {msg}");
     assert!(!msg.contains(secret), "password leaked into message: {msg}");
@@ -63,7 +64,7 @@ fn benign_error_text_never_collapses_to_the_sentinel() {
         ..Default::default()
     });
 
-    let scrubbed = scrubber.scrub_event(event).expect("Some");
+    let scrubbed = scrub_event(&scrubber, event).expect("Some");
     let ex = &scrubbed.exception.values[0];
     assert_eq!(ex.ty, "Error", "exception type replaced wholesale");
     assert_eq!(
@@ -82,7 +83,7 @@ fn scrubs_exception_value_and_type() {
         ..Default::default()
     });
 
-    let scrubbed = scrubber().scrub_event(event).expect("Some");
+    let scrubbed = scrub_event(&scrubber(), event).expect("Some");
     let ex = &scrubbed.exception.values[0];
     assert!(!ex.ty.contains("leak-me"), "type leaked: {}", ex.ty);
     let val = ex.value.as_deref().expect("value preserved");

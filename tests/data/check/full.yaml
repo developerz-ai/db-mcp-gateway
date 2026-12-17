@@ -33,6 +33,20 @@ servers:
           idle_timeout_s: 60
         write_role: mcp_app_rw
         write_password: ${ENV:FULL_APP_RW}
+  - name: cluster
+    kind: kubernetes
+    host: k8s.example.internal
+    kubernetes:
+      ca_file: tests/data/test_ca.pem
+      token_file: /var/run/secrets/db-mcp-gateway/token
+      loki_url: http://loki.example.internal:3100
+      prometheus_url: http://prometheus.example.internal:9090
+      job_run:
+        - namespace: web
+          cronjob: nightly-report
+      mint_service_accounts:
+        - namespace: web
+          name: deployer
 constraint_profiles:
   careful:
     require_reason: true
@@ -53,6 +67,15 @@ permissions:
         database: "*"
         except: [app]
         action: query_read
+      - server: cluster
+        action: cluster_read
+        scope: cluster_wide
+      - server: cluster
+        action: cluster_act
+        scope: { namespaces: [web] }
+      - server: cluster
+        action: mint
+        scope: { namespaces: [web] }
   - user: "okta|00u1oncall"
     grants: []
   - group: svc-ci-bot

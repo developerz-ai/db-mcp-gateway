@@ -75,6 +75,7 @@ const sidebars: SidebarsConfig = {
         'initial-idea/deployment',
         'initial-idea/dynamic-permissions',
         'initial-idea/service-tokens',
+        'initial-idea/clusters-and-minting',
         'initial-idea/docs-site',
       ],
     },

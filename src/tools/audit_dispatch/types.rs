@@ -31,6 +31,9 @@ pub enum Reply {
     /// A `forbidden_sql` from the SQL guard's parser: rendered like
     /// [`Self::ToolError`], with the body's `location` saying where it stopped.
     Unparsed(SqlLocation),
+    /// A spec 03 tool error whose next step is not the one its code usually
+    /// has: rendered like [`Self::ToolError`], with this `hint`.
+    Hinted(&'static str),
 }
 
 /// What a target DB's refusal adds to the error body (spec 03 §Errors):

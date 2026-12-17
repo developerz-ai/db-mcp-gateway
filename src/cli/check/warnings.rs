@@ -54,7 +54,11 @@ fn inert_constraints(config: &ConfigFile) -> Vec<String> {
                         constraints.statement_timeout_ms.is_some(),
                     ),
                 ],
-                Action::QueryRead | Action::QueryWrite => &[],
+                // A change returns no rows to cap.
+                Action::ClusterAct | Action::Mint => {
+                    &[("row_limit", constraints.row_limit.is_some())]
+                }
+                Action::QueryRead | Action::QueryWrite | Action::ClusterRead => &[],
             };
             for (field, _) in inert.iter().filter(|(_, set)| *set) {
                 warnings.push(format!(
@@ -63,21 +67,12 @@ fn inert_constraints(config: &ConfigFile) -> Vec<String> {
                     permission.subject,
                     grant.server,
                     grant.database,
-                    action_name(grant.action)
+                    grant.action.as_str()
                 ));
             }
         }
     }
     warnings
-}
-
-fn action_name(action: Action) -> &'static str {
-    match action {
-        Action::SchemaRead => "schema_read",
-        Action::QueryRead => "query_read",
-        Action::QueryWrite => "query_write",
-        Action::HistoryRead => "history_read",
-    }
 }
 
 /// A variable that looks like one of the gateway's (shares a prefix with

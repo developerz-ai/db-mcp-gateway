@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# bin/test-k8s: the cluster and minting tools against a real Kubernetes API.
+# Starts state-db + target-k3s (compose profile `k8s`), waits for health, takes
+# the cluster's CA, a token for the fixture's gateway service account and the
+# key the cluster signs service-account tokens with, then
+# runs tests/it_k8s (its tests are `#[ignore]`d everywhere else). Pass-through
+# args go to nextest; NEXTEST_PROFILE picks the profile (CI: `ci`).
+# Exit 75: a prerequisite is unavailable or the stack never became healthy.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+# shellcheck source=bin/lib/dotenv.sh
+. bin/lib/dotenv.sh
+# shellcheck source=bin/lib/queue.sh
+. bin/lib/queue.sh
+queue_heavy_reexec bin/test-k8s "$@"
+queue_lock heavy "bin/test-k8s $*"
+queue_lock db "bin/test-k8s $*"
+
+compose=(docker compose -f docker-compose.dev.yml --profile k8s)
+services=(state-db target-k3s)
+
+unavailable() { echo "Required prerequisite unavailable: $*" >&2; exit 75; }
+
+command -v docker >/dev/null 2>&1 || unavailable 'Docker CLI'
+docker info >/dev/null 2>&1 || unavailable 'Docker daemon'
+"${compose[@]}" version >/dev/null 2>&1 || unavailable 'Docker Compose'
+command -v cargo-nextest >/dev/null 2>&1 || unavailable 'cargo-nextest'
+
+echo "→ ensuring ${services[*]} are healthy"
+if ! "${compose[@]}" up -d --wait "${services[@]}"; then
+  "${compose[@]}" config --quiet >/dev/null || {
+    echo 'docker compose configuration is invalid; not an environment fault' >&2
+    exit 1
+  }
+  echo 'Required prerequisite unavailable: stack never became healthy:' >&2
+  "${compose[@]}" ps -a --format '{{.Service}} {{.State}} {{.Health}}' "${services[@]}" >&2 || true
+  echo "Inspect with: docker compose -f docker-compose.dev.yml --profile k8s logs target-k3s" >&2
+  exit 75
+fi
+
+# The token is a credential, if only of a throwaway cluster: private files,
+# gone with the run.
+access=$(mktemp -d)
+trap 'rm -rf "$access"' EXIT
+chmod 700 "$access"
+"${compose[@]}" exec -T target-k3s cat /var/lib/rancher/k3s/server/tls/server-ca.crt > "$access/ca.pem"
+"${compose[@]}" exec -T target-k3s kubectl -n dbmcp create token gateway --duration=2h > "$access/token"
+# The key the cluster signs service-account tokens with: a token's end is
+# tested on claims moved in time, not by waiting out TokenRequest's ten-minute
+# floor (tests/it_k8s/mint.rs).
+"${compose[@]}" exec -T target-k3s cat /var/lib/rancher/k3s/server/tls/service.current.key > "$access/sa.key"
+
+export TARGET_K8S_CA_FILE="$access/ca.pem" TARGET_K8S_TOKEN_FILE="$access/token" \
+  TARGET_K8S_SA_KEY_FILE="$access/sa.key"
+cargo nextest run --all-features --test it_k8s --run-ignored only "$@"
