@@ -18,25 +18,10 @@ const SECRET_TYPES: &[&str] = &[
 ];
 
 pub(super) const NAMES_ONLY: &[(&str, Shape)] = &[
-    ("type", OneOf(SECRET_TYPES)),
+    ("type", OneOf(SECRET_TYPES, "custom")),
     ("immutable", V),
     ("data", Keys("data_keys")),
     ("binaryData", Keys("binary_data_keys")),
-];
-
-/// Type, reason and object, never the message: a kubelet's can quote what a
-/// probe printed.
-pub(super) const EVENT: &[(&str, Shape)] = &[
-    ("type", V),
-    ("reason", V),
-    ("involvedObject", REF),
-    ("source", Fields(&[("component", V)])),
-    ("reportingController", V),
-    ("count", V),
-    ("firstTimestamp", V),
-    ("lastTimestamp", V),
-    ("eventTime", V),
-    ("series", Fields(&[("count", V), ("lastObservedTime", V)])),
 ];
 
 pub(super) const NODE: &[(&str, Shape)] = &[

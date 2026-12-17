@@ -420,6 +420,24 @@ fn an_event_message_is_never_shown() {
     }
 }
 
+/// Anyone with `create` on events can write any `reason`: a reason a
+/// Kubernetes component does not use comes back as `other`.
+#[test]
+fn an_event_reason_is_a_known_one_or_other() {
+    for (stored, shown) in [
+        ("BackOff", "BackOff"),
+        ("FailedScheduling", "FailedScheduling"),
+        ("ScalingReplicaSet", "ScalingReplicaSet"),
+        ("canary-reason-s3cr3t", "other"),
+    ] {
+        let mut event = object("Event");
+        event["reason"] = stored.into();
+        let shown_event = scrub("Event", event);
+        assert_eq!(shown_event["reason"], shown, "{stored}");
+        assert!(!shown_event.to_string().contains("s3cr3t"), "{shown_event}");
+    }
+}
+
 /// A Secret's type names a built-in kind of Secret, or it is somebody's own
 /// word, which could be anything.
 #[test]

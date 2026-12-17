@@ -93,15 +93,15 @@ fn objects(seen: &Seen) -> (u16, Value) {
 }
 
 /// 501 events in two pages; the newest is the last, half a second after one
-/// whose time has no fraction.
+/// whose time has no fraction, and whose reason no Kubernetes component uses.
 fn events(query: &str) -> (u16, Value) {
     let event = |at: &str, reason: &str| json!({ "lastTimestamp": at, "reason": reason });
     if query.contains("continue=page-2") {
-        let newest = event("2026-01-02T12:00:00.500000Z", "newest");
+        let newest = event("2026-01-02T12:00:00.500000Z", "BackOff");
         return (200, json!({ "items": [newest] }));
     }
-    let mut page = vec![event("2026-01-01T00:00:00Z", "old"); 499];
-    page.push(event("2026-01-02T12:00:00Z", "second"));
+    let mut page = vec![event("2026-01-01T00:00:00Z", "Pulled"); 499];
+    page.push(event("2026-01-02T12:00:00Z", VALUE));
     (
         200,
         json!({ "items": page, "metadata": { "continue": "page-2" } }),
@@ -192,6 +192,27 @@ async fn no_road_returns_a_secret_value() {
     }
     let stored = agent.stored_text().await;
     assert!(!stored.contains(VALUE) && !stored.contains(&encoded()));
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// `k8s_get` and `k8s_events` judge an event's reason by one list.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_unknown_event_reason_is_other_through_k8s_get() {
+    let (_stub, agent) = booted(GRANT).await;
+    // The first page whole: its last event carries the canary.
+    let mut args = get("events", None);
+    args["limit"] = json!(500);
+    let (code, body) = agent.call(None, "k8s_get", args).await;
+    assert_eq!(code, "ok", "{body}");
+    assert!(!body.to_string().contains(VALUE), "{body}");
+    let reasons: Vec<_> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["reason"])
+        .collect();
+    assert!(reasons.contains(&&json!("other")) && reasons.contains(&&json!("Pulled")));
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
@@ -442,7 +463,8 @@ async fn the_newest_event_is_found_on_a_later_page() {
         .iter()
         .map(|e| &e["reason"])
         .collect();
-    assert_eq!(reasons, ["newest", "second"]);
+    assert_eq!(reasons, ["BackOff", "other"]);
+    assert!(!body.to_string().contains(VALUE), "{body}");
     assert_eq!(
         (&body["truncated"], &body["scan_complete"]),
         (&json!(true), &json!(true))

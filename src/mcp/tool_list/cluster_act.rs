@@ -33,9 +33,10 @@ fn mint_kube_token() -> Tool {
     mint(
         MINT_KUBE_TOKEN_TOOL,
         "Mint a cluster token",
-        "A token for a service account the operator listed, 10 to 15 minutes. Shown once; it \
-         ends by itself at `expires_at` (its `exp` plus the API server's minute of leeway) and \
-         cannot be ended sooner.",
+        "A token for a service account the operator listed, asked for 10 to 15 minutes and \
+         usable for at most 16 (900 s plus the API server's 60 s leeway). Shown once; it ends \
+         by itself at `expires_at`. The gateway cannot revoke one token; an operator can end \
+         every token of the account early by deleting or recreating the service account.",
         &["namespace", "service_account"],
         json!({
             "namespace": { "type": "string" },

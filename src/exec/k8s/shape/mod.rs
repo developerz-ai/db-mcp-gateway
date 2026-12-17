@@ -8,8 +8,9 @@
 pub enum Shape {
     /// A number, a boolean or a string; an object or a list here is dropped.
     Value,
-    /// A string that is one of these names; any other string is `custom`.
-    OneOf(&'static [&'static str]),
+    /// A string that is one of these names; any other string is the word
+    /// after them.
+    OneOf(&'static [&'static str], &'static str),
     /// Present or not, nothing of what it holds: `{}` (a volume or a probe of
     /// this type).
     Present,
@@ -24,14 +25,16 @@ pub enum Shape {
 }
 
 mod cluster;
+mod event;
 mod network;
 mod pod;
 
 use Shape::{Each, Fields, Keys, Value as V, Values};
 use cluster::{
-    AUTOSCALER, CLAIM, DISRUPTION_BUDGET, EVENT, LIMIT_RANGE, NAMES_ONLY, NODE, NODE_METRICS,
-    PHASE, POD_METRICS, QUOTA, REVISION, SERVICE_ACCOUNT, VOLUME_KIND,
+    AUTOSCALER, CLAIM, DISRUPTION_BUDGET, LIMIT_RANGE, NAMES_ONLY, NODE, NODE_METRICS, PHASE,
+    POD_METRICS, QUOTA, REVISION, SERVICE_ACCOUNT, VOLUME_KIND,
 };
+use event::EVENT;
 use network::{ENDPOINTS, INGRESS, NETWORK_POLICY, SERVICE};
 use pod::{CRONJOB, POD, WORKLOAD};
 

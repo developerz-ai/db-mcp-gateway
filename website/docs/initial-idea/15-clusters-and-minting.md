@@ -64,7 +64,7 @@ The audit row of a cluster call holds the server, the namespace in `database_nam
 | Containers: name, image, ports, resource requests and limits; probes by type and port, with their timings | `command`, `args`, `env`, `envFrom`, working directory, every probe path, header and exec command, lifecycle hooks |
 | Volumes: name and type; a claim's, ConfigMap's or Secret's name; a CSI driver | every other volume field |
 | Status: counts, phase, reason, condition type, status, reason and time; a container's state with its reason and exit code | every `message`, a container's termination message |
-| Events: type, reason, object, count, times | the message and the note: a kubelet's can quote what a probe printed |
+| Events: type, object, count, times, and a reason Kubernetes' own components use (`BackOff`, `FailedScheduling`, …; `src/exec/k8s/shape/event.rs` lists them), in `k8s_get` and `k8s_events` alike | the message and the note: a kubelet's can quote what a probe printed; any other reason, shown as `other` |
 | ControllerRevision: its revision number | `data`, a whole pod template |
 
 **A Secret and a ConfigMap answer key names, never values.** The kind is the one asked for, not what the object says of itself: name, namespace, creation time, label and annotation keys, type (a type Kubernetes defines, else `custom`), `data_keys` (and a ConfigMap's `binary_data_keys`). A ConfigMap is treated alike because it may hold a Secret's manifest or a packed release that holds one. **A Secret is read by name only, never listed**: a list would read every value of every Secret to show their key names. The read RBAC therefore grants `get` on secrets and not `list`.
@@ -112,7 +112,7 @@ It takes `dry_run: true`: the API server validates and admits the change and sto
 
 | Tool | Gives | Ends |
 |---|---|---|
-| `mint_kube_token` | A token for a service account named in `mint_service_accounts`, 10 to 15 minutes (`ttl_seconds` 600 to 900, default 600), plus the API server's minute of leeway | By itself, at `expires_at` |
+| `mint_kube_token` | A token for a service account named in `mint_service_accounts`, asked for 10 to 15 minutes (`ttl_seconds` 600 to 900, default 600) and usable for at most 16: 900 s plus the API server's 60 s leeway | By itself, at `expires_at`; an operator can end it sooner, with every other token of its account |
 | `mint_secret` | 32 random bytes written into a key of a Secret. The answer is the name and a fingerprint | Never: it is a stored value |
 
 **The audit row** of a mint holds the service account or Secret key, the namespace and the life asked for (`mint kube_token subject=deployer scope=web ttl_seconds=600`). The value is in no row, log line or error; tests search for it. The reason is required where the grant sets `require_reason`.
@@ -121,7 +121,7 @@ It takes `dry_run: true`: the API server validates and admits the change and sto
 
 The gateway asks the TokenRequest API and hands the token on, once. `expires_at` is the token's own `exp` claim plus one minute: the API server's service-account authenticator checks `exp` with go-jose's default leeway of 60 seconds, so it takes the token until then and refuses it from then on (`tests/it_k8s/mint.rs` checks both sides on k3s). The date written beside the token may differ. An API server may be set up to issue longer tokens than asked. If `expires_at` is more than 960 seconds (the longest life asked for, plus the leeway) after the token's `iat`, both of the issuer's clock, the call is refused `unsafe_operation` and the token is not handed out; a token whose claims cannot be read is not handed out either. Nothing is stored, at the gateway or in the cluster.
 
-**There is no revoking one token.** The gateway keeps none, and Kubernetes has no list of issued tokens to strike one from. What ends a leaked token before its `exp` is deleting the service account it was issued for: the API server then refuses every token of that account, including those of other runs and of pods that mount it. Recreating the account under the same name does not bring the old tokens back, because its uid changes. That is the reason to mint only for accounts made for this purpose. The token can do what the service account's RBAC allows, so keep that account as narrow as the work, and do not list one that can read Secrets or create tokens.
+**The gateway cannot revoke one token.** It keeps none, and Kubernetes has no list of issued tokens to strike one from. An operator can end a leaked token before `expires_at` only account-wide: deleting the service account it was issued for, or deleting and recreating it under the same name, makes the API server refuse every token of that account, including those of other runs and of pods that mount it, because the tokens name the old account's uid. That is the reason to mint only for accounts made for this purpose. The token can do what the service account's RBAC allows, so keep that account as narrow as the work, and do not list one that can read Secrets or create tokens.
 
 ### `mint_secret`
 
@@ -131,7 +131,7 @@ The fingerprint is checked against what the API server answers it stored: a muta
 
 ## The promise, restated
 
-[05](05-credentials.md#the-promise) says no database credential ever leaves the gateway, and minting changes nothing about it. A minted cluster token is not one the gateway holds: it did not exist before the call, was made for the caller, and ends within 16 minutes (15, plus the API server's minute of leeway). It is handed out once, over the same authenticated channel, under a grant that names the server and the namespace, for a service account the operator listed.
+[05](05-credentials.md#the-promise) says no database credential ever leaves the gateway, and minting changes nothing about it. A minted cluster token is not one the gateway holds: it did not exist before the call, was made for the caller, and is usable for at most 16 minutes (900 s, plus the API server's 60 s leeway). It is handed out once, over the same authenticated channel, under a grant that names the server and the namespace, for a service account the operator listed.
 
 ## Not here
 

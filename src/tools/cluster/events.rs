@@ -116,6 +116,8 @@ fn last_seen(event: &Value) -> Option<DateTime<Utc>> {
     .max()
 }
 
+/// `event` as `exec::k8s::scrub` left it: its reason is a known one or
+/// `other`, as `k8s_get` shows it.
 fn brief(event: &Value) -> Value {
     let about = &event["involvedObject"];
     json!({

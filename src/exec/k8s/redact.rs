@@ -43,9 +43,9 @@ fn project_into(out: &mut Map<String, Value>, fields: &[(&str, Shape)], map: &Ma
 fn project(shape: &Shape, value: &Value) -> Option<Value> {
     match (shape, value) {
         (Shape::Value, Value::Bool(_) | Value::Number(_) | Value::String(_)) => Some(value.clone()),
-        (Shape::OneOf(names), Value::String(name)) => {
+        (Shape::OneOf(names, other), Value::String(name)) => {
             let known = names.contains(&name.as_str());
-            Some(if known { name.as_str() } else { "custom" }.into())
+            Some(if known { name.as_str() } else { other }.into())
         }
         (Shape::Present, Value::Object(_)) => Some(Value::Object(Map::new())),
         (Shape::Keys(_), _) => keys(value),
