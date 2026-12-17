@@ -82,10 +82,16 @@ fn fields(kind: &str) -> Value {
             json!({ "type": "Opaque", "data": { "k": "eA==" }, "stringData": { "s": "x" } })
         }
         "Event" => json!({
-            "reason": "Failed", "message": "m", "type": "Warning", "note": "m",
-            "involvedObject": { "kind": "Pod", "name": "p", "fieldPath": "spec" },
+            "reason": "Failed", "message": "m", "type": "Warning", "note": "m", "action": "a",
+            "involvedObject": {
+                "kind": "Pod", "name": "p", "namespace": "web", "fieldPath": "spec",
+                "uid": "u", "apiVersion": "v1",
+            },
+            "related": { "kind": "Node", "name": "n1" },
             "source": { "component": "kubelet", "host": "n1" },
-            "lastTimestamp": "2026-01-01T00:00:00Z",
+            "reportingController": "kubelet", "reportingInstance": "n1",
+            "count": 3,
+            "firstTimestamp": "2026-01-01T00:00:00Z", "lastTimestamp": "2026-01-01T00:01:00Z",
         }),
         "Node" => json!({
             "spec": { "providerID": "p", "taints": [{ "key": "gpu", "value": "yes" }] },
@@ -253,7 +259,8 @@ proptest! {
 /// Every kind served has a shape, and shows its name and labels.
 #[test]
 fn every_kind_served_is_named_and_labelled() {
-    for kind in served() {
+    // An event shows what happened to what, and nothing of its own: below.
+    for kind in served().filter(|kind| *kind != "Event") {
         let shown = scrub(kind, object(kind));
         assert_eq!(shown["kind"], kind);
         assert_eq!(shown["metadata"]["name"], "a", "{kind}");
@@ -428,6 +435,10 @@ fn an_event_reason_is_a_known_one_or_other() {
         ("BackOff", "BackOff"),
         ("FailedScheduling", "FailedScheduling"),
         ("ScalingReplicaSet", "ScalingReplicaSet"),
+        (
+            "FailedToRetrieveImagePullSecret",
+            "FailedToRetrieveImagePullSecret",
+        ),
         ("canary-reason-s3cr3t", "other"),
     ] {
         let mut event = object("Event");
@@ -436,6 +447,59 @@ fn an_event_reason_is_a_known_one_or_other() {
         assert_eq!(shown_event["reason"], shown, "{stored}");
         assert!(!shown_event.to_string().contains("s3cr3t"), "{shown_event}");
     }
+}
+
+/// An event is the reason, the type and the object it is about, and how often
+/// and when: nothing else, whoever wrote it.
+#[test]
+fn an_event_shows_what_happened_to_what_and_nothing_else() {
+    assert_eq!(
+        scrub("Event", object("Event")),
+        json!({
+            "kind": "Event",
+            "reason": "Failed", "type": "Warning",
+            "involvedObject": { "kind": "Pod", "name": "p", "namespace": "web" },
+            "count": 3,
+            "firstTimestamp": "2026-01-01T00:00:00Z", "lastTimestamp": "2026-01-01T00:01:00Z",
+        })
+    );
+}
+
+/// Every string field of an event a producer chooses freely, with a canary
+/// in it: none comes back, and a type or a kind nobody defined is `other`.
+/// The object's name and namespace are shown: they say what it is about.
+#[test]
+fn no_free_string_of_an_event_is_shown() {
+    let canary = "canary-s3cr3t";
+    for at in [
+        "/source/component",
+        "/source/host",
+        "/reportingController",
+        "/reportingInstance",
+        "/action",
+        "/related/name",
+        "/involvedObject/fieldPath",
+        "/involvedObject/apiVersion",
+        "/involvedObject/uid",
+        "/metadata/name",
+        "/metadata/labels/app",
+        "/metadata/annotations/team",
+        "/type",
+        "/involvedObject/kind",
+    ] {
+        let mut event = object("Event");
+        *event.pointer_mut(at).unwrap() = canary.into();
+        let shown = scrub("Event", event);
+        assert!(!shown.to_string().contains("s3cr3t"), "{at}: {shown}");
+    }
+    let mut event = object("Event");
+    event["type"] = "Critical".into();
+    event["involvedObject"]["kind"] = "Widget".into();
+    let shown = scrub("Event", event);
+    assert_eq!(
+        (&shown["type"], &shown["involvedObject"]["kind"]),
+        (&json!("other"), &json!("other"))
+    );
 }
 
 /// A Secret's type names a built-in kind of Secret, or it is somebody's own

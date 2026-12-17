@@ -101,7 +101,14 @@ fn events(query: &str) -> (u16, Value) {
         return (200, json!({ "items": [newest] }));
     }
     let mut page = vec![event("2026-01-01T00:00:00Z", "Pulled"); 499];
-    page.push(event("2026-01-02T12:00:00Z", VALUE));
+    // A producer's every free string holds the canary.
+    let mut canary = event("2026-01-02T12:00:00Z", VALUE);
+    canary["type"] = VALUE.into();
+    canary["source"] = json!({ "component": VALUE, "host": VALUE });
+    canary["reportingController"] = VALUE.into();
+    canary["reportingInstance"] = VALUE.into();
+    canary["involvedObject"] = json!({ "kind": VALUE, "name": "p", "fieldPath": VALUE });
+    page.push(canary);
     (
         200,
         json!({ "items": page, "metadata": { "continue": "page-2" } }),

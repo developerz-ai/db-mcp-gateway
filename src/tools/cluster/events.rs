@@ -109,15 +109,14 @@ fn last_seen(event: &Value) -> Option<DateTime<Utc>> {
         &event["series"]["lastObservedTime"],
         &event["lastTimestamp"],
         &event["eventTime"],
-        &event["metadata"]["creationTimestamp"],
     ]
     .into_iter()
     .filter_map(|at| at.as_str()?.parse().ok())
     .max()
 }
 
-/// `event` as `exec::k8s::scrub` left it: its reason is a known one or
-/// `other`, as `k8s_get` shows it.
+/// `event` as `exec::k8s::scrub` left it, as `k8s_get` shows it: a known
+/// reason and type, the object's kind, name and namespace, the count.
 fn brief(event: &Value) -> Value {
     let about = &event["involvedObject"];
     json!({
@@ -135,7 +134,7 @@ mod tests {
 
     #[test]
     fn an_event_is_dated_by_the_newest_time_it_carries() {
-        let mut event = json!({ "metadata": { "creationTimestamp": "2026-01-01T00:00:00Z" } });
+        let mut event = json!({ "eventTime": "2026-01-01T00:00:00Z" });
         assert_eq!(brief(&event)["last_seen"], "2026-01-01T00:00:00Z");
         event["lastTimestamp"] = "2026-01-02T00:00:00Z".into();
         // Text order puts this one first: `.` sorts before `Z`.

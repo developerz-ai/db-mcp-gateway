@@ -86,17 +86,22 @@ const SELECTOR: Shape = Fields(&[
     ),
 ]);
 
-/// The shape of `kind`'s metadata and of its other fields; `None` for a kind
-/// not shown.
-pub fn of(kind: &str) -> Option<(Shape, &'static [(&'static str, Shape)])> {
-    if matches!(kind, "Secret" | "ConfigMap") {
-        return Some((NAMES_METADATA, NAMES_ONLY));
+/// The fields of one kind, each with its shape.
+pub type FieldShapes = &'static [(&'static str, Shape)];
+
+/// The shape of `kind`'s metadata, if any of it is shown, and of its other
+/// fields; `None` for a kind not shown.
+pub fn of(kind: &str) -> Option<(Option<Shape>, FieldShapes)> {
+    match kind {
+        "Secret" | "ConfigMap" => return Some((Some(NAMES_METADATA), NAMES_ONLY)),
+        // Whoever writes an event names it and labels it.
+        "Event" => return Some((None, EVENT)),
+        _ => {}
     }
     let fields = match kind {
         "Pod" => POD,
         "Service" => SERVICE,
         "Endpoints" => ENDPOINTS,
-        "Event" => EVENT,
         "Node" => NODE,
         "Namespace" => &[("status", PHASE)],
         "PersistentVolumeClaim" => CLAIM,
@@ -115,5 +120,5 @@ pub fn of(kind: &str) -> Option<(Shape, &'static [(&'static str, Shape)])> {
         "NodeMetrics" => NODE_METRICS,
         _ => return None,
     };
-    Some((METADATA, fields))
+    Some((Some(METADATA), fields))
 }

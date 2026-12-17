@@ -1,6 +1,5 @@
 //! Events: what happened to which object, never what anybody wrote about it.
 
-use super::REF;
 use super::Shape::{self, Fields, OneOf, Value as V};
 
 /// The reasons Kubernetes' own components give an event, from their source
@@ -9,8 +8,10 @@ use super::Shape::{self, Fields, OneOf, Value as V};
 /// the pod controllers (`pkg/controller/controller_utils.go`), the deployment
 /// controller (`ScalingReplicaSet`), the job controller and its finished
 /// conditions, and the cronjob controller (`cronjob_controllerv2.go`); and
-/// node-problem-detector's `OOMKilling`. Anybody who may create an event can
-/// write any reason, so any other one is `other`.
+/// node-problem-detector's `OOMKilling`; and
+/// `FailedToRetrieveImagePullSecret`, which the kubelet writes as a literal
+/// (`pkg/kubelet/kubelet_pods.go`). Anybody who may create an event can write
+/// any reason, so any other one is `other`.
 const EVENT_REASONS: &[&str] = &[
     // kubelet: containers, pods, images
     "Created",
@@ -71,6 +72,7 @@ const EVENT_REASONS: &[&str] = &[
     "FailedPostStartHook",
     "FailedPreStopHook",
     "Evicted",
+    "FailedToRetrieveImagePullSecret",
     // scheduler
     "Scheduled",
     "FailedScheduling",
@@ -106,18 +108,64 @@ const EVENT_REASONS: &[&str] = &[
     "OOMKilling",
 ];
 
-/// Type, a known reason and the object, never the message: a kubelet's can
-/// quote what a probe printed. `k8s_events` reads events through this shape
-/// too, so both tools judge a reason by the one list.
+/// The types an event has: `EventTypeNormal` and `EventTypeWarning` of
+/// `k8s.io/api/core/v1`.
+const EVENT_TYPES: &[&str] = &["Normal", "Warning"];
+
+/// The built-in kinds an event of Kubernetes' own components is about. An
+/// event about any other kind says `other`.
+const OBJECT_KINDS: &[&str] = &[
+    "Pod",
+    "Node",
+    "Namespace",
+    "Service",
+    "Endpoints",
+    "EndpointSlice",
+    "ConfigMap",
+    "Secret",
+    "ServiceAccount",
+    "PersistentVolumeClaim",
+    "PersistentVolume",
+    "StorageClass",
+    "VolumeAttachment",
+    "ReplicationController",
+    "ReplicaSet",
+    "Deployment",
+    "StatefulSet",
+    "DaemonSet",
+    "Job",
+    "CronJob",
+    "HorizontalPodAutoscaler",
+    "PodDisruptionBudget",
+    "Ingress",
+    "NetworkPolicy",
+    "ResourceQuota",
+    "LimitRange",
+];
+
+/// What happened (a known reason, a known type), to what (a built-in kind,
+/// its name and namespace), how often and when. Nothing an event's writer
+/// chooses freely: no message, note, action, component, controller, instance,
+/// host, field path, name or label of the event itself. A kubelet's message
+/// can quote what a probe printed, and anybody who may create an event may
+/// write any of the rest. `k8s_events` reads events through this shape too,
+/// so both tools show an event alike.
 pub(super) const EVENT: &[(&str, Shape)] = &[
-    ("type", V),
     ("reason", OneOf(EVENT_REASONS, "other")),
-    ("involvedObject", REF),
-    ("source", Fields(&[("component", V)])),
-    ("reportingController", V),
+    ("type", OneOf(EVENT_TYPES, "other")),
+    (
+        "involvedObject",
+        Fields(&[
+            ("kind", OneOf(OBJECT_KINDS, "other")),
+            ("name", V),
+            ("namespace", V),
+        ]),
+    ),
     ("count", V),
     ("firstTimestamp", V),
     ("lastTimestamp", V),
+    // The events.k8s.io API dates an event here instead: typed times and a
+    // count, parsed by the API server.
     ("eventTime", V),
     ("series", Fields(&[("count", V), ("lastObservedTime", V)])),
 ];
