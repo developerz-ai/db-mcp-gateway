@@ -458,7 +458,8 @@ fn an_event_shows_what_happened_to_what_and_nothing_else() {
         json!({
             "kind": "Event",
             "reason": "Failed", "type": "Warning",
-            "involvedObject": { "kind": "Pod", "name": "p", "namespace": "web" },
+            "metadata": { "creationTimestamp": "2026-01-01T00:00:00Z" },
+            "involvedObject": { "kind": "Pod" },
             "count": 3,
             "firstTimestamp": "2026-01-01T00:00:00Z", "lastTimestamp": "2026-01-01T00:01:00Z",
         })
@@ -467,7 +468,6 @@ fn an_event_shows_what_happened_to_what_and_nothing_else() {
 
 /// Every string field of an event a producer chooses freely, with a canary
 /// in it: none comes back, and a type or a kind nobody defined is `other`.
-/// The object's name and namespace are shown: they say what it is about.
 #[test]
 fn no_free_string_of_an_event_is_shown() {
     let canary = "canary-s3cr3t";
@@ -481,6 +481,8 @@ fn no_free_string_of_an_event_is_shown() {
         "/involvedObject/fieldPath",
         "/involvedObject/apiVersion",
         "/involvedObject/uid",
+        "/involvedObject/name",
+        "/involvedObject/namespace",
         "/metadata/name",
         "/metadata/labels/app",
         "/metadata/annotations/team",

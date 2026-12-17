@@ -34,7 +34,7 @@ use cluster::{
     AUTOSCALER, CLAIM, DISRUPTION_BUDGET, LIMIT_RANGE, NAMES_ONLY, NODE, NODE_METRICS, PHASE,
     POD_METRICS, QUOTA, REVISION, SERVICE_ACCOUNT, VOLUME_KIND,
 };
-use event::EVENT;
+use event::{EVENT, EVENT_METADATA};
 use network::{ENDPOINTS, INGRESS, NETWORK_POLICY, SERVICE};
 use pod::{CRONJOB, POD, WORKLOAD};
 
@@ -89,13 +89,13 @@ const SELECTOR: Shape = Fields(&[
 /// The fields of one kind, each with its shape.
 pub type FieldShapes = &'static [(&'static str, Shape)];
 
-/// The shape of `kind`'s metadata, if any of it is shown, and of its other
-/// fields; `None` for a kind not shown.
-pub fn of(kind: &str) -> Option<(Option<Shape>, FieldShapes)> {
+/// The shape of `kind`'s metadata and of its other fields; `None` for a kind
+/// not shown.
+pub fn of(kind: &str) -> Option<(Shape, FieldShapes)> {
     match kind {
-        "Secret" | "ConfigMap" => return Some((Some(NAMES_METADATA), NAMES_ONLY)),
+        "Secret" | "ConfigMap" => return Some((NAMES_METADATA, NAMES_ONLY)),
         // Whoever writes an event names it and labels it.
-        "Event" => return Some((None, EVENT)),
+        "Event" => return Some((EVENT_METADATA, EVENT)),
         _ => {}
     }
     let fields = match kind {
@@ -120,5 +120,5 @@ pub fn of(kind: &str) -> Option<(Option<Shape>, FieldShapes)> {
         "NodeMetrics" => NODE_METRICS,
         _ => return None,
     };
-    Some((Some(METADATA), fields))
+    Some((METADATA, fields))
 }

@@ -17,9 +17,7 @@ pub fn scrub(kind: &str, value: Value) -> Value {
     let mut shown = Map::new();
     shown.insert("kind".into(), kind.into());
     if let (Some((metadata, fields)), Value::Object(map)) = (shape::of(kind), &value) {
-        if let Some(metadata) = metadata {
-            project_into(&mut shown, &[("metadata", metadata)], map);
-        }
+        project_into(&mut shown, &[("metadata", metadata)], map);
         project_into(&mut shown, fields, map);
     }
     Value::Object(shown)

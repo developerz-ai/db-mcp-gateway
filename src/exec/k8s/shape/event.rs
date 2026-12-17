@@ -143,23 +143,24 @@ const OBJECT_KINDS: &[&str] = &[
     "LimitRange",
 ];
 
-/// What happened (a known reason, a known type), to what (a built-in kind,
-/// its name and namespace), how often and when. Nothing an event's writer
-/// chooses freely: no message, note, action, component, controller, instance,
-/// host, field path, name or label of the event itself. A kubelet's message
+/// What happened (a known reason, a known type) to which kind of object (a
+/// built-in kind), how often and when. Nothing an event's writer chooses
+/// freely: no message, note, action, component, controller, instance, host,
+/// field path, the object's name or namespace, the event's own name or label.
+/// The caller reads the objects themselves with `k8s_get`. A kubelet's message
 /// can quote what a probe printed, and anybody who may create an event may
 /// write any of the rest. `k8s_events` reads events through this shape too,
 /// so both tools show an event alike.
+/// Of the event's metadata, its creation time alone: the API server sets it,
+/// and a legacy event may carry no other.
+pub(super) const EVENT_METADATA: Shape = Fields(&[("creationTimestamp", V)]);
+
 pub(super) const EVENT: &[(&str, Shape)] = &[
     ("reason", OneOf(EVENT_REASONS, "other")),
     ("type", OneOf(EVENT_TYPES, "other")),
     (
         "involvedObject",
-        Fields(&[
-            ("kind", OneOf(OBJECT_KINDS, "other")),
-            ("name", V),
-            ("namespace", V),
-        ]),
+        Fields(&[("kind", OneOf(OBJECT_KINDS, "other"))]),
     ),
     ("count", V),
     ("firstTimestamp", V),

@@ -92,13 +92,17 @@ fn objects(seen: &Seen) -> (u16, Value) {
     }
 }
 
-/// 501 events in two pages; the newest is the last, half a second after one
-/// whose time has no fraction, and whose reason no Kubernetes component uses.
+/// 502 events in two pages. On the second, one half a second after one whose
+/// time has no fraction, and the newest of all, which carries no time but its
+/// creation, as a legacy event may. The one before has a reason no Kubernetes
+/// component uses.
 fn events(query: &str) -> (u16, Value) {
     let event = |at: &str, reason: &str| json!({ "lastTimestamp": at, "reason": reason });
     if query.contains("continue=page-2") {
-        let newest = event("2026-01-02T12:00:00.500000Z", "BackOff");
-        return (200, json!({ "items": [newest] }));
+        let newer = event("2026-01-02T12:00:00.500000Z", "BackOff");
+        let created = "2026-01-03T00:00:00Z";
+        let newest = json!({ "metadata": { "creationTimestamp": created }, "reason": "Killing" });
+        return (200, json!({ "items": [newer, newest] }));
     }
     let mut page = vec![event("2026-01-01T00:00:00Z", "Pulled"); 499];
     // A producer's every free string holds the canary.
@@ -107,7 +111,9 @@ fn events(query: &str) -> (u16, Value) {
     canary["source"] = json!({ "component": VALUE, "host": VALUE });
     canary["reportingController"] = VALUE.into();
     canary["reportingInstance"] = VALUE.into();
-    canary["involvedObject"] = json!({ "kind": VALUE, "name": "p", "fieldPath": VALUE });
+    canary["involvedObject"] =
+        json!({ "kind": VALUE, "name": VALUE, "namespace": VALUE, "fieldPath": VALUE });
+    canary["metadata"] = json!({ "name": VALUE, "labels": { "app": VALUE } });
     page.push(canary);
     (
         200,
@@ -461,21 +467,26 @@ async fn a_metrics_query_is_one_mode_and_its_answer_a_real_one() {
 #[serial_test::parallel(world)]
 async fn the_newest_event_is_found_on_a_later_page() {
     let (_stub, agent) = booted(GRANT).await;
-    let args = json!({ "server": "k", "namespace": "web", "limit": 2 });
-    let (code, body) = agent.call(None, "k8s_events", args).await;
+    let events = |limit: u32| {
+        let args = json!({ "server": "k", "namespace": "web", "limit": limit });
+        agent.call(None, "k8s_events", args)
+    };
+    let (code, body) = events(3).await;
     assert_eq!(code, "ok", "{body}");
-    let reasons: Vec<_> = body["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| &e["reason"])
-        .collect();
-    assert_eq!(reasons, ["BackOff", "other"]);
+    let reasons = |body: &Value| -> Vec<Value> {
+        let events = body["events"].as_array().unwrap();
+        events.iter().map(|e| e["reason"].clone()).collect()
+    };
+    assert_eq!(reasons(&body), ["Killing", "BackOff", "other"]);
     assert!(!body.to_string().contains(VALUE), "{body}");
     assert_eq!(
         (&body["truncated"], &body["scan_complete"]),
         (&json!(true), &json!(true))
     );
+    // Dated by its creation alone, the newest event still comes first.
+    let (_, body) = events(1).await;
+    assert_eq!(reasons(&body), ["Killing"]);
+    assert_eq!(body["events"][0]["last_seen"], "2026-01-03T00:00:00Z");
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 

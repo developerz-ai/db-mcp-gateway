@@ -110,7 +110,8 @@ fn k8s_events() -> Tool {
     read(
         K8S_EVENTS_TOOL,
         "Kubernetes events",
-        "Recent events, newest first: type, reason, object and count, never the message. \
+        "Recent events, newest first: type, reason, object kind and count, never the message \
+         or the object's name. \
          `scan_complete: false` means there were too many to read all, so newer ones may be \
          missing. Needs cluster_read.",
         &[],

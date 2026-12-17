@@ -133,7 +133,7 @@
     {
       "name": "k8s_events",
       "title": "Kubernetes events",
-      "description": "Recent events, newest first: type, reason, object and count, never the message. `scan_complete: false` means there were too many to read all, so newer ones may be missing. Needs cluster_read.",
+      "description": "Recent events, newest first: type, reason, object kind and count, never the message or the object's name. `scan_complete: false` means there were too many to read all, so newer ones may be missing. Needs cluster_read.",
       "inputSchema": {
         "type": "object",
         "properties": {
