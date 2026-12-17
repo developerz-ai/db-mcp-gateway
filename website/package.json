@@ -32,8 +32,9 @@
     "typescript": "~7.0.2"
   },
   "overrides": {
-    "joi": "17.13.7",
-    "tinypool": "2.1.2"
+    "joi": "17.13.9",
+    "tinypool": "2.1.2",
+    "websocket-driver": "0.8.3"
   },
   "browserslist": {
     "production": [
