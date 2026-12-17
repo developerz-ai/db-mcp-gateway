@@ -1,6 +1,7 @@
 //! `k8s_get`: one object, or a bounded list, of a kind in
-//! `exec::k8s::resource::SERVED`. A Secret and a ConfigMap answer their key
-//! names only, and free text is withheld (`exec::k8s::redact`).
+//! `exec::k8s::resource::SERVED`, each cut down to the fields its kind's shape
+//! names (`exec::k8s::redact`). A Secret and a ConfigMap answer their key
+//! names only, and a Secret is never listed.
 //!
 //! Action: `cluster_read` on the namespace; without one the call spans the
 //! cluster (or reads a kind that belongs to no namespace) and needs
@@ -103,6 +104,11 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
             return Err(call.invalid("this kind belongs to no namespace; drop `namespace`"));
         }
         (None, true, Some(_)) => return Err(call.invalid("`name` needs its `namespace`")),
+        // A list of Secrets is every value of them in one answer; only its
+        // key names would be shown, but all of it would be read.
+        (_, _, None) if resource.kind == "Secret" => {
+            return Err(call.invalid("Secrets are never listed; name one with `name`"));
+        }
         _ => {}
     }
     let path = resource

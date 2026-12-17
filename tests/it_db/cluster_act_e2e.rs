@@ -15,9 +15,12 @@ const RUN: Option<&str> = Some("run-1");
 
 fn objects(seen: &Seen) -> (u16, Value) {
     if seen.method != "GET" {
+        let job = seen.body["metadata"]["name"].as_str().unwrap_or_default();
         return match seen.path.as_str() {
             path if path.contains("broken") => status(500, "boom"),
             path if path.contains("changed") => status(409, "changed"),
+            // The create reached the server; its answer did not come back.
+            _ if job.starts_with("lost-") => status(504, "gone"),
             path if path.ends_with("/token") => {
                 let claims = URL_SAFE_NO_PAD.encode(json!({ "iat": 0, "exp": 600 }).to_string());
                 (
@@ -28,59 +31,41 @@ fn objects(seen: &Seen) -> (u16, Value) {
             _ => (200, json!({})),
         };
     }
-    let scratch = json!({ "volumes": [{ "name": "a" }, { "ephemeral": {} }] });
     let name = seen.path.rsplit_once('/').unwrap_or_default().1;
     let mut spec = json!({ "replicas": 3, "selector": { "matchLabels": { "app": name } } });
-    let owned = |uid: &str| json!([{ "uid": "other" }, { "uid": uid, "controller": true }]);
+    // Every replica of the current template, as after a finished rollout.
+    let mut status = json!({ "observedGeneration": 4, "replicas": 3, "updatedReplicas": 3 });
+    let mut metadata = json!({ "uid": "u-1", "resourceVersion": "7", "generation": 4 });
+    let volumes = |volume: Value| json!({ "spec": { "volumes": [{ "name": "a" }, volume] } });
     match name {
-        // The current and an earlier revision of every Deployment here, and a
-        // ReplicaSet of another that carries the same labels.
-        "replicasets" => {
-            let set = |uid: &str, of: &str| json!({ "metadata": { "uid": uid, "ownerReferences": owned(of) } });
-            let sets = [
-                set("now", "u-1"),
-                set("before", "u-1"),
-                set("foreign", "u-9"),
-            ];
-            return (200, json!({ "items": sets }));
-        }
-        "pods" => {
-            let pod = |spec: &Value, of: &str| json!({ "metadata": { "ownerReferences": owned(of) }, "spec": spec });
-            let mut pods = vec![pod(&json!({}), "now")];
-            if seen.query.contains("app%3Dearlier") {
-                pods.push(pod(&scratch, "before"));
-            }
-            if seen.query.contains("app%3Dleaving") {
-                let mut leaving = pod(&scratch, "before");
-                leaving["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z".into();
-                pods.push(leaving);
-            }
-            if seen.query.contains("app%3Dshared") {
-                pods.push(pod(&scratch, "foreign"));
-                pods.push(json!({ "metadata": {}, "spec": scratch }));
-            }
-            let more = seen.query.contains("app%3Dendless");
-            let metadata = json!({ "continue": if more { "more" } else { "" } });
-            return (200, json!({ "items": pods, "metadata": metadata }));
-        }
-        "report" => {
+        "report" | "lost" => {
             let template = json!({ "spec": { "template": { "a": 1 } } });
             let spec = json!({ "jobTemplate": template });
             return (200, json!({ "metadata": { "uid": "u-2" }, "spec": spec }));
         }
-        "web" | "broken" | "changed" | "earlier" | "leaving" | "shared" | "endless" => {}
-        "scratchy" => spec["template"] = json!({ "spec": scratch }),
+        "web" | "broken" | "changed" => {}
+        "scratchy" => spec["template"] = volumes(json!({ "name": "s", "ephemeral": {} })),
+        "claimed" => {
+            let claim = json!({ "name": "d", "persistentVolumeClaim": { "claimName": "data" } });
+            spec["template"] = volumes(claim);
+        }
+        "deleting" => metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z".into(),
+        "rolling" => status["updatedReplicas"] = 1.into(),
+        "unseen" => status["observedGeneration"] = 3.into(),
         "zero" => spec["replicas"] = 0.into(),
         "paused" => spec["paused"] = true.into(),
         _ => return (404, json!({})),
     }
-    let metadata = json!({ "uid": "u-1", "resourceVersion": "7" });
-    (200, json!({ "metadata": metadata, "spec": spec }))
+    (
+        200,
+        json!({ "metadata": metadata, "spec": spec, "status": status }),
+    )
 }
 
 async fn booted() -> (ClusterStub, AgentGateway) {
     let stub = ClusterStub::spawn(objects).await;
-    let lists = ["job_run: [{ namespace: web, cronjob: report }]"];
+    let lists =
+        ["job_run: [{ namespace: web, cronjob: report }, { namespace: web, cronjob: lost }]"];
     let grant = "      - { server: k, action: cluster_act, scope: cluster_wide }\n";
     let agent = boot(&stub.server_yaml("k", &lists), grant).await;
     (stub, agent)
@@ -135,31 +120,62 @@ async fn each_tool_sends_its_one_change() {
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
-/// The live pods count, not the template alone: those of an earlier revision
-/// may own claims that the template no longer names.
+/// A pod replaced can take its claim with it, and the template is the one
+/// judged only once no pod of an earlier one is left.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_restart_that_loses_a_claim_or_replaces_nothing_is_refused_unsent() {
     let (stub, agent) = booted().await;
-    for (args, why) in [
-        (deployment("scratchy"), "PersistentVolumeClaims"),
-        (deployment("earlier"), "PersistentVolumeClaims"),
-        (deployment("endless"), "PersistentVolumeClaims"),
-        (deployment("zero"), "scaled to zero"),
-        (deployment("paused"), "paused"),
+    for (name, why) in [
+        ("scratchy", "PersistentVolumeClaims"),
+        ("claimed", "PersistentVolumeClaims"),
+        ("rolling", "earlier template"),
+        ("unseen", "earlier template"),
+        ("deleting", "being deleted"),
+        ("zero", "scaled to zero"),
+        ("paused", "paused"),
     ] {
-        let (code, body) = agent.call(RUN, "k8s_restart", args.clone()).await;
-        assert_eq!(code, "unsafe_operation", "{args}: {body}");
+        let (code, body) = agent.call(RUN, "k8s_restart", deployment(name)).await;
+        assert_eq!(code, "unsafe_operation", "{name}: {body}");
         assert_eq!(body["write"], json!("not_applied"), "{body}");
         assert!(body["message"].as_str().unwrap().contains(why), "{body}");
     }
     assert!(stub.writes().is_empty(), "{:?}", stub.writes());
-    // A pod on its way out does not count, nor one that only has the labels.
-    for name in ["leaving", "shared"] {
-        let (code, body) = agent.call(RUN, "k8s_restart", deployment(name)).await;
-        assert_eq!(code, "ok", "{name}: {body}");
-    }
+    // The Deployment is all that was read: no pod scan stands in for it.
+    assert!(stub.seen().iter().all(|s| s.path.contains("/deployments/")));
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// Two runs of one CronJob: the one whose answer was lost knows its own Job,
+/// from the intent row written before the create was sent, and from the answer.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_job_whose_answer_is_lost_is_named_before_it_is_sent() {
+    let (stub, agent) = booted().await;
+    let params = json!({ "name": "job_run", "arguments": on_web(json!({ "cronjob": "lost" })) });
+    let (request_id, answer) = agent.send(RUN, "tools/call", params).await;
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["write"], "unknown", "{body}");
+    let sent = stub.writes().pop().unwrap();
+    let job = sent.body["metadata"]["name"].as_str().unwrap().to_owned();
+    assert!(job.starts_with("lost-m"), "{job}");
+    assert!(body["message"].as_str().unwrap().contains(&job), "{body}");
+    let pool = &agent.gw.state_db;
+    let intent: Option<String> =
+        sqlx::query_scalar("SELECT sql FROM audit_call_intents WHERE request_id = $1")
+            .bind(&request_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(intent.unwrap().contains(&format!("job/{job}")), "{job}");
+    let rows = calls_for_request(pool, &request_id).await;
+    let [(outcome, Some(message))] = &rows[..] else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(outcome, "timeout");
+    assert!(message.contains(&job), "{message}");
+    delete_audit_calls(pool, &agent.subject).await;
 }
 
 #[tokio::test]

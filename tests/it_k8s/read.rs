@@ -10,35 +10,36 @@ const ENCODED: &str = "azNzLWNhbmFyeS1zZWNyZXQtdmFsdWU=";
 async fn secrets_and_config_maps_answer_key_names_only() {
     let agent = gateway("cluster_wide").await;
     let one = web(json!({ "resource": "secrets", "name": "db" }));
-    let every = json!({ "server": "k", "resource": "secrets" });
     let map = web(json!({ "resource": "configmaps", "name": "settings" }));
-    for args in [one, web(json!({ "resource": "secrets" })), every, map] {
+    for args in [one, map] {
         let text = ok(&agent, "k8s_get", args).await.to_string();
         assert!(text.contains("\"password\""), "{text}");
         assert!(!text.contains(VALUE) && !text.contains(ENCODED), "{text}");
         assert!(!text.contains("managedFields"), "{text}");
     }
+    let every = json!({ "server": "k", "resource": "secrets" });
+    for args in [web(json!({ "resource": "secrets" })), every] {
+        let (code, body) = agent.call(RUN, "k8s_get", args).await;
+        assert_eq!(code, "invalid_arguments", "{body}");
+    }
 }
 
-/// A Deployment's command and annotations are free text; its image is not.
+/// A Deployment's command and annotation values are on no allowlist; its
+/// image and its annotations' names are.
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
-async fn free_text_of_other_kinds_is_withheld() {
+async fn what_is_off_the_allowlist_is_absent() {
     let agent = gateway("{ namespaces: [web] }").await;
     let args = web(json!({ "resource": "deployments", "name": "web" }));
     let object = ok(&agent, "k8s_get", args).await["object"].clone();
     let container = &object["spec"]["template"]["spec"]["containers"][0];
-    assert_eq!(
-        container["command"],
-        json!(vec!["[withheld]"; 3]),
-        "{container}"
-    );
+    assert!(container.get("command").is_none(), "{container}");
     assert!(container["image"].as_str().unwrap().starts_with("busybox"));
-    let annotations = object["metadata"]["annotations"].as_object().unwrap();
-    assert!(
-        annotations.values().all(|v| v == "[withheld]"),
-        "{annotations:?}"
-    );
+    let metadata = &object["metadata"];
+    assert!(metadata.get("annotations").is_none(), "{metadata}");
+    assert!(metadata["annotation_keys"].is_array(), "{metadata}");
+    assert!(metadata["generation"].is_number(), "{metadata}");
+    assert!(object["status"]["replicas"].is_number(), "{object}");
 }
 
 #[tokio::test]

@@ -128,13 +128,13 @@ Comprehensive feature breakdown of db-mcp-gateway with technical benefits and im
   - `db_activity` - The caller's own statements the gateway is running right now (`run_scoped: true`: refuse unless narrowed to the caller's run)
   - `whoami` - Your identity, groups, session expiry and grants
   - `cancel_query` - Cancel one of the caller's own running statements by `request_id` (same `run_scoped`)
-  - `k8s_get` - Kubernetes objects of the built-in kinds; a Secret or ConfigMap answers its key names only, free text is withheld
+  - `k8s_get` - Kubernetes objects of the built-in kinds, each cut to an allowlist of its fields with no free text; a Secret or ConfigMap answers its key names only, and Secrets are never listed
   - `k8s_logs` - The tail of a container's log
   - `k8s_events` - Recent events, newest first
   - `k8s_top` - Current CPU and memory of pods or nodes
-  - `rollout_status` - Whether a Deployment finished rolling out
-  - `logs_query` - Loki, confined to a namespace
-  - `metrics_query` - Prometheus, confined to a namespace
+  - `rollout_status` - Whether a Deployment finished rolling out, or failed to
+  - `logs_query` - Loki, confined to a namespace and, in a shared Loki, to the cluster
+  - `metrics_query` - Prometheus, confined to a namespace and, in a shared Prometheus, to the cluster
   - `k8s_restart` - Rolling restart of a Deployment
   - `job_run` - Start a listed CronJob now
   - `mint_kube_token` - A cluster token for a listed service account, 10 to 15 minutes

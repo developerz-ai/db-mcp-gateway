@@ -3,7 +3,7 @@
     {
       "name": "k8s_get",
       "title": "Get Kubernetes objects",
-      "description": "One object by name, or a list. A Secret and a ConfigMap answer their key names, never a value. Elsewhere `[withheld]` stands for annotations, env values, commands and any text that could hold a document. A list with more to it answers `continue`. Needs cluster_read.",
+      "description": "One object by name, or a list, cut down to the fields its kind names: names, labels, annotation keys, owners, images, ports, resources, volume names and types, counts, phases, and condition type, status and reason. No free text: no message, command, env value or path (an Event's message alone is shown, masked). A Secret and a ConfigMap answer their key names, never a value; a Secret is read by `name` only, never listed. A list with more to it answers `continue`. Needs cluster_read.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -25,13 +25,13 @@
               "persistentvolumeclaims",
               "persistentvolumes",
               "serviceaccounts",
-              "replicationcontrollers",
               "resourcequotas",
               "limitranges",
               "deployments",
               "statefulsets",
               "daemonsets",
               "replicasets",
+              "controllerrevisions",
               "jobs",
               "cronjobs",
               "horizontalpodautoscalers",
@@ -133,7 +133,7 @@
     {
       "name": "k8s_events",
       "title": "Kubernetes events",
-      "description": "Recent events, newest first: why a pod is not scheduled, pulled or healthy. `scan_complete: false` means there were too many to read all, so newer ones may be missing. Needs cluster_read.",
+      "description": "Recent events, newest first: type, reason, object, count and the message, with anything that reads as a credential masked. `scan_complete: false` means there were too many to read all, so newer ones may be missing. Needs cluster_read.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -220,7 +220,7 @@
     {
       "name": "rollout_status",
       "title": "Rollout status",
-      "description": "Whether a Deployment finished rolling out: desired, updated and available pod counts, conditions and a `complete` verdict. Answers at once, does not wait. Needs cluster_read on the namespace.",
+      "description": "Whether a Deployment finished rolling out: desired, updated and available pod counts, conditions, and `complete` or `failed` (the controller gave up: progress deadline exceeded), either of which ends a wait. Answers at once, does not wait. Needs cluster_read on the namespace.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -254,7 +254,7 @@
     {
       "name": "logs_query",
       "title": "Query logs (Loki)",
-      "description": "Log lines of a namespace, newest first: `matchers` pick the streams, `contains` and `excludes` filter the lines. Or free LogQL in `query` and none of these, which needs a cluster_wide grant. Range at most 24 h. Needs cluster_read.",
+      "description": "Log lines of a namespace, newest first: `matchers` pick the streams, `contains` and `excludes` filter the lines. Or free LogQL in `query` and none of these, which needs a cluster_wide grant and a Loki this cluster does not share with others. Range at most 24 h. Needs cluster_read.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -360,7 +360,7 @@
     {
       "name": "metrics_query",
       "title": "Query metrics (Prometheus)",
-      "description": "One metric of a namespace, now or over `since_seconds`: `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Or free PromQL in `query` and none of these, which needs a cluster_wide grant. Range at most 7 days, 500 points a series. Needs cluster_read.",
+      "description": "One metric of a namespace, now or over `since_seconds`: `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Or free PromQL in `query` and none of these, which needs a cluster_wide grant and a Prometheus this cluster does not share with others. Range at most 7 days, 500 points a series. Needs cluster_read.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -498,7 +498,7 @@
     {
       "name": "k8s_restart",
       "title": "Restart a Deployment",
-      "description": "Rolling restart of a Deployment; its own strategy replaces the pods. Refused unsafe_operation where that would replace no pod (paused, no replicas) or delete an ephemeral volume's claim. Follow it with rollout_status. Needs cluster_act and the x-dbmcp-run-id header.",
+      "description": "Rolling restart of a Deployment; its own strategy replaces the pods. Refused unsafe_operation where that would replace no pod (paused, no replicas, being deleted), where its pods mount a PersistentVolumeClaim, or while pods of an earlier template still run. Follow it with rollout_status. Needs cluster_act and the x-dbmcp-run-id header.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -539,7 +539,7 @@
     {
       "name": "job_run",
       "title": "Run a CronJob now",
-      "description": "Start one Job from a CronJob the operator listed, with its own template. Needs cluster_act and the x-dbmcp-run-id header.",
+      "description": "Start one Job from a CronJob the operator listed, with its own template. The Job's name is chosen before the create and is in the answer, failed or not. Needs cluster_act and the x-dbmcp-run-id header.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -621,7 +621,7 @@
     {
       "name": "mint_secret",
       "title": "Mint a secret value",
-      "description": "Write a new random value (64 hex characters) into a key of a Secret, creating the Secret if needed. Answers a fingerprint, never the value. A key that exists is refused conflict. Needs mint and the x-dbmcp-run-id header.",
+      "description": "Write a new random value (64 hex characters) into a key of a Secret, creating the Secret if needed. Answers a fingerprint, never the value. A key that exists is refused conflict; so is a value the cluster stored changed (write: applied). Needs mint and the x-dbmcp-run-id header.",
       "inputSchema": {
         "type": "object",
         "properties": {

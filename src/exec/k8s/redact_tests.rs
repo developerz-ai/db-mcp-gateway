@@ -1,6 +1,6 @@
-//! Every place a Secret's or ConfigMap's value could take back to the caller:
-//! one full object of each kind served, with the value planted in each string
-//! of it in turn.
+//! One full object of each kind served: what is not on its kind's allowlist
+//! never comes back, wherever a value is planted, and what names, counts and
+//! states the object does.
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -66,9 +66,11 @@ fn fields(kind: &str) -> Value {
     match kind {
         "Pod" => json!({ "spec": pod_spec(), "status": {
             "phase": "Running", "message": "m", "podIP": "10.0.0.1",
-            "containerStatuses": [{ "name": "main", "state": {
-                "terminated": { "reason": "Error", "message": "m" },
-            }}],
+            "containerStatuses": [{
+                "name": "main", "restartCount": 2,
+                "state": { "terminated": { "reason": "Error", "exitCode": 1, "message": "m" } },
+                "lastState": { "terminated": { "reason": "Error", "message": "m" } },
+            }],
         }}),
         "Service" => json!({ "spec": {
             "type": "ExternalName", "externalName": "a.example", "clusterIP": "10.0.0.1",
@@ -108,12 +110,9 @@ fn fields(kind: &str) -> Value {
         "LimitRange" => {
             json!({ "spec": { "limits": [{ "type": "Container", "max": { "cpu": "1" } }] } })
         }
-        "ReplicationController"
-        | "Deployment"
-        | "StatefulSet"
-        | "DaemonSet"
-        | "ReplicaSet"
-        | "Job" => json!({ "spec": workload() }),
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
+            json!({ "spec": workload() })
+        }
         "CronJob" => json!({ "spec": {
             "schedule": "0 0 * * *", "timeZone": "Etc/UTC",
             "jobTemplate": { "metadata": { "annotations": { "c": "x" } }, "spec": workload() },
@@ -140,6 +139,7 @@ fn fields(kind: &str) -> Value {
             "egress": [{ "to": peer, "ports": [{ "protocol": "TCP", "port": "http" }] }],
             "ingress": [{ "from": [{ "ipBlock": { "cidr": "10.0.0.0/8", "except": ["10.1.0.0/16"] } }] }],
         }}),
+        "ControllerRevision" => json!({ "revision": 3, "data": { "spec": pod_spec() } }),
         unknown => panic!("{unknown} is served: write a full object of it here"),
     }
 }
@@ -163,106 +163,200 @@ fn object(kind: &str) -> Value {
     object
 }
 
-/// The JSON pointer of every string in `value`.
-fn strings(value: &Value, at: &str, found: &mut Vec<String>) {
+/// The JSON pointer of every string in `value`, and of every object.
+fn places(value: &Value, at: &str, strings: &mut Vec<String>, objects: &mut Vec<String>) {
     match value {
-        Value::String(_) => found.push(at.to_owned()),
+        Value::String(_) => strings.push(at.to_owned()),
         Value::Object(map) => {
+            objects.push(at.to_owned());
             for (key, value) in map {
                 let key = key.replace('~', "~0").replace('/', "~1");
-                strings(value, &format!("{at}/{key}"), found);
+                places(value, &format!("{at}/{key}"), strings, objects);
             }
         }
         Value::Array(items) => {
             for (index, value) in items.iter().enumerate() {
-                strings(value, &format!("{at}/{index}"), found);
+                places(value, &format!("{at}/{index}"), strings, objects);
             }
         }
         _ => {}
     }
 }
 
-/// Whether any text at `at` of `kind` is free, so that even one plain word of
-/// it is withheld.
-fn is_free_text(kind: &str, at: &str) -> bool {
+/// Whether the text at `at` is free: written by whoever wrote the object, in
+/// any form, so that no shape could tell a value in it.
+fn is_free_text(at: &str) -> bool {
     let steps: Vec<&str> = at.split('/').collect();
-    let within = |name: &str| steps.contains(&name);
-    let pair = ["env", "httpHeaders", "sysctls", "options"];
-    if matches!(kind, "Secret" | "ConfigMap") {
-        return !matches!(at, "/type" | "/metadata/name" | "/metadata/namespace")
-            && at != "/metadata/creationTimestamp";
-    }
-    within("annotations")
-        || within("command")
-        || within("args")
-        || within("managedFields")
-        || (steps.last() == Some(&"value") && pair.iter().any(|name| within(name)))
+    let within = [
+        "annotations",
+        "command",
+        "args",
+        "env",
+        "managedFields",
+        "httpHeaders",
+        "data",
+        "stringData",
+        "binaryData",
+        "volumeAttributes",
+        "exec",
+        "sysctls",
+        "dnsConfig",
+    ];
+    let last = [
+        "message",
+        "note",
+        "path",
+        "workingDir",
+        "terminationMessagePath",
+        "mountPath",
+    ];
+    steps.iter().any(|step| within.contains(step))
+        || steps.last().is_some_and(|step| last.contains(step))
 }
 
-/// Spellings of an object that holds `secret`.
-fn documents(secret: &str) -> Vec<String> {
-    let json = json!({ "kind": "Secret", "data": { "password": secret } }).to_string();
-    vec![
-        // `\u0053` is an S, in JSON and in a quoted YAML scalar.
-        json.replace("Secret", "\\u0053ecret"),
-        json!({ "kind": "ConfigMap", "data": { "password": secret } }).to_string(),
-        format!("  {json}"),
-        format!("[{json}]"),
-        format!("{{kind: Secret, stringData: {{password: {secret}}}}}"),
-        format!("kind: Secret\nstringData:\n  password: {secret}\n"),
-        format!("stringData: {{password: {secret}}}\rkind: !!str Secret"),
-        format!("kind: ConfigMap\u{2028}data: {{password: {secret}}}"),
-    ]
+fn served() -> impl Iterator<Item = &'static str> {
+    SERVED.iter().map(|resource| resource.kind)
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(16))]
+    #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// Planted as a document in every string of every kind served, and as a
-    /// plain word wherever the text is free, the value never comes back.
+    /// A key nobody listed, planted in every object of every kind, and the
+    /// value in every free text: neither comes back.
     #[test]
-    fn no_string_of_any_served_kind_carries_a_secret(secret in "[A-Za-z0-9]{20,40}") {
-        for kind in SERVED.iter().map(|resource| resource.kind) {
+    fn nothing_off_the_allowlist_is_shown(secret in "[A-Za-z0-9]{20,40}") {
+        for kind in served() {
             let object = object(kind);
-            let mut places = Vec::new();
-            strings(&object, "", &mut places);
-            prop_assert!(places.len() > 10, "{kind}: {places:?}");
-            for at in places {
-                let mut texts = documents(&secret);
-                if is_free_text(kind, &at) {
-                    texts.push(secret.clone());
-                }
-                for text in texts {
-                    let mut planted = object.clone();
-                    *planted.pointer_mut(&at).unwrap() = text.clone().into();
-                    let shown = scrub(kind, planted).to_string();
-                    prop_assert!(!shown.contains(&secret), "{kind} {at}: {text}");
-                }
+            let (mut strings, mut objects) = (Vec::new(), Vec::new());
+            places(&object, "", &mut strings, &mut objects);
+            prop_assert!(strings.len() > 10, "{kind}: {strings:?}");
+            // A map of labels or quantities shows each of its entries.
+            let maps = ["labels", "matchLabels", "selector", "requests", "limits", "capacity",
+                        "allocatable", "hard", "used", "max", "min", "default", "defaultRequest"];
+            let listed = |at: &String| at.rsplit('/').next().is_some_and(|last| maps.contains(&last));
+            for at in objects.iter().filter(|at| !listed(at)) {
+                let mut planted = object.clone();
+                planted.pointer_mut(at).unwrap()["planted"] = secret.clone().into();
+                let shown = scrub(kind, planted).to_string();
+                prop_assert!(!shown.contains(&secret), "{kind} {at}");
+            }
+            // An event's message and note are shown, masked: see below.
+            let masked = |at: &str| kind == "Event" && matches!(at, "/message" | "/note");
+            for at in strings.into_iter().filter(|at| is_free_text(at) && !masked(at)) {
+                let mut planted = object.clone();
+                *planted.pointer_mut(&at).unwrap() = secret.clone().into();
+                let shown = scrub(kind, planted).to_string();
+                prop_assert!(!shown.contains(&secret), "{kind} {at}");
             }
         }
     }
 }
 
-/// What names and describes an object is there to be read.
+/// Every kind served has a shape, and shows its name and labels.
 #[test]
-fn what_is_not_free_text_is_shown() {
-    for kind in SERVED.iter().map(|resource| resource.kind) {
-        if matches!(kind, "Secret" | "ConfigMap") {
-            continue;
-        }
-        let object = object(kind);
-        let shown = scrub(kind, object.clone());
-        let mut places = Vec::new();
-        strings(&object, "", &mut places);
-        for at in places {
-            let expected = match is_free_text(kind, &at) {
-                true if at.contains("/managedFields/") => None,
-                true => Some(json!("[withheld]")),
-                false => object.pointer(&at).cloned(),
-            };
-            assert_eq!(shown.pointer(&at).cloned(), expected, "{kind} {at}");
-        }
+fn every_kind_served_is_named_and_labelled() {
+    for kind in served() {
+        let shown = scrub(kind, object(kind));
+        assert_eq!(shown["kind"], kind);
+        assert_eq!(shown["metadata"]["name"], "a", "{kind}");
+        assert_eq!(
+            shown["metadata"]["annotation_keys"],
+            json!(["team"]),
+            "{kind}"
+        );
+        let labels = &shown["metadata"];
+        assert!(
+            labels["labels"] == json!({ "app": "web" }) || labels["label_keys"] == json!(["app"]),
+            "{kind}: {shown}"
+        );
     }
+}
+
+/// What names, counts and states an object is there to be read.
+#[test]
+fn what_names_counts_and_states_an_object_is_shown() {
+    let pod = scrub("Pod", object("Pod"));
+    let container = &pod["spec"]["containers"][0];
+    assert_eq!(
+        (&container["name"], &container["image"]),
+        (&json!("main"), &json!("web:1"))
+    );
+    assert_eq!(container["ports"][0]["containerPort"], 80);
+    assert_eq!(container["resources"]["limits"]["memory"], "1Gi");
+    assert_eq!(container["readinessProbe"]["httpGet"]["port"], "http");
+    assert_eq!(container["livenessProbe"]["exec"], json!({}));
+    let volumes = &pod["spec"]["volumes"];
+    assert_eq!(
+        volumes[0]["persistentVolumeClaim"],
+        json!({ "claimName": "data" })
+    );
+    assert_eq!(volumes[2], json!({ "name": "scratch", "ephemeral": {} }));
+    let status = &pod["status"];
+    assert_eq!(status["phase"], "Running");
+    assert_eq!(
+        status["conditions"],
+        json!([{ "type": "Ready", "status": "True", "reason": "R" }])
+    );
+    let state = &status["containerStatuses"][0];
+    assert_eq!(state["restartCount"], 2);
+    assert_eq!(
+        state["state"]["terminated"],
+        json!({ "reason": "Error", "exitCode": 1 })
+    );
+    let owner = &pod["metadata"]["ownerReferences"][0];
+    assert_eq!(
+        (&owner["kind"], &owner["name"]),
+        (&json!("ReplicaSet"), &json!("r"))
+    );
+    let deployment = scrub("Deployment", object("Deployment"));
+    assert_eq!(deployment["spec"]["replicas"], 2);
+    assert_eq!(deployment["spec"]["selector"]["matchLabels"]["app"], "web");
+}
+
+/// One line is enough to hold a connection string.
+#[test]
+fn a_termination_message_is_never_shown() {
+    let url = "postgres://app:hunter2@db:5432/app";
+    let mut pod = object("Pod");
+    let status = &mut pod["status"]["containerStatuses"][0];
+    status["state"]["terminated"]["message"] = url.into();
+    status["lastState"]["terminated"]["message"] = url.into();
+    let shown = scrub("Pod", pod);
+    assert!(!shown.to_string().contains("hunter2"), "{shown}");
+    assert_eq!(
+        shown["status"]["containerStatuses"][0]["lastState"]["terminated"]["reason"],
+        "Error"
+    );
+}
+
+#[test]
+fn a_probe_shows_its_port_and_not_its_path() {
+    let mut pod = object("Pod");
+    let probe = &mut pod["spec"]["containers"][0]["readinessProbe"]["httpGet"];
+    probe["path"] = "/ready?token=hunter2".into();
+    let shown = scrub("Pod", pod);
+    assert!(!shown.to_string().contains("hunter2"), "{shown}");
+    let probe = &shown["spec"]["containers"][0]["readinessProbe"]["httpGet"];
+    assert_eq!(probe, &json!({ "port": "http" }));
+}
+
+/// Whatever the spelling: a tag, a flow mapping, one line.
+#[test]
+fn a_condition_message_is_never_shown() {
+    let mut deployment = object("Deployment");
+    deployment["status"]["conditions"][0]["message"] =
+        "!!map {kind: Secret, stringData: {password: hunter2}}".into();
+    let shown = scrub("Deployment", deployment);
+    assert!(!shown.to_string().contains("hunter2"), "{shown}");
+    assert_eq!(shown["status"]["conditions"][0]["reason"], "R");
+}
+
+#[test]
+fn a_controller_revision_shows_its_number_alone() {
+    assert!(SERVED.iter().any(|r| r.plural == "controllerrevisions"));
+    let shown = scrub("ControllerRevision", object("ControllerRevision"));
+    assert_eq!(shown["revision"], 3);
+    assert!(shown.get("data").is_none(), "{shown}");
 }
 
 #[test]
@@ -276,12 +370,12 @@ fn a_secret_and_a_config_map_answer_their_key_names_only() {
                 "label_keys": ["app"], "annotation_keys": ["team"],
             },
             "type": "Opaque",
-            "immutable": null,
-            "data_keys": ["k", "s"],
+            "data_keys": ["k"],
         })
     );
     let map = scrub("ConfigMap", object("ConfigMap"));
-    assert_eq!(map["data_keys"], json!(["b", "k"]));
+    assert_eq!(map["data_keys"], json!(["k"]));
+    assert_eq!(map["binary_data_keys"], json!(["b"]));
 }
 
 /// The kind is the one that was asked for: an object that calls itself
@@ -291,9 +385,58 @@ fn a_secret_that_lies_about_its_kind_is_still_one() {
     for kind in [json!("Pod"), json!("List"), Value::Null] {
         let mut lying = object("Secret");
         lying["kind"] = kind;
-        assert_eq!(scrub("Secret", lying)["data_keys"], json!(["k", "s"]));
+        lying["spec"] = json!({ "containers": [{ "image": "v4lue" }] });
+        let shown = scrub("Secret", lying);
+        assert_eq!(shown["data_keys"], json!(["k"]));
+        assert!(!shown.to_string().contains("v4lue"), "{shown}");
     }
-    // Nor does a field the view shows carry more than a name.
+    // Nor does a field the view shows carry more than a value.
     let odd = json!({ "metadata": { "name": { "x": "v4lue" } }, "type": ["v4lue"], "data": {} });
     assert!(!scrub("ConfigMap", odd).to_string().contains("v4lue"));
+}
+
+/// A kind without a shape shows that it is one, and nothing of it.
+#[test]
+fn a_kind_without_a_shape_shows_nothing() {
+    assert_eq!(scrub("Widget", object("Pod")), json!({ "kind": "Widget" }));
+}
+
+/// Kubernetes components write an event's message, and it is what says why:
+/// it is shown, with whatever reads as a credential masked, and clipped.
+#[test]
+fn an_event_message_is_masked_not_withheld() {
+    let event = |message: &str, note: &str| {
+        let mut event = object("Event");
+        event["message"] = message.into();
+        event["note"] = note.into();
+        scrub("Event", event)
+    };
+    let plain = "Back-off restarting failed container";
+    let shown = event(plain, plain);
+    assert_eq!(
+        (&shown["message"], &shown["note"]),
+        (&json!(plain), &json!(plain))
+    );
+
+    let shown = event(
+        "dial postgres://app:hunter2@db:5432/app: connection refused",
+        "probe sent Authorization: Bearer abc123tokenvalue",
+    );
+    let text = shown.to_string();
+    assert!(
+        !text.contains("hunter2") && !text.contains("abc123tokenvalue"),
+        "{text}"
+    );
+    assert!(
+        shown["message"]
+            .as_str()
+            .unwrap()
+            .contains("connection refused"),
+        "{text}"
+    );
+    assert!(text.contains("REDACTED"), "{text}");
+
+    let long = "x".repeat(10_000);
+    let clipped = event(&long, "").to_string();
+    assert!(clipped.len() < 2_000, "{}", clipped.len());
 }

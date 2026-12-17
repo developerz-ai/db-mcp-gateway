@@ -21,14 +21,16 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: { name: dbmcp-gateway-read }
 rules:
-  # `secrets` may be left out: k8s_get shows their key names only, and then
-  # answers permission_denied.
   - apiGroups: [""]
-    resources: [pods, pods/log, services, endpoints, configmaps, secrets, events, nodes, namespaces,
-      persistentvolumeclaims, persistentvolumes, serviceaccounts, replicationcontrollers,
-      resourcequotas, limitranges]
+    resources: [pods, pods/log, services, endpoints, configmaps, events, nodes, namespaces,
+      persistentvolumeclaims, persistentvolumes, serviceaccounts, resourcequotas, limitranges]
     verbs: [get, list]
-  - { apiGroups: [apps], resources: [deployments, statefulsets, daemonsets, replicasets], verbs: [get, list] }
+  # One Secret by name, its key names only; k8s_get never lists Secrets. May be
+  # left out: k8s_get then answers permission_denied.
+  - { apiGroups: [""], resources: [secrets], verbs: [get] }
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, replicasets, controllerrevisions]
+    verbs: [get, list]
   - { apiGroups: [batch], resources: [jobs, cronjobs], verbs: [get, list] }
   - { apiGroups: [autoscaling], resources: [horizontalpodautoscalers], verbs: [get, list] }
   - { apiGroups: [policy], resources: [poddisruptionbudgets], verbs: [get, list] }

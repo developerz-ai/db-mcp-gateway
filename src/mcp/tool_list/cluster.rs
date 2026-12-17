@@ -68,10 +68,12 @@ fn k8s_get() -> Tool {
     read(
         K8S_GET_TOOL,
         "Get Kubernetes objects",
-        "One object by name, or a list. A Secret and a ConfigMap answer their key names, never \
-         a value. Elsewhere `[withheld]` stands for annotations, env values, commands and any \
-         text that could hold a document. A list with more to it answers `continue`. Needs \
-         cluster_read.",
+        "One object by name, or a list, cut down to the fields its kind names: names, labels, \
+         annotation keys, owners, images, ports, resources, volume names and types, counts, \
+         phases, and condition type, status and reason. No free text: no message, command, \
+         env value or path (an Event's message alone is shown, masked). A Secret and a ConfigMap answer their key names, never a value; \
+         a Secret is read by `name` only, never listed. A list with more to it answers \
+         `continue`. Needs cluster_read.",
         &["resource"],
         json!({
             "resource":  { "type": "string", "enum": served },
@@ -108,7 +110,8 @@ fn k8s_events() -> Tool {
     read(
         K8S_EVENTS_TOOL,
         "Kubernetes events",
-        "Recent events, newest first: why a pod is not scheduled, pulled or healthy. \
+        "Recent events, newest first: type, reason, object, count and the message, with \
+         anything that reads as a credential masked. \
          `scan_complete: false` means there were too many to read all, so newer ones may be \
          missing. Needs cluster_read.",
         &[],
@@ -141,7 +144,8 @@ fn rollout_status() -> Tool {
         ROLLOUT_STATUS_TOOL,
         "Rollout status",
         "Whether a Deployment finished rolling out: desired, updated and available pod counts, \
-         conditions and a `complete` verdict. Answers at once, does not wait. Needs \
+         conditions, and `complete` or `failed` (the controller gave up: progress deadline \
+         exceeded), either of which ends a wait. Answers at once, does not wait. Needs \
          cluster_read on the namespace.",
         &["namespace", "name"],
         json!({
@@ -188,7 +192,8 @@ fn logs_query() -> Tool {
         "Query logs (Loki)",
         "Log lines of a namespace, newest first: `matchers` pick the streams, `contains` and \
          `excludes` filter the lines. Or free LogQL in `query` and none of these, which needs a \
-         cluster_wide grant. Range at most 24 h. Needs cluster_read.",
+         cluster_wide grant and a Loki this cluster does not share with others. Range at most \
+         24 h. Needs cluster_read.",
         &[],
         json!({
             "namespace": { "type": "string" },
@@ -209,8 +214,9 @@ fn metrics_query() -> Tool {
         "Query metrics (Prometheus)",
         "One metric of a namespace, now or over `since_seconds`: \
          `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Or free \
-         PromQL in `query` and none of these, which needs a cluster_wide grant. Range at most \
-         7 days, 500 points a series. Needs cluster_read.",
+         PromQL in `query` and none of these, which needs a cluster_wide grant and a \
+         Prometheus this cluster does not share with others. Range at most 7 days, 500 points \
+         a series. Needs cluster_read.",
         &[],
         json!({
             "namespace": { "type": "string" },

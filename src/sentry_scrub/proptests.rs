@@ -5,7 +5,9 @@
 use proptest::prelude::*;
 use sentry::protocol::{Breadcrumb, Event, Exception};
 
-use super::scrubber::{REDACTED, Scrubber};
+use db_mcp_gateway::scrub::{REDACTED, Scrubber};
+
+use super::event::scrub_event;
 
 /// A field nobody plants into: it must come back untouched, so the scrubber
 /// is not passing by flattening the whole event.
@@ -71,7 +73,7 @@ proptest! {
         prop_assert!(raw.contains(&secret));
 
         let scrubber = Scrubber::new().expect("scrubber patterns compile");
-        let scrubbed = scrubber.scrub_event(event).expect("event round-trips");
+        let scrubbed = scrub_event(&scrubber, event).expect("event round-trips");
         let shipped = serde_json::to_string(&scrubbed).expect("event serialises");
         prop_assert!(!shipped.contains(&secret), "leaked: {shipped}");
         prop_assert!(shipped.contains(REDACTED), "nothing redacted: {shipped}");

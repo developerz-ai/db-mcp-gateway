@@ -125,8 +125,10 @@ fn paged_pods(query: &str) -> (u16, Value) {
     let from = from.map(|(_, token)| token.into_owned());
     if query.contains("heavy") {
         // Two of these are more than one answer holds.
-        let heavy =
-            |name: &str| json!({ "metadata": { "name": name }, "status": "x".repeat(600 * 1024) });
+        let heavy = |name: &str| {
+            let labels = json!({ "big": "x".repeat(600 * 1024) });
+            json!({ "metadata": { "name": name, "labels": labels } })
+        };
         match (from.as_deref(), query.contains("limit=1&")) {
             (None, true) => page(vec![heavy("h1")], "h2"),
             (None, false) => page(vec![heavy("h1"), heavy("h2")], "h3"),
@@ -176,7 +178,6 @@ async fn no_road_returns_a_secret_value() {
     let (_stub, agent) = booted(GRANT).await;
     for (resource, name) in [
         ("secrets", Some("db")),
-        ("secrets", None),
         ("configmaps", None),
         ("deployments", None),
     ] {
@@ -191,6 +192,89 @@ async fn no_road_returns_a_secret_value() {
     }
     let stored = agent.stored_text().await;
     assert!(!stored.contains(VALUE) && !stored.contains(&encoded()));
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// A list of Secrets would read every value of them to show their key names:
+/// it is refused before anything is asked of the cluster.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn secrets_are_never_listed() {
+    let (stub, agent) = booted(GRANT).await;
+    let everywhere = json!({ "server": "k", "resource": "secrets" });
+    for args in [get("secrets", None), everywhere] {
+        let (code, body) = agent.call(None, "k8s_get", args).await;
+        assert_eq!(code, "invalid_arguments", "{body}");
+    }
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// Two clusters in one Prometheus: the server's own label goes into every
+/// query it writes, and free PromQL is refused.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_shared_prometheus_is_read_through_the_servers_own_label() {
+    let stub = ClusterStub::spawn(objects).await;
+    let prometheus = format!("prometheus_url: https://{}/prom/", stub.addr);
+    let own = |value: &str| format!("prometheus_selector: {{ label: cluster, value: {value} }}");
+    let servers = format!(
+        "{}{}",
+        stub.server_yaml("k", &[&prometheus, &own("k-1")]),
+        stub.server_yaml("j", &[&prometheus, &own("j-1")])
+    );
+    let agent = boot(&servers, GRANT).await;
+    let metrics = json!({ "server": "k", "namespace": "web", "metric": "up" });
+    let (code, body) = agent.call(None, "metrics_query", metrics).await;
+    assert_eq!(code, "ok", "{body}");
+    let restated = json!({ "server": "k", "namespace": "web", "metric": "up",
+                           "matchers": [{ "label": "cluster", "op": "=~", "value": ".*" }] });
+    let (code, body) = agent.call(None, "metrics_query", restated).await;
+    assert_eq!(code, "invalid_arguments", "{body}");
+    let (code, body) = agent
+        .call(
+            None,
+            "metrics_query",
+            json!({ "server": "k", "query": "up" }),
+        )
+        .await;
+    assert_eq!(code, "forbidden", "{body}");
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        param(&seen[0], "query").as_deref(),
+        Some(r#"up{namespace="web",exported_namespace=~"|web",cluster="k-1"}"#)
+    );
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// Two clusters write to one Loki: a namespace of one is the same namespace
+/// of the other, so the server's own label goes into every query, and free
+/// LogQL, which could drop it, is refused.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_shared_loki_is_read_through_the_servers_own_label() {
+    let stub = ClusterStub::spawn(objects).await;
+    let loki = format!("loki_url: https://{}/loki", stub.addr);
+    let own = |value: &str| format!("loki_selector: {{ label: cluster, value: {value} }}");
+    let servers = format!(
+        "{}{}",
+        stub.server_yaml("k", &[&loki, &own("k-1")]),
+        stub.server_yaml("j", &[&loki, &own("j-1")])
+    );
+    let agent = boot(&servers, GRANT).await;
+    let logs = json!({ "server": "k", "namespace": "web" });
+    let (code, body) = agent.call(None, "logs_query", logs).await;
+    assert_eq!(code, "ok", "{body}");
+    let free = json!({ "server": "k", "query": "{namespace=\"web\"}" });
+    let (code, body) = agent.call(None, "logs_query", free).await;
+    assert_eq!(code, "forbidden", "{body}");
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        param(&seen[0], "query").as_deref(),
+        Some(r#"{namespace="web",cluster="k-1"}"#)
+    );
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 

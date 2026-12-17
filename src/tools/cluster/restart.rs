@@ -1,20 +1,20 @@
 //! `k8s_restart`: a rolling restart of a Deployment, the way `kubectl rollout
 //! restart` does it: a timestamp on the pod template. The Deployment's own
-//! strategy replaces the pods.
+//! strategy replaces the pods. Refused where a replaced pod could take data
+//! with it, or where the restart would not happen at all.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::exec::Access;
-use crate::exec::k8s::resource::{has_pod_owned_claims, object_path};
-use crate::exec::k8s::{ClusterClient, ClusterError, Write};
+use crate::exec::k8s::Write;
+use crate::exec::k8s::resource::object_path;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
 use super::call::{Answer, Call, audited, header};
-use super::list::{SCAN_ITEMS, list};
 
 const TOOL: &str = crate::mcp::protocol::K8S_RESTART_TOOL;
 
@@ -50,17 +50,25 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     let client = call.open(&cluster, Access::ReadWrite).await?;
     let object = client.get(&path).await.map_err(|err| call.unsent(err))?;
     let spec = &object["spec"];
+    if !object["metadata"]["deletionTimestamp"].is_null() {
+        return Err(call.unsafe_operation(
+            "the Deployment is being deleted; its controller starts no rollout",
+        ));
+    }
     if spec["paused"] == true || spec["replicas"] == 0 {
         return Err(call.unsafe_operation(
             "a restart would replace no pod: the Deployment is paused or scaled to zero",
         ));
     }
-    let claims = pods_may_own_claims(&client, namespace, &object);
-    let claims = claims.await.map_err(|err| call.unsent(err))?;
-    if claims || has_pod_owned_claims(&spec["template"]["spec"]) {
+    if mounts_claims(&spec["template"]["spec"]) {
         return Err(call.unsafe_operation(
-            "its pods own, or could not all be checked for, ephemeral PersistentVolumeClaims, \
-             which are deleted with the pod",
+            "its pods mount PersistentVolumeClaims, which a replaced pod can take with it",
+        ));
+    }
+    if !all_current(&object) {
+        return Err(call.unsafe_operation(
+            "pods of an earlier template are still running, and the template alone does not say \
+             what they mount; wait until rollout_status shows every replica updated",
         ));
     }
     let at = chrono::Utc::now().to_rfc3339();
@@ -83,84 +91,24 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     Ok(call.changed(&payload, args.dry_run))
 }
 
-/// Whether a live pod of `deployment` owns a claim, or there are too many to
-/// tell. The template does not say: a pod of an earlier revision may hold a
-/// claim the template no longer names. A pod is the Deployment's when a
-/// ReplicaSet of the Deployment controls it; the labels alone also pick pods
-/// that a restart leaves alone.
-async fn pods_may_own_claims(
-    client: &ClusterClient,
-    namespace: &str,
-    deployment: &Value,
-) -> Result<bool, ClusterError> {
-    let uid = deployment["metadata"]["uid"].as_str();
-    let uid = uid.ok_or(ClusterError::Malformed)?;
-    let labels = label_selector(&deployment["spec"]["selector"]).ok_or(ClusterError::Malformed)?;
-    let selectors = [("labelSelector", Some(labels.as_str()))];
-    let path = object_path("apps/v1", Some(namespace), "replicasets", None)?;
-    let own = |set: Value| {
-        let uid = (controller(&set) == Some(uid)).then(|| set["metadata"]["uid"].as_str());
-        uid.flatten().map(str::to_owned)
-    };
-    let sets = list(
-        client,
-        (&path, "ReplicaSet"),
-        &selectors,
-        None,
-        SCAN_ITEMS,
-        own,
-    )
-    .await?;
-    let path = object_path("v1", Some(namespace), "pods", None)?;
-    let owns_claim = |pod: Value| {
-        let of = |set: &Option<String>| set.is_some() && set.as_deref() == controller(&pod);
-        pod["metadata"]["deletionTimestamp"].is_null()
-            && has_pod_owned_claims(&pod["spec"])
-            && sets.items.iter().any(of)
-    };
-    let pods = list(
-        client,
-        (&path, "Pod"),
-        &selectors,
-        None,
-        SCAN_ITEMS,
-        owns_claim,
-    )
-    .await?;
-    Ok(sets.more || pods.more || pods.items.contains(&true))
+/// Whether a pod of this spec mounts a PersistentVolumeClaim: replaced, it
+/// can take the claim with it (an `ephemeral` volume's claim, or one whose
+/// owner reference names the pod). Nobody can tell which from the template, so
+/// every claim counts.
+fn mounts_claims(pod_spec: &Value) -> bool {
+    let mut volumes = pod_spec["volumes"].as_array().into_iter().flatten();
+    volumes.any(|v| !v["persistentVolumeClaim"].is_null() || !v["ephemeral"].is_null())
 }
 
-/// The uid of the object that controls `object`.
-fn controller(object: &Value) -> Option<&str> {
-    let owners = object["metadata"]["ownerReferences"].as_array()?;
-    let owner = owners.iter().find(|owner| owner["controller"] == true)?;
-    owner["uid"].as_str()
-}
-
-/// An object's `selector` as the query parameter spells it. `None` for one
-/// that is empty or not understood: either would pick pods of others.
-fn label_selector(selector: &Value) -> Option<String> {
-    let mut parts = Vec::new();
-    for (label, value) in selector["matchLabels"].as_object().into_iter().flatten() {
-        parts.push(format!("{label}={}", value.as_str()?));
-    }
-    for rule in selector["matchExpressions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        let label = rule["key"].as_str()?;
-        let values = rule["values"].as_array().into_iter().flatten();
-        let values = values.map(Value::as_str).collect::<Option<Vec<_>>>()?;
-        parts.push(match rule["operator"].as_str()? {
-            "In" => format!("{label} in ({})", values.join(",")),
-            "NotIn" => format!("{label} notin ({})", values.join(",")),
-            "Exists" => label.to_owned(),
-            "DoesNotExist" => format!("!{label}"),
-            _ => return None,
-        });
-    }
-    (!parts.is_empty()).then(|| parts.join(","))
+/// Whether every pod the Deployment runs is of its current template, which
+/// [`mounts_claims`] judged: the controller has seen that template, and no
+/// replica is of another.
+fn all_current(deployment: &Value) -> bool {
+    let status = &deployment["status"];
+    let generation = deployment["metadata"]["generation"].as_i64();
+    let observed = status["observedGeneration"].as_i64() >= generation;
+    let count = |field: &str| status[field].as_i64().unwrap_or(0);
+    observed && count("replicas") <= count("updatedReplicas")
 }
 
 #[cfg(test)]
@@ -170,25 +118,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_selector_is_spelled_whole_or_not_at_all() {
-        let rule = |op: &str| json!({ "key": "tier", "operator": op, "values": ["a", "b"] });
-        let rules = json!([
-            rule("In"),
-            rule("NotIn"),
-            rule("Exists"),
-            rule("DoesNotExist")
-        ]);
-        let selector = json!({ "matchLabels": { "app": "web" }, "matchExpressions": rules });
-        assert_eq!(
-            label_selector(&selector).as_deref(),
-            Some("app=web,tier in (a,b),tier notin (a,b),tier,!tier")
-        );
-        for unusable in [
-            json!({}),
-            Value::Null,
-            json!({ "matchExpressions": [rule("Gt")] }),
+    fn any_claim_counts() {
+        for volume in [
+            json!({ "name": "a", "ephemeral": {} }),
+            json!({ "name": "a", "persistentVolumeClaim": { "claimName": "data" } }),
         ] {
-            assert_eq!(label_selector(&unusable), None);
+            assert!(mounts_claims(
+                &json!({ "volumes": [{ "name": "b" }, volume] })
+            ));
         }
+        assert!(!mounts_claims(
+            &json!({ "volumes": [{ "name": "b", "emptyDir": {} }] })
+        ));
+        assert!(!mounts_claims(&Value::Null));
+    }
+
+    #[test]
+    fn a_pod_of_an_earlier_template_is_not_current() {
+        for (observed, [updated, total], current) in [
+            (3, [2, 2], true),
+            (3, [3, 2], true), // a surge pod, of the current template
+            (2, [2, 2], false),
+            (3, [1, 2], false),
+        ] {
+            let object = json!({
+                "metadata": { "generation": 3 },
+                "status": { "observedGeneration": observed, "updatedReplicas": updated,
+                            "replicas": total },
+            });
+            assert_eq!(all_current(&object), current, "{object}");
+        }
+        assert!(!all_current(&json!({ "metadata": { "generation": 1 } })));
     }
 }

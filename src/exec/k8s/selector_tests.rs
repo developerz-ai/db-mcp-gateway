@@ -18,6 +18,7 @@ fn parts(metric: &str) -> MetricParts<'_> {
         window_s: 300,
         aggregate: None,
         by: &[],
+        cluster: None,
     }
 }
 
@@ -58,9 +59,38 @@ fn the_parts_become_one_confined_query() {
         )
     );
     assert_eq!(
-        log_query("web", &[], &["panic \"x\"".into()], &["debug".into()]).as_deref(),
+        log_query("web", None, &[], &["panic \"x\"".into()], &["debug".into()]).as_deref(),
         Ok(r#"{namespace="web"} |= "panic \"x\"" != "debug""#)
     );
+}
+
+/// A Loki other clusters share: the server's own label is in the one
+/// selector, and the caller can neither drop nor restate it.
+#[test]
+fn a_shared_backends_query_carries_the_servers_cluster_label() {
+    let own = ClusterSelector {
+        label: "cluster".into(),
+        value: "eu-1".into(),
+    };
+    assert_eq!(
+        log_query("web", Some(&own), &[], &[], &[]).as_deref(),
+        Ok(r#"{namespace="web",cluster="eu-1"}"#)
+    );
+    let restated = [matcher("cluster", MatchOp::Regex, ".*")];
+    assert!(log_query("web", Some(&own), &restated, &[], &[]).is_err());
+    let metric = MetricParts {
+        cluster: Some(&own),
+        ..parts("up")
+    };
+    assert_eq!(
+        metric_query("web", metric).as_deref(),
+        Ok(r#"up{namespace="web",exported_namespace=~"|web",cluster="eu-1"}"#)
+    );
+    let restated = MetricParts {
+        matchers: &restated,
+        ..metric
+    };
+    assert!(metric_query("web", restated).is_err());
 }
 
 #[test]
@@ -81,7 +111,7 @@ fn a_part_that_is_not_what_it_claims_is_refused() {
     assert!(metric_query("web", parts("job:up:rate5m")).is_ok());
     for label in ["namespace", "", "a=\"b\"}", "1a", "a b"] {
         let matchers = [matcher(label, MatchOp::Equal, "x")];
-        assert!(selector("web", None, &matchers).is_err(), "{label:?}");
+        assert!(selector("web", &[], &matchers).is_err(), "{label:?}");
     }
     let by = ["pod) (up".to_string()];
     let smuggled = MetricParts {
@@ -99,7 +129,7 @@ proptest::proptest! {
     fn no_text_escapes_its_string(values in proptest::collection::vec(".{0,24}", 1..5)) {
         let matchers: Vec<Matcher> =
             values.iter().map(|v| matcher("app", MatchOp::Equal, v)).collect();
-        let query = log_query("web", &matchers, &values, &values).unwrap();
+        let query = log_query("web", None, &matchers, &values, &values).unwrap();
         let confined = query.starts_with(r#"{namespace="web","#);
         proptest::prop_assert!(confined);
         let shape = outside_strings(&query);

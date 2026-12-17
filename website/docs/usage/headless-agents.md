@@ -107,7 +107,7 @@ With `x-dbmcp-run-id` both cover only that run. Without it they cover every run 
 `list_servers` shows a `capabilities` entry for each cluster or mint grant your token holds: the server, the namespaces (`scope`) and the tools. `tools/list` offers those tools only if you hold the grant and the server is set up for them. They are never part of a `"*"` grant, so ask your platform team for each by name.
 
 - **Send `x-dbmcp-run-id`.** Every tool that changes a cluster or mints a credential refuses a call without it. Acting also always needs a `reason`; minting does where the grant says so (`require_reason` in `capabilities`).
-- **Look before you act.** `k8s_events`, `k8s_logs` with `previous: true` and `rollout_status` usually name the cause. Then rehearse with `dry_run: true`.
+- **Look before you act.** `k8s_events`, `k8s_logs` with `previous: true` and `rollout_status` usually name the cause; `k8s_get` shows reasons and counts, never free-text messages; `k8s_events` adds each event's message, with credentials masked. Stop waiting on `rollout_status` at `complete` or at `failed`. Then rehearse with `dry_run: true`. A restart is refused while pods of an earlier template still run, or when the pods mount a PersistentVolumeClaim.
 
   ```json
   {"name": "k8s_restart", "arguments": {
@@ -127,7 +127,7 @@ With `x-dbmcp-run-id` both cover only that run. Without it they cover every run 
   ```
 
 - **Mint late.** `mint_kube_token` shows the token once and never again, and it ends by itself at `expires_at`, 10 to 15 minutes later. The gateway cannot revoke one token: deleting its service account ends it sooner, with every other token of that account. Keep it out of logs and commits, and mint another when the work outlives it.
-- **`write: "unknown"` means look first.** The answer was lost, not necessarily the change: read the object before you send the call again.
+- **`write: "unknown"` means look first.** The answer was lost, not necessarily the change: read the object before you send the call again. A `job_run` failure names the Job it may have made.
 - **`audit_unavailable` says by `write` what happened.** `not_applied`: the record could not be started and nothing was sent; call again after a backoff. `applied`: the change was made and only its record failed; do not send it again.
 - **Every refusal names a next step**: `hint` in a tool error, `error.data.hint` in a JSON-RPC `invalid_params` error.
 - **`capabilities`** (in `whoami` and `list_servers`) lists, per grant, the tools this server offers: `logs_query` and `metrics_query` only with their backend, `job_run` and `mint_kube_token` only with an operator list the grant reaches.

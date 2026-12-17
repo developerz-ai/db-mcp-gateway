@@ -35,7 +35,7 @@ fn main() -> anyhow::Result<ExitCode> {
     // and inside `block_on` (drop runs after `block_on` resolves → 2s flush).
     // CLAUDE.md non-negotiable #1: every outgoing event is credential-scrubbed
     // via the before_send hook in `sentry_scrub`. `init` compiles the scrubber's
-    // patterns up front and fails if this build's `regex` features don't cover
+    // patterns up front (`scrub::shared`, which cluster tools use too) and fails if this build's `regex` features don't cover
     // them — refuse to boot rather than open an event stream that cannot scrub.
     // `ScrubberError` already names the pattern and the fix, so it needs no
     // context added here.

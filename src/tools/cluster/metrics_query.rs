@@ -1,13 +1,15 @@
 //! `metrics_query`: Prometheus behind the gateway. With a `namespace` the
 //! gateway writes the query from its parts, so it cannot read outside that
-//! namespace; free PromQL needs a `cluster_wide` grant
-//! (`exec::k8s::selector`).
+//! namespace, nor, with the server's `prometheus_selector`, outside its
+//! cluster; free PromQL needs a `cluster_wide` grant and a Prometheus of this
+//! cluster alone (`exec::k8s::selector`).
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::authz::CLUSTER_WIDE_TARGET;
+use crate::config::ClusterSelector;
 use crate::exec::Access;
 use crate::exec::k8s::selector::{Aggregate, Matcher, MetricParts, RangeFunction, metric_query};
 use crate::exec::k8s::{ClusterError, get_backend_json};
@@ -16,7 +18,9 @@ use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::{OutcomeCode, reject_arguments};
 
-use super::call::{Answer, Call, RESULT_MAX_BYTES, Refused, audited, budget, fit, header};
+use super::call::{
+    Answer, Call, RESULT_MAX_BYTES, Refused, audited, budget, fit, header, target_of,
+};
 use super::failure::refused;
 
 const TOOL: &str = crate::mcp::protocol::METRICS_QUERY_TOOL;
@@ -71,8 +75,9 @@ impl Arguments {
             || !self.by.is_empty()
     }
 
-    /// The confined query, when the call names a namespace.
-    fn build(&self) -> Result<Option<String>, &'static str> {
+    /// The confined query, when the call names a namespace; `cluster` is the
+    /// server's own label in a shared Prometheus.
+    fn build(&self, cluster: Option<&ClusterSelector>) -> Result<Option<String>, &'static str> {
         let Some(namespace) = &self.namespace else {
             return Ok(None);
         };
@@ -87,6 +92,7 @@ impl Arguments {
             window_s,
             aggregate: self.aggregate,
             by: &self.by,
+            cluster,
         };
         metric_query(namespace, parts).map(Some)
     }
@@ -97,7 +103,10 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
         Ok(args) => args,
         Err(message) => return reject_arguments(ctx, id, TOOL, &message).await,
     };
-    let built = args.build();
+    // Written down before the grant is judged, so the label is the configured
+    // server's, whoever asks.
+    let cluster = target_of(ctx, &args.server).and_then(|t| t.prometheus_selector.as_ref());
+    let built = args.build(cluster);
     let query = match (&args.query, &built) {
         (Some(query), _) | (None, Ok(Some(query))) => query.clone(),
         _ => String::new(),
@@ -128,6 +137,9 @@ async fn compute(
     let cluster = call.read(&args.server, scope)?;
     if args.namespace.is_some() && args.query.is_some() {
         return Err(not_confined());
+    }
+    if args.query.is_some() && cluster.target.prometheus_selector.is_some() {
+        return Err(shared_backend());
     }
     if let Some(message) = bad_part {
         return Err(call.invalid(message));
@@ -230,6 +242,17 @@ pub(super) fn not_confined() -> Refused {
         "free `query` text cannot be confined to a namespace; it needs a cluster_wide grant and \
          no `namespace`",
         "pass the query's parts instead; the gateway builds it for your namespace",
+    )
+}
+
+/// Free query text on a server whose backend other clusters share: nothing
+/// could hold it to this cluster's label.
+pub(super) fn shared_backend() -> Refused {
+    refused(
+        OutcomeCode::Forbidden,
+        "this server's backend holds other clusters' data too, and free `query` text cannot be \
+         held to this one",
+        "pass `namespace` and its parts; the gateway adds this cluster's label",
     )
 }
 

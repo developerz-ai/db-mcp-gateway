@@ -71,6 +71,59 @@ async fn a_minted_token_works_where_its_account_may_and_ends_by_itself() {
     assert!(stored.contains("reader") && !stored.contains(token));
 }
 
+/// The claims of `token`.
+fn claims_of(token: &str) -> Value {
+    let claims = URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1).unwrap())
+        .unwrap();
+    serde_json::from_slice(&claims).unwrap()
+}
+
+/// `claims` signed as the cluster signs its service-account tokens, under the
+/// key id of `like`.
+fn signed_as_cluster(claims: &Value, like: &str) -> String {
+    let key = std::env::var("TARGET_K8S_SA_KEY_FILE")
+        .unwrap_or_else(|_| panic!("TARGET_K8S_SA_KEY_FILE is unset; run bin/test-k8s"));
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(&std::fs::read(key).unwrap()).unwrap();
+    let header = jsonwebtoken::decode_header(like).unwrap();
+    jsonwebtoken::encode(&header, claims, &key).unwrap()
+}
+
+/// After its `exp`, which is the `expires_at` reported, the API server takes
+/// the token no more. TokenRequest refuses a life under ten minutes and the
+/// authenticator allows a minute of clock skew, so the real end is eleven
+/// minutes away: the same claims, signed again with the cluster's own key and
+/// moved two minutes past their end, stand in for the wait. Signed again
+/// unmoved they are taken, so the clock is what the server refused.
+#[tokio::test]
+#[ignore = "needs a cluster: bin/test-k8s"]
+async fn a_minted_token_is_refused_after_its_reported_end() {
+    let agent = gateway("{ namespaces: [web] }").await;
+    let minted = ok(
+        &agent,
+        "mint_kube_token",
+        web(json!({ "service_account": "reader" })),
+    )
+    .await;
+    let token = minted["token"].as_str().unwrap();
+    let claims = claims_of(token);
+    let expires_at: chrono::DateTime<chrono::Utc> =
+        minted["expires_at"].as_str().unwrap().parse().unwrap();
+    assert_eq!(claims["exp"].as_i64(), Some(expires_at.timestamp()));
+    let pods = "/api/v1/namespaces/web/pods";
+    assert_eq!(
+        as_token(&signed_as_cluster(&claims, token), pods).await,
+        200
+    );
+
+    let back = expires_at.timestamp() - chrono::Utc::now().timestamp() + 120;
+    let mut ended = claims.clone();
+    for field in ["iat", "nbf", "exp"] {
+        ended[field] = json!(claims[field].as_i64().unwrap() - back);
+    }
+    assert_eq!(as_token(&signed_as_cluster(&ended, token), pods).await, 401);
+}
+
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
 async fn a_secret_is_created_extended_and_never_replaced() {

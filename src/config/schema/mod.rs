@@ -25,7 +25,7 @@ mod scope;
 mod service_account;
 mod target;
 
-pub use kubernetes::{CronJobRef, KubernetesTarget, ServiceAccountRef};
+pub use kubernetes::{ClusterSelector, CronJobRef, KubernetesTarget, ServiceAccountRef};
 pub use scope::{CLUSTER_WIDE_TARGET, GrantScope};
 pub(crate) use service_account::ServiceAccountSpec;
 

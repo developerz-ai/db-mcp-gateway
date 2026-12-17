@@ -1,7 +1,5 @@
 //! The kinds `k8s_get` serves, and API paths built from checked names only.
 
-use serde_json::Value;
-
 use super::ClusterError;
 use super::name::{is_label, is_object_name};
 
@@ -30,7 +28,7 @@ const fn cluster_kind(plural: &'static str, name: &'static str) -> Resource {
     }
 }
 
-/// Closed: what `redact` may show was decided for these, whose fields the
+/// Closed: each has a shape (`shape::of`) naming the fields shown, which the
 /// Kubernetes API itself defines. Nobody can say that of a custom resource.
 pub const SERVED: [Resource; 24] = [
     kind("pods", "Pod", "v1"),
@@ -44,13 +42,13 @@ pub const SERVED: [Resource; 24] = [
     kind("persistentvolumeclaims", "PersistentVolumeClaim", "v1"),
     cluster_kind("persistentvolumes", "PersistentVolume"),
     kind("serviceaccounts", "ServiceAccount", "v1"),
-    kind("replicationcontrollers", "ReplicationController", "v1"),
     kind("resourcequotas", "ResourceQuota", "v1"),
     kind("limitranges", "LimitRange", "v1"),
     kind("deployments", "Deployment", "apps/v1"),
     kind("statefulsets", "StatefulSet", "apps/v1"),
     kind("daemonsets", "DaemonSet", "apps/v1"),
     kind("replicasets", "ReplicaSet", "apps/v1"),
+    kind("controllerrevisions", "ControllerRevision", "apps/v1"),
     kind("jobs", "Job", "batch/v1"),
     kind("cronjobs", "CronJob", "batch/v1"),
     kind(
@@ -108,14 +106,6 @@ pub fn object_path(
     Ok(path)
 }
 
-/// PersistentVolumeClaims that go with a pod of this spec: an `ephemeral`
-/// volume's claim is owned by its pod and deleted with it.
-pub fn has_pod_owned_claims(pod_spec: &Value) -> bool {
-    pod_spec["volumes"]
-        .as_array()
-        .is_some_and(|volumes| volumes.iter().any(|v| !v["ephemeral"].is_null()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,14 +132,5 @@ mod tests {
                 "{namespace} {name}"
             );
         }
-    }
-
-    #[test]
-    fn an_ephemeral_volume_owns_a_claim() {
-        let with = serde_json::json!({ "volumes": [{ "name": "a" }, { "ephemeral": {} }] });
-        assert!(has_pod_owned_claims(&with));
-        let without = serde_json::json!({ "volumes": [{ "persistentVolumeClaim": {} }] });
-        assert!(!has_pod_owned_claims(&without));
-        assert!(!has_pod_owned_claims(&Value::Null));
     }
 }

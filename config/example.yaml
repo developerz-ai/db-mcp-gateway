@@ -131,7 +131,9 @@ servers:
   #     ca_file: /run/secrets/cluster/ca.crt
   #     token_file: /run/secrets/cluster/token
   #     loki_url: http://loki.example.internal:3100
+  #     loki_selector: { label: cluster, value: prod }  # Loki shared with other clusters
   #     prometheus_url: http://prometheus.example.internal:9090
+  #     prometheus_selector: { label: cluster, value: prod }  # Prometheus shared with other clusters
   #     job_run:
   #       - { namespace: web, cronjob: nightly-report }
   #     mint_service_accounts:

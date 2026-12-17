@@ -19,8 +19,8 @@ pub use env::{
 pub use pool::PoolConfig;
 pub use schema::ServiceAccount;
 pub use schema::{
-    Action, Constraints, Database, Grant, GrantScope, KubernetesTarget, LoggingBlock, Permission,
-    Server, ServerKind, StreamSinkConfig, SyslogTransportKind, Tls,
+    Action, ClusterSelector, Constraints, Database, Grant, GrantScope, KubernetesTarget,
+    LoggingBlock, Permission, Server, ServerKind, StreamSinkConfig, SyslogTransportKind, Tls,
 };
 pub use secret::{Password, SecretError};
 pub use yaml::{

@@ -148,3 +148,82 @@ fn a_database_server_refuses_mint_and_says_why() {
         );
     }
 }
+
+/// Two clusters in one Loki: without a label of its own, a namespace of one
+/// is the same namespace of the other.
+#[test]
+fn a_shared_loki_needs_a_selector_of_each_servers_own() {
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let two = |a: &str, b: &str| {
+        let server = |name: &str, extra: &str| {
+            format!(
+                "  - name: {name}\n    kind: kubernetes\n    host: k8s.internal\n    \
+                 kubernetes: {{ ca_file: {ca}, token_file: /run/token, \
+                 loki_url: \"http://loki:3100\"{extra} }}\n"
+            )
+        };
+        format!(
+            "servers:\n{}{}permissions:\n  - group: agents\n    grants:\n      \
+             - {{ {READ} }}\n",
+            server("k", a),
+            server("j", b)
+        )
+    };
+    let own = |value: &str| format!(", loki_selector: {{ label: cluster, value: {value} }}");
+    for (a, b) in [
+        (String::new(), String::new()),
+        (own("eu"), String::new()),
+        (own("eu"), own("eu")),
+    ] {
+        let message = refused(&two(&a, &b));
+        assert!(message.contains("loki_selector"), "{a} {b}: {message}");
+    }
+    ConfigFile::from_yaml_str(&two(&own("eu"), &own("us"))).unwrap();
+    for bad in [
+        ", loki_selector: { label: namespace, value: eu }",
+        ", loki_selector: { label: \"a b\", value: eu }",
+        ", loki_selector: { label: cluster, value: \"\" }",
+    ] {
+        refused(&yaml(&format!(", loki_url: \"http://loki\"{bad}"), READ));
+    }
+    refused(&yaml(&own("eu"), READ));
+}
+
+/// Two clusters in one Prometheus: the same rule as for Loki.
+#[test]
+fn a_shared_prometheus_needs_a_selector_of_each_servers_own() {
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let two = |a: &str, b: &str| {
+        let server = |name: &str, extra: &str| {
+            format!(
+                "  - name: {name}\n    kind: kubernetes\n    host: k8s.internal\n    \
+                 kubernetes: {{ ca_file: {ca}, token_file: /run/token, \
+                 prometheus_url: \"http://prom:9090\"{extra} }}\n"
+            )
+        };
+        format!(
+            "servers:\n{}{}permissions:\n  - group: agents\n    grants:\n      \
+             - {{ {READ} }}\n",
+            server("k", a),
+            server("j", b)
+        )
+    };
+    let own = |value: &str| format!(", prometheus_selector: {{ label: cluster, value: {value} }}");
+    for (a, b) in [
+        (String::new(), String::new()),
+        (own("eu"), String::new()),
+        (own("eu"), own("eu")),
+    ] {
+        let message = refused(&two(&a, &b));
+        assert!(
+            message.contains("prometheus_selector"),
+            "{a} {b}: {message}"
+        );
+    }
+    ConfigFile::from_yaml_str(&two(&own("eu"), &own("us"))).unwrap();
+    refused(&yaml(&own("eu"), READ));
+    refused(&yaml(
+        ", prometheus_url: \"http://p\", prometheus_selector: { label: exported_namespace, value: eu }",
+        READ,
+    ));
+}

@@ -38,14 +38,20 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
         Ok(args) => args,
         Err(message) => return reject_arguments(ctx, id, TOOL, &message).await,
     };
-    let what = format!("run cronjob/{} dry_run={}", args.cronjob, args.dry_run);
+    // Named here, so the intent row holds the name before the create is
+    // sent: a run whose answer is lost can still find its own Job.
+    let job = job_name(&args.cronjob);
+    let what = format!(
+        "run cronjob/{} as job/{job} dry_run={}",
+        args.cronjob, args.dry_run
+    );
     let reason = args.reason.as_deref();
     let header = header(ctx, TOOL, &args.server, &args.namespace, &what, reason);
-    let args = &args;
-    audited(ctx, id, header, |call| compute(call, args)).await
+    let (args, job) = (&args, job.as_str());
+    audited(ctx, id, header, |call| compute(call, args, job)).await
 }
 
-async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
+async fn compute(call: Call<'_>, args: &Arguments, name: &str) -> Answer {
     let cluster = call.act(&args.server, &args.namespace)?;
     if !cluster.target.allows_job(&args.namespace, &args.cronjob) {
         return Err(refused(
@@ -66,25 +72,35 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         .get(&cronjob_path)
         .await
         .map_err(|err| call.unsent(err))?;
-    let job =
-        job_of(&args.cronjob, &cronjob).ok_or_else(|| call.unsent(ClusterError::Malformed))?;
+    let job = job_of(&args.cronjob, &cronjob, name)
+        .ok_or_else(|| call.unsent(ClusterError::Malformed))?;
     client
         .write(Write::Create, &jobs_path, &job, args.dry_run)
         .await
-        .map_err(|err| call.failed_write(err))?;
-    let payload = json!({ "job": job["metadata"]["name"], "dry_run": args.dry_run });
+        .map_err(|err| {
+            let mut outcome = call.failed_write(err);
+            if let Some(message) = &mut outcome.error_message {
+                message.push_str(&format!("; the Job is named {name}"));
+            }
+            outcome
+        })?;
+    let payload = json!({ "job": name, "dry_run": args.dry_run });
     Ok(call.changed(&payload, args.dry_run))
 }
 
-/// What `kubectl create job --from=cronjob/<name>` creates.
-fn job_of(cronjob_name: &str, cronjob: &Value) -> Option<Value> {
+/// A fresh name for a Job of `cronjob_name`.
+fn job_name(cronjob_name: &str) -> String {
+    let prefix: String = cronjob_name.chars().take(NAME_PREFIX_MAX).collect();
+    let suffix = Uuid::new_v4().simple().to_string();
+    format!("{}-m{}", prefix.trim_end_matches(['-', '.']), &suffix[..10])
+}
+
+/// What `kubectl create job --from=cronjob/<name>` creates, named `name`.
+fn job_of(cronjob_name: &str, cronjob: &Value, name: &str) -> Option<Value> {
     let template = &cronjob["spec"]["jobTemplate"];
     if !template["spec"].is_object() {
         return None;
     }
-    let prefix: String = cronjob_name.chars().take(NAME_PREFIX_MAX).collect();
-    let suffix = Uuid::new_v4().simple().to_string();
-    let name = format!("{}-m{}", prefix.trim_end_matches(['-', '.']), &suffix[..10]);
     let mut annotations = template["metadata"]["annotations"].clone();
     if !annotations.is_object() {
         annotations = json!({});
@@ -120,12 +136,18 @@ mod tests {
             "metadata": { "uid": "u-1" },
             "spec": { "jobTemplate": { "metadata": { "labels": { "a": "b" } }, "spec": spec } },
         });
-        let long = format!("{}-x", "n".repeat(NAME_PREFIX_MAX - 1));
-        let job = job_of(&long, &cronjob).unwrap();
+        let job = job_of("report", &cronjob, "report-m1").unwrap();
         assert_eq!(job["spec"], spec);
         assert_eq!(job["metadata"]["labels"], json!({ "a": "b" }));
-        let name = job["metadata"]["name"].as_str().unwrap();
+        assert_eq!(job["metadata"]["name"], "report-m1");
+        assert!(job_of("x", &json!({}), "x-m1").is_none());
+    }
+
+    #[test]
+    fn a_job_name_fits_and_is_fresh() {
+        let long = format!("{}-x", "n".repeat(NAME_PREFIX_MAX - 1));
+        let name = job_name(&long);
         assert!(name.len() <= 63 && !name.contains("--"), "{name}");
-        assert!(job_of("x", &json!({})).is_none());
+        assert_ne!(job_name("report"), job_name("report"));
     }
 }

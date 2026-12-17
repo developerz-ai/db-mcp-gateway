@@ -35,12 +35,13 @@ async fn a_workload_is_restarted() {
 }
 
 /// A new revision of `scratchy` names no claim and never becomes ready, so
-/// the pod of its first revision stays, owning one.
+/// the pod of its first revision stays, owning one; the controller gives the
+/// revision five seconds, then says it failed.
 #[tokio::test]
 #[ignore = "needs a cluster: bin/test-k8s"]
 async fn a_restart_that_loses_a_claim_or_replaces_nothing_is_refused() {
     let agent = gateway("{ namespaces: [web] }").await;
-    let revised = json!({ "spec": { "template": { "spec": {
+    let revised = json!({ "spec": { "progressDeadlineSeconds": 5, "template": { "spec": {
         "volumes": null,
         "containers": [{
             "name": "main", "image": IMAGE, "command": ["sleep", "86400"],
@@ -63,6 +64,9 @@ async fn a_restart_that_loses_a_claim_or_replaces_nothing_is_refused() {
         let (code, body) = agent.call(RUN, "k8s_restart", args).await;
         assert_eq!(code, "unsafe_operation", "{name}: {body}");
     }
+    let status = web(json!({ "name": "scratchy" }));
+    let failed = until(&agent, "rollout_status", status, |b| b["failed"] == true).await;
+    assert_eq!(failed["complete"], false, "{failed}");
 }
 
 #[tokio::test]

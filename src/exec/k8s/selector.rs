@@ -10,6 +10,8 @@
 
 use serde::Deserialize;
 
+use crate::config::ClusterSelector;
+
 /// The label both backends carry the pod's namespace in.
 const NAMESPACE_LABEL: &str = "namespace";
 /// Where Prometheus keeps the `namespace` a target itself reported, when the
@@ -54,20 +56,16 @@ impl MatchOp {
     }
 }
 
-/// `{namespace="<ns>",app="web"}`, with the gateway's own matcher `more`
+/// `{namespace="<ns>",app="web"}`, with the gateway's own matchers `own`
 /// between the two. `Err` names the matcher rule broken.
-fn selector(
-    namespace: &str,
-    more: Option<&str>,
-    matchers: &[Matcher],
-) -> Result<String, &'static str> {
+fn selector(namespace: &str, own: &[String], matchers: &[Matcher]) -> Result<String, &'static str> {
     if matchers.len() > MATCHERS_MAX {
         return Err("at most 20 `matchers`");
     }
     let mut out = format!("{{{NAMESPACE_LABEL}={}", quoted(namespace));
-    if let Some(more) = more {
+    for own in own {
         out.push(',');
-        out.push_str(more);
+        out.push_str(own);
     }
     for matcher in matchers {
         // A second namespace matcher could only narrow, but a caller that
@@ -87,9 +85,30 @@ fn selector(
     Ok(out)
 }
 
+/// The server's own cluster matcher, for a backend other clusters share; a
+/// caller's matcher on its label could only restate or contradict it.
+fn cluster_matcher(
+    cluster: Option<&ClusterSelector>,
+    matchers: &[Matcher],
+) -> Result<Option<String>, &'static str> {
+    let Some(cluster) = cluster else {
+        return Ok(None);
+    };
+    if matchers.iter().any(|m| m.label == cluster.label) {
+        return Err("`matchers` must not name the server's own cluster label");
+    }
+    Ok(Some(format!(
+        "{}={}",
+        cluster.label,
+        quoted(&cluster.value)
+    )))
+}
+
 /// A LogQL query: the selector, then line filters, which only ever drop lines.
+/// `cluster` is the server's own label, for a Loki other clusters share.
 pub fn log_query(
     namespace: &str,
+    cluster: Option<&ClusterSelector>,
     matchers: &[Matcher],
     contains: &[String],
     excludes: &[String],
@@ -97,7 +116,8 @@ pub fn log_query(
     if contains.len() + excludes.len() > FILTERS_MAX {
         return Err("at most 20 `contains` and `excludes` together");
     }
-    let mut query = selector(namespace, None, matchers)?;
+    let own: Vec<String> = cluster_matcher(cluster, matchers)?.into_iter().collect();
+    let mut query = selector(namespace, &own, matchers)?;
     for (op, texts) in [("|=", contains), ("!=", excludes)] {
         for text in texts {
             query.push_str(&format!(" {op} {}", quoted(text)));
@@ -161,6 +181,8 @@ pub struct MetricParts<'a> {
     pub window_s: u32,
     pub aggregate: Option<Aggregate>,
     pub by: &'a [String],
+    /// The server's own label, for a Prometheus other clusters share.
+    pub cluster: Option<&'a ClusterSelector>,
 }
 
 /// `sum by (pod) (rate(metric{namespace="ns",exported_namespace=~"|ns"}[300s]))`:
@@ -177,10 +199,12 @@ pub fn metric_query(namespace: &str, parts: MetricParts<'_>) -> Result<String, &
     if parts.by.len() > MATCHERS_MAX || !parts.by.iter().all(|label| is_label_name(label)) {
         return Err("`by` must list at most 20 label names");
     }
+    let mut own = vec![others_out];
+    own.extend(cluster_matcher(parts.cluster, parts.matchers)?);
     let mut query = format!(
         "{}{}",
         parts.metric,
-        selector(namespace, Some(&others_out), parts.matchers)?
+        selector(namespace, &own, parts.matchers)?
     );
     if let Some(function) = parts.function {
         query = format!("{}({query}[{}s])", function.as_str(), parts.window_s);

@@ -1,7 +1,7 @@
 //! Whole-event coverage: every protocol field, by value and by key, and the
 //! JSON round-trip the scrubber relies on.
 
-use super::scrubber;
+use super::{scrub_event, scrubber};
 
 /// Every event field plan 101 slice 11 step 2 names, each carrying a secret
 /// either by value pattern or under a sensitive key. One serialised check
@@ -52,7 +52,7 @@ fn scrubs_every_protocol_field() {
         .extra
         .insert("private_key".to_owned(), serde_json::json!([secret, 42]));
 
-    let scrubbed = scrubber().scrub_event(event).expect("event round-trips");
+    let scrubbed = scrub_event(&scrubber(), event).expect("event round-trips");
     let json = serde_json::to_string(&scrubbed).expect("event serializes");
     assert!(!json.contains(secret), "secret survived: {json}");
     let ex = &scrubbed.exception.values[0];
@@ -81,7 +81,7 @@ fn scrubs_service_token_and_bearer_header() {
         .tags
         .insert("Set-Cookie".to_owned(), "sid=opaque-cookie".to_owned());
 
-    let scrubbed = scrubber().scrub_event(event).expect("event round-trips");
+    let scrubbed = scrub_event(&scrubber(), event).expect("event round-trips");
     let json = serde_json::to_string(&scrubbed).expect("event serializes");
     for leak in [&token[10..], "opaque-value", "opaque-cookie"] {
         assert!(!json.contains(leak), "{leak} survived: {json}");
@@ -122,7 +122,7 @@ fn benign_event_round_trips_unchanged() {
     );
     let before = serde_json::to_value(&event).expect("serializes");
 
-    let scrubbed = scrubber().scrub_event(event).expect("round-trips");
+    let scrubbed = scrub_event(&scrubber(), event).expect("round-trips");
 
     let after = serde_json::to_value(&scrubbed).expect("serializes");
     assert_eq!(before, after, "benign event rewritten by the scrubber");

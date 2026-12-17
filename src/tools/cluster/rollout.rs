@@ -1,4 +1,5 @@
-//! `rollout_status`: whether a Deployment has finished rolling out.
+//! `rollout_status`: whether a Deployment has finished rolling out, or failed
+//! to.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,7 +51,8 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
 
 /// What `kubectl rollout status` judges, and the same verdict: the controller
 /// has seen the current spec, every replica runs it and is available, and no
-/// old one is left over.
+/// old one is left over. Or the controller gave up: `failed`, for good, since
+/// it makes no further progress on that spec.
 fn status(object: &Value) -> Value {
     let status = &object["status"];
     let count = |field: &str| status[field].as_i64().unwrap_or(0);
@@ -59,8 +61,10 @@ fn status(object: &Value) -> Value {
     let total = count("replicas");
     let generation = object["metadata"]["generation"].as_i64().unwrap_or(0);
     let observed = count("observedGeneration") >= generation;
+    let complete = observed && updated >= desired && total <= updated && available >= updated;
     json!({
-        "complete": observed && updated >= desired && total <= updated && available >= updated,
+        "complete": complete,
+        "failed": !complete && observed && deadline_exceeded(status),
         "desired": desired,
         "updated": updated,
         "available": available,
@@ -68,6 +72,13 @@ fn status(object: &Value) -> Value {
         "observed_current_spec": observed,
         "conditions": status["conditions"],
     })
+}
+
+/// The controller's own word that it stopped trying: a `Progressing`
+/// condition with the reason `kubectl rollout status` exits on.
+fn deadline_exceeded(status: &Value) -> bool {
+    let mut conditions = status["conditions"].as_array().into_iter().flatten();
+    conditions.any(|c| c["type"] == "Progressing" && c["reason"] == "ProgressDeadlineExceeded")
 }
 
 #[cfg(test)]
@@ -93,6 +104,34 @@ mod tests {
                 },
             });
             assert_eq!(status(&object)["complete"], complete, "{object}");
+        }
+    }
+
+    #[test]
+    fn a_deadline_exceeded_at_the_current_spec_is_a_failure() {
+        let stalled = json!({ "type": "Progressing", "status": "False",
+                              "reason": "ProgressDeadlineExceeded" });
+        for (observed, conditions, failed) in [
+            (3, json!([stalled]), true),
+            (2, json!([stalled]), false), // the verdict was on an earlier spec
+            (
+                3,
+                json!([{ "type": "Progressing", "reason": "NewReplicaSetAvailable" }]),
+                false,
+            ),
+            (3, Value::Null, false),
+        ] {
+            let object = json!({
+                "metadata": { "generation": 3 },
+                "spec": { "replicas": 2 },
+                "status": {
+                    "observedGeneration": observed, "updatedReplicas": 1,
+                    "availableReplicas": 1, "replicas": 2, "conditions": conditions,
+                },
+            });
+            let status = status(&object);
+            assert_eq!(status["failed"], failed, "{object}");
+            assert_eq!(status["complete"], false, "{object}");
         }
     }
 }

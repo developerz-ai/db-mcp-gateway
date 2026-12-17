@@ -1,6 +1,6 @@
 //! `mint_secret`: a random value written straight into a Secret. The answer
-//! names it and gives a fingerprint; nobody, the caller included, sees the
-//! value. A key that exists is never replaced: that would be a rotation, and
+//! names it and gives a fingerprint of what the cluster says it stored, which
+//! must be the value minted; nobody, the caller included, sees the value. A key that exists is never replaced: that would be a rotation, and
 //! whoever still uses the old value would break.
 
 use base64::Engine;
@@ -118,12 +118,25 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
                 .await
         }
     };
-    created.map_err(|err| call.failed_write(err))?;
+    let stored = created.map_err(|err| call.failed_write(err))?;
+    // An admission webhook may rewrite what is written: the answer says what
+    // was stored, and the caller is told only whether it is the value minted.
+    let minted = fingerprint(value.expose_secret());
+    if stored_fingerprint(&stored, &args.key).as_ref() != Some(&minted) {
+        let mut outcome = refused(
+            OutcomeCode::Conflict,
+            "the Secret was written, but the key it holds now is not the value minted (an \
+             admission webhook may have changed it); its fingerprint would not match",
+            "ask the operator which admission policy rewrites Secrets, then mint under a new key",
+        );
+        with_state(&mut outcome, WriteState::Applied);
+        return Err(outcome);
+    }
     let payload = json!({
         "secret": args.secret,
         "namespace": args.namespace,
         "key": args.key,
-        "fingerprint": fingerprint(value.expose_secret()),
+        "fingerprint": minted,
     });
     Ok(call.changed(&payload, false))
 }
@@ -137,8 +150,23 @@ fn random_value() -> Option<SecretString> {
     Some(SecretString::from(hex))
 }
 
+/// The fingerprint of what `secret` holds under `key`; `None` when it holds
+/// nothing readable there.
+fn stored_fingerprint(secret: &Value, key: &str) -> Option<String> {
+    let encoded = secret["data"][key].as_str()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let bytes = zeroize::Zeroizing::new(bytes);
+    Some(fingerprint_bytes(&bytes))
+}
+
 fn fingerprint(value: &str) -> String {
-    let digest: String = Sha256::digest(value.as_bytes())
+    fingerprint_bytes(value.as_bytes())
+}
+
+fn fingerprint_bytes(value: &[u8]) -> String {
+    let digest: String = Sha256::digest(value)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
@@ -161,5 +189,16 @@ mod tests {
     #[test]
     fn a_fingerprint_is_the_head_of_the_digest() {
         assert_eq!(fingerprint("abc"), "sha256:ba7816bf8f01cfea");
+    }
+
+    #[test]
+    fn the_stored_key_is_fingerprinted_as_stored() {
+        let secret = json!({ "data": { "k": "YWJj", "odd": "!!" } });
+        assert_eq!(
+            stored_fingerprint(&secret, "k").as_deref(),
+            Some("sha256:ba7816bf8f01cfea")
+        );
+        assert_eq!(stored_fingerprint(&secret, "odd"), None);
+        assert_eq!(stored_fingerprint(&secret, "absent"), None);
     }
 }

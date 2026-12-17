@@ -26,15 +26,33 @@ pub struct KubernetesTarget {
     /// Loki base URL behind `logs_query`; absent → the tool is not offered.
     #[serde(default)]
     pub loki_url: Option<Url>,
+    /// The stream label that sets this cluster's logs apart in a Loki that
+    /// others write to as well. Every query of this server carries it, and
+    /// free LogQL, which could not be held to it, is refused. Required when
+    /// another server shares `loki_url`.
+    #[serde(default)]
+    pub loki_selector: Option<ClusterSelector>,
     /// Prometheus base URL behind `metrics_query`.
     #[serde(default)]
     pub prometheus_url: Option<Url>,
+    /// [`Self::loki_selector`], for a Prometheus others write to as well.
+    #[serde(default)]
+    pub prometheus_selector: Option<ClusterSelector>,
     /// The CronJobs `job_run` may start a run of.
     #[serde(default)]
     pub job_run: Vec<CronJobRef>,
     /// The service accounts `mint_kube_token` may issue a token for.
     #[serde(default)]
     pub mint_service_accounts: Vec<ServiceAccountRef>,
+}
+
+/// `{ label: cluster, value: prod-eu }`: the label that is one cluster's in a
+/// backend several write to. The gateway's own matcher, never the caller's.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterSelector {
+    pub label: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

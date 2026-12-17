@@ -302,17 +302,17 @@ Offered under `cluster_read`, `cluster_act` and `mint` grants; design, limits an
 
 | Tool | Arguments beside `server`, `reason` | Answer |
 |---|---|---|
-| `k8s_get` | `resource` (one of the kinds [15](15-clusters-and-minting.md#reading) lists, plural), `namespace?`, `name?`, `label_selector?`, `field_selector?`, `limit?` (100, at most 500), `continue?` | `{ "object" }`, or `{ "kind", "items", "truncated", "continue"?, "hint"? }`; `continue` is opaque and goes back unchanged into the next call with the same arguments |
+| `k8s_get` | `resource` (one of the kinds [15](15-clusters-and-minting.md#reading) lists, plural), `namespace?`, `name?` (required for `secrets`, which are never listed), `label_selector?`, `field_selector?`, `limit?` (100, at most 500), `continue?` | `{ "object" }`, or `{ "kind", "items", "truncated", "continue"?, "hint"? }`; each object holds `kind` and the fields its kind's allowlist names, nothing else; `continue` is opaque and goes back unchanged into the next call with the same arguments |
 | `k8s_logs` | `namespace`, `pod`, `container?`, `tail_lines?` (200, at most 5,000), `since_seconds?`, `previous?` | `{ "log", "truncated" }` |
-| `k8s_events` | `namespace?`, `object?`, `warnings_only?`, `limit?` (50) | `{ "events", "truncated", "scan_complete" }`, newest first; `scan_complete` is `false` when there were more than 5,000 to look through, so newer ones may be missing |
+| `k8s_events` | `namespace?`, `object?`, `warnings_only?`, `limit?` (50) | `{ "events", "truncated", "scan_complete" }`, newest first, each `{ "last_seen", "type", "reason", "object", "count", "message" }`, the message with credentials masked and cut to 1 KiB; `scan_complete` is `false` when there were more than 5,000 to look through, so newer ones may be missing |
 | `k8s_top` | `resource?` (`pods`, `nodes`), `namespace?`, `limit?` | `{ "usage", "truncated" }` |
-| `rollout_status` | `namespace`, `name` (a Deployment) | `{ "complete", "desired", "updated", "available", "total", "observed_current_spec", "conditions" }` |
-| `logs_query` | `namespace` with `matchers?`, `contains?`, `excludes?`; or `query` alone; `since_seconds?` (3,600), `limit?` (100) | `{ "query", "lines", "truncated" }` |
-| `metrics_query` | `namespace`, `metric` with `matchers?`, `function?`, `window_seconds?`, `aggregate?`, `by?`; or `query` alone; `since_seconds?`, `step_seconds?`, `limit?` (100) | `{ "query", "result_type", "series", "truncated" }` |
+| `rollout_status` | `namespace`, `name` (a Deployment) | `{ "complete", "failed", "desired", "updated", "available", "total", "observed_current_spec", "conditions" }`; `failed` is the controller's `ProgressDeadlineExceeded` at the current spec, and like `complete` ends a wait |
+| `logs_query` | `namespace` with `matchers?`, `contains?`, `excludes?`; or `query` alone (refused on a server with `loki_selector`); `since_seconds?` (3,600), `limit?` (100) | `{ "query", "lines", "truncated" }` |
+| `metrics_query` | `namespace`, `metric` with `matchers?`, `function?`, `window_seconds?`, `aggregate?`, `by?`; or `query` alone (refused on a server with `prometheus_selector`); `since_seconds?`, `step_seconds?`, `limit?` (100) | `{ "query", "result_type", "series", "truncated" }` |
 | `k8s_restart` | `namespace`, `name` (a Deployment), `dry_run?` | `{ "restarted", "dry_run", "follow" }` |
-| `job_run` | `namespace`, `cronjob`, `dry_run?` | `{ "job", "dry_run" }` |
+| `job_run` | `namespace`, `cronjob`, `dry_run?` | `{ "job", "dry_run" }`; a failure's message names the Job too |
 | `mint_kube_token` | `namespace`, `service_account`, `ttl_seconds?` (600 to 900, default 600) | `{ "token", "service_account", "expires_at" }`, `expires_at` from the token's own `exp` |
-| `mint_secret` | `namespace`, `secret`, `key` | `{ "secret", "namespace", "key", "fingerprint" }` |
+| `mint_secret` | `namespace`, `secret`, `key` | `{ "secret", "namespace", "key", "fingerprint" }`, the fingerprint of what the cluster stored; a stored value other than the one minted is `conflict` with `write: "applied"` |
 
 A `matchers` entry is `{ "label", "op", "value" }`, `op` one of `=` (default), `!=`, `=~`, `!~`. `list_servers` (per server) and `whoami` carry `capabilities` for a caller with such grants: `{ "server", "action", "scope", "tools", "require_reason" }` per grant. The field is absent for everyone else.
 

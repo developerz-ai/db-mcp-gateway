@@ -66,6 +66,13 @@ pub(super) fn header<'a>(
     }
 }
 
+/// The cluster block of `server`, whatever the caller may do there: for what
+/// is written down before the grant is judged, such as a query.
+pub(super) fn target_of<'a>(ctx: ToolCtx<'a>, server: &str) -> Option<&'a KubernetesTarget> {
+    let server = ctx.config.servers.iter().find(|s| s.name == server)?;
+    server.kubernetes.as_ref()
+}
+
 /// Run `work` through the audit chokepoint. No DB grant is loaded: the store
 /// cannot hold a cluster action, so YAML is the whole authority.
 pub(super) async fn audited<'a, W, Fut>(

@@ -19,8 +19,9 @@ fn k8s_restart() -> Tool {
         K8S_RESTART_TOOL,
         "Restart a Deployment",
         "Rolling restart of a Deployment; its own strategy replaces the pods. Refused \
-         unsafe_operation where that would replace no pod (paused, no replicas) or delete an \
-         ephemeral volume's claim. Follow it with rollout_status.",
+         unsafe_operation where that would replace no pod (paused, no replicas, being deleted), \
+         where its pods mount a PersistentVolumeClaim, or while pods of an earlier template \
+         still run. Follow it with rollout_status.",
         &["namespace", "name", "reason"],
         json!({
             "namespace": { "type": "string" },
@@ -34,7 +35,8 @@ fn job_run() -> Tool {
     act(
         JOB_RUN_TOOL,
         "Run a CronJob now",
-        "Start one Job from a CronJob the operator listed, with its own template.",
+        "Start one Job from a CronJob the operator listed, with its own template. The Job's \
+         name is chosen before the create and is in the answer, failed or not.",
         &["namespace", "cronjob", "reason"],
         json!({
             "namespace": { "type": "string" },
@@ -65,7 +67,7 @@ fn mint_secret() -> Tool {
         "Mint a secret value",
         "Write a new random value (64 hex characters) into a key of a Secret, creating the \
          Secret if needed. Answers a fingerprint, never the value. A key that exists is \
-         refused conflict.",
+         refused conflict; so is a value the cluster stored changed (write: applied).",
         &["namespace", "secret", "key"],
         json!({
             "namespace": { "type": "string" },

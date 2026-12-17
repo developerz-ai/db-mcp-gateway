@@ -1,11 +1,16 @@
-//! The compiled credential-scrubbing patterns and the string/JSON passes
-//! every event field goes through.
+//! The gateway's one credential masker: compiled patterns and the string and
+//! JSON passes over them. GlitchTip events go through it (`sentry_scrub`, in
+//! the binary), and so does text a cluster component wrote that a tool shows
+//! (`exec::k8s::redact`). Built once per process by [`shared`]; the boot calls
+//! it first and refuses to start when it cannot be built.
+
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
 
 /// Sentinel substituted for every detected secret.
-pub(super) const REDACTED: &str = "***REDACTED***";
+pub const REDACTED: &str = "***REDACTED***";
 
 /// Bare service bearer tokens (spec 14). Matched on their prefix alone so a
 /// truncated token is redacted too.
@@ -60,11 +65,11 @@ const SENSITIVE_JSON_KEYS: &[&str] = &[
 /// The scrubber could not be built. One failure mode only: a pattern that does
 /// not compile under this build's `regex` features. Names the constant so the
 /// operator does not have to diff the regexes against a feature list.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error(
     "credential-scrubbing pattern `{name}` failed to compile; this build's `regex` features do not cover it — see the `regex` dependency in Cargo.toml and `bin/check-scrub-features`"
 )]
-pub(crate) struct ScrubberError {
+pub struct ScrubberError {
     name: &'static str,
     #[source]
     source: regex::Error,
@@ -74,7 +79,8 @@ pub(crate) struct ScrubberError {
 /// process. Construction is the only place compilation can fail, so every
 /// method below is total — there is no "scrubber that might not work" state to
 /// branch on at send time.
-pub(super) struct Scrubber {
+#[derive(Debug)]
+pub struct Scrubber {
     service_token: Regex,
     jwt: Regex,
     bearer: Regex,
@@ -88,7 +94,7 @@ impl Scrubber {
     /// fails is a build whose `regex` features do not cover what they use
     /// (`unicode-case` for `(?i)`, `unicode-perl` for `\w`/`\s`/`\b`) — a
     /// dependency defect, surfaced at boot by [`super::init`].
-    pub(super) fn new() -> Result<Self, ScrubberError> {
+    pub fn new() -> Result<Self, ScrubberError> {
         Ok(Self {
             service_token: compile("SERVICE_TOKEN_PATTERN", SERVICE_TOKEN_PATTERN)?,
             jwt: compile("JWT_PATTERN", JWT_PATTERN)?,
@@ -107,7 +113,7 @@ impl Scrubber {
     /// later pass); then the env-name allowlist (whole value); then `key=value`
     /// secrets by keyword. Each pass replaces only the secret *portion* — text
     /// that matches nothing comes back byte-identical.
-    pub(super) fn scrub_str(&self, s: &str) -> String {
+    pub fn scrub_str(&self, s: &str) -> String {
         let s = self.service_token.replace_all(s, REDACTED);
         let s = self.jwt.replace_all(&s, REDACTED);
         let s = self.bearer.replace_all(&s, format!("${{1}}{REDACTED}"));
@@ -122,7 +128,7 @@ impl Scrubber {
 
     /// Redact a JSON tree: the whole value under a sensitive key, every other
     /// string leaf (and object key) by pattern.
-    pub(super) fn scrub_json(&self, value: &mut Value) {
+    pub fn scrub_json(&self, value: &mut Value) {
         match value {
             Value::String(s) => *s = self.scrub_str(s),
             Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_json(v)),
@@ -167,6 +173,15 @@ fn redact_all(value: &mut Value) {
         Value::Object(map) => map.values_mut().for_each(redact_all),
         Value::Null | Value::Bool(_) => {}
     }
+}
+
+static SHARED: LazyLock<Result<Scrubber, ScrubberError>> = LazyLock::new(Scrubber::new);
+
+/// The process's scrubber, compiled on first use. `Err` only in a build whose
+/// `regex` features are short, which the boot turns into a refusal to start;
+/// a caller that is handed one shows nothing rather than unmasked text.
+pub fn shared() -> Result<&'static Scrubber, &'static ScrubberError> {
+    SHARED.as_ref()
 }
 
 /// Compile one named pattern, tagging a failure with the constant's name.

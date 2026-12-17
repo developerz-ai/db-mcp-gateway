@@ -21,7 +21,7 @@
 //! in depth on top of the gateway's primary rule (credentials never travel in
 //! errors/logs) — the scrubber exists for the day something slips past that.
 //!
-//! The patterns are compiled **once, at boot**, by [`scrubber::Scrubber::new`]. A
+//! The patterns are compiled **once, at boot**, by `db_mcp_gateway::scrub::shared`. A
 //! pattern that does not compile aborts the process instead of degrading: the
 //! previous shape compiled them lazily and substituted the redaction sentinel
 //! for the whole string when compilation failed, which silently destroyed every
@@ -34,14 +34,15 @@
 //! be silently dropped or mis-stored.
 
 mod event;
-mod scrubber;
 
 use std::sync::Arc;
 
 use sentry::types::Dsn;
 use sentry::{ClientInitGuard, ClientOptions, TracesSamplingStrategy};
 
-use scrubber::{Scrubber, ScrubberError};
+use db_mcp_gateway::scrub::{self, ScrubberError};
+
+use event::scrub_event;
 
 /// Initialize the global GlitchTip client and return a guard that must live
 /// for the entire program (it flushes the send queue on drop).
@@ -61,7 +62,7 @@ use scrubber::{Scrubber, ScrubberError};
 pub(crate) fn init() -> Result<ClientInitGuard, ScrubberError> {
     // Compile before anything can be captured: the client is only opened once
     // every outgoing event is guaranteed to pass through a working scrubber.
-    let scrubber = Scrubber::new()?;
+    let scrubber = scrub::shared().map_err(Clone::clone)?;
 
     let dsn = std::env::var("SENTRY_DSN")
         .ok()
@@ -79,7 +80,7 @@ pub(crate) fn init() -> Result<ClientInitGuard, ScrubberError> {
         dyn Fn(sentry::protocol::Event<'static>) -> Option<sentry::protocol::Event<'static>>
             + Send
             + Sync,
-    > = Arc::new(move |event| scrubber.scrub_event(event));
+    > = Arc::new(move |event| scrub_event(scrubber, event));
 
     // `ClientOptions` is `#[non_exhaustive]` since sentry 0.49, so it is built
     // by assignment rather than a struct literal.

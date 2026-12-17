@@ -54,6 +54,13 @@ fn cluster(store: &Store, seen: &Seen) -> (u16, Value) {
             let mut secret = seen.body.clone();
             let name = secret["metadata"]["name"].as_str().unwrap().to_owned();
             secret["metadata"]["uid"] = "uid-1".into();
+            // A mutating admission webhook that writes its own value.
+            if name == "rewritten" {
+                let own = base64::engine::general_purpose::STANDARD.encode("webhook-own");
+                for value in secret["data"].as_object_mut().unwrap().values_mut() {
+                    *value = own.clone().into();
+                }
+            }
             secret["metadata"]["resourceVersion"] = "5".into();
             secrets.insert(name, secret.clone());
             (201, secret)
@@ -248,6 +255,29 @@ async fn a_secret_is_minted_by_fingerprint_and_never_replaced() {
     let stored = agent.stored_text().await;
     let everywhere = format!("{body}{stored}{}", logs.contents());
     assert!(!everywhere.contains(&value) && !everywhere.contains(&encoded));
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// The cluster stored another value than the one minted: the change is made,
+/// and the caller is told it is not the value it would fingerprint.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_key_rewritten_on_its_way_in_is_applied_and_reported_different() {
+    let (_stub, store, agent) = booted().await;
+    let (code, body) = agent
+        .call(RUN, "mint_secret", secret("rewritten", "k"))
+        .await;
+    assert_eq!(
+        (code.as_str(), &body["write"]),
+        ("conflict", &json!("applied")),
+        "{body}"
+    );
+    assert!(body.get("fingerprint").is_none(), "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("not the value minted"), "{message}");
+    let stored = store.lock().unwrap()["rewritten"]["data"]["k"].clone();
+    assert!(!body.to_string().contains(stored.as_str().unwrap()));
+    assert!(!body.to_string().contains("webhook-own"));
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 

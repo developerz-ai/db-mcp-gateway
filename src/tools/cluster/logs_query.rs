@@ -1,6 +1,8 @@
 //! `logs_query`: Loki behind the gateway. With a `namespace` the gateway
-//! writes the query from its parts, so it cannot read outside that namespace;
-//! free LogQL needs a `cluster_wide` grant (`exec::k8s::selector`).
+//! writes the query from its parts, so it cannot read outside that namespace,
+//! nor, with the server's `loki_selector`, outside its cluster; free LogQL
+//! needs a `cluster_wide` grant and a Loki of this cluster alone
+//! (`exec::k8s::selector`).
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,8 +16,10 @@ use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
-use super::call::{Answer, Call, RESULT_MAX_BYTES, audited, budget, fit, header};
-use super::metrics_query::{endpoint, not_configured, not_confined, result_of, series_of};
+use super::call::{Answer, Call, RESULT_MAX_BYTES, audited, budget, fit, header, target_of};
+use super::metrics_query::{
+    endpoint, not_configured, not_confined, result_of, series_of, shared_backend,
+};
 
 const TOOL: &str = crate::mcp::protocol::LOGS_QUERY_TOOL;
 const DEFAULT_LINES: u32 = 100;
@@ -60,8 +64,12 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
         Ok(args) => args,
         Err(message) => return reject_arguments(ctx, id, TOOL, &message).await,
     };
+    // The query is written down before the grant is judged, so the label is
+    // the configured server's, whoever asks.
+    let cluster = target_of(ctx, &args.server).and_then(|t| t.loki_selector.as_ref());
     let built = args.namespace.as_deref().map_or(Ok(None), |namespace| {
-        log_query(namespace, &args.matchers, &args.contains, &args.excludes).map(Some)
+        let parts = (&args.matchers, &args.contains, &args.excludes);
+        log_query(namespace, cluster, parts.0, parts.1, parts.2).map(Some)
     });
     let query = match (&built, &args.query) {
         (_, Some(query)) | (Ok(Some(query)), None) => query.clone(),
@@ -93,6 +101,9 @@ async fn compute(
     let cluster = call.read(&args.server, scope)?;
     if args.namespace.is_some() && args.query.is_some() {
         return Err(not_confined());
+    }
+    if args.query.is_some() && cluster.target.loki_selector.is_some() {
+        return Err(shared_backend());
     }
     if let Some(message) = bad_part {
         return Err(call.invalid(message));

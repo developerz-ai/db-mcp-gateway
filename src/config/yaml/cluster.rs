@@ -3,7 +3,9 @@
 //! one written here is a boot error rather than a grant that silently does
 //! nothing.
 
-use crate::config::schema::{Grant, GrantScope, KubernetesTarget, Server, ServerKind, Subject};
+use crate::config::schema::{
+    ClusterSelector, Grant, GrantScope, KubernetesTarget, Server, ServerKind, Subject,
+};
 use crate::exec::k8s::name::{is_label, is_subdomain};
 
 use super::ConfigFileError;
@@ -35,7 +37,87 @@ pub(super) fn validate_kubernetes(server: &Server) -> Result<(), ConfigFileError
     if let Some(what) = bad_reference(target) {
         return fail(what);
     }
+    for (field, url, selector) in backends(target) {
+        let Some(selector) = selector else {
+            continue;
+        };
+        if url.is_none() {
+            return fail(format!("`{field}_selector` needs a `{field}_url`"));
+        }
+        // `namespace` and `exported_namespace` are the caller's to choose;
+        // the value must select.
+        let reserved = ["namespace", "exported_namespace"].contains(&selector.label.as_str());
+        if !is_logql_label(&selector.label) || reserved {
+            return fail(format!(
+                "`{field}_selector.label` must be a label name other than `namespace`"
+            ));
+        }
+        if selector.value.is_empty() {
+            return fail(format!("`{field}_selector.value` must not be empty"));
+        }
+    }
     Ok(())
+}
+
+/// Each backend of a cluster: its name, URL and selector.
+fn backends(
+    target: &KubernetesTarget,
+) -> [(&'static str, Option<&url::Url>, Option<&ClusterSelector>); 2] {
+    [
+        (
+            "loki",
+            target.loki_url.as_ref(),
+            target.loki_selector.as_ref(),
+        ),
+        (
+            "prometheus",
+            target.prometheus_url.as_ref(),
+            target.prometheus_selector.as_ref(),
+        ),
+    ]
+}
+
+/// Servers that share a Loki or a Prometheus each need a selector there, each
+/// its own: a namespace alone would read every cluster's pods of that name.
+pub(super) fn validate_shared_backends(servers: &[Server]) -> Vec<ConfigFileError> {
+    let mut errors = Vec::new();
+    for backend in 0..2 {
+        let users: Vec<(&str, &'static str, String, Option<&ClusterSelector>)> = servers
+            .iter()
+            .filter_map(|server| {
+                let (field, url, selector) = backends(server.kubernetes.as_ref()?)[backend];
+                let endpoint = url?.as_str().trim_end_matches('/').to_owned();
+                Some((server.name.as_str(), field, endpoint, selector))
+            })
+            .collect();
+        for (at, (name, field, endpoint, selector)) in users.iter().enumerate() {
+            let shared = users
+                .iter()
+                .enumerate()
+                .find_map(|(other, user)| (other != at && user.2 == *endpoint).then_some(user));
+            let Some((other, _, _, theirs)) = shared else {
+                continue;
+            };
+            let message = match (selector, theirs) {
+                (None, _) => format!("shares its `{field}_url` with"),
+                (Some(mine), Some(theirs)) if mine == theirs => {
+                    format!("has the same `{field}_selector` as")
+                }
+                _ => continue,
+            };
+            errors.push(invalid(format!(
+                "kubernetes server `{name}` {message} `{other}`: give each its own \
+                 `{field}_selector`"
+            )));
+        }
+    }
+    errors
+}
+
+/// A Prometheus and Loki label name: `[a-zA-Z_][a-zA-Z0-9_]*`.
+fn is_logql_label(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn is_plain_base(url: &url::Url) -> bool {

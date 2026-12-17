@@ -7,7 +7,7 @@ use crate::config::schema::{Database, Server, ServerKind};
 use crate::exec::RedisDbIndex;
 
 use super::ConfigFileError;
-use super::cluster::validate_kubernetes;
+use super::cluster::{validate_kubernetes, validate_shared_backends};
 use super::limits::validate_server_values;
 use super::roles::{reject_superuser_role, validate_role};
 use super::write_tier::validate_write_role;
@@ -26,6 +26,7 @@ pub(super) fn validate_servers<'a>(
         }
         validate_databases(server, errors);
     }
+    errors.extend(validate_shared_backends(servers));
     server_names
 }
 
