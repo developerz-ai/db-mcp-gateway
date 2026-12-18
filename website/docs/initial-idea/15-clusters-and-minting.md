@@ -106,7 +106,7 @@ There is no tool that applies a manifest, scales, restarts or deletes a pod or r
 
 **`job_run` runs code with the CronJob's identity**, so its allowlist is a list of things an agent may cause, not only of names. Whoever can edit the CronJob decides what that is. The gateway names the Job (`<cronjob>-m<10 hex>`) before anything is sent and writes the name into the intent row (`run cronjob/report as job/report-m0a1b2c3d4 dry_run=false`); an answer that was lost still names it, so two runs of one CronJob can each find their own.
 
-**Every Job `job_run` creates carries the label `db-mcp-gateway/job-run: manual`** on its own metadata, over a template label of the same key; the pod template is left as it is. The label marks the Jobs the gateway made, so an admission policy can select on it ([cluster access](../deployment/kubernetes.md#cluster-access)).
+**Every Job `job_run` creates carries the label `db-mcp-gateway/job-run: manual`** on its own metadata, over a template label of the same key; the pod template is left as it is. An admission policy can select on it. It is a routing hint, not proof of origin: anyone who can create a Job can set it, and a CronJob template may carry it, so a policy meant for the gateway's Jobs also checks the request's identity, and the label is kept out of CronJob templates ([cluster access](../deployment/kubernetes.md#cluster-access)).
 
 It takes `dry_run: true`: the API server validates and admits the change and stores nothing; the outcome is `dry_run`.
 
