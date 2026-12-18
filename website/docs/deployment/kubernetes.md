@@ -141,6 +141,7 @@ rules:
 
 - Name every resource, as above, and do not use `"*"`: it also matches subresources such as `nodes/proxy`, which are far more than a read. The gateway reads no other kind, so a wider rule only widens what a fault could reach.
 - `job_run` reads the CronJob before it creates the Job, so the act role needs the read role beside it.
+- Every Job `job_run` creates carries the label `db-mcp-gateway/job-run: manual` on its metadata (not on its pod template), so an admission policy can select on it. For example, a policy that checks a Job against its CronJob's template, with the CronJob as its param, can bind with an `objectSelector` on this label: Kubernetes resolves a binding's `paramRef` before the policy's `matchConditions`, so without the selector a missing param would deny every Job create in the cluster. A second policy, with no params, can then refuse a Job create by the gateway's identity that lacks the label.
 - Bind `dbmcp-gateway-mint` with a `RoleBinding` in each namespace that mints, never cluster-wide: it can read and write every Secret where it is bound.
 - Where every grant is capped to some namespaces, bind the read and act roles with `RoleBinding`s there too. A fault in the gateway then still cannot reach further.
 - The gateway's own service account must not be in `mint_service_accounts`.
