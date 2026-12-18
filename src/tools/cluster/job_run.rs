@@ -1,4 +1,4 @@
-//! `job_run`: start one run of a CronJob the operator listed. The Job is the
+//! `job_run`: start one run of a CronJob the operator listed. The Job spec is the
 //! CronJob's own template, unchanged: a caller that could write the pod spec
 //! could mount any Secret of the namespace.
 
@@ -20,6 +20,9 @@ use super::failure::refused;
 const TOOL: &str = crate::mcp::protocol::JOB_RUN_TOOL;
 /// Leaves room for the suffix in a Job name's 63 bytes.
 const NAME_PREFIX_MAX: usize = 48;
+/// On every Job this tool creates, so an admission policy can select the
+/// Jobs the gateway made.
+const JOB_RUN_LABEL: &str = "db-mcp-gateway/job-run";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,12 +109,17 @@ fn job_of(cronjob_name: &str, cronjob: &Value, name: &str) -> Option<Value> {
         annotations = json!({});
     }
     annotations["cronjob.kubernetes.io/instantiate"] = "manual".into();
+    let mut labels = template["metadata"]["labels"].clone();
+    if !labels.is_object() {
+        labels = json!({});
+    }
+    labels[JOB_RUN_LABEL] = "manual".into();
     Some(json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
             "name": name,
-            "labels": template["metadata"]["labels"],
+            "labels": labels,
             "annotations": annotations,
             "ownerReferences": [{
                 "apiVersion": "batch/v1",
@@ -138,9 +146,31 @@ mod tests {
         });
         let job = job_of("report", &cronjob, "report-m1").unwrap();
         assert_eq!(job["spec"], spec);
-        assert_eq!(job["metadata"]["labels"], json!({ "a": "b" }));
+        assert_eq!(job["metadata"]["labels"]["a"], "b");
         assert_eq!(job["metadata"]["name"], "report-m1");
         assert!(job_of("x", &json!({}), "x-m1").is_none());
+    }
+
+    #[test]
+    fn the_job_carries_the_gateway_label_over_the_templates() {
+        let pod = json!({ "metadata": { "labels": { "app": "report" } } });
+        let cronjob = json!({
+            "metadata": { "uid": "u-1" },
+            "spec": { "jobTemplate": {
+                "metadata": { "labels": { "a": "b", JOB_RUN_LABEL: "scheduled" } },
+                "spec": { "template": pod },
+            } },
+        });
+        let job = job_of("report", &cronjob, "report-m1").unwrap();
+        let labels = json!({ "a": "b", JOB_RUN_LABEL: "manual" });
+        assert_eq!(job["metadata"]["labels"], labels);
+        assert_eq!(job["spec"]["template"], pod);
+        let bare = json!({ "spec": { "jobTemplate": { "spec": {} } } });
+        let job = job_of("report", &bare, "report-m1").unwrap();
+        assert_eq!(
+            job["metadata"]["labels"],
+            json!({ JOB_RUN_LABEL: "manual" })
+        );
     }
 
     #[test]
