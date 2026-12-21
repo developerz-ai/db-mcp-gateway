@@ -22,7 +22,7 @@
 
 把数据库 URL 交给 agent，这个凭据就会出现在笔记本电脑上、配置文件里、shell 历史里，以及 agent 随手回显出来的任何地方。要轮换它，就得先把每一份副本都找出来。而且它跑的每一条查询，都记不到任何人名下。
 
-**db-mcp-gateway 替你保管凭据。** 它是一个自托管的 MCP server，团队部署一次即可。开发者只要把 agent 指向一个 URL。网关通过你们现有的 SSO 验证身份，按经过 pull request 评审的权限逐条检查查询，并在返回任何结果之前，先提交一条只追加（append-only）的审计记录。
+**db-mcp-gateway 替你保管凭据。** 它是一个自托管的 MCP server，团队部署一次即可。开发者只要把 agent 指向一个 URL。网关通过你们现有的 SSO 验证用户，或通过服务令牌验证服务账号，按经过 pull request 评审的权限逐条检查查询，并在返回任何结果之前，先提交一条只追加（append-only）的审计记录。
 
 ## 拒绝本身就是产品
 
@@ -55,7 +55,7 @@ claude mcp add --transport http db-gateway --scope project https://db.internal.a
 | 支柱 | 含义 |
 |---|---|
 | **凭据永远不离开网关** | 笔记本上永远不会有数据库 URL。没有任何工具会返回它，也没有任何一行日志包含它。 |
-| **端到端的身份** | 每条查询都能追溯：SSO 用户 → 组 → 授权（grant）→ 审计记录。 |
+| **端到端的身份** | 查询从 SSO 用户或 `service:<name>` 服务账号身份，经权限追溯到审计记录。 |
 | **配置即代码** | 权限写在 YAML 里，通过 PR 评审。刻意不提供带内（in-band）管理界面。 |
 
 ---
@@ -81,7 +81,7 @@ claude mcp add --transport http db-gateway --scope project https://db.internal.a
 - **OIDC SSO**：支持任何符合 OIDC 标准的身份提供商（IdP），例如 Okta、Google Workspace、Entra、Authentik、Keycloak。agent 通过浏览器流程登录。
 - **默认只读，写入按授权单独开启**：每个数据库使用最小权限的角色；`query_write` 授权允许写数据（INSERT/UPDATE/DELETE），但从不允许改 schema。语句超时和行数上限在数据库层*和*网关层同时生效。
 - **权限写在 YAML 里**：按 组 × 服务器 × 数据库 × 操作 配置，每条授权可以带约束（`require_reason`、`row_limit`、`statement_timeout_ms`）。表和 schema 级别的范围限制由目标库的角色负责，不归授权管。权限通过 PR 评审，git 本身就提供完整的变更历史。
-- **同步审计日志**：记录用户、SQL、理由、行数、耗时和结果。审计写入在响应发出*之前*提交；写入失败，请求就失败。日志保存在网关的 Postgres 里，TTL 可配置，每小时清理一次；也可以选配 `stdout`/`syslog` 流式输出，接入现有的日志管道或 SIEM。归档到对象存储和 OTLP 流式输出属于[路线图第 4 阶段](website/docs/initial-idea/11-roadmap.md)，尚未发布。
+- **同步审计日志**：记录身份、SQL、提供的理由、行数、耗时和结果。审计写入在响应发出*之前*提交；写入失败，请求就失败。日志保存在网关的 Postgres 里，TTL 可配置，每小时清理一次；也可以选配 `stdout`/`syslog` 流式输出，接入现有的日志管道或 SIEM。归档到对象存储和 OTLP 流式输出属于[路线图第 4 阶段](website/docs/initial-idea/11-roadmap.md)，尚未发布。
 - **部署很朴素**：`docker pull`、一个 YAML 文件，再加一个存放网关自身状态的 Postgres。agent 查询的数据库就是你们现有的数据库；[本地快速上手](website/docs/deployment/quickstart.md#run-it-locally)还会顺带起一个用完即弃的目标库，不连任何真实数据也能端到端试用。不需要额外运维 agent 运行时、查询构建器或凭据保险库。
 
 [完整功能文档 →](website/docs/features.md)
@@ -95,7 +95,7 @@ claude mcp add --transport http db-gateway --scope project https://db.internal.a
 | **平台 / SRE** | 让 agent 访问数据库而不暴露凭据，撤销权限只需一个地方 |
 | **后端开发者** | 调试时能查生产库，笔记本上没有密码，每条查询都记在你名下 |
 | **数据 / 分析工程师** | 借助 agent，通过统一入口访问支持的目标库，资源限制已经生效 |
-| **安全 / 合规** | 每条查询都有 SSO 身份归属、强制记录查询理由，还有一条不用你自己搭的审计链路 |
+| **安全 / 合规** | 每条查询都有审计身份归属；适用的授权设置 `require_reason` 时必须提供理由，还有一条不用你自己搭的审计链路 |
 
 [详细使用场景 →](website/docs/use-cases.md)
 

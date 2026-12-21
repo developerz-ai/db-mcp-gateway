@@ -27,7 +27,7 @@ nobody.
 
 **db-mcp-gateway holds the credential instead.** It is a self-hosted MCP server
 your team deploys once. Developers point their agent at one URL. The gateway
-authenticates them through the SSO you already run, checks each query against
+authenticates users through your SSO or service accounts with service tokens, checks each query against
 permissions reviewed by pull request, and commits an append-only audit row
 before any result goes back.
 
@@ -70,7 +70,7 @@ another MCP client via
 | Pillar | What it means |
 |---|---|
 | **Credentials never leave the gateway** | No DB URL on a laptop, ever. No tool returns one. No log line contains one. |
-| **Identity end-to-end** | Every query traces SSO user → group → grant → audit row. |
+| **Identity end-to-end** | Queries trace an SSO user or `service:<name>` identity through permissions to an audit row. |
 | **Config-as-code** | Permissions live in YAML, reviewed by PR. No in-band admin UI, by design. |
 
 ---
@@ -108,7 +108,7 @@ hardware.
 - **OIDC SSO** — Any OIDC-compliant identity provider (e.g. Okta, Google Workspace, Entra, Authentik, Keycloak). Browser-flow login from the agent.
 - **Read-only by default, writes opt-in per grant** — per-database least-privilege roles; a `query_write` grant permits data writes (INSERT/UPDATE/DELETE), never schema changes. Statement timeouts and row caps enforced at the DB *and* gateway layer.
 - **Permissions in YAML** — group × server × database × action, with per-grant constraints (`require_reason`, `row_limit`, `statement_timeout_ms`). Table and schema scoping is the target-DB role's job, not a grant's. Reviewed by PR, with the full change history git already gives you.
-- **Synchronous audit log** — user, SQL, reason, row count, duration, outcome. The write commits *before* the response is sent; if it fails, the request fails. Retained in the gateway's Postgres with a configurable TTL and an hourly pruner, with optional `stdout`/`syslog` stream sinks for feeding an existing log pipeline or SIEM. Archive to object storage and OTLP streaming are [roadmap Phase 4](website/docs/initial-idea/11-roadmap.md), not shipped.
+- **Synchronous audit log** — identity, SQL, reason when supplied, row count, duration, outcome. The write commits *before* the response is sent; if it fails, the request fails. Retained in the gateway's Postgres with a configurable TTL and an hourly pruner, with optional `stdout`/`syslog` stream sinks for feeding an existing log pipeline or SIEM. Archive to object storage and OTLP streaming are [roadmap Phase 4](website/docs/initial-idea/11-roadmap.md), not shipped.
 - **Boring deployment** — `docker pull`, one YAML file, and one Postgres for the gateway's own state. The databases your agents query are your existing ones; the [local quickstart](website/docs/deployment/quickstart.md#run-it-locally) stands up a throwaway target too, so you can try it end to end without pointing at anything real. No agent runtime, no query builder, no credential vault to operate.
 
 [Complete feature documentation →](website/docs/features.md)
@@ -122,7 +122,7 @@ hardware.
 | **Platform / SRE** | Agent database access without credential exposure, and one place to revoke it |
 | **A backend developer** | Production queries for debugging with no password on your laptop, every one attributed to you |
 | **Data / analytics engineers** | Agent-assisted access to supported targets through one interface, with resource limits already enforced |
-| **Security / compliance** | Per-query SSO attribution, enforced reason logging, and an audit trail you did not have to build |
+| **Security / compliance** | Per-query audited identity, reasons required where the applicable grant sets `require_reason`, and an audit trail you did not have to build |
 
 [Detailed use cases →](website/docs/use-cases.md)
 
