@@ -283,7 +283,12 @@ fn a_name_the_locale_folds_is_the_same_name() {
     for (sql, want) in [
         ("SELECT pg_notİfy('c', 'p')", "pg_notify"),
         ("SELECT pg_termİnate_backend(1)", "pg_terminate_backend"),
-        ("SELECT query_to_xmlİ('x')", "query_to_xml*"),
+        ("SELECT dblİnk_exec('x')", "dblink*"),
+        ("SELECT pg_advİsory_lock(1)", "pg_advisory_*"),
+        (
+            "SELECT f.pg_termİnate_backend FROM abs(1) f",
+            "pg_terminate_backend",
+        ),
     ] {
         assert_eq!(
             is_read_only(sql),
@@ -291,6 +296,9 @@ fn a_name_the_locale_folds_is_the_same_name() {
             "{sql}"
         );
     }
-    assert!(is_read_only("SELECT * FROM pg_stat_actİvity").is_err());
+    assert_eq!(
+        is_read_only("SELECT * FROM pg_stat_actİvity"),
+        Err(GuardError::DeniedRelation("pg_stat_activity"))
+    );
     ok("SELECT İsim FROM müşteri");
 }

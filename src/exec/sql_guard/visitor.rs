@@ -8,7 +8,7 @@ use sqlparser::ast::{
 use std::ops::ControlFlow;
 
 use super::GuardError;
-use super::denylist::{denied_alias_call, denied_function, denied_schema};
+use super::denylist::{denied_alias_call, denied_function, denied_schema, same_name};
 
 /// Substructure guard, run once the top-level [`check_statement_shape`] has
 /// admitted the statement. Enforces four things via sqlparser's `Visit`
@@ -198,7 +198,7 @@ fn check_write_target(stmt: &Statement) -> Result<(), GuardError> {
     };
     if names
         .iter()
-        .any(|ident| ident.value.eq_ignore_ascii_case("pg_settings"))
+        .any(|ident| same_name(&ident.value, "pg_settings"))
     {
         return Err(GuardError::DeniedFunction("set_config"));
     }

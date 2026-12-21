@@ -191,7 +191,12 @@ pub(super) fn denied_relation(name: &str) -> Option<&'static str> {
 pub(super) fn denied_schema(name: &str) -> Option<&'static str> {
     DENIED_SCHEMAS
         .iter()
-        .find_map(|(schema, label)| schema.eq_ignore_ascii_case(&folded(name)).then_some(*label))
+        .find_map(|(schema, label)| same_name(name, schema).then_some(*label))
+}
+
+/// Whether Postgres may read `name` as `known`, a lower-case ASCII name.
+pub(super) fn same_name(name: &str, known: &str) -> bool {
+    folded(name).eq_ignore_ascii_case(known)
 }
 
 /// `name` as Postgres may read it. Beyond ASCII letters, a database with a
