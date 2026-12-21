@@ -10,18 +10,15 @@ struct Scripted {
     name: &'static str,
     latency_ms: f64,
     calls: Arc<Mutex<Vec<&'static str>>>,
-    fail_first: AtomicU64,
+    fail_first: u64,
+    served: AtomicU64,
 }
 
 #[async_trait]
 impl Path for Scripted {
     async fn run(&self, _shape: Shape, iteration: u64) -> Result<f64, String> {
         self.calls.lock().expect("not poisoned").push(self.name);
-        if self
-            .fail_first
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if self.served.fetch_add(1, Ordering::Relaxed) < self.fail_first {
             return Err("refused".to_string());
         }
         // A spread, so p50 and p95 are different numbers.
@@ -45,7 +42,8 @@ fn fleet(candidate_ms: f64, candidate_failures: u64) -> Fleet {
             name,
             latency_ms,
             calls: Arc::clone(&calls),
-            fail_first: AtomicU64::new(failures),
+            fail_first: failures,
+            served: AtomicU64::new(0),
         })
     };
     Fleet {

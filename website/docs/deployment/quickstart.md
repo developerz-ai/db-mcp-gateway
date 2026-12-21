@@ -144,6 +144,7 @@ The env→YAML unification is still pending, so these come from the environment,
 | `SESSION_CACHE_TTL_SECONDS` | `30` | Freshness window for the in-memory session cache. Bounds how long a revoked session stays honored on *other* HA replicas; `0` re-validates every request. Values above `300` are clamped to `300` with a `WARN`. See [auth & SSO](../initial-idea/04-auth-sso.md#session-tokens) |
 | `SENTRY_DSN` / `SENTRY_ENVIRONMENT` | unset (disabled) / `development` | GlitchTip/Sentry error tracking; every event passes a credential scrubber |
 | `RUST_LOG` | `info,sqlx::query=warn` | Log filter. Invalid directives are skipped. The `audit_stream` target always logs at INFO regardless |
+| `GIT_SHA` | `unknown` | The commit the image was built from; the published images set it, so you normally do not. Reported as `build_info{git_sha}` on `/metrics`. Anything but 7 to 40 hex characters reads as `unknown` |
 
 > **Shutdown.** On `SIGTERM` the gateway stops accepting work, gives in-flight requests up to 80 s (the 75 s `/mcp` request timeout + 5 s), waits up to 20 s for detached audit writes, then closes its request and background state-DB pools (≤ 10 s each). The `METRICS_BIND` listener serves until that is done. Set `terminationGracePeriodSeconds: 120` or more, or Kubernetes `SIGKILL`s a pod mid-drain.
 
@@ -467,7 +468,7 @@ Names are fixed — dashboards and alerts are written against them. No label car
 | `config_reload_last_success_timestamp` | gauge (unix seconds) | — (boot load or last successful SIGHUP reload) |
 | `config_info` | gauge (`1`) | `hash` (first 12 hex of the SHA-256 of the parsed config with every credential field (`password`, `write_password`, `token`, `tokens`) removed; `${…}` references are never resolved) |
 | `tls_cert_not_after_timestamp` | gauge (unix seconds) | — (the served leaf certificate; absent with `TLS_DISABLED`) |
-| `build_info` | gauge (`1`) | `version`, `git_sha` (`unknown` when the build had no `GIT_SHA`) |
+| `build_info` | gauge (`1`) | `version`, `git_sha` (`GIT_SHA` at run time, else at build time; `unknown` without either) |
 | `process_start_time_seconds` | gauge (unix seconds) | — (set at boot) |
 | `log_lines_dropped_total` | counter | — |
 
