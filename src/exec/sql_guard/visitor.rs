@@ -8,7 +8,7 @@ use sqlparser::ast::{
 use std::ops::ControlFlow;
 
 use super::GuardError;
-use super::denylist::{denied_function, denied_schema, denied_whole_row_call};
+use super::denylist::{denied_alias_call, denied_function, denied_schema, same_name};
 
 /// Substructure guard, run once the top-level [`check_statement_shape`] has
 /// admitted the statement. Enforces four things via sqlparser's `Visit`
@@ -198,21 +198,22 @@ fn check_write_target(stmt: &Statement) -> Result<(), GuardError> {
     };
     if names
         .iter()
-        .any(|ident| ident.value.eq_ignore_ascii_case("pg_settings"))
+        .any(|ident| same_name(&ident.value, "pg_settings"))
     {
         return Err(GuardError::DeniedFunction("set_config"));
     }
     Ok(())
 }
 
-/// `alias.name` passes the alias's whole row to `name`; with more parts,
-/// `t.col.name` passes a column's value — any one-argument call.
+/// `alias.name` passes the alias to `name`: a row, or the bare value of a
+/// function in FROM. `t.col.name` passes a column's value. Either is any
+/// one-argument call.
 fn check_compound_identifier(parts: &[Ident]) -> Result<(), GuardError> {
     let Some(last) = parts.last() else {
         return Ok(());
     };
     let denied = match parts.len() {
-        2 => denied_whole_row_call(&last.value),
+        2 => denied_alias_call(&last.value),
         _ => denied_function(&last.value),
     };
     match denied {

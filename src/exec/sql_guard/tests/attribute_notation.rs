@@ -44,9 +44,7 @@ fn denied_function_in_attribute_notation_rejected() {
 }
 
 /// `row.f` passes the whole row: a subquery shaped like the argument's
-/// composite type is enough to call a one-argument function. Exact names
-/// are refused here only when the function takes one row (`http`); a family
-/// is refused whatever it takes, since it also stands for names not listed.
+/// composite type is enough to call a one-argument function.
 #[test]
 fn denied_function_as_qualified_column_rejected() {
     for (sql, want) in [
@@ -65,6 +63,34 @@ fn denied_function_as_qualified_column_rejected() {
     }
 }
 
+/// The alias of a function in FROM stands for the bare value it returns, so
+/// every exact name is refused after a dot too.
+#[test]
+fn denied_function_after_the_alias_of_a_function_rejected() {
+    for name in [
+        "pg_read_file",
+        "pg_cancel_backend",
+        "pg_terminate_backend",
+        "pg_stat_get_activity",
+        "ts_stat",
+        "setseed",
+        "http_get",
+        "http_post",
+        "alter_job",
+        "unschedule",
+        "pg_notify",
+    ] {
+        denied_as(
+            &format!("SELECT f.{name} FROM generate_series(1, 2) f"),
+            name,
+        );
+        denied_as(
+            &format!("SELECT 1 FROM abs(1) f WHERE f.\"{name}\" IS NULL"),
+            name,
+        );
+    }
+}
+
 /// Three or more parts: `t.col.f` is `f(t.col)` — a call with the
 /// column's value, which any one-argument function accepts.
 #[test]
@@ -79,13 +105,12 @@ fn denied_function_after_a_column_rejected() {
     }
 }
 
-/// `alias.name` can only call `name` with the alias's whole row; an exact
-/// entry no single row can be passed to is an ordinary column there.
+/// `alias.name` passes one argument, so an ordinary word whose function takes
+/// more can only be a column there.
 #[test]
 fn qualified_column_named_like_a_multi_argument_function_allowed() {
-    ok("SELECT r.invoke, t.pg_notify, t.set_config FROM r JOIN t ON true");
-    ok("SELECT t.pg_read_file, t.http_get, t.schedule FROM t");
-    ok("SELECT 1 FROM t WHERE t.setseed > 0 ORDER BY t.ts_stat");
+    ok("SELECT r.invoke, t.treat FROM r JOIN t ON true");
+    ok("SELECT 1 FROM t WHERE t.schedule > 0 ORDER BY t.schedule");
 }
 
 #[test]
