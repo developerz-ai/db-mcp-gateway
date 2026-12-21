@@ -250,3 +250,47 @@ fn denied_in_grouping_sets_rejected() {
         "pg_read_file",
     );
 }
+
+/// Functions of extensions that run SQL of their own, start work that
+/// outlives the call, or change the session.
+#[test]
+fn extension_functions_outside_the_guard_rejected() {
+    for (call, want) in [
+        ("run_command_on_workers('SELECT 1')", "run_command_on_*"),
+        ("run_command_on_all_nodes('SELECT 1')", "run_command_on_*"),
+        (
+            "master_run_on_worker('{}', '{}', '{}', false)",
+            "master_run_on_worker",
+        ),
+        ("autoprewarm_start_worker()", "autoprewarm_*"),
+        ("autoprewarm_dump_now()", "autoprewarm_*"),
+        ("yb_query_diagnostics(1)", "yb_query_diagnostics"),
+        ("set_limit(0.1)", "set_limit"),
+    ] {
+        for sql in [format!("SELECT {call}"), format!("SELECT * FROM {call} f")] {
+            assert_eq!(
+                is_read_only(&sql),
+                Err(GuardError::DeniedFunction(want)),
+                "{sql}"
+            );
+        }
+    }
+}
+
+/// A Turkish single-byte locale folds `İ` to `i` in an unquoted name.
+#[test]
+fn a_name_the_locale_folds_is_the_same_name() {
+    for (sql, want) in [
+        ("SELECT pg_notİfy('c', 'p')", "pg_notify"),
+        ("SELECT pg_termİnate_backend(1)", "pg_terminate_backend"),
+        ("SELECT query_to_xmlİ('x')", "query_to_xml*"),
+    ] {
+        assert_eq!(
+            is_read_only(sql),
+            Err(GuardError::DeniedFunction(want)),
+            "{sql}"
+        );
+    }
+    assert!(is_read_only("SELECT * FROM pg_stat_actİvity").is_err());
+    ok("SELECT İsim FROM müşteri");
+}
