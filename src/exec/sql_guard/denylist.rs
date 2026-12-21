@@ -1,5 +1,7 @@
 //! The names the guard refuses whatever the Postgres role may do.
 
+use std::borrow::Cow;
+
 /// Functions the gateway always blocks, regardless of the Postgres role's
 /// privileges. Matched case-insensitively on the last name component, so a
 /// schema-qualified call (`pg_catalog.pg_read_file`) is caught too.
@@ -39,11 +41,11 @@
 ///   text) and `table_import_from_s3`. Exact names, not an `http*` family:
 ///   a column named `http_status` is ordinary.
 ///
-/// `alias.name` is a call of `name` with the alias's whole row when no such
-/// column exists, so a two-part column reference is checked too — against
-/// the families and the [`Denied::WholeRow`] names only. An exact name whose
-/// signature cannot take one row (`pg_notify(text, text)`,
-/// `pg_read_file(text)`) is an ordinary column there.
+/// `alias.name` is a call of `name` when the alias has no such column, so a
+/// two-part column reference is checked too. Its argument is not always a
+/// row: the alias of a function in FROM stands for the bare value returned,
+/// which any one-argument function takes. Only [`Denied::OrColumn`] names are
+/// left to be columns there.
 /// - messages to other sessions: `pg_notify` and `pg_logical_emit_message`
 ///   run in a read-only transaction and, on its commit, reach every
 ///   `LISTEN`er or logical-decoding consumer (job queues, CDC pipelines).
@@ -80,16 +82,23 @@ const DENIED_FUNCTIONS: &[Denied] = &[
     Denied::Exact("connectby"),
     Denied::Exact("xpath_table"),
     Denied::Prefix("pgr_", "pgr_*"),
+    // Citus: SQL text run on the nodes, over connections of its own.
+    Denied::Prefix("run_command_on_", "run_command_on_*"),
+    Denied::Exact("master_run_on_worker"),
+    // pg_prewarm: a background worker, and a file the server writes.
+    Denied::Prefix("autoprewarm_", "autoprewarm_*"),
+    Denied::Exact("yb_query_diagnostics"),
+    // pg_trgm's threshold, a session setting.
+    Denied::Exact("set_limit"),
     Denied::Prefix("pg_background_", "pg_background_*"),
-    Denied::Exact("schedule"),
+    Denied::OrColumn("schedule"),
     Denied::Exact("schedule_in_database"),
     Denied::Exact("alter_job"),
     Denied::Exact("unschedule"),
     Denied::Exact("query_export_to_s3"),
     Denied::Exact("table_import_from_s3"),
-    Denied::Exact("invoke"),
-    // `http(http_request)`: a subquery row coerces to the request type.
-    Denied::WholeRow("http"),
+    Denied::OrColumn("invoke"),
+    Denied::Exact("http"),
     Denied::Exact("http_get"),
     Denied::Exact("http_post"),
     Denied::Exact("http_put"),
@@ -112,7 +121,7 @@ const DENIED_FUNCTIONS: &[Denied] = &[
     Denied::Exact("pg_prepared_statement"),
     Denied::Exact("yb_pg_stat_get_queries"),
     // `TREAT(x AS f)` calls `f`.
-    Denied::Exact("treat"),
+    Denied::OrColumn("treat"),
 ];
 
 /// Relations the gateway never reads for a caller: each row is another
@@ -136,6 +145,8 @@ const DENIED_RELATIONS: &[Denied] = &[
     Denied::Exact("citus_stat_statements"),
     Denied::Exact("aurora_stat_activity"),
     Denied::Exact("pg_show_plans"),
+    Denied::Exact("pg_show_plans_q"),
+    Denied::Exact("pg_stat_kcache_detail"),
     Denied::Exact("pg_store_plans"),
     Denied::Prefix("pg_qualstats", "pg_qualstats*"),
     Denied::Exact("job_run_details"),
@@ -151,9 +162,9 @@ const DENIED_SCHEMAS: &[(&str, &str)] = &[("cron", "cron.*")];
 #[derive(Debug, Clone, Copy)]
 enum Denied {
     Exact(&'static str),
-    /// An exact name whose function takes a single row, so `alias.name`
-    /// calls it with the alias's whole row.
-    WholeRow(&'static str),
+    /// An exact name that is also an ordinary word for a column, and that no
+    /// one-argument call reaches: `alias.name` can only be the column.
+    OrColumn(&'static str),
     /// `(prefix, label)` — the label is what the error reports.
     Prefix(&'static str, &'static str),
 }
@@ -163,12 +174,12 @@ pub(super) fn denied_function(name: &str) -> Option<&'static str> {
     DENIED_FUNCTIONS.iter().find_map(|d| d.matches(name))
 }
 
-/// The denylist entry `alias.name` falls under: the families and the
-/// [`Denied::WholeRow`] names — the calls a whole row can reach.
-pub(super) fn denied_whole_row_call(name: &str) -> Option<&'static str> {
+/// The denylist entry `alias.name` falls under: all but the
+/// [`Denied::OrColumn`] names.
+pub(super) fn denied_alias_call(name: &str) -> Option<&'static str> {
     DENIED_FUNCTIONS
         .iter()
-        .filter(|d| !matches!(d, Denied::Exact(_)))
+        .filter(|d| !matches!(d, Denied::OrColumn(_)))
         .find_map(|d| d.matches(name))
 }
 
@@ -180,14 +191,30 @@ pub(super) fn denied_relation(name: &str) -> Option<&'static str> {
 pub(super) fn denied_schema(name: &str) -> Option<&'static str> {
     DENIED_SCHEMAS
         .iter()
-        .find_map(|(schema, label)| schema.eq_ignore_ascii_case(name).then_some(*label))
+        .find_map(|(schema, label)| same_name(name, schema).then_some(*label))
+}
+
+/// Whether Postgres may read `name` as `known`, a lower-case ASCII name.
+pub(super) fn same_name(name: &str, known: &str) -> bool {
+    folded(name).eq_ignore_ascii_case(known)
+}
+
+/// `name` as Postgres may read it. Beyond ASCII letters, a database with a
+/// single-byte encoding folds what its locale does: in a Turkish one `İ` is
+/// an upper-case `i`.
+fn folded(name: &str) -> Cow<'_, str> {
+    if name.is_ascii() {
+        return name.into();
+    }
+    name.replace('İ', "i").into()
 }
 
 impl Denied {
     /// The name to report if `name` matches this entry.
     fn matches(self, name: &str) -> Option<&'static str> {
+        let name = &*folded(name);
         match self {
-            Self::Exact(exact) | Self::WholeRow(exact) => {
+            Self::Exact(exact) | Self::OrColumn(exact) => {
                 exact.eq_ignore_ascii_case(name).then_some(exact)
             }
             Self::Prefix(prefix, label) => name

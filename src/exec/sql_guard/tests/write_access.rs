@@ -170,6 +170,9 @@ fn write_mode_rejects_updating_pg_settings() {
         "UPDATE ONLY PG_SETTINGS SET setting = 'x'",
         "UPDATE ONLY (pg_catalog.pg_settings) SET setting = 'x'",
         r#"UPDATE "pg_settings" SET setting = 'x'"#,
+        // As a Turkish single-byte locale folds it.
+        "UPDATE pg_settİngs SET setting = 'x'",
+        "UPDATE ONLY (pg_catalog.PG_SETTİNGS) SET setting = 'x'",
         "EXPLAIN UPDATE pg_settings SET setting = 'x'",
     ] {
         rejected_write_denied(sql, "set_config");

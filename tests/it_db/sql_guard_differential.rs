@@ -153,6 +153,28 @@ const HIDDEN_CALLS: &[(&str, &str)] = &[
         "pg_cancel_backend",
     ),
     ("SELECT (1).lo_creat", "lo_creat"),
+    // So is a name after the alias of a function in FROM: the alias stands
+    // for the bare value the function returns.
+    (
+        "SELECT pid.pg_terminate_backend FROM generate_series(0, 0) AS pid",
+        "pg_terminate_backend",
+    ),
+    (
+        "SELECT p.pg_cancel_backend FROM unnest(ARRAY[0]) p(x)",
+        "pg_cancel_backend",
+    ),
+    (
+        "SELECT s.setseed FROM unnest(ARRAY[0.5::float8]) s",
+        "setseed",
+    ),
+    (
+        "SELECT f.pg_read_file FROM unnest(ARRAY['PG_VERSION'::text]) f",
+        "pg_read_file",
+    ),
+    (
+        "SELECT q.ts_stat FROM unnest(ARRAY['SELECT to_tsvector(''a'')'::text]) q",
+        "ts_stat",
+    ),
     (r#"SELECT U&"\0070g_backend_pid"()"#, "pg_backend_pid"),
 ];
 
@@ -218,22 +240,55 @@ async fn from_clause_calls_enter_the_comparison() {
     );
 }
 
-/// `alias.name` calls `name` with the alias's whole row — but only a
-/// function that takes a row: the guard admits these qualified columns
-/// because Postgres finds no call in them (`row_to_json` is the control).
+/// `x.name` calls any function that takes one argument, so the names the
+/// guard lets through after a dot must be none of those. Held against every
+/// function the target has: one refused as `name(…)` is refused as `x.name`.
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn whole_row_notation_reaches_only_row_arguments() {
+async fn every_denied_function_of_one_argument_is_denied_after_a_dot() {
     let mut conn = connect().await;
-    for sql in [
-        "SELECT t.setseed FROM (SELECT 0.5::float8) t",
-        "SELECT t.pg_notify FROM (SELECT 'c'::text, 'p'::text) t",
-        "SELECT t.pg_read_file FROM (SELECT 'f'::text) t",
-        "SELECT t.set_config FROM (SELECT 'a'::text, 'b'::text, false) t",
-    ] {
-        assert_eq!(is_read_only(sql), Ok(()), "must stay admitted: {sql:?}");
-        let reading = as_postgres_reads(&mut conn, sql).await;
-        assert_eq!(reading, None, "Postgres resolved a call in {sql:?}");
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT quote_ident(proname) FROM pg_proc \
+         WHERE prokind = 'f' AND pronargs > 0 \
+         AND (pronargs - pronargdefaults <= 1 OR (provariadic <> 0 AND pronargs = 2))",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .expect("the catalog lists its functions");
+    let denied: Vec<&String> = names
+        .iter()
+        .filter(|name| is_read_only(&format!("SELECT {name}(1)")).is_err())
+        .collect();
+    assert!(denied.len() >= 30, "only {denied:?} are denied");
+    for name in denied {
+        for sql in [
+            format!("SELECT x.{name} FROM abs(1) x"),
+            format!("SELECT t.x.{name} FROM t"),
+            format!("SELECT (1).{name}"),
+        ] {
+            assert!(is_read_only(&sql).is_err(), "must be refused: {sql:?}");
+        }
+    }
+}
+
+/// The names let through after a dot: Postgres finds no call in them, since
+/// no function of that name takes one argument. `row_to_json` is the control.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn names_admitted_after_a_dot_are_columns_to_postgres() {
+    let mut conn = connect().await;
+    for name in ["schedule", "invoke", "treat"] {
+        let call = format!("SELECT x.{name} FROM unnest(ARRAY['a'::text]) x");
+        assert_eq!(is_read_only(&call), Ok(()), "must stay admitted: {call:?}");
+        let reading = as_postgres_reads(&mut conn, &call).await;
+        assert_eq!(reading, None, "Postgres resolved a call in {call:?}");
+
+        let column = format!("SELECT x.{name} FROM (SELECT 1 AS {name}) x");
+        assert_eq!(is_read_only(&column), Ok(()));
+        let reading = as_postgres_reads(&mut conn, &column)
+            .await
+            .expect("the target accepts a column of that name");
+        assert_same_reading(&column, &reading);
     }
     let control = "SELECT t.row_to_json FROM (SELECT 1 AS a) t";
     let reading = as_postgres_reads(&mut conn, control)
