@@ -4,8 +4,8 @@
 # FULLY AI-MAINTAINED, on the same posture as developerz-ai/wurk (owner, 2026-11-14: no human
 # maintenance unless we add new features). For everyone, org members, collaborators and the
 # dependency bots alike, the agent triages, answers, reviews, declines with a reason, merges on green
-# and closes what has stalled on its reporter or author. A human is asked only for a breaking change
-# (`escalate`) and the platform's hardcoded asks (security reports, license, CLA).
+# and closes what has stalled on its reporter or author. A human is asked only for the platform's
+# hardcoded asks (security reports, license, CLA): `escalate` holds no category.
 #
 # CLAUDE.md is the authority and this file never relaxes it. Its five non-negotiables (credentials
 # never leave the gateway, every DB call traces to an SSO-verified identity, read-only by default,
@@ -60,8 +60,8 @@ pr:
   required_checks:
     - "gate"
   auto_merge: true
-  # Every author's PR is reviewed, babysat and merged on green, except what `escalate` holds for a
-  # human and what `non_goals` declines. Whether an author is outside is the
+  # Every author's PR is reviewed, babysat and merged on green, except what `non_goals` declines and
+  # what the platform itself asks a human about. Whether an author is outside is the
   # platform's read of their real repo permission, never `author_association`.
   auto_merge_scope: any
   require_review: true

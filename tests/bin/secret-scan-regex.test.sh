@@ -24,7 +24,7 @@ PASS=0
 FAIL=0
 FAILED_ASSERTIONS=()
 
-# Assert $2 matches the anchored pattern (the guard SHOULD catch it).
+# Assert $2 holds a match of the unanchored pattern (the guard SHOULD catch it).
 assert_match() {
   local name="$1" value="$2"
   if [[ "$value" =~ $PATTERN ]]; then

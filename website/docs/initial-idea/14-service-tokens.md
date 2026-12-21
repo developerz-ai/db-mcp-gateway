@@ -183,11 +183,11 @@ about tokens is callable over HTTP — the lifecycle is GitOps:
   Committed config is also guarded at the CI layer: the `secret-scan` job in `.github/workflows/ci.yml` runs
   `bin/secret-scan` over the git index — every tracked file's contents (not
   just YAML), every tracked file name and every symlink target — and FAILS on
-  any literal `dbmcp_svc_<64hex>` token (test fixtures under `tests/**` are
-  excluded); `.githooks/pre-commit` runs the same script over the staged change.
-  It is ADVISORY — it fails the job on every PR, but does not by itself
-  block a merge until made a required branch-protection check (#190
-  follow-up).
+  any literal `dbmcp_svc_<64hex>` token. No path is exempt; under `tests/` a
+  plain dummy passes (32 equal digits in a row, which no generated token has).
+  `.githooks/pre-commit` runs the same script over the staged change. A failed
+  scan blocks the merge and the image: the required `gate` check and the
+  publishing job both need it.
 - **Rotate** — same name, overlap window, no audit-identity change. An
   account carries either one `token:` or a `tokens:` list (setting both,
   neither, or an empty list aborts boot); every entry of the list follows
