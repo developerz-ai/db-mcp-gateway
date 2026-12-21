@@ -1,64 +1,60 @@
 #!/usr/bin/env bash
-# benchmarks/load_gate.sh — fail when a harness run regressed against a stored
-# baseline taken on the same runner class.
+# benchmarks/load_gate.sh — decide over the paired results of several runners.
 #
-#   ./benchmarks/load_gate.sh RESULT.json BASELINE.json
+#   ./benchmarks/load_gate.sh RESULT.json...
 #
-# Gates per shape on what the gateway ADDS, not on absolute latency: the
-# overhead deltas (gateway minus direct, p50 and p95) subtract most of the
-# host's own speed, and the gateway's peak RSS. Any gateway error fails.
-# A shape whose two direct baselines disagree by more than MAX_DRIFT_PCT was
-# measured on a noisy host: it is reported as inconclusive and not gated —
-# but a run with no conclusive shape at all fails, so a permanently noisy
-# runner cannot pass silently.
+# Each result comes from `gateway_overhead.sh --reference`: the reference and
+# the candidate gateway measured side by side on one host, already judged there
+# (benchmarks/harness/verdict.rs holds the thresholds and why). Nothing here
+# compares milliseconds between hosts. A path that is not a file is a runner
+# that died; it counts against the gate like any result that is not a pass.
 #
-# Tunables (env): TOLERANCE_PCT (default 50) — allowed growth over baseline;
-# MAX_DRIFT_PCT (default 25). Requires jq.
+# Exit 0: a majority passed. Exit 1: a majority regressed, or no majority —
+# the two print different messages, because the second means "measure again",
+# not "find the slow commit". Requires jq.
 set -euo pipefail
 
-RESULT=${1:?usage: load_gate.sh RESULT.json BASELINE.json}
-BASELINE=${2:?usage: load_gate.sh RESULT.json BASELINE.json}
-TOLERANCE_PCT=${TOLERANCE_PCT:-50}
-MAX_DRIFT_PCT=${MAX_DRIFT_PCT:-25}
+[[ $# -gt 0 ]] || { echo 'usage: load_gate.sh RESULT.json...' >&2; exit 2; }
 
-# One line per shape: shape, verdict, detail. jq does the arithmetic so the
-# comparison has exactly one definition.
-verdicts=$(jq -r \
-  --slurpfile base "$BASELINE" \
-  --argjson tol "$TOLERANCE_PCT" \
-  --argjson drift "$MAX_DRIFT_PCT" '
-  ($base[0].measurements | map({key: .shape, value: .}) | from_entries) as $b
-  | .measurements[]
-  | . as $m
-  | ($b[$m.shape]) as $old
-  | (1 + $tol / 100) as $limit
-  | if $old == null then "\($m.shape)\tnew\tno baseline for this shape"
-    elif $m.gateway_errors > 0 then "\($m.shape)\tfail\t\($m.gateway_errors) gateway errors"
-    elif ($m.baseline_drift_pct | fabs) > $drift then
-      "\($m.shape)\tinconclusive\tdirect baselines drifted \($m.baseline_drift_pct | floor)%"
-    else
-      [ ["p50 overhead ms", $m.overhead.p50_delta_ms, $old.overhead.p50_delta_ms],
-        ["p95 overhead ms", $m.overhead.p95_delta_ms, $old.overhead.p95_delta_ms],
-        ["peak RSS bytes", $m.gateway_resources.peak_rss_bytes,
-                           $old.gateway_resources.peak_rss_bytes] ]
-      | map(select(.[2] > 0 and .[1] > .[2] * $limit))
-      | if length == 0 then "\($m.shape)\tpass\twithin \($tol)% of baseline"
-        else "\($m.shape)\tfail\t" + (map("\(.[0]) \(.[1]) > \(.[2]) +\($tol)%") | join("; "))
-        end
-    end
-' "$RESULT")
+passed=0
+regressed=0
+for result in "$@"; do
+  echo "### $(basename "$result" .json)"
+  echo
+  if [[ ! -f $result ]]; then
+    printf 'no result (the measuring run failed)\n\n'
+    continue
+  fi
+  jq -r '
+    def x: if . == null then "?" else (. * 100 | round / 100 | tostring) end;
+    def mib: . / 1048576 | round | tostring;
+    "\(.environment.cpu_model), candidate `\(.environment.git_commit[:7])` against reference `\(.reference[:7])`, \(.rounds) rounds: **\(.verdict)**",
+    "",
+    "| shape | metric | reference | candidate | ratio | 95% interval | verdict |",
+    "|---|---|---|---|---|---|---|",
+    (.shapes[] | .shape as $shape
+      | (.overhead[]
+          | "| \($shape) | \(.percentile) overhead | \(.reference_ms | x) ms | \(.candidate_ms | x) ms | \(.ratio.median | x) | \(.ratio.low | x) – \(.ratio.high | x) | \(.verdict)\(if .must_conclude then "" else " (advisory unless regressed)" end) |"),
+        (select(.reference_errors + .candidate_errors > 0)
+          | "| \($shape) | failed requests | \(.reference_errors) | \(.candidate_errors) | | | \(.first_error) |")),
+    (.peak_rss | "| all | peak RSS | \(.reference_bytes | mib) MiB | \(.candidate_bytes | mib) MiB | \(.ratio | x) | | \(.verdict) |"),
+    ""
+  ' "$result"
+  case $(jq -r .verdict "$result") in
+    pass) passed=$((passed + 1)) ;;
+    regressed) regressed=$((regressed + 1)) ;;
+    inconclusive) ;;
+    *) echo "load gate: $result has no verdict" >&2; exit 2 ;;
+  esac
+done
 
-echo "| shape | verdict | detail |"
-echo "|---|---|---|"
-while IFS=$'\t' read -r shape verdict detail; do
-  echo "| ${shape} | ${verdict} | ${detail} |"
-done <<<"$verdicts"
-
-if grep -q $'\tfail\t' <<<"$verdicts"; then
-  echo "load gate: regression against $BASELINE" >&2
+tally="$passed of $# passed, $regressed regressed, $(($# - passed - regressed)) without a verdict"
+if ((passed * 2 > $#)); then
+  echo "load gate: PASS ($tally)"
+elif ((regressed * 2 > $#)); then
+  echo "load gate: REGRESSION ($tally)"
   exit 1
-fi
-if ! grep -qE $'\t(pass|new)\t' <<<"$verdicts"; then
-  echo "load gate: no conclusive measurement — every shape drifted" >&2
+else
+  echo "load gate: NO VERDICT ($tally) — too noisy or incomplete to rule a regression out; measure again"
   exit 1
 fi

@@ -5,6 +5,7 @@
 #   ./benchmarks/gateway_overhead.sh [--backend postgres|postgres-write|mongo] [--queries N]
 #       [--concurrent N] [--warmup N] [--instances N] [--mysql-rejection]
 #       [--resource-sample-ms N] [--db-name NAME] [--out PATH]
+#       [--reference REF [--rounds N]]
 #
 # Brings up the dev stack if it is not already running, boots a release build
 # of the real gateway against benchmarks/gateway.bench.yaml, runs the harness,
@@ -27,6 +28,12 @@
 # scaling — the load generator, the gateways and the database all share the
 # same cores. The harness labels it as such.
 #
+# `--reference REF` answers a different question: is this checkout slower than
+# commit REF? REF's gateway is built from `git archive` (its own toolchain, its
+# own target directory) and both gateways run side by side, interleaved, each
+# on a throwaway database in the dev stack's state-db (their migrations may
+# differ). The result carries a verdict; `load_gate.sh` reads it.
+#
 # `--mysql-rejection` adds a check that the gateway refuses a `kind: mysql`
 # query target at boot (there is no mysql query adapter). It is reported in
 # its own section, never mixed into the performance numbers.
@@ -40,7 +47,10 @@
 # Requires: docker, cargo, curl, openssl. Nothing else — no k6, no wrk.
 set -euo pipefail
 
+ARGS=("$@")
 cd "$(dirname "$0")/.."
+# shellcheck source=bin/lib/queue.sh
+. bin/lib/queue.sh
 
 QUERIES=2000
 CONCURRENT=8
@@ -54,6 +64,8 @@ INSTANCES=1
 DB_NAME=app
 RESOURCE_SAMPLE_MS=1000
 MYSQL_REJECTION=0
+REFERENCE=""
+ROUNDS=20
 
 # The bench YAML declares both targets; the harness picks the one it measures
 # via `--server`.
@@ -67,6 +79,12 @@ GATEWAY_BASE_PORT=8899
 # 127.0.0.1:9090). Instances sharing one host need one port each, or every
 # instance after the first fails to boot. Instance i binds base+i.
 METRICS_BASE_PORT=9899
+# The reference gateway of a paired run, clear of any instance's ports.
+REFERENCE_PORT=8898
+REFERENCE_METRICS_PORT=9898
+REFERENCE_DIR=target/bench-reference
+STATE_DB_REFERENCE=bench_reference
+STATE_DB_CANDIDATE=bench_candidate
 
 # Config declaring a `kind: mysql` query target. Never booted as a working
 # target — it exists so the harness can prove the boot-time rejection.
@@ -106,6 +124,11 @@ Options:
                             (default: 1000)
   --mysql-rejection         Also verify that a `kind: mysql` query target is
                             refused at boot, reported in its own section
+  --reference REF           Compare this checkout's gateway with commit REF's,
+                            interleaved on this host, instead of measuring the
+                            overhead. One instance, no --mysql-rejection
+  --rounds N                Rounds --queries is spread over in a --reference
+                            run (default: 20, at least 6)
   -h, --help                Print this help and exit
 
 Backends:
@@ -161,6 +184,10 @@ while [[ $# -gt 0 ]]; do
       BACKEND_SET="--backend"
       shift 2 ;;
     --mysql-rejection) MYSQL_REJECTION=1; shift ;;
+    --reference)
+      [[ -n "${2:-}" ]] || { echo "--reference needs a commit" >&2; exit 2; }
+      REFERENCE="$2"; shift 2 ;;
+    --rounds)     ROUNDS="$2"; shift 2 ;;
     -h|--help)    usage; exit 0 ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
@@ -171,8 +198,13 @@ if ! [[ "$INSTANCES" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 if ! [[ "$QUERIES" =~ ^[0-9]+$ ]] || ! [[ "$CONCURRENT" =~ ^[0-9]+$ ]] \
-   || ! [[ "$WARMUP" =~ ^[0-9]+$ ]] || ! [[ "$RESOURCE_SAMPLE_MS" =~ ^[0-9]+$ ]]; then
-  echo "--queries/--concurrent/--warmup/--resource-sample-ms must be integers" >&2
+   || ! [[ "$WARMUP" =~ ^[0-9]+$ ]] || ! [[ "$RESOURCE_SAMPLE_MS" =~ ^[0-9]+$ ]] \
+   || ! [[ "$ROUNDS" =~ ^[0-9]+$ ]]; then
+  echo "--queries/--concurrent/--warmup/--resource-sample-ms/--rounds must be integers" >&2
+  exit 2
+fi
+if [[ -n "$REFERENCE" ]] && { [[ "$INSTANCES" -ne 1 ]] || [[ "$MYSQL_REJECTION" -eq 1 ]]; }; then
+  echo "--reference compares one gateway with one gateway: no --instances, no --mysql-rejection" >&2
   exit 2
 fi
 
@@ -193,9 +225,26 @@ case "$BACKEND" in
   *)              SERVER="$SERVER_TARGET" ;;
 esac
 
+# A benchmark next to someone else's build measures the build, and the seed
+# drops and recreates tables other suites' databases share.
+queue_heavy_reexec benchmarks/gateway_overhead.sh "${ARGS[@]+"${ARGS[@]}"}"
+queue_lock heavy "benchmarks/gateway_overhead.sh"
+queue_lock db "benchmarks/gateway_overhead.sh"
+
 STACK_WAS_UP=0
 MONGO_STARTED_BY_US=0
+STATE_DBS_CREATED=0
 GATEWAY_PIDS=()
+
+state_psql() {
+  "${COMPOSE[@]}" exec -T state-db psql -U "${STATE_DB_USER:-gateway}" \
+    -d "${STATE_DB_NAME:-gateway}" -qAt -v ON_ERROR_STOP=1 "$@"
+}
+
+drop_state_dbs() {
+  state_psql -c "DROP DATABASE IF EXISTS $STATE_DB_REFERENCE WITH (FORCE)" \
+    -c "DROP DATABASE IF EXISTS $STATE_DB_CANDIDATE WITH (FORCE)"
+}
 
 cleanup() {
   local status=$?
@@ -211,7 +260,12 @@ cleanup() {
   if [[ "$STACK_WAS_UP" -eq 0 ]]; then
     echo "-- tearing down the dev stack this run started"
     bin/dev down >/dev/null 2>&1 || true
-  elif [[ "$MONGO_STARTED_BY_US" -eq 1 ]]; then
+    exit "$status"
+  fi
+  if [[ "$STATE_DBS_CREATED" -eq 1 ]]; then
+    drop_state_dbs >/dev/null 2>&1 || true
+  fi
+  if [[ "$MONGO_STARTED_BY_US" -eq 1 ]]; then
     # The stack was already up but the mongo container was not part of it.
     # Stop just that container — the rest of the stack is not ours.
     echo "-- stopping the mongo container this run started"
@@ -252,8 +306,10 @@ else
     echo "-- starting the mongo container"
     # The ownership flag is set BEFORE `up`: under `set -e`, a container that
     # starts but fails the `--wait` health check would otherwise exit here
-    # with the flag unset and leak a running container past cleanup.
-    MONGO_STARTED_BY_US=1 "${COMPOSE[@]}" up -d --wait target-mongo >/dev/null
+    # with the flag unset and leak a running container past cleanup. On its
+    # own line: as a prefix to the command it would reach only the command.
+    MONGO_STARTED_BY_US=1
+    "${COMPOSE[@]}" up -d --wait target-mongo >/dev/null
   fi
 
   echo "-- waiting for Mongo"
@@ -286,7 +342,10 @@ export SESSION_SIGNING_KEY
 # never contacted.
 export OIDC_ISSUER="${OIDC_ISSUER:-http://127.0.0.1:9}"
 export OIDC_CLIENT_ID="${OIDC_CLIENT_ID:-bench}"
-export STATE_DB_URL="${STATE_DB_URL:-postgres://gateway:gateway-dev-only@localhost:5433/gateway}"
+# Ask compose for the port: `.env` may publish state-db somewhere else.
+state_db_port="$("${COMPOSE[@]}" port state-db 5432)"
+state_db_server="postgres://${STATE_DB_USER:-gateway}:${STATE_DB_PASSWORD:-gateway-dev-only}@localhost:${state_db_port##*:}"
+export STATE_DB_URL="${STATE_DB_URL:-${state_db_server}/${STATE_DB_NAME:-gateway}}"
 export BENCH_DIRECT_URL="${BENCH_DIRECT_URL:-postgres://app:app-dev-only@localhost:5434/app}"
 # Dev credential already public in docker-compose.dev.yml — the mongo
 # container's root user, verified against `admin`.
@@ -298,6 +357,25 @@ export RUST_LOG="${RUST_LOG:-warn}"
 echo "-- building release gateway + harness"
 cargo build --release --quiet
 cargo build --release --quiet --features bench-harness --bin bench-harness
+
+if [[ -n "$REFERENCE" ]]; then
+  # A shallow CI checkout has only its own commit.
+  git cat-file -e "$REFERENCE^{commit}" 2>/dev/null \
+    || git fetch --quiet --depth 1 origin "$REFERENCE"
+  REFERENCE="$(git rev-parse --verify "$REFERENCE^{commit}")"
+  echo "-- building the reference gateway ($REFERENCE)"
+  rm -rf "$REFERENCE_DIR/tree"
+  mkdir -p "$REFERENCE_DIR/tree"
+  git archive "$REFERENCE" | tar -x -C "$REFERENCE_DIR/tree"
+  # From inside the tree, so its own rust-toolchain.toml picks the compiler
+  # that commit shipped with.
+  (cd "$REFERENCE_DIR/tree" && CARGO_TARGET_DIR=../target \
+    cargo build --release --locked --quiet --bin db-mcp-gateway)
+  STATE_DBS_CREATED=1
+  drop_state_dbs
+  state_psql -c "CREATE DATABASE $STATE_DB_REFERENCE" -c "CREATE DATABASE $STATE_DB_CANDIDATE"
+  STATE_DB_URL="$state_db_server/$STATE_DB_CANDIDATE"
+fi
 
 GATEWAY_URLS=()
 for i in $(seq 0 $((INSTANCES - 1))); do
@@ -319,6 +397,17 @@ for i in $(seq 0 $((INSTANCES - 1))); do
     ./target/release/db-mcp-gateway --config benchmarks/gateway.bench.yaml &
   GATEWAY_PIDS+=($!)
 done
+GATEWAY_PORTS=()
+for i in $(seq 0 $((INSTANCES - 1))); do GATEWAY_PORTS+=($((GATEWAY_BASE_PORT + i))); done
+if [[ -n "$REFERENCE" ]]; then
+  echo "-- booting the reference gateway on 127.0.0.1:${REFERENCE_PORT}"
+  GATEWAY_BIND="127.0.0.1:${REFERENCE_PORT}" \
+  METRICS_BIND="127.0.0.1:${REFERENCE_METRICS_PORT}" \
+  STATE_DB_URL="$state_db_server/$STATE_DB_REFERENCE" \
+    "$REFERENCE_DIR/target/release/db-mcp-gateway" --config benchmarks/gateway.bench.yaml &
+  GATEWAY_PIDS+=($!)
+  GATEWAY_PORTS+=("$REFERENCE_PORT")
+fi
 
 # PID check first — an /healthz reply from a stale process on port 8899 must
 # not satisfy readiness for a gateway that already exited.
@@ -327,9 +416,9 @@ done
 # hang on a stalled socket for far longer than one iteration, blowing past the
 # advertised 60 s bound. `--connect-timeout` caps the TCP handshake, `--max-time`
 # caps the whole request; a single stalled probe can no longer wedge the loop.
-for i in $(seq 0 $((INSTANCES - 1))); do
+for i in "${!GATEWAY_PIDS[@]}"; do
   pid="${GATEWAY_PIDS[$i]}"
-  port=$((GATEWAY_BASE_PORT + i))
+  port="${GATEWAY_PORTS[$i]}"
   gateway_ready=0
   deadline=$(( $(date +%s) + 60 ))
   while (( $(date +%s) < deadline )); do
@@ -352,7 +441,7 @@ done
 # Best-effort channel for the harness's resource sampler: the PIDs of the
 # gateway processes this run started. The harness may also discover them from
 # the listening ports; this is a convenience, not a contract.
-BENCH_GATEWAY_PIDS="$(IFS=,; echo "${GATEWAY_PIDS[*]}")"
+BENCH_GATEWAY_PIDS="$(IFS=,; echo "${GATEWAY_PIDS[*]:0:INSTANCES}")"
 export BENCH_GATEWAY_PIDS
 
 HARNESS_ARGS=(
@@ -385,6 +474,15 @@ fi
 
 if [[ "$MYSQL_REJECTION" -eq 1 ]]; then
   HARNESS_ARGS+=(--mysql-rejection-config "$MYSQL_REJECTION_CONFIG")
+fi
+
+if [[ -n "$REFERENCE" ]]; then
+  export BENCH_REFERENCE_PID="${GATEWAY_PIDS[INSTANCES]}"
+  HARNESS_ARGS+=(
+    --reference "$REFERENCE"
+    --reference-gateway-url "http://127.0.0.1:${REFERENCE_PORT}"
+    --rounds "$ROUNDS"
+  )
 fi
 
 echo "-- measuring (backend=$BACKEND queries=$QUERIES concurrent=$CONCURRENT warmup=$WARMUP instances=$INSTANCES)"

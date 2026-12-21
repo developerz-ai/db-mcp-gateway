@@ -12,10 +12,10 @@
 # synchronous audit, permissions only by reviewed YAML or the audited admin API) are `non_goals`
 # below: a PR that weakens one is declined with the rule quoted, whoever opened it.
 #
-# The gate is the repo's `main-protection` ruleset, not this file: it requires `fmt`, `clippy`,
-# `test`, `audit` and `yugabyte`. Read it before trusting any sentence here about it:
-# `gh api repos/developerz-ai/db-mcp-gateway/rulesets`. A docs-only PR skips `clippy` and `test`
-# through a per-job `if:` in ci.yml, and GitHub counts a skipped required job as passed.
+# The gate is the repo's `main-protection` ruleset, not this file. From ci.yml it requires one check,
+# `gate`, which is green only when every quality job passed or was skipped on ci.yml's own order
+# (.github/scripts/ci_gate.py). Read the ruleset before trusting any sentence here about it:
+# `gh api repos/developerz-ai/db-mcp-gateway/rulesets`.
 version: 1
 
 # No `services:`: this repo brings its own. `bin/test` starts `docker-compose.dev.yml` itself (state
@@ -54,15 +54,11 @@ handoff:
 
 pr:
   wait_for_other_bots: []
-  # The `main-protection` ruleset's required checks, named so the agent knows which red check is
-  # the author's to fix. Re-check against the ruleset when either changes; this list is not the
-  # ruleset. `secret-scan` is advisory in ci.yml and not required.
+  # The `main-protection` ruleset's required check. Never name a job of ci.yml here: `test` runs as
+  # numbered shards, and a name that no longer exists is waited for forever. When `gate` is red, the
+  # failed job it lists is the author's to fix.
   required_checks:
-    - "fmt"
-    - "clippy"
-    - "test"
-    - "audit"
-    - "yugabyte"
+    - "gate"
   auto_merge: true
   # Every author's PR is reviewed, babysat and merged on green, except what `escalate` holds for a
   # human and what `non_goals` declines. Whether an author is outside is the

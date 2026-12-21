@@ -1,12 +1,13 @@
 name: load-gate
 
-# The benchmark harness against the dev stack it boots itself, compared with a
-# baseline taken on this same runner class — absolute numbers from another
-# host mean nothing here. Weekly, not per PR: a release build plus the full run
-# is ~15 minutes. Shared runners are noisy, so one run decides nothing: three
-# independent runners measure, and the gate fails only when at least two of
-# the three regressed (load_gate.sh also reports drifted shapes as
-# inconclusive instead of gating on them).
+# Did the gateway on `main` get slower than the reference commit? Both are
+# built and measured in the same job on the same machine, interleaved, and only
+# their ratio is judged (benchmarks/harness/verdict.rs). The fleet behind
+# `ubuntu-latest` mixes CPU models that differ by more than any regression
+# worth catching, so milliseconds from another run are never compared.
+# Weekly, not per PR: two release builds plus the run take a while. A runner
+# can still be too noisy to decide, so three independent ones measure and the
+# gate passes only when two of the three do (load_gate.sh).
 on:
   schedule:
     - cron: "30 6 * * 1"
@@ -25,14 +26,14 @@ env:
 jobs:
   measure:
     # One dead leg must not fail the run on its own: `verdict` counts a
-    # missing result as regressed and alone decides the 2-of-3.
+    # missing result as not passed and alone decides the 2-of-3.
     continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
         attempt: [1, 2, 3]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,54 +42,40 @@ jobs:
       # was evicted or a week stale by the next run, and saved another.
       - name: install pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install --no-self-update
-      - name: run the benchmark harness
-        run: ./benchmarks/gateway_overhead.sh --out "benchmarks/results/ci-latest-${{ matrix.attempt }}.json"
+      - name: measure main against the reference commit
+        env:
+          OUT: benchmarks/results/ci-latest-${{ matrix.attempt }}.json
+        run: |
+          ./benchmarks/gateway_overhead.sh \
+            --reference "$(cat benchmarks/baselines/reference-commit)" \
+            --queries 8000 --out "$OUT"
       - name: keep the result
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: load-gate-result-${{ matrix.attempt }}
           path: benchmarks/results/ci-latest-${{ matrix.attempt }}.json
 
-  # 2-of-3: a missing result (a measuring leg that died) counts as a failure,
-  # so two dead runners fail the gate rather than passing on one sample.
+  # 2-of-3: a missing result (a measuring leg that died) is not a pass, so two
+  # dead runners fail the gate rather than passing on one sample.
   verdict:
     needs: [measure]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    env:
-      BASELINE: benchmarks/baselines/ci-ubuntu-latest-postgres.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: benchmarks
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        # No artifact at all is three dead legs, which the gate itself reports.
+        continue-on-error: true
         with:
           pattern: load-gate-result-*
           path: results
           merge-multiple: true
-      - name: gate against the stored baseline (2 of 3)
+      - name: gate on the paired ratios (2 of 3)
         run: |
-          set -uo pipefail
-          if [[ ! -f "$BASELINE" ]]; then
-            {
-              echo '## load gate: baseline captured on this run'
-              echo "No \`$BASELINE\` yet. Commit one \`load-gate-result-*\` artifact"
-              echo "of this run as that file; later runs gate against it."
-            } | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          failed=0
-          for attempt in 1 2 3; do
-            result="results/ci-latest-$attempt.json"
-            echo "## load gate, run $attempt" >> "$GITHUB_STEP_SUMMARY"
-            if [[ ! -f "$result" ]]; then
-              echo "no result (the measuring run failed)" | tee -a "$GITHUB_STEP_SUMMARY"
-              failed=$((failed + 1))
-            elif ! ./benchmarks/load_gate.sh "$result" "$BASELINE" | tee -a "$GITHUB_STEP_SUMMARY"; then
-              failed=$((failed + 1))
-            fi
-          done
-          echo "load gate: $failed of 3 runs regressed" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$failed" -lt 2 ]
+          set -o pipefail
+          ./benchmarks/load_gate.sh results/ci-latest-{1,2,3}.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"

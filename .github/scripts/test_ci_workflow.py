@@ -1,0 +1,244 @@
+"""Pins what ci.yml's speed depends on and must not cost: the shards of `test`
+cover every test, the Rust cache week, the image layers a new commit keeps, and
+the steps that run work side by side still fail when any of it fails. Step
+scripts run verbatim, on stubbed tools."""
+
+import os
+import re
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CI_YML = os.path.join(HERE, "..", "workflows", "ci.yml")
+DOCKERFILE = os.path.join(HERE, "..", "..", "Dockerfile")
+
+# `date` at $NOW: the step's own `-d` words, if any, count from there.
+DATE = """#!/usr/bin/env bash
+relative=
+while (( $# )); do
+  case $1 in -u) ;; -d) relative=$2; shift ;; +*) format=$1 ;; esac
+  shift
+done
+exec /usr/bin/env -i /usr/bin/date -u -d "$NOW $relative" "$format"
+"""
+# `gh api …caches…`: $CACHED entries under the key asked for, or an API error.
+GH = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$CALLS"
+[[ -n ${CACHED:-} ]] || exit 1
+echo "$CACHED"
+"""
+# `docker buildx imagetools`: `create` fails for the registry in $BROKEN.
+DOCKER = """#!/usr/bin/env bash
+case "$*" in
+  *"imagetools create"*) [[ -z ${BROKEN:-} || $* != *"$BROKEN"* ]] ;;
+  *"imagetools inspect ghcr"*) echo '{"digest":"sha256:ghcr"}' ;;
+  *"imagetools inspect docr"*) echo '{"digest":"sha256:docr"}' ;;
+esac
+"""
+
+
+def workflow():
+    with open(CI_YML, encoding="utf-8") as f:
+        return f.read()
+
+
+def job(name):
+    """The text of one job of ci.yml (stdlib only, no YAML parser)."""
+    found = re.search(rf"^  {re.escape(name)}:\n((?:    .*\n|  #.*\n|\s*\n)*)", workflow(), re.M)
+    if not found:
+        raise AssertionError(f"ci.yml has no `{name}` job")
+    return found.group(1)
+
+
+def step(job_name, title):
+    """The `run: |` script of the step whose `name:` or `id:` is `title`."""
+    found = re.search(
+        rf"^      (?:- |  )(?:name|id): {re.escape(title)}\n(?:        .*\n)*?        run: \|\n((?:          .*\n|\s*\n)+)",
+        job(job_name),
+        re.M,
+    )
+    if not found:
+        raise AssertionError(f"`{job_name}` has no step `{title}` with a `run: |` script")
+    return textwrap.dedent(found.group(1))
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.calls = os.path.join(self.dir, "calls")
+        self.out = os.path.join(self.dir, "out")
+        os.mkdir(os.path.join(self.dir, "tools"))
+        for path in (self.calls, self.out):
+            open(path, "w", encoding="utf-8").close()
+
+    def write(self, path, text):
+        path = os.path.join(self.dir, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+
+    def run_step(self, script, **env):
+        tools = os.path.join(self.dir, "tools")
+        return subprocess.run(
+            ["bash", "-e", "-c", script],
+            cwd=self.dir,
+            env={
+                "PATH": f"{tools}:{os.environ['PATH']}",
+                "CALLS": self.calls,
+                "GITHUB_OUTPUT": self.out,
+                "GITHUB_REPOSITORY": "o/r",
+                **env,
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def outputs(self):
+        with open(self.out, encoding="utf-8") as f:
+            return dict(line.rstrip("\n").split("=", 1) for line in f)
+
+
+class Shards(unittest.TestCase):
+    def test_the_shards_are_every_slice(self):
+        text = job("test")
+        shards = [int(n) for n in re.search(r"^        shard: \[([\d, ]+)\]$", text, re.M).group(1).split(",")]
+        self.assertEqual(shards, list(range(1, len(shards) + 1)))
+        # The total is the matrix's size, never a number to keep in step.
+        self.assertEqual(re.findall(r"--partition (.*)", text), ["slice:${{ matrix.shard }}/${{ strategy.job-total }}"])
+
+    def test_a_failed_shard_leaves_the_others_running(self):
+        self.assertRegex(job("test"), r"(?m)^      fail-fast: false\b")
+
+    def test_one_shard_saves_the_cache(self):
+        self.assertIn(
+            "save-if: ${{ github.ref == 'refs/heads/main' && strategy.job-index == 0 }}\n",
+            job("test"),
+        )
+
+
+class Week(Fixture):
+    def week(self, now, event="pull_request", ref="refs/pull/1/merge", **env):
+        self.write("tools/date", DATE)
+        self.write("tools/gh", GH)
+        result = self.run_step(
+            step("changes", "week"), NOW=now, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, **env
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.outputs()["week"]
+
+    def test_a_pr_restores_this_weeks_entry(self):
+        self.assertEqual(self.week("2026-12-21 06:27", CACHED="1"), "2026-W52")
+        with open(self.calls, encoding="utf-8") as f:
+            self.assertIn("key=v0-rust-ci-2026-W52-&", f.read())
+
+    def test_a_pr_falls_back_to_last_weeks_entry(self):
+        self.assertEqual(self.week("2026-12-21 06:27", CACHED="0"), "2026-W51")
+
+    def test_a_failed_lookup_keeps_the_week_and_the_job(self):
+        self.assertEqual(self.week("2026-12-21 06:27"), "2026-W52")
+
+    def test_main_creates_this_weeks_entry(self):
+        self.assertEqual(self.week("2026-12-21 06:38", "push", "refs/heads/main", CACHED="0"), "2026-W52")
+
+    def test_the_sunday_run_writes_the_coming_week_however_late(self):
+        for now, week in (
+            ("2026-12-20 06:00", "2026-W52"),
+            ("2026-12-21 04:00", "2026-W52"),  # started 22 h late, on Monday
+            ("2027-01-03 06:00", "2027-W01"),  # over the ISO year
+        ):
+            self.assertEqual(self.week(now, "schedule", "refs/heads/main", CACHED="0"), week)
+
+    def test_the_warm_run_is_on_sunday(self):
+        self.assertIn('    - cron: "0 6 * * 0"\n', workflow())
+
+
+class ShellTests(Fixture):
+    def run_scripts(self, benchmark="echo benchmark", **scripts):
+        for name, body in scripts.items():
+            self.write(f"tests/bin/{name}.test.sh", body)
+        if benchmark:
+            self.write("benchmarks/a.test.sh", benchmark)
+        return self.run_step(step("scripts", "shell regression scripts"))
+
+    def test_every_script_runs_and_is_logged(self):
+        names = [f"s{n}" for n in range(12)]
+        result = self.run_scripts(**{name: f"echo ran {name}" for name in names})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in names:
+            self.assertIn(f"::group::tests/bin/{name}.test.sh\nran {name}\n::endgroup::\n", result.stdout)
+
+    def test_a_failing_script_fails_the_step_and_is_named(self):
+        result = self.run_scripts(a="exit 3", b="echo fine", c="echo late; exit 1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::tests/bin/a.test.sh failed (3)", result.stdout)
+        self.assertIn("::error::tests/bin/c.test.sh failed (1)", result.stdout)
+        self.assertNotIn("b.test.sh failed", result.stdout)
+
+    def test_a_script_without_an_exit_status_fails(self):
+        # Killed with the shell that would have recorded its status.
+        result = self.run_scripts(a='kill -9 "$PPID"', b="echo fine")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::tests/bin/a.test.sh failed (no exit status)", result.stdout)
+
+    def test_the_benchmarks_scripts_run_too(self):
+        # Same file name as one that passes in tests/bin: neither result may
+        # stand in for the other.
+        result = self.run_scripts(benchmark="exit 4", a="echo fine")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::benchmarks/a.test.sh failed (4)", result.stdout)
+        self.assertNotIn("tests/bin/a.test.sh failed", result.stdout)
+
+    def test_a_directory_without_scripts_is_a_failure(self):
+        self.assertIn("no tests/bin/*.test.sh found", self.run_scripts().stdout)
+        os.remove(os.path.join(self.dir, "benchmarks/a.test.sh"))
+        result = self.run_scripts(benchmark=None, a="echo fine")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no benchmarks/*.test.sh found", result.stdout)
+
+
+class BothRegistries(Fixture):
+    """`merge` works on GHCR and DOCR at once: either one failing stops it."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("tools/docker", DOCKER)
+
+    def test_staging(self):
+        script = step("merge", "stage the indexes")
+        env = {"SHORT": "abc1234", "GHCR_IMAGE": "ghcr.invalid/x", "DOCR_IMAGE": "docr.invalid/x"}
+        for broken in ("ghcr", "docr"):
+            self.assertNotEqual(self.run_step(script, BROKEN=broken, **env).returncode, 0, broken)
+            self.assertEqual(self.outputs(), {}, "no digest to sign")
+        result = self.run_step(script, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"ghcr": "sha256:ghcr", "docr": "sha256:docr"})
+
+    def test_publishing(self):
+        script = step("merge", "publish the deployable tags")
+        env = {f"{r}_JSON": f'{{"tags":["{r.lower()}.invalid/x:main"]}}' for r in ("GHCR", "DOCR")}
+        env |= {f"{r}_REF": f"{r.lower()}.invalid/x@sha256:0" for r in ("GHCR", "DOCR")}
+        for broken in ("ghcr", "docr"):
+            self.assertNotEqual(self.run_step(script, BROKEN=broken, **env).returncode, 0, broken)
+        result = self.run_step(script, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class ImageLayers(unittest.TestCase):
+    def test_a_new_commit_sha_invalidates_no_layer(self):
+        """GIT_SHA differs on every commit, so a layer built after it never
+        hits the cache; in the builder stage that layer is the compile."""
+        with open(DOCKERFILE, encoding="utf-8") as f:
+            steps = [line for line in f if re.match(r"(FROM|ARG|ENV|RUN|COPY|WORKDIR|ADD) ", line)]
+        first = next(i for i, line in enumerate(steps) if "GIT_SHA" in line)
+        self.assertEqual(steps[first:], ["ARG GIT_SHA=unknown\n", "ENV GIT_SHA=${GIT_SHA}\n"])
+
+
+if __name__ == "__main__":
+    unittest.main()

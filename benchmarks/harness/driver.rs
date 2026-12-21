@@ -85,16 +85,29 @@ impl PhaseResult {
     }
 }
 
-/// Run `plan` against `path` for one query shape.
+/// Run `plan` against `path` for one query shape, warmup first.
 pub async fn run_phase(
     path: Arc<dyn Path>,
     shape: Shape,
     plan: Plan,
 ) -> Result<PhaseResult, String> {
-    if plan.warmup > 0 {
-        drain(Arc::clone(&path), shape, plan.concurrency, plan.warmup, 0).await;
-    }
+    warm_up(Arc::clone(&path), shape, plan).await;
+    run_block(path, shape, plan).await
+}
 
+/// Issue the plan's warmup requests and throw the results away.
+pub async fn warm_up(path: Arc<dyn Path>, shape: Shape, plan: Plan) {
+    if plan.warmup > 0 {
+        drain(path, shape, plan.concurrency, plan.warmup, 0).await;
+    }
+}
+
+/// Run the measured part of `plan` on a path that is already warm.
+pub async fn run_block(
+    path: Arc<dyn Path>,
+    shape: Shape,
+    plan: Plan,
+) -> Result<PhaseResult, String> {
     let counter = Arc::new(AtomicU64::new(0));
     // Global completion sequence: each completed request claims the next
     // value, and the samples are merged on it afterwards. Without the stamp,
@@ -423,15 +436,26 @@ fn read_proc(pid: u32) -> Option<ProcReading> {
     })
 }
 
+/// The process's memory high-water mark since it started.
+pub fn peak_rss_bytes(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    parse_status_bytes(&status, "VmHWM:")
+}
+
 /// `VmRSS:` from a `/proc/<pid>/status`, in bytes.
+fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
+    parse_status_bytes(status, "VmRSS:")
+}
+
+/// A memory line of a `/proc/<pid>/status`, in bytes.
 ///
 /// The kernel renders the line in kB (its kB — 1024 bytes), which is why
 /// this conversion needs no assumption about the host's page size. `None`
 /// when the line is absent.
-fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
-    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+fn parse_status_bytes(status: &str, field: &str) -> Option<u64> {
+    let line = status.lines().find(|line| line.starts_with(field))?;
     let kb: u64 = line
-        .strip_prefix("VmRSS:")?
+        .strip_prefix(field)?
         .split_whitespace()
         .next()?
         .parse()

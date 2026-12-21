@@ -70,11 +70,9 @@ RUN for attempt in 1 2 3 4 5; do \
     done
 
 COPY . .
-# `build_info{git_sha}` (src/startup/metrics/loaded.rs) reads GIT_SHA at
-# compile time. Declared after `cargo chef cook`, so a new SHA never busts the
-# cached dependency layer — only this final build, which `COPY . .` busts anyway.
-ARG GIT_SHA=unknown
-ENV GIT_SHA=${GIT_SHA}
+# Keyed on the build context alone: a commit that changes none of it reuses
+# this layer. GIT_SHA is set in the runtime stage for that reason; here, every
+# commit recompiled the crate to write its own SHA into the binary.
 RUN cargo build --release --locked
 
 # ---- runtime ----
@@ -100,6 +98,11 @@ ENV DB_MCP_GATEWAY_CONFIG=/etc/gateway/config.yml
 # METRICS_BIND keeps its loopback default: set `0.0.0.0:9090` to scrape, and
 # fence that port to the Prometheus namespace.
 ENV GATEWAY_BIND=0.0.0.0:8443
+# The commit this image was built from: `build_info{git_sha}` and `--check
+# --json` read it at run time (src/startup/metrics/loaded.rs). Last, so a new
+# SHA invalidates no layer.
+ARG GIT_SHA=unknown
+ENV GIT_SHA=${GIT_SHA}
 
 EXPOSE 8443
 USER nonroot

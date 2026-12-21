@@ -21,6 +21,10 @@
 //! 4. **MySQL rejection** — the verification that a MySQL query target is
 //!    refused at boot. It is not a latency measurement and is reported in its
 //!    own section.
+//!
+//! `--reference-gateway-url` replaces all of them with **paired mode**: two
+//! gateway builds compared on this host, interleaved, for the load gate. See
+//! [`paired`].
 
 mod direct;
 mod driver;
@@ -28,9 +32,11 @@ mod env;
 mod gateway;
 mod mongo;
 mod mysql_reject;
+mod paired;
 mod report;
 mod scaling;
 mod stats;
+mod verdict;
 mod workload;
 
 use std::str::FromStr;
@@ -160,6 +166,19 @@ struct Cli {
     /// milliseconds. `0` disables resource sampling.
     #[arg(long, default_value_t = 100)]
     resource_sample_ms: u64,
+
+    /// Base URL of a second gateway, built from the reference commit. Selects
+    /// paired mode: `--gateway-url` is the candidate, compared with this one.
+    #[arg(long, requires = "reference")]
+    reference_gateway_url: Option<String>,
+
+    /// What the reference gateway was built from, for the result file.
+    #[arg(long)]
+    reference: Option<String>,
+
+    /// Paired mode: how many rounds `--queries` is spread over.
+    #[arg(long, default_value_t = 20)]
+    rounds: u32,
 }
 
 /// Clap value parser for `--backend`.
@@ -273,6 +292,10 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("WARNING: working tree is dirty; the recorded commit does not identify this run");
     }
 
+    if let Some(url) = &cli.reference_gateway_url {
+        return run_paired(&cli, plan, url, &baseline, gw, environment).await;
+    }
+
     let mut measurements = Vec::new();
 
     for shape in Shape::for_backend(cli.backend) {
@@ -379,6 +402,62 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Compare the candidate gateway with the one at `reference_url` and write
+/// the verdict to `--out`. The exit code says only that the comparison ran:
+/// `load_gate.sh` decides over the results of several hosts.
+async fn run_paired(
+    cli: &Cli,
+    plan: Plan,
+    reference_url: &str,
+    baseline: &Arc<Baseline>,
+    candidate: Arc<gateway::GatewayClient>,
+    environment: env::Environment,
+) -> anyhow::Result<()> {
+    paired::check_rounds(cli.rounds).map_err(|e| anyhow::anyhow!(e))?;
+    let pids = paired::Pids {
+        reference: pid_from_env("BENCH_REFERENCE_PID")?,
+        candidate: pid_from_env("BENCH_GATEWAY_PIDS")?,
+    };
+    let reference = gateway::GatewayClient::new(
+        reference_url,
+        &cli.mcp_path,
+        cli.service_token.expose().to_string(),
+        cli.server.clone(),
+        cli.database.clone(),
+    )?;
+    let paths = paired::Paths {
+        direct: Arc::clone(baseline) as Arc<dyn Path>,
+        reference: Arc::new(reference),
+        candidate,
+    };
+    let shapes = Shape::for_backend(cli.backend);
+    let compared = paired::measure(&paths, &shapes, plan, cli.rounds)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let peak_rss = paired::PeakRss::of(pids).map_err(|e| anyhow::anyhow!(e))?;
+    close_baseline(baseline, cli.backend).await?;
+
+    let report = paired::PairedReport::new(
+        environment,
+        cli.reference.clone().unwrap_or_default(),
+        effective_config(cli, plan),
+        cli.rounds,
+        paired::requests_per_round(plan, cli.rounds),
+        compared,
+        peak_rss,
+    );
+    report::write_json(&report, &cli.out)?;
+    eprintln!("verdict: {:?} → {}", report.verdict, cli.out.display());
+    Ok(())
+}
+
+fn pid_from_env(key: &str) -> anyhow::Result<u32> {
+    let raw = std::env::var(key).map_err(|_| anyhow::anyhow!("paired mode needs {key}"))?;
+    raw.trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{key} is not one pid: {raw:?}"))
 }
 
 /// Open the direct baseline for the selected backend.

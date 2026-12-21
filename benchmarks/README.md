@@ -28,6 +28,8 @@ whatever it started. A stack that was already running is left alone.
 | `./benchmarks/gateway_overhead.sh --backend postgres-write` | The write path: a single-row `UPDATE … RETURNING` through `run_query` under a `query_write` grant vs the same statement direct |
 | `./benchmarks/gateway_overhead.sh --instances 4` | Boots four gateway processes and spreads the load over them |
 | `./benchmarks/gateway_overhead.sh --mysql-rejection` | Adds the boot-time MySQL query-target rejection check, in its own report section |
+| `./benchmarks/gateway_overhead.sh --reference v2.9.0` | Answers another question: is this checkout slower than that commit? Builds both, interleaves them on this host, writes a verdict (see "Load gate") |
+| `./benchmarks/load_gate.sh RESULT.json...` | Prints the comparison of one or more `--reference` results and exits non-zero unless a majority passed |
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -41,6 +43,8 @@ whatever it started. A stack that was already running is left alone.
 | `--out PATH` | `benchmarks/results/latest.json` | Where the raw JSON result is written |
 | `--resource-sample-ms N` | `1000` | Interval between gateway resource samples |
 | `--mysql-rejection` | off | Also verify the `kind: mysql` boot-time rejection |
+| `--reference REF` | — | Compare with the gateway built from commit, tag or branch `REF` instead of measuring the overhead |
+| `--rounds N` | `20` | How many rounds `--queries` is spread over in a `--reference` run (at least 6) |
 | `-h`, `--help` | — | Usage; exits 0 |
 
 `--database` keeps its original meaning: a **backend** selector, not a
@@ -196,19 +200,68 @@ Deliberately absent, because a single host cannot answer them honestly:
 
 ## Load gate (weekly CI)
 
-The `load-gate` job in `.github/workflows/weekly.yml` runs the postgres
-harness on a GitHub-hosted runner and hands the result to `load_gate.sh`,
-which compares it per shape against `baselines/ci-ubuntu-latest-postgres.json`:
-p50 and p95 **overhead** (gateway minus direct) and gateway peak RSS may grow
-at most `TOLERANCE_PCT` (50%); any gateway error fails. A shape whose two
-direct baselines drift more than `MAX_DRIFT_PCT` (25%) is inconclusive rather
-than gated; a run with no conclusive shape fails.
+`.github/workflows/load-gate.yml` asks every Monday whether `main` got slower
+than the commit in `baselines/reference-commit`. Both gateways are built and
+measured in the same job on the same machine, and only their ratio is judged.
 
-The baseline must come from the same runner class — the numbers in
-`results/` were taken elsewhere and are not comparable. Until the file exists
-the job records its run as the `load-gate-result` artifact and passes; commit
-that artifact as the baseline. Re-baseline the same way after an intended
-performance change, in the PR that makes it.
+**Why never a stored number.** `ubuntu-latest` is a mix of CPU models. The
+same gateway added 4.5 ms to a point lookup at p50 on one of them and 7.6 ms
+on another in the same week. The gate used to compare those milliseconds with
+one stored run: whether it was green said which machines it had been given.
+
+**How a run measures.** Both gateways are up at once, each on a throwaway
+state database. Each of the 20 rounds measures the direct path, then the two
+builds in mirrored order (`R C C R`, next round `C R R C`), so a host that
+drifts during a round drifts under both. A round yields one ratio per
+percentile: what the candidate adds over the direct path, divided by what the
+reference adds.
+
+**How it decides** (`harness/verdict.rs`), from the median ratio and its 95%
+sign-test interval:
+
+| Interval | Verdict |
+|---|---|
+| entirely above 1.20, the noise floor | `regressed` |
+| entirely below 1.50, the regression it must catch | `pass` |
+| anything else | `inconclusive`: too noisy to rule a 50% regression out |
+
+- A failed candidate request, or a peak RSS above the noise floor, is a
+  regression whatever the latencies say.
+- p50 must reach a conclusion on every shape, p95 on `point_lookup` only.
+  Under a scan or an aggregate the database's own tail is as wide as what the
+  gateway adds, so an open question there is reported and does not block. A
+  proven p95 regression counts on every shape.
+- Three runners measure. The gate is green only when two of the three pass.
+  `REGRESSION` and `NO VERDICT` are both red and say so: the second means
+  measure again, not find the slow commit.
+
+**Where 1.20 comes from.** The raw samples of 13 weekly legs on seven CPU
+models, each cut into alternating blocks and judged as if they were two builds
+(10 rounds, 100 requests per build and round, far fewer than the gate uses):
+
+| Replay, per leg | pass | inconclusive | regressed |
+|---|---|---|---|
+| the same build against itself | 12 | 1 | 0 |
+| the same, with every overhead scaled by 1.5 | 0 | 0 | 13 |
+
+**How often it is red for nothing.** With one leg in 13 undecided, two of
+three fail to pass in 1.7% of weeks; 13 legs cannot rule out up to 24%.
+Resampling the same legs at the gate's 20 rounds gives about 0.1% when `main`
+is as fast as the reference and 2.5% when it is 10% slower, nearly always as
+`NO VERDICT`. If it shows up more often than that, add rounds or queries
+before touching a threshold.
+
+The median p50 ratio of a build against itself stayed within 0.92 and 1.10;
+the floor is twice that distance. Scaled samples show that the decision rule
+separates the two cases, not that a slower binary was measured.
+
+**Moving the reference** is a decision, not maintenance: a new
+`reference-commit` accepts everything the gateway got slower by since the old
+one. Do it in the PR that makes an intended performance change, with the
+before and after of a `--reference` run in its description.
+
+`load_gate.test.sh` covers the 2-of-3 decision, the harness's unit tests the
+measurement order and the verdict.
 
 ## Adding a query shape
 
@@ -221,7 +274,8 @@ or the gateway will truncate and the comparison becomes meaningless.
 
 ```text
 gateway_overhead.sh    runner: stack up, boot gateway, measure, tear down
-load_gate.sh           weekly CI regression gate: result vs stored baseline
+load_gate.sh           weekly CI regression gate over several --reference results
+load_gate.test.sh      its test
 gateway.bench.yaml     gateway config (dev credentials only) — postgres, postgres write tier, mongo
 gateway.bench.mysql.yaml
                        a `kind: mysql` target, used only to prove the boot-time rejection
@@ -234,6 +288,10 @@ harness/
   stats.rs             exact percentiles, overhead deltas
   env.rs               machine + build provenance
   report.rs            JSON + Markdown output
+  paired.rs            --reference: two builds, interleaved on one host
+  verdict.rs           --reference: ratio, interval, pass / regressed / inconclusive
+baselines/
+  reference-commit     the commit the load gate compares with
 results/               committed run evidence + local scratch (latest.json)
 ```
 

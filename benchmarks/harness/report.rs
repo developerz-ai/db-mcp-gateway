@@ -73,6 +73,15 @@ pub struct Measurement {
     pub gateway_samples_ms: Vec<f64>,
 }
 
+/// Write one result file, creating its directory.
+pub fn write_json(result: &impl Serialize, path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(result)?)?;
+    Ok(())
+}
+
 impl Measurement {
     pub fn new(
         shape: Shape,
@@ -233,11 +242,7 @@ impl Report {
     }
 
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        write_json(self, path)
     }
 
     pub fn markdown(&self) -> String {
