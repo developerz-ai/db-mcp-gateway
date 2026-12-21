@@ -18,6 +18,8 @@
 
 </div>
 
+<p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
+
 Give an agent a database URL and that credential now lives on a laptop, in a
 config file, in shell history, and in whatever the agent decides to echo back.
 Rotating it means finding every copy. And every query it runs is attributed to
