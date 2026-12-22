@@ -67,12 +67,15 @@ async fn the_store_is_verified_against_the_dsns_ca() {
             .await
             .expect_err("the certificate must be refused");
         let text = rendered(&err);
-        assert!(!text.contains(&password()), "{reason:?}: {text}");
+        assert!(
+            !text.contains(&password()),
+            "{reason:?}: the error holds the password"
+        );
         let StateDbError::Connect(source) = err else {
             panic!("{reason:?}: {text}");
         };
+        assert!(front.got_no_login(), "{reason:?}");
         assert_eq!(refusal(&source), Some(reason), "{text}");
-        assert_eq!(front.completed(), 0, "nothing may be sent");
     }
 }
 

@@ -217,24 +217,36 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(aws_lc_rs::default_provider())
 }
 
-/// A running front. Its port, and how many handshakes a client completed: it
-/// sends its login only after one.
+/// A running front: its port and what came in on it.
 pub struct Front {
     pub port: u16,
-    completed: Arc<AtomicUsize>,
+    seen: Arc<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    completed: AtomicUsize,
+    in_the_clear: AtomicUsize,
 }
 
 impl Front {
+    /// How many handshakes a client completed: it sends its login only after
+    /// one.
     pub fn completed(&self) -> usize {
-        self.completed.load(Ordering::SeqCst)
+        self.seen.completed.load(Ordering::SeqCst)
+    }
+
+    /// Neither over TLS nor, refused that, without it.
+    pub fn got_no_login(&self) -> bool {
+        self.completed() == 0 && self.seen.in_the_clear.load(Ordering::SeqCst) == 0
     }
 }
 
 /// TLS in front of the Postgres at `upstream`, which speaks none.
 pub async fn postgres_front(acceptor: TlsAcceptor, upstream: (String, u16)) -> Front {
-    front(move |client, completed| {
+    front(move |client, seen| {
         let (acceptor, upstream) = (acceptor.clone(), upstream.clone());
-        async move { serve_postgres(client, acceptor, upstream, &completed).await }
+        async move { serve_postgres(client, acceptor, upstream, &seen).await }
     })
     .await
 }
@@ -243,43 +255,46 @@ pub async fn postgres_front(acceptor: TlsAcceptor, upstream: (String, u16)) -> F
 /// front has to with it: what a client sends as its login depends on whether
 /// the server is encrypted.
 pub async fn mysql_front(acceptor: TlsAcceptor, upstream: (String, u16)) -> Front {
-    front(move |client, completed| {
+    front(move |client, seen| {
         let (acceptor, upstream) = (acceptor.clone(), upstream.clone());
-        async move { serve_mysql(client, acceptor, upstream, &completed).await }
+        async move { serve_mysql(client, acceptor, upstream, &seen).await }
     })
     .await
 }
 
-async fn front<F>(serve: impl Fn(TcpStream, Arc<AtomicUsize>) -> F + Send + 'static) -> Front
+async fn front<F>(serve: impl Fn(TcpStream, Arc<Seen>) -> F + Send + 'static) -> Front
 where
     F: Future<Output = std::io::Result<()>> + Send + 'static,
 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    let completed = Arc::new(AtomicUsize::new(0));
-    let counter = completed.clone();
+    let seen = Arc::<Seen>::default();
+    let counts = seen.clone();
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             // Ends with an error whenever the client refuses the certificate.
-            tokio::spawn(serve(client, counter.clone()));
+            tokio::spawn(serve(client, counts.clone()));
         }
     });
-    Front { port, completed }
+    Front { port, seen }
 }
 
 async fn serve_postgres(
     mut client: TcpStream,
     acceptor: TlsAcceptor,
     upstream: (String, u16),
-    completed: &AtomicUsize,
+    seen: &Seen,
 ) -> std::io::Result<()> {
     const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
     let mut request = [0; 8];
     client.read_exact(&mut request).await?;
-    assert_eq!(request, SSL_REQUEST, "the client must ask for TLS first");
+    if request != SSL_REQUEST {
+        seen.in_the_clear.fetch_add(1, Ordering::SeqCst);
+        return Ok(());
+    }
     client.write_all(b"S").await?;
     let mut client = acceptor.accept(client).await?;
-    completed.fetch_add(1, Ordering::SeqCst);
+    seen.completed.fetch_add(1, Ordering::SeqCst);
     let mut server = TcpStream::connect(upstream).await?;
     tokio::io::copy_bidirectional(&mut client, &mut server).await?;
     Ok(())
@@ -289,7 +304,7 @@ async fn serve_mysql(
     mut client: TcpStream,
     acceptor: TlsAcceptor,
     upstream: (String, u16),
-    completed: &AtomicUsize,
+    seen: &Seen,
 ) -> std::io::Result<()> {
     // Its capabilities, a 4-byte packet limit, a charset and 23 zeros: the
     // login packet up to where the user name would start.
@@ -297,14 +312,13 @@ async fn serve_mysql(
     let mut server = TcpStream::connect(upstream).await?;
     client.write_all(&read_packet(&mut server).await?).await?;
     let request = read_packet(&mut client).await?;
-    assert_eq!(
-        request.len(),
-        4 + SSL_REQUEST_LEN,
-        "the client must ask for TLS before it logs in"
-    );
+    if request.len() != 4 + SSL_REQUEST_LEN {
+        seen.in_the_clear.fetch_add(1, Ordering::SeqCst);
+        return Ok(());
+    }
     server.write_all(&request).await?;
     let mut client = acceptor.accept(client).await?;
-    completed.fetch_add(1, Ordering::SeqCst);
+    seen.completed.fetch_add(1, Ordering::SeqCst);
     let config = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .expect("protocol versions")

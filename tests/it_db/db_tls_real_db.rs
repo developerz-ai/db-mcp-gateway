@@ -29,7 +29,7 @@ use crate::db_tls_support::{
     Ca, Front, HOST, KEY_KINDS, Leaf, REFUSED, Trusted, postgres_front, refusal, rendered,
 };
 
-const TOKEN: &str = "dbmcp_svc_4444444444444444444444444444444444444444444444444444444444444447";
+const TOKEN: &str = "dbmcp_svc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 async fn target_front(ca: &Ca, leaf: Leaf) -> Front {
     postgres_front(ca.acceptor(leaf), (TARGET_HOST.to_owned(), target_port())).await
@@ -89,15 +89,19 @@ async fn a_target_is_verified_against_its_ca_file() {
         let refused = read_target(&front, Tls::VerifyFull, Some(&ca_file))
             .await
             .expect_err("the certificate must be refused");
-        assert_eq!(front.completed(), 0, "{reason:?}: nothing may be sent");
-        assert!(!refused.contains(TARGET_PASSWORD), "{reason:?}: {refused}");
+        assert!(front.got_no_login(), "{reason:?}");
+        // Never the text itself: it would be the leak.
+        assert!(
+            !refused.contains(TARGET_PASSWORD),
+            "{reason:?}: the error or a log line holds the password"
+        );
     }
 
     // The public roots alone do not hold this CA.
     let front = target_front(&ca, Leaf::Valid).await;
     let refused = read_target(&front, Tls::VerifyFull, None).await;
-    assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(front.completed(), 0);
+    assert!(refused.is_err(), "the public roots do not know this CA");
+    assert!(front.got_no_login());
 }
 
 /// `tls: required`, the default, encrypts and verifies nothing.
@@ -127,12 +131,16 @@ fn state_password() -> String {
     url.password().expect("the dev state DB has one").to_owned()
 }
 
-/// The state DB's URL through `port`, as an operator writes it for
-/// `sslmode=verify-full`.
+/// The state DB's URL through the front on `port`, as an operator writes it
+/// for `sslmode=verify-full`.
 fn verified_state_url(port: u16, ca: &Path) -> url::Url {
     let mut url = url::Url::parse(&state_db_url()).expect("state DB url");
     url.set_host(Some(HOST)).expect("host");
     url.set_port(Some(port)).expect("port");
+    verify_full(url, ca)
+}
+
+fn verify_full(mut url: url::Url, ca: &Path) -> url::Url {
     url.query_pairs_mut()
         .append_pair("sslmode", "verify-full")
         .append_pair("sslrootcert", ca.to_str().expect("UTF-8 path"));
@@ -160,19 +168,35 @@ async fn the_state_db_url_verifies_the_server() {
             .await
             .expect_err("the certificate must be refused");
         let text = rendered(&err);
-        assert!(!text.contains(&state_password()), "{reason:?}: {text}");
+        assert!(
+            !text.contains(&state_password()),
+            "{reason:?}: the error holds the password"
+        );
         let StateDbError::Connect(source) = err else {
             panic!("{reason:?}: {text}");
         };
+        assert!(front.got_no_login(), "{reason:?}");
         assert_eq!(refusal(&source), Some(reason), "{text}");
-        assert_eq!(front.completed(), 0, "nothing may be sent");
     }
 
     // Straight to the dev server, which offers no TLS: never in the clear.
-    let (_, port) = state_upstream();
-    let url = verified_state_url(port, &trusted);
+    let direct = url::Url::parse(&state_db_url()).expect("state DB url");
+    let url = verify_full(direct, &trusted);
     let refused = PgConnection::connect(url.as_str()).await.map(drop);
     assert!(matches!(refused, Err(sqlx::Error::Tls(_))), "{refused:?}");
+}
+
+/// What `got_no_login` rests on: a client that does not ask for TLS is seen.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_login_in_the_clear_does_not_go_unseen() {
+    let front = postgres_front(Ca::new().acceptor(Leaf::Valid), state_upstream()).await;
+    let mut url = url::Url::parse(&state_db_url()).expect("state DB url");
+    url.set_host(Some(HOST)).expect("host");
+    url.set_port(Some(front.port)).expect("port");
+    url.query_pairs_mut().append_pair("sslmode", "disable");
+    let answered = PgConnection::connect(url.as_str()).await.is_ok();
+    assert!(!answered && !front.got_no_login());
 }
 
 /// A certificate's key is the server's choice. P-521 needs aws-lc-rs: with
@@ -254,6 +278,9 @@ async fn the_gateway_boots_on_a_verified_state_db_and_on_no_other() {
     );
     let status = gateway.wait_exit(Duration::from_secs(45)).await;
     let lines = gateway.lines().join("\n");
+    assert!(
+        !lines.contains(&state_password()),
+        "a log line holds the password"
+    );
     assert!(!status.success(), "{lines}");
-    assert!(!lines.contains(&state_password()), "{lines}");
 }
