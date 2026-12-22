@@ -30,11 +30,12 @@ const MIB: usize = 1024 * 1024;
 /// The third line is the driver's: it buffers a row whole before anything
 /// here sees it, so it grows with every further database whose rows
 /// are that large, and with larger rows (Postgres allows 1 GiB). Not in the
-/// table: request bodies, 1 MiB each at most, and what a call holds past
-/// [`LARGEST_ANSWER_BYTES`]. A result at the cap made of one-key objects takes
-/// 53 MiB, of nested ones 69; Prometheus' largest answer 48. Of these there is
-/// one for each half, and the row it came in is 2 MiB, not the 32 it has in
-/// the third line.
+/// table: request bodies, 1 MiB each at most and 16 for an admin's
+/// `POST /admin/v1/permissions/diff`; the [`UNCOUNTED_BYTES`] of every call;
+/// and what a call holds past [`LARGEST_ANSWER_BYTES`]. A result at the cap
+/// made of one-key objects takes 53 MiB, of nested ones 69; Prometheus'
+/// largest answer 48. Of these there is one for each half, and the row it came
+/// in is 2 MiB, not the 32 it has in the third line.
 ///
 /// It holds only while freed buffers go back to the system. Left to itself
 /// glibc comes to keep those under 32 MiB, for each thread, and small ones in

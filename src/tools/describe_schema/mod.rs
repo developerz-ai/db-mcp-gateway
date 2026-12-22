@@ -228,6 +228,11 @@ async fn compute_outcome(
         Ok(catalog) => catalog,
         Err(err) => return outcome_from_exec_error(err, started, &ERROR_MESSAGES),
     };
+    if catalog.schemas_read {
+        // Not known before, so the intent row does not say it.
+        let scope = header.sql.unwrap_or_default();
+        read.name(format!("{scope} [schemas listed]"));
+    }
     let missed = catalog.result.rows.is_empty();
     let rendered = if mongo {
         let unsampled = args.detail == Detail::Full && sampling.is_none();

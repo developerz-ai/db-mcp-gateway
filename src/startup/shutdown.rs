@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use db_mcp_gateway::audit::drain::{DRAIN_TIMEOUT, DetachedTasks};
 use sqlx::PgPool;
+use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 /// Bounds every pool close together, so a wedged connection cannot hold the
@@ -51,6 +52,16 @@ impl Shutdown {
         close_all(closes, POOL_CLOSE_BOUND).await;
         self.finished.cancel();
     }
+
+    /// End `runtime`. Dropping it waits for its blocking threads, and a name
+    /// lookup that hangs keeps one for as long as it likes: a boot that failed
+    /// or was told to stop has nothing to wait for. Once [`Self::finish`] ran
+    /// the runtime is dropped as usual.
+    pub(crate) fn end(&self, runtime: Runtime) {
+        if !self.finished.is_cancelled() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// Run every close at once, giving up on each after `bound`.
@@ -83,13 +94,28 @@ mod tests {
 
     #[tokio::test]
     async fn pools_close_together_and_within_the_bound() {
-        let bound = Duration::from_millis(200);
+        // Three of them one by one take 6 s, a slow machine has 2 to spare.
+        let bound = Duration::from_secs(2);
         let started = Instant::now();
         let wedged = ["a", "b", "c"].map(|name| (name, std::future::pending()));
         close_all(wedged, bound).await;
         let elapsed = started.elapsed();
         assert!(elapsed >= bound, "{elapsed:?}");
         assert!(elapsed < bound * 2, "closed one by one: {elapsed:?}");
+    }
+
+    #[test]
+    fn a_boot_that_never_served_does_not_wait_for_a_blocking_thread() {
+        let runtime = Runtime::new().expect("runtime");
+        let (started, starts) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || {
+            started.send(()).expect("the test waits");
+            released.recv_timeout(Duration::from_secs(10))
+        });
+        starts.recv().expect("starts");
+        Shutdown::default().end(runtime);
+        release.send(()).expect("the thread still runs");
     }
 
     /// Every stage at its bound, plus the preStop sleep, still ends before

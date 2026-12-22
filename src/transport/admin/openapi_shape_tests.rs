@@ -2,6 +2,9 @@
 //! them: request bodies, query parameters, rows, error codes, and the
 //! refusals that never reach an admin handler.
 
+#[path = "openapi_closed_tests.rs"]
+mod closed;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -18,6 +21,7 @@ use uuid::Uuid;
 
 use super::DOCUMENT;
 use super::tests::keys;
+use crate::auth::AuthError;
 use crate::authz::ConstraintsPatch;
 use crate::config::{Config, ConfigFile, Constraints};
 use crate::transport::admin::audit_calls::AuditCallsQuery;
@@ -84,7 +88,18 @@ fn every_request_body_reads_exactly_the_documented_fields() {
         ("Constraints", body_fields::<ConstraintsPatch>()),
     ] {
         assert_eq!(read, keys(&schema(name)["properties"]), "{name}");
+        assert_eq!(schema(name)["additionalProperties"], false, "{name}");
     }
+}
+
+/// An explanation names the actions its request takes, and the grants behind it
+/// are listed with the same ones.
+#[test]
+fn an_explanation_is_documented_with_the_actions_of_its_request() {
+    let actions = |name: &str| schema(name)["properties"]["action"]["enum"].clone();
+    let asked = actions("ExplainRequest");
+    assert_eq!(actions("Explanation"), asked);
+    assert_eq!(actions("DocumentGrant"), asked);
 }
 
 #[test]
@@ -212,9 +227,34 @@ async fn the_401_in_front_of_the_admin_api_is_the_documented_refusal() {
 
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(response.headers()["cache-control"], "no-store");
-    let body = json_body(response).await;
+    assert_refusal(&json_body(response).await);
+}
+
+/// So is its `500`, for a state DB that answers and refuses the statement.
+#[tokio::test]
+async fn the_500_in_front_of_the_admin_api_is_documented_too() {
+    let refused = AuthError::State(sqlx::Error::RowNotFound).into_response();
+    assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_refusal(&json_body(refused).await);
+
+    let document = document();
+    let internal = &document["components"]["responses"]["Internal"]["content"];
+    let either = ["Error", "Refusal"].map(|name| format!("#/components/schemas/{name}"));
+    let either = either.map(|name| json!({ "$ref": name }));
+    assert_eq!(
+        internal["application/json"]["schema"]["anyOf"],
+        json!(either)
+    );
+    let paths = document["paths"].as_object().expect("paths").values();
+    for operation in paths.flat_map(|path| path.as_object().expect("operations").values()) {
+        let answer = &operation["responses"]["500"]["$ref"];
+        assert_eq!(answer, "#/components/responses/Internal", "{operation}");
+    }
+}
+
+fn assert_refusal(body: &Value) {
     let documented = &schema("Refusal")["properties"];
-    assert!(keys(&body).is_subset(&keys(documented)), "{body}");
+    assert!(keys(body).is_subset(&keys(documented)), "{body}");
     let error = &documented["error"]["properties"];
     assert!(keys(&body["error"]).is_subset(&keys(error)), "{body}");
     let categories = error["category"]["enum"].as_array().expect("categories");

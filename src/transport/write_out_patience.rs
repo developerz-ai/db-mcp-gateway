@@ -8,7 +8,7 @@ use crate::transport::bounds::MCP_TIMEOUT;
 
 /// How long a client may take.
 #[derive(Debug, Clone, Copy)]
-pub(in crate::transport) struct Deadlines {
+pub struct Deadlines {
     /// To read one more frame, and for the whole answer beside what
     /// [`Self::bytes_per_second`] allows it.
     pub stall: Duration,

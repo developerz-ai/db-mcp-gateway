@@ -21,9 +21,6 @@ use super::list::list;
 const TOOL: &str = crate::mcp::protocol::K8S_TOP_TOOL;
 /// It answers every object at once, whatever `limit` says.
 pub(super) const METRICS_API: &str = "metrics.k8s.io/v1beta1";
-const TOO_MANY: &str = "the metrics API answers every object at once, whatever `limit`, and this is \
-                        more than the gateway reads; pass one `namespace`, or ask metrics_query \
-                        where the server has it";
 const NO_METRICS_API: &str = "this cluster serves no metrics API, which k8s_top reads";
 const HINT_NO_METRICS_API: &str = "k8s_top answers here once the cluster's operator installs one, \
                                    e.g. metrics-server; do not retry";
@@ -89,12 +86,13 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         &cluster.constraints,
         MAX_ITEMS,
     )?;
+    let every = args.resource == What::Pods && args.namespace.is_none();
     let client = call.open(&cluster, Access::ReadOnly).await?;
     let (target, want) = ((path.as_str(), kind), limit as usize);
     let listed = list(&client, target, &[], None, want, |item| brief(&item))
         .await
         .map_err(|err| match err {
-            ClusterError::TooLarge => call.invalid(TOO_MANY),
+            ClusterError::TooLarge => call.invalid(&too_many(every)),
             // A list is never missing: the API that serves it is.
             ClusterError::NotFound => {
                 let mut refused = call.failed(err);
@@ -112,14 +110,27 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     if truncated {
         let most = cluster.constraints.row_limit.unwrap_or(MAX_ITEMS);
         let room = Some(most.min(MAX_ITEMS)).filter(|most| !too_large && limit < *most);
-        let every = args.resource == What::Pods && args.namespace.is_none();
         payload["hint"] = the_rest(room, every).into();
     }
     Ok(call.ok(&payload, Some(rows), Some(truncated)))
 }
 
+/// Why an answer too large to be read is refused, and what can be asked
+/// instead. `every`: the pods are those of all namespaces.
+fn too_many(every: bool) -> String {
+    let fewer = if every {
+        "pass one `namespace`, or "
+    } else {
+        ""
+    };
+    format!(
+        "the metrics API answers every object at once, whatever `limit`, and this is more than \
+         the gateway reads; {fewer}ask metrics_query where the server has it"
+    )
+}
+
 /// How to see what was left out. `room`: the `limit` that would show more;
-/// `every`: the pods are those of all namespaces.
+/// `every`: as for [`too_many`].
 fn the_rest(room: Option<u32>, every: bool) -> String {
     let raise = room.map(|most| format!("raise `limit`, up to {most}"));
     match (raise, every) {

@@ -7,7 +7,7 @@
 use std::fmt;
 
 use serde::Deserialize;
-use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
@@ -17,6 +17,10 @@ use crate::exec::weight::{buffer, object_buffers};
 
 /// What is owed before it is paid: not every string asks the account.
 const PAID_AT_BYTES: isize = 64 * 1024;
+
+/// Most objects found in one page. An API that answers all it has may send
+/// millions; the places of these few need no account.
+pub const PAGE_OBJECTS_MAX: usize = 5001;
 
 /// `json` as a tree, charged to `memory`.
 pub fn tree(json: &[u8], memory: Option<&AnswerMemory>) -> Result<Value, ClusterError> {
@@ -47,19 +51,47 @@ pub struct Page<'a> {
 impl<'a> Page<'a> {
     pub fn of(json: &'a [u8]) -> Result<Self, ClusterError> {
         #[derive(Deserialize)]
+        struct Metadata {
+            r#continue: Option<String>,
+        }
+        #[derive(Deserialize)]
         struct List<'a> {
-            #[serde(default)]
-            metadata: Value,
-            #[serde(borrow)]
+            metadata: Option<Metadata>,
+            #[serde(borrow, deserialize_with = "first_objects")]
             items: Vec<&'a RawValue>,
         }
         let list: List<'a> = serde_json::from_slice(json).map_err(|_| ClusterError::Malformed)?;
-        let next = list.metadata["continue"].as_str();
+        let next = list.metadata.and_then(|metadata| metadata.r#continue);
         Ok(Self {
-            next: next.filter(|token| !token.is_empty()).map(str::to_owned),
+            next: next.filter(|token| !token.is_empty()),
             items: list.items,
         })
     }
+}
+
+/// [`PAGE_OBJECTS_MAX`] objects of a list, the others only read past.
+fn first_objects<'de, D: Deserializer<'de>>(list: D) -> Result<Vec<&'de RawValue>, D::Error> {
+    struct First;
+    impl<'de> Visitor<'de> for First {
+        type Value = Vec<&'de RawValue>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut objects = Vec::new();
+            while objects.len() < PAGE_OBJECTS_MAX {
+                match seq.next_element()? {
+                    Some(object) => objects.push(object),
+                    None => return Ok(objects),
+                }
+            }
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(objects)
+        }
+    }
+    list.deserialize_seq(First)
 }
 
 /// What a tree comes to.

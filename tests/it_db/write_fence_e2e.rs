@@ -10,12 +10,13 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use crate::audit_state_support::StallProxy;
+use crate::audit_state_support::{Fault, StallProxy};
 use crate::common::audit::latest_audit;
 use crate::common::env::state_db_url;
 use crate::common::gateway::{GatewayBuilder, LoggedInGateway, login, spawn_logged_in};
 use crate::common::idp::{MockUser, spawn_mock_idp};
 use crate::common::pg_target::ensure_read_role;
+use crate::permissions_listener_liveness_real_db::eventually;
 use db_mcp_gateway::authz::PermissionsCache;
 use db_mcp_gateway::state;
 use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
@@ -530,6 +531,14 @@ async fn advance_needs_query_write() {
 async fn writer_by_store_grant(
     proxy: &StallProxy,
 ) -> (Fixture, PgPermissionsRepo, uuid::Uuid, PermissionsCache) {
+    // Longer than the test: only the revocation ends the cached grant.
+    writer_with_grants_cached_for(proxy, Duration::from_secs(600)).await
+}
+
+async fn writer_with_grants_cached_for(
+    proxy: &StallProxy,
+    ttl: Duration,
+) -> (Fixture, PgPermissionsRepo, uuid::Uuid, PermissionsCache) {
     ensure_read_role().await;
     let pool = state_pool_behind(proxy).await;
     let user = MockUser {
@@ -548,8 +557,7 @@ async fn writer_by_store_grant(
         .await
         .unwrap();
     let store = std::sync::Arc::new(PgPermissionsRepo::new(pool.clone()));
-    // Longer than the test: only the revocation ends the cached grant.
-    let cache = PermissionsCache::new(store, Duration::from_secs(600));
+    let cache = PermissionsCache::new(store, ttl);
     let idp = spawn_mock_idp("test-client", "test-secret", user).await;
     let gw = GatewayBuilder::new(&crate::common::pg_target::config_yaml(FENCE_YAML))
         .idp(&idp)
@@ -703,6 +711,153 @@ async fn a_grant_revoked_while_advance_fence_waits_leaves_the_epoch() {
     fx.finish().await;
 }
 
+/// Overwrite `column` of the grant, and let the gateway see it.
+async fn change_grant(
+    fx: &Fixture,
+    cache: &PermissionsCache,
+    (grant, column, value): (uuid::Uuid, &str, String),
+) {
+    let sql = format!("UPDATE permissions_grants SET {column} = '{value}' WHERE id = $1");
+    let update = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(grant);
+    update.execute(&fx.gw.state_db).await.unwrap();
+    let change = PermissionsChange::User(fx.gw.user_sub.clone());
+    cache.apply(&change).await;
+}
+
+/// The call was checked against the grant as it was: one that by now sets
+/// other limits, or wants a reason, does not cover it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_changed_while_the_call_waits_stops_it() {
+    for (tool, constraints) in [
+        ("run_query", json!({ "row_limit": 1 })),
+        ("advance_fence", json!({ "require_reason": true })),
+    ] {
+        let proxy = StallProxy::start().await;
+        let (fx, repo, grant, cache) = writer_by_store_grant(&proxy).await;
+        let mut args = json!({ "fence": { "key": fx.key, "epoch": 7 } });
+        if tool == "run_query" {
+            args["sql"] = format!("INSERT INTO \"{}\" (epoch) VALUES (7)", fx.table).into();
+        }
+        let change = change_grant(&fx, &cache, (grant, "constraints", constraints.to_string()));
+        let resp = answer_after_a_revocation(&fx, &proxy, change, (tool, args)).await;
+        let body = payload(&resp);
+        assert_eq!(body["code"], "unavailable", "{resp}");
+        assert_eq!(body["retryable"], true, "{resp}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("changed while the call"), "{message}");
+        assert_eq!(fx.latest(tool, "changed").await.outcome, "unavailable");
+        assert_eq!(fx.recorded().await, Some(0), "the epoch moved");
+        assert!(!fx.sequence_touched().await, "the write reached the target");
+        let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+        forget_store_user(&fx, user.unwrap().id).await;
+        fx.finish().await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    RunsOut,
+    Revoked,
+    /// In a store whose changes nothing announces: only the cache's TTL ends it.
+    RevokedInSilence,
+}
+
+/// The grant ends while the hold is asked for its last sign of life; also
+/// where grants are never cached.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_that_ends_during_the_last_check_stops_the_write() {
+    for (end, ttl) in [
+        (End::RunsOut, 600),
+        (End::Revoked, 600),
+        (End::Revoked, 0),
+        (End::RevokedInSilence, 2),
+    ] {
+        ends_during_the_last_check(end, Duration::from_secs(ttl)).await;
+    }
+}
+
+async fn ends_during_the_last_check(end: End, ttl: Duration) {
+    let proxy = StallProxy::start().await;
+    let (fx, repo, grant, cache) = writer_with_grants_cached_for(&proxy, ttl).await;
+    let ends = chrono::Utc::now() + Duration::from_secs(3);
+    if end == End::RunsOut {
+        change_grant(&fx, &cache, (grant, "expires_at", ends.to_rfc3339())).await;
+    }
+    proxy.when_sent("SELECT 1\0", Fault::GoSilent);
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let fence = json!({ "key": fx.key, "epoch": 1 });
+    let write = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
+    eventually("the hold is checked", || async { proxy.fault_met() }).await;
+    match end {
+        End::RunsOut => {
+            while chrono::Utc::now() <= ends {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        End::Revoked => revoke_grant(&fx, &repo, grant, &cache).await,
+        End::RevokedInSilence => {
+            assert!(repo.revoke_grant(grant).await.unwrap());
+            tokio::time::sleep(ttl).await;
+        }
+    }
+    proxy.resume();
+
+    let resp = write.await.unwrap();
+    assert_ended_while_waiting(&resp);
+    assert!(!fx.sequence_touched().await, "the write reached the target");
+    let row = fx.latest("run_query", "grant ran out").await;
+    assert_eq!(row.outcome, "forbidden");
+    let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+    forget_store_user(&fx, user.unwrap().id).await;
+    fx.finish().await;
+}
+
+/// The caller's grants leave the cache while the hold is asked. Reading them
+/// again takes time, in which the hold can be lost: it is asked once more.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_hold_lost_while_the_grants_are_read_again_stops_the_write() {
+    let proxy = StallProxy::start().await;
+    let (fx, repo, _grant, cache) = writer_by_store_grant(&proxy).await;
+    proxy.when_sent("SELECT 1\0", Fault::GoSilent);
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let fence = json!({ "key": fx.key, "epoch": 1 });
+    let write = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
+    eventually("the hold is checked", || async { proxy.fault_met() }).await;
+    let change = PermissionsChange::User(fx.gw.user_sub.clone());
+    cache.apply(&change).await;
+    // The caller's name goes to the state DB with that read alone.
+    proxy.when_sent(&fx.gw.user_sub, Fault::GoSilent);
+    proxy.resume();
+    eventually("the grants are read again", || async { proxy.fault_met() }).await;
+    proxy.cut_who_sent("SELECT 1\0");
+    proxy.resume();
+
+    let resp = write.await.unwrap();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    assert_eq!(payload(&resp)["code"], "unavailable", "{resp}");
+    assert_eq!(payload(&resp)["write"], "not_applied", "{resp}");
+    assert!(!fx.sequence_touched().await, "the write reached the target");
+    let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+    forget_store_user(&fx, user.unwrap().id).await;
+    fx.finish().await;
+}
+
+/// `PERMISSIONS_CACHE_TTL_SECONDS=0`: no grant is ever in the cache.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_fenced_write_is_sent_where_no_grants_are_cached() {
+    let proxy = StallProxy::start().await;
+    let (fx, repo, ..) = writer_with_grants_cached_for(&proxy, Duration::ZERO).await;
+    assert_success(&fx.write(1).await);
+    assert_eq!(fx.landed().await, vec![1]);
+    let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+    forget_store_user(&fx, user.unwrap().id).await;
+    fx.finish().await;
+}
+
 /// Another holder keeps the key for longer than a call can wait and still
 /// send its write in time. Both tools say so themselves, long before the
 /// request is cut off, and nothing was sent.
@@ -733,83 +888,92 @@ async fn a_call_that_never_gets_its_turn_is_refused_while_a_send_would_still_fit
     fx.finish().await;
 }
 
-/// A TCP forwarder to the target that lets no connection through until the
-/// test opens its gate, and reports each one that arrives: a deterministic
-/// point where a call has taken its fence hold and waits for the target.
-struct GatedTarget {
-    port: u16,
-    arrived: tokio::sync::mpsc::UnboundedReceiver<()>,
-    gate: tokio::sync::watch::Sender<bool>,
-}
-
-impl GatedTarget {
-    async fn start() -> Self {
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let (arrivals, arrived) = tokio::sync::mpsc::unbounded_channel();
-        let (gate, opened) = tokio::sync::watch::channel(false);
-        let upstream = ("localhost", crate::common::pg_target::target_port());
-        tokio::spawn(async move {
-            while let Ok((mut client, _)) = socket.accept().await {
-                let _ = arrivals.send(());
-                let mut opened = opened.clone();
-                tokio::spawn(async move {
-                    if opened.wait_for(|open| *open).await.is_err() {
-                        return;
-                    }
-                    let Ok(mut server) = tokio::net::TcpStream::connect(upstream).await else {
-                        return;
-                    };
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
-                });
-            }
-        });
-        Self {
-            port,
-            arrived,
-            gate,
-        }
-    }
-
-    fn open(&self) {
-        self.gate.send_replace(true);
-    }
-}
-
-/// End to end: a fenced write whose hold session dies while it waits for its
-/// target connection is refused at the pre-send check, and the target sees
-/// nothing. Serial: the hold's backend is found by its statement text.
+/// A target that cannot be opened is told at once, whoever has the key: the
+/// write neither waits its turn nor moves the epoch.
 #[tokio::test]
-#[serial_test::serial(world)]
-async fn a_write_whose_hold_dies_before_the_send_is_refused_unsent() {
-    let mut target = GatedTarget::start().await;
-    let yaml = FENCE_YAML.replace(
-        crate::common::pg_target::PORT_PLACEHOLDER,
-        &target.port.to_string(),
-    );
+#[serial_test::parallel(world)]
+async fn a_write_to_a_dead_target_does_not_wait_for_its_fence() {
+    // It takes connections and never answers one.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port().to_string();
+    let yaml = FENCE_YAML.replace(crate::common::pg_target::PORT_PLACEHOLDER, &port);
     let fx = Fixture::with_yaml("writers", &yaml).await;
+    let holder = hold_the_key(&fx).await;
 
+    let resp = fx.write(1).await;
+    let body = payload(&resp);
+    assert_eq!(body["code"], "unavailable", "{resp}");
+    assert_eq!(body["write"], "not_applied", "{resp}");
+    assert_eq!(body["message"], "target database is unreachable", "{resp}");
+    let row = fx.latest("run_query", "dead target").await;
+    assert_eq!(row.outcome, "unavailable");
+    assert!(row.elapsed_ms.is_some(), "{row:?}");
+    assert_eq!(fx.recorded().await, Some(0), "the epoch moved");
+    holder.close().await.unwrap();
+    fx.finish().await;
+}
+
+/// The epoch is committed, and the answer that says so is lost: the caller is
+/// told that it may be recorded, and that calling again is right.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_advance_whose_commit_was_not_confirmed_says_so() {
+    let proxy = StallProxy::start().await;
+    let fx = Fixture::behind(&proxy).await;
+    proxy.when_sent("COMMIT", Fault::LoseAnswer);
+    let resp = fx.advance(3).await;
+    assert!(proxy.fault_met());
+    let body = payload(&resp);
+    assert_eq!(body["code"], "unavailable", "{resp}");
+    assert_eq!(body["retryable"], true, "{resp}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("may be recorded"), "{message}");
+    let row = fx.latest("advance_fence", "unconfirmed").await;
+    assert_eq!(row.outcome, "unavailable");
+    assert_eq!(fx.recorded().await, Some(3));
+    assert_success(&fx.advance(3).await);
+    fx.finish().await;
+}
+
+/// The write is in the target when its fence session goes silent. Its row and
+/// its answer do not wait for the release, which is given up after 5 s.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_write_is_audited_and_answered_before_its_fence_is_released() {
+    let proxy = StallProxy::start().await;
+    let fx = Fixture::behind(&proxy).await;
+    let mut blocker = fx.target.begin().await.unwrap();
+    let lock = format!("LOCK TABLE \"{}\" IN EXCLUSIVE MODE", fx.table);
+    let lock = sqlx::query(sqlx::AssertSqlSafe(lock));
+    lock.execute(&mut *blocker).await.unwrap();
     let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
     let fence = json!({ "key": fx.key, "epoch": 1 });
     let write = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
-    // The adapter opens on the first call: its connection reaching the gate
-    // means the write holds the fence and waits for the target.
-    target
-        .arrived
-        .recv()
-        .await
-        .expect("the write reached the target");
-    let killed: bool = sqlx::query_scalar(
-        "SELECT bool_or(pg_terminate_backend(pid)) FROM pg_stat_activity \
-         WHERE state = 'idle in transaction' AND starts_with(query, 'INSERT INTO write_fences')",
-    )
-    .fetch_one(&fx.gw.state_db)
-    .await
-    .unwrap();
-    assert!(killed, "found the hold's backend");
-    target.open();
+    // It has its hold, so the next COMMIT is the one that releases it.
+    Fixture::until_lock_wait(&fx.target, &sql).await;
+    proxy.when_sent("COMMIT", Fault::GoSilent);
+    blocker.commit().await.unwrap();
 
-    let resp = write.await.unwrap();
+    let answered = tokio::time::timeout(Duration::from_secs(4), write).await;
+    assert_success(&answered.expect("waits for no release").unwrap());
+    let row = fx.latest("run_query", "unreleased").await;
+    assert_eq!(row.outcome, "success");
+    eventually("the release is sent", || async { proxy.fault_met() }).await;
+    proxy.resume();
+    fx.finish().await;
+}
+
+/// End to end: a fenced write whose hold session dies before the send is
+/// refused at the pre-send check, and the target sees nothing.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_write_whose_hold_dies_before_the_send_is_refused_unsent() {
+    let proxy = StallProxy::start().await;
+    let fx = Fixture::behind(&proxy).await;
+    // The check, whole: what takes the hold has these words in it, too.
+    proxy.when_sent("SELECT 1\0", Fault::LoseAnswer);
+    let resp = fx.write(1).await;
+    assert!(proxy.fault_met(), "the hold was never checked");
     assert_eq!(resp["result"]["isError"], true, "{resp}");
     let body = payload(&resp);
     assert_eq!(body["code"], "unavailable", "{resp}");

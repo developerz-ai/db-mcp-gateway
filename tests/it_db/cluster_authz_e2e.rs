@@ -211,6 +211,17 @@ async fn a_refusal_names_what_the_callers_grant_covers() {
         ),
         ("k8s_events", json!({}), "`namespace`"),
         ("logs_query", json!({ "query": "{app=\"a\"}" }), "parts"),
+        // Another namespace would not help while there is a `query`.
+        (
+            "logs_query",
+            json!({ "namespace": "other", "query": "{app=\"a\"}" }),
+            "drop `query`",
+        ),
+        (
+            "metrics_query",
+            json!({ "namespace": "other", "query": "up" }),
+            "drop `query`",
+        ),
     ] {
         let mut args = args;
         args["server"] = "k".into();

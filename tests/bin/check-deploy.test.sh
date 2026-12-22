@@ -41,7 +41,7 @@ check() {
 }
 
 check || fail "bin/check-deploy failed: $(<"$work/out")"
-[[ $(wc -l < "$work/calls") == 25 ]] || fail "expected 25 docker runs: $(<"$work/calls")"
+[[ $(wc -l < "$work/calls") == 30 ]] || fail "expected 30 docker runs: $(<"$work/calls")"
 while IFS= read -r call; do
   [[ $call =~ \ [^\ ]+:[^\ ]+@sha256:[0-9a-f]{64}( |$) ]] || fail "image not pinned by digest: $call"
   [[ $call == *kubeconform* || $call == *'/deploy:ro '* ]] || fail "deploy/ not mounted read-only: $call"

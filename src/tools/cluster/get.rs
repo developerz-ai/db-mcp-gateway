@@ -66,8 +66,12 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
     audited(ctx, id, header, |call| compute(call, args)).await
 }
 
+/// What the audit row says was asked: a kind served by its one plural, however
+/// the caller spelled it, so that a search for `get secrets/` finds them all.
 fn describe(args: &Arguments) -> String {
-    let mut what = format!("get {}", args.resource);
+    let served = Resource::served(&args.resource);
+    let kind = served.map_or(args.resource.as_str(), |resource| resource.plural);
+    let mut what = format!("get {kind}");
     for (label, value) in [
         ("/", &args.name),
         (" labels=", &args.label_selector),
@@ -128,8 +132,18 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         .path(args.namespace.as_deref(), args.name.as_deref())
         .map_err(|err| call.failed(err))?;
     if args.name.is_some() {
-        if args.from.is_some() {
-            return Err(call.invalid("`continue` goes on with a list; drop `name`"));
+        // Dropped in silence they would mislead; passed on they would tell which
+        // labels a Secret has, whose values are not shown.
+        for (argument, given) in [
+            ("continue", &args.from),
+            ("label_selector", &args.label_selector),
+            ("field_selector", &args.field_selector),
+        ] {
+            if given.is_some() {
+                return Err(call.invalid(&format!(
+                    "`{argument}` is for a list; drop it, or drop `name`"
+                )));
+            }
         }
         let client = call.open(&cluster, Access::ReadOnly).await?;
         let object = client.get(&path).await.map_err(|err| call.failed(err))?;
@@ -183,4 +197,21 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         payload["hint"] = "narrow with namespace, name or a selector".into();
     }
     Ok(call.content(payload, count, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kind_is_audited_by_its_plural_however_it_was_spelled() {
+        let audited = |kind: &str| {
+            let args = json!({ "server": "k", "resource": kind, "name": "db" });
+            describe(&serde_json::from_value(args).unwrap())
+        };
+        for kind in ["secrets", "Secret", "sEcReT"] {
+            assert_eq!(audited(kind), "get secrets/db");
+        }
+        assert_eq!(audited("widgets"), "get widgets/db");
+    }
 }

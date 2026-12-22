@@ -245,8 +245,9 @@ async fn search_matches_table_and_column_names_across_schemas() {
     assert_eq!(names(&found), ["big_orders", "customers", "orders"]);
 
     // Bound, never spliced: a quote is just a character to match.
-    let (found, _) = describe(&gateway, json!({ "schema": s, "search": "' OR 1=1 --" })).await;
+    let (found, sql) = describe(&gateway, json!({ "schema": s, "search": "' OR 1=1 --" })).await;
     assert_eq!(names(&found), Vec::<&str>::new());
+    assert_eq!(sql, Some(format!("{s} [schemas listed]")));
     let schemas = found["schemas"].as_array().expect("a miss lists them");
     assert!(schemas.contains(&json!(s)), "{schemas:?}");
     assert!(schemas.contains(&json!("public")), "{schemas:?}");
@@ -263,7 +264,7 @@ async fn a_call_without_a_schema_lists_the_schemas() {
     let gateway = boot().await;
     let (payload, sql) = describe(&gateway, json!({})).await;
     fixture.drop().await;
-    assert_eq!(sql.as_deref(), Some("public"));
+    assert_eq!(sql.as_deref(), Some("public [schemas listed]"));
     assert!(
         payload["tables"]
             .as_array()

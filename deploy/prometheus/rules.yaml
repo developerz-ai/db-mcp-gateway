@@ -72,7 +72,8 @@ groups:
         # counts, so one between two evaluations, or the last before a pod goes
         # away, still fires. Resolves up to 5m after the hold (20m after the
         # refusal), or within 5m of the last scrape when the pod goes away, plus
-        # one evaluation interval. Evaluate and scrape at least every 2m.
+        # one evaluation interval. Evaluate at least every 2m and scrape at least
+        # every 1m: GatewayAuditUnavailable needs two samples within 2m.
         # An image without the gauge keeps only increase(): roll the image
         # before these rules (GatewayOlderThanRules).
         expr: sum(increase(tool_calls{outcome="audit_unavailable"}[5m])) > 0 or max(max_over_time(audit_failure_recent{kind="write"}[5m])) > 0
@@ -254,8 +255,9 @@ groups:
         # records the wait: half of them slow is a state, not a blip. One that is
         # refused at once (a rotated password, DNS) was not waited for: those are
         # counted apart, and more than 10 of the 20 in 5m are half as well. The
-        # average over the pods: each takes its own 20. An image before 2.10 has
-        # no such counter, and shows them as short waits.
+        # average over the pods: each takes its own 20. An image before 2.10
+        # exports neither series, so nothing fires for it, and
+        # GatewayOlderThanRules does not name it.
         expr: >-
           histogram_quantile(0.5, sum by (job, namespace, service, pool, le) (rate(state_db_pool_acquire_wait_seconds_bucket[5m]))) > 1
           or
@@ -271,13 +273,16 @@ groups:
   - name: db-mcp-gateway.tools
     rules:
       - alert: GatewayTargetUnavailable
+        # Counts the reads refused for lack of memory too: no series tells them
+        # apart by database, and taking the total of requests_shed_total out
+        # would hide a target that is down.
         expr: sum by (db) (rate(tool_calls_by_db{outcome="unavailable"}[10m])) / sum by (db) (rate(tool_calls_by_db[10m])) > 0.25
         for: 10m
         labels:
           severity: critical
         annotations:
           summary: Calls to {{ $labels.db }} answered unavailable.
-          description: '{{ $value | humanizePercentage }} of calls to {{ $labels.db }} answered unavailable for 10m.'
+          description: '{{ $value | humanizePercentage }} of calls to {{ $labels.db }} answered unavailable for 10m: the database, or no memory for the answers (requests_shed_total, scopes answers_*).'
           runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaytargetunavailable
       - alert: GatewayToolServerErrorRatio
         expr: sum(rate(tool_calls{outcome=~"internal|timeout|unavailable|audit_unavailable"}[10m])) / sum(rate(tool_calls[10m])) > 0.05

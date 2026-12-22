@@ -9,6 +9,7 @@
 //! uniquely-named subject.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,7 @@ use crate::common::gateway::{EMPTY_YAML, GatewayBuilder, no_redirect_client};
 use crate::oauth_revoke_race_real_db::{
     CHAIN_TTL, chains_of, cleanup_sub, identity, live_grants, mint_chain,
 };
+use crate::pg_unnamed_statements_real_db::Frames;
 
 // RFC 7636 Appendix B test vector.
 const PKCE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -52,6 +54,7 @@ pub(crate) enum Fault {
 pub(crate) struct CommitProxy {
     pub(crate) addr: SocketAddr,
     armed: Arc<Mutex<Option<Fault>>>,
+    refusing: Arc<AtomicBool>,
     conns: Arc<Mutex<Vec<AbortHandle>>>,
 }
 
@@ -63,6 +66,8 @@ impl CommitProxy {
         let addr = listener.local_addr().expect("addr");
         let armed: Arc<Mutex<Option<Fault>>> = Arc::default();
         let next = armed.clone();
+        let refusing: Arc<AtomicBool> = Arc::default();
+        let refuses = refusing.clone();
         let conns: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
         let opened = conns.clone();
         tokio::spawn(async move {
@@ -70,27 +75,29 @@ impl CommitProxy {
                 let Ok(server) = TcpStream::connect(upstream.clone()).await else {
                     continue;
                 };
-                let conn = tokio::spawn(forward(client, server, next.clone()));
-                opened.lock().unwrap().push(conn.abort_handle());
+                // Under the lock that a refusal cuts under, so none slips past.
+                let mut opened = opened.lock().unwrap();
+                if !refuses.load(Ordering::SeqCst) {
+                    let conn = tokio::spawn(forward(client, server, next.clone()));
+                    opened.push(conn.abort_handle());
+                }
             }
         });
-        Self { addr, armed, conns }
+        Self {
+            addr,
+            armed,
+            refusing,
+            conns,
+        }
     }
 
     pub(crate) fn arm(&self, fault: Fault) {
         *self.armed.lock().unwrap() = Some(fault);
     }
 
-    fn has_fired(&self) -> bool {
-        self.armed.lock().unwrap().is_none()
-    }
-
     pub(crate) fn assert_fired(&self) {
-        assert!(self.has_fired(), "no COMMIT was sent");
-    }
-
-    pub(crate) async fn wait_until_fired(&self) {
-        wait_for("the COMMIT", || self.has_fired()).await;
+        let fired = self.armed.lock().unwrap().is_none();
+        assert!(fired, "no COMMIT was sent");
     }
 
     /// Break every connection, as a restart does; new ones work.
@@ -103,6 +110,23 @@ impl CommitProxy {
     /// [`Self::cut`], and see the next connection opened.
     pub(crate) async fn cut_until_reconnected(&self) {
         let broken = self.cut();
+        self.wait_for_more_than(broken).await;
+    }
+
+    /// Break every connection, and each new one until [`Self::serve_again`].
+    pub(crate) fn refuse(&self) {
+        self.refusing.store(true, Ordering::SeqCst);
+        self.cut();
+    }
+
+    /// End [`Self::refuse`], and see the next connection opened.
+    pub(crate) async fn serve_again(&self) {
+        let broken = self.conns.lock().unwrap().len();
+        self.refusing.store(false, Ordering::SeqCst);
+        self.wait_for_more_than(broken).await;
+    }
+
+    async fn wait_for_more_than(&self, broken: usize) {
         wait_for("a new connection", || {
             self.conns.lock().unwrap().len() > broken
         })
@@ -120,24 +144,27 @@ async fn wait_for(what: &str, seen: impl Fn() -> bool) {
 
 async fn forward(mut client: TcpStream, mut server: TcpStream, armed: Arc<Mutex<Option<Fault>>>) {
     let (mut from_client, mut from_server) = ([0u8; 8192], [0u8; 8192]);
+    let mut frames = Frames::from_client();
     loop {
         tokio::select! {
             read = client.read(&mut from_client) => {
                 let Ok(n @ 1..) = read else { return };
-                let sent = &from_client[..n];
-                let commits = sent.windows(7).any(|bytes| bytes == b"COMMIT\0");
-                let fault = if commits { armed.lock().unwrap().take() } else { None };
-                if matches!(fault, Some(Fault::Lost)) || server.write_all(sent).await.is_err() {
-                    return;
-                }
-                if matches!(fault, Some(Fault::ReplyLost)) {
-                    // The server has answered, so the COMMIT has landed.
-                    let _ = server.read(&mut from_server).await;
-                    return;
-                }
-                if matches!(fault, Some(Fault::ReplyHeld)) {
-                    // Both sockets stay open and silent until the test ends.
-                    std::future::pending::<()>().await;
+                for sent in frames.feed(&from_client[..n]) {
+                    let commits = sent.raw.ends_with(b"COMMIT\0");
+                    let fault = if commits { armed.lock().unwrap().take() } else { None };
+                    let lost = matches!(fault, Some(Fault::Lost));
+                    if lost || server.write_all(&sent.raw).await.is_err() {
+                        return;
+                    }
+                    if matches!(fault, Some(Fault::ReplyLost)) {
+                        // The server has answered, so the COMMIT has landed.
+                        let _ = server.read(&mut from_server).await;
+                        return;
+                    }
+                    if matches!(fault, Some(Fault::ReplyHeld)) {
+                        // Both sockets stay open and silent until the test ends.
+                        std::future::pending::<()>().await;
+                    }
                 }
             }
             read = server.read(&mut from_server) => {

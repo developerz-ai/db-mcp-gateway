@@ -57,7 +57,7 @@ pub async fn select_owned_request_ids(
     request_ids: &[String],
     run_id: Option<&str>,
 ) -> Result<Vec<String>, sqlx::Error> {
-    read(pool, || {
+    read(pool, |mut conn| async move {
         sqlx::query_scalar(
             "SELECT request_id FROM audit_call_intents \
              WHERE user_sub = $1 AND server_name = $2 AND database_name = $3 \
@@ -69,7 +69,8 @@ pub async fn select_owned_request_ids(
         .bind(database)
         .bind(request_ids)
         .bind(run_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
+        .await
     })
     .await
 }

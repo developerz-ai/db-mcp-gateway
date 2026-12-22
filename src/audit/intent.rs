@@ -36,8 +36,9 @@ pub struct CallIntent<'a> {
 
 /// Commit the intent row, under the same deadline as the completion write.
 /// Callers MUST refuse the target call on `Err`. Nothing has run yet, so only
-/// a lost connection is tried again; when the state DB has none to give, the
-/// caller learns it after one wait for the pool.
+/// a lost connection or a lock that did not come free is tried again; when the
+/// state DB has no connection to give, the caller learns it after one wait for
+/// the pool.
 pub async fn record(pool: &PgPool, intent: &CallIntent<'_>) -> Result<(), AuditError> {
     record_with_params(pool, intent, None).await
 }

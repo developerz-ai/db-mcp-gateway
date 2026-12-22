@@ -15,12 +15,11 @@ use axum_server::accept::NoDelayAcceptor;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use db_mcp_gateway::config::reload::ReloadTargets;
 use db_mcp_gateway::config::{Config, TlsConfig};
-use db_mcp_gateway::transport::client_ip::TrustedProxies;
-use db_mcp_gateway::transport::origin::AllowedOrigins;
-use db_mcp_gateway::transport::{self, AppState, tls};
+use db_mcp_gateway::transport::{self, AppState};
 
 use super::boot_error::BindError;
-use super::spawn_reload_on_sighup;
+use super::settings::Settings;
+use super::{Hangups, spawn_reload_on_sighup};
 
 /// Headroom past the request ceiling so a request that runs right up to the
 /// router timeout still gets its response out before the connection is cut.
@@ -167,8 +166,10 @@ impl Throttle {
 
 pub(crate) async fn serve(
     config: &Config,
+    settings: Settings,
     app_state: AppState,
     config_path: PathBuf,
+    hangups: Hangups,
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
     let reload = ReloadTargets {
@@ -179,12 +180,9 @@ pub(crate) async fn serve(
         permissions_cache: app_state.mcp.permissions_cache.clone(),
         adapter_registry: app_state.mcp.adapter_registry.clone(),
     };
-    super::metrics::loaded::record_config_loaded(&reload.path).await;
-    let allowed_origins = AllowedOrigins::from_env(config.bind)?;
-    let trusted_proxies = TrustedProxies::from_env()?;
     let app = transport::router(config, app_state)?
-        .layer(Extension(allowed_origins))
-        .layer(Extension(trusted_proxies));
+        .layer(Extension(settings.allowed_origins))
+        .layer(Extension(settings.trusted_proxies));
 
     let handle = axum_server::Handle::new();
     let handle_for_signal = handle.clone();
@@ -204,13 +202,8 @@ pub(crate) async fn serve(
             source,
         })?;
 
-    match config.tls.clone() {
-        TlsConfig::Enabled {
-            cert_path,
-            key_path,
-        } => {
-            let rustls = tls::load(&cert_path, &key_path).await?;
-            super::metrics::loaded::record_cert_loaded(&cert_path).await;
+    match settings.tls {
+        Some((cert_path, rustls)) => {
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
                 addr = %config.bind,
@@ -218,14 +211,15 @@ pub(crate) async fn serve(
                 cert_path = %cert_path.display(),
                 "db-mcp-gateway listening (TLS)"
             );
-            spawn_reload_on_sighup(config.tls.clone(), Some(rustls.clone()), reload, stop)?;
+            let tls = config.tls.clone();
+            spawn_reload_on_sighup(hangups, tls, Some(rustls.clone()), reload, stop);
             let server = https(listener, rustls)?.handle(handle);
             bounded(server, IDLE_BOUNDS)
                 .accept_error_handler(log_accept_errors("GATEWAY_BIND"))
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                 .await?;
         }
-        TlsConfig::Disabled => {
+        None => {
             tracing::warn!(
                 addr = %config.bind,
                 "TLS disabled — serving plain HTTP. This is dev-only; never deploy without TLS."
@@ -236,7 +230,7 @@ pub(crate) async fn serve(
                 path = %config.mcp_path,
                 "db-mcp-gateway listening (plain HTTP)"
             );
-            spawn_reload_on_sighup(TlsConfig::Disabled, None, reload, stop)?;
+            spawn_reload_on_sighup(hangups, TlsConfig::Disabled, None, reload, stop);
             let server = http(listener)?.handle(handle);
             bounded(server, IDLE_BOUNDS)
                 .accept_error_handler(log_accept_errors("GATEWAY_BIND"))

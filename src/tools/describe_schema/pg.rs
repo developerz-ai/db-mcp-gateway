@@ -108,8 +108,8 @@ pub(super) struct Listing {
     pub text: String,
 }
 
-/// `otherwise`: the hint when the listing's size asks for none. `Err` when a
-/// row is not the shape the adapter documents.
+/// `otherwise`: what the hint says beside the listing's size. `Err` when a row
+/// is not the shape the adapter documents.
 pub(super) fn render(
     detail: Detail,
     result: &ExecResult,
@@ -153,7 +153,10 @@ fn to_json<T: Serialize + Listed>(mut tables: Vec<T>, beside: Beside) -> Result<
         beside.max_bytes,
         beside.scan_cut.then_some(SCAN_CUT),
     );
-    completeness.hint = completeness.hint.or(beside.otherwise);
+    completeness.hint = match (completeness.hint, beside.otherwise) {
+        (Some(size), Some(other)) => Some(format!("{size}; {other}")),
+        (size, other) => size.or(other),
+    };
     let (count, truncated) = (tables.len(), completeness.truncated);
     let payload = Payload {
         data_notice,

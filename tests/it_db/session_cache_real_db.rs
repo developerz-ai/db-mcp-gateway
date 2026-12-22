@@ -102,6 +102,11 @@ async fn revocation_is_stale_on_another_replica_within_cache_ttl() {
         replica_b.lookup(session.id).await.is_ok(),
         "within the cache TTL, the revoke has not yet propagated to replica B"
     );
+    // Asked to revoke them itself, B finds none left to, and stops serving it.
+    let again = replica_b.revoke_all_for_sub(&user_sub).await;
+    assert_eq!(again.expect("revoke"), 0);
+    let err = replica_b.lookup(session.id).await.expect_err("revoked");
+    assert!(matches!(err, AuthError::RevokedSession), "got {err:?}");
 
     // A, which evicted on revoke, rejects on the very next call.
     let err = replica_a

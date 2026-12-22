@@ -17,12 +17,12 @@ use crate::state::oauth::{self as db, AuthCodeRow, NewAuthCode};
 
 /// Cap on live authorization codes. Each code is one-time and redeemed
 /// immediately; this cap bounds storage from unused/leaked codes.
-const AUTH_CODES_MAX_SIZE: usize = 10_000;
+pub(super) const AUTH_CODES_MAX_SIZE: usize = 10_000;
 
 /// TTL for a minted authorization code. Codes are one-time and redeemed
 /// immediately by the client, so this is deliberately tight (OAuth 2.1
 /// recommends ≤ 10 min; we use 1).
-const CODE_TTL: Duration = Duration::seconds(60);
+pub(super) const CODE_TTL: Duration = Duration::seconds(60);
 
 /// One-time authorization codes for the MCP OAuth bridge. A code maps to the
 /// verified identity plus the PKCE challenge to verify at `/token`. The session
@@ -122,14 +122,9 @@ impl AuthCodes {
             hash: hash_secret(code),
         };
         let inserted = match &self.backend {
-            Backend::Db(pool) => bounded(db::insert_auth_code_capped(
-                pool,
-                &entry.row(),
-                CODE_TTL,
-                AUTH_CODES_MAX_SIZE as i64,
-            ))
-            .await
-            .map_err(|_| backend_error("insert"))?,
+            Backend::Db(pool) => bounded(store_code(pool, &entry.row()))
+                .await
+                .map_err(|_| backend_error("insert"))?,
             Backend::Memory(map) => insert_mem(&mut *map.lock().await, entry),
         };
         if inserted {
@@ -227,6 +222,14 @@ fn insert_mem(map: &mut HashMap<[u8; 32], AuthCode>, entry: AuthCode) -> bool {
     }
     map.insert(entry.hash, entry);
     true
+}
+
+async fn store_code(pool: &PgPool, code: &NewAuthCode<'_>) -> Result<bool, sqlx::Error> {
+    let mut tx = db::begin_for(pool, code.user_sub).await?;
+    let cap = AUTH_CODES_MAX_SIZE as i64;
+    let stored = db::insert_auth_code_capped(&mut tx, code, CODE_TTL, cap).await?;
+    tx.commit().await?;
+    Ok(stored)
 }
 
 async fn take_code(pool: &PgPool, hash: &[u8]) -> Result<Option<AuthCodeRow>, sqlx::Error> {

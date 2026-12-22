@@ -78,7 +78,7 @@ Any client implementing the spec accepts:
 - **Token handling is opaque to the user.** The gateway issues short-lived session JWTs (default 8h) plus a refresh token (chain lifetime default 1 day). The client caches them, refreshes, and re-auths when the chain ends.
 - **No client-side credentials.** You never paste a DB URL, password, or service-account file.
 - **Result size is server-capped.** If a result is truncated, the response carries `truncated: true` — the agent should surface that, not hide it.
-- **Reason capture happens via tool errors.** If a tool returns `reason_required`, the client should ask the user, then retry with `reason: "..."` in the args.
+- **Reason capture happens via tool errors.** If a tool returns `reason_required`, the client should retry with `reason: "..."` in the args, and ask the user only when it knows no reason.
 
 ## Headless clients (no browser): service tokens
 

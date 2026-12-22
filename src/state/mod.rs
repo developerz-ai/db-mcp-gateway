@@ -14,6 +14,7 @@ mod pool;
 pub mod sessions;
 pub(crate) mod stall;
 
+pub use migrate::StillMigrating;
 pub use pool::{
     ACQUIRE_TIMEOUT, FENCE_POOL_SIZE, FENCE_SHARE, connect_background, fence_pool, ping,
 };
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 use sqlx::mysql::MySqlPoolOptions;
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{Connection, MySqlPool, PgPool};
+use sqlx::{MySqlPool, PgPool};
 
 use pool::{REQUEST_SESSION_SQL, bounded_checks, open_pg};
 
@@ -84,7 +85,7 @@ pub async fn connect_permissions_mysql(
     url: &str,
     pool_size: NonZeroU32,
 ) -> Result<MySqlPool, StateDbError> {
-    let pool = bounded_checks(MySqlPoolOptions::new(), |conn| Box::pin(conn.ping()))
+    let pool = bounded_checks(MySqlPoolOptions::new())
         .max_connections(pool_size.get())
         .acquire_timeout(ACQUIRE_TIMEOUT)
         .connect(url)

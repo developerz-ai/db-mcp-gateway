@@ -1,7 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::cluster::{RUN, gateway, ok, settled, until, web, web_pods};
-use crate::common::agent::AgentGateway;
 
 const VALUE: &str = "k3s-canary-secret-value";
 const ENCODED: &str = "azNzLWNhbmFyeS1zZWNyZXQtdmFsdWU=";
@@ -245,26 +244,15 @@ async fn a_log_ends_with_its_last_line_and_says_what_it_leaves_out() {
         let args = web(json!({
             "pod": "chatty", "container": container, "tail_lines": tail_lines,
         }));
-        let body = ok_once_written(&agent, &args).await;
+        // It writes this line last, and then nothing more.
+        let body = until(&agent, "k8s_logs", args.clone(), |body| {
+            let newest = body["log"].as_str().unwrap().lines().last();
+            newest.is_some_and(|line| line.contains(last))
+        })
+        .await;
         let log = body["log"].as_str().unwrap();
-        let newest = log.lines().last().unwrap();
-        assert!(newest.contains(last), "{args}: {newest:.60}");
         assert!(log.len() <= 256 * 1024, "{args}: {}", log.len());
         assert_eq!(body["truncated"], cut_by.is_some(), "{args}");
         assert_eq!(body["truncated_by"].as_str(), cut_by, "{args}");
-    }
-}
-
-/// The log of a container of `chatty` that has written all it will: a second
-/// read finds nothing newer.
-async fn ok_once_written(agent: &AgentGateway, args: &Value) -> Value {
-    let mut before = until(agent, "k8s_logs", args.clone(), |_| true).await;
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let now = ok(agent, "k8s_logs", args.clone()).await;
-        if now["log"] == before["log"] && now["log"] != "" {
-            return now;
-        }
-        before = now;
     }
 }

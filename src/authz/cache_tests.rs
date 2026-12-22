@@ -117,6 +117,18 @@ async fn hit_skips_the_store_and_invalidation_reloads() {
     assert_eq!(repo.loads.load(Ordering::SeqCst), 3);
 }
 
+/// Every subject's at once after a change for all: they are not kept until
+/// each of them calls again.
+#[tokio::test]
+async fn an_invalidation_frees_the_grants() {
+    let repo = Arc::new(CountingRepo::default());
+    let cache = cache_over(&repo, Duration::from_secs(60));
+    let held = Arc::downgrade(&cache.get_for(&identity("alice")).await.unwrap());
+    assert!(held.upgrade().is_some(), "cached");
+    cache.apply(&PermissionsChange::All).await;
+    assert!(held.upgrade().is_none());
+}
+
 #[tokio::test]
 async fn concurrent_misses_share_one_load() {
     let gate = Arc::new(Notify::new());

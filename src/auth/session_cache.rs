@@ -131,6 +131,9 @@ pub struct SessionCache {
     tombstone_lifetime: Duration,
     max_entries: usize,
     inner: RwLock<HashMap<SessionId, Entry>>,
+    /// When [`SessionCache::forget_subject`] last ran, for whomever: a read
+    /// begun before may bring back what it forgot, and is not cached.
+    forgot_at: RwLock<Option<Instant>>,
     /// One DB read per session id at a time; see [`SessionCache::flight`].
     flights: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
 }
@@ -143,6 +146,7 @@ impl SessionCache {
             // 0 would refuse every entry; clamp to a sane floor.
             max_entries: config.max_entries.max(1),
             inner: RwLock::new(HashMap::new()),
+            forgot_at: RwLock::new(None),
             flights: Mutex::new(HashMap::new()),
         }
     }
@@ -190,6 +194,9 @@ impl SessionCache {
     pub async fn insert(&self, identity: Identity, expires_at: DateTime<Utc>, read_at: Instant) {
         let id = identity.session_id;
         let mut map = self.inner.write().await;
+        if self.forgot_at.read().await.is_some_and(|at| read_at <= at) {
+            return;
+        }
         match map.get(&id) {
             Some(held) if held.bars_caching() => return,
             Some(_) => {}
@@ -233,6 +240,17 @@ impl SessionCache {
                 map.insert(*id, Entry::Doubtful { until });
             }
         }
+    }
+
+    /// A revoke of everything `user_sub` has is under way. The state DB names
+    /// only what it revokes now, not what another replica revoked before it
+    /// and this one still has cached. Forgetting costs a read at most.
+    pub async fn forget_subject(&self, user_sub: &str) {
+        let mut map = self.inner.write().await;
+        *self.forgot_at.write().await = Some(Instant::now());
+        map.retain(|_, entry| {
+            !matches!(entry, Entry::Live { identity, .. } if identity.user_sub == user_sub)
+        });
     }
 
     /// Drop stale live entries, lapsed tombstones and the flights of lookups

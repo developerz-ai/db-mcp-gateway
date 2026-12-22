@@ -9,8 +9,8 @@
 //! transaction or bloats the synchronous audit insert's lock queue, and two
 //! replicas never delete the same batch. A replica that finds the lock taken
 //! stops — the other one is pruning. Between batches the pruner stands back
-//! for as long as the last one took, and a batch the state DB does not serve is
-//! retried for a few minutes before the run fails.
+//! for as long as the last one took, at most a second, and a batch the state DB
+//! does not serve is retried for a few minutes before the run fails.
 //!
 //! `run_once` is the DB call tests drive directly; the background loop in
 //! `startup` ticks hourly and calls it.
@@ -23,7 +23,7 @@ use sqlx::PgPool;
 use crate::state::audit::{
     RetentionTable, delete_expired_batch, referenced_expired_parents, retention_cutoff,
 };
-use crate::state::stall::{make_way, ride_out};
+use crate::state::stall::{gave_up, make_way, ride_out};
 
 use super::AuditError;
 
@@ -47,12 +47,11 @@ fn effective_ttl_days(ttl: u32) -> u32 {
     ttl.max(1)
 }
 
-/// Tables in prune order. Every expired intent goes before any completion:
-/// one cutoff for both keeps "intent survives ⇒ its completion survives" (a
-/// completion is never older than its intent), so the reaper never sees a
-/// kept intent whose completion was pruned and records a call that finished
-/// as `abandoned`. Revoked grants go before the users and databases they
-/// reference, so a parent's FK children are gone by the time it is reached.
+/// Tables in prune order. Every expired intent goes before any completion: a
+/// completion is kept while its intent is there, so that the reaper never
+/// records a call that finished as `abandoned`, and this way both go in one
+/// run. Revoked grants go before the users and databases they reference, so a
+/// parent's FK children are gone by the time it is reached.
 const PRUNE_ORDER: [RetentionTable; 6] = [
     RetentionTable::Intents,
     RetentionTable::Calls,
@@ -134,9 +133,19 @@ async fn prune_table(
     let mut deleted = 0;
     loop {
         let started = Instant::now();
+        let mut tried = false;
         let batch = ride_out(SWEEP, || {
             let limit = i64::from(PRUNE_BATCH_ROWS);
-            delete_expired_batch(pool, PRUNER_LOCK_KEY, table, cutoff, limit)
+            let again = std::mem::replace(&mut tried, true);
+            async move {
+                match delete_expired_batch(pool, PRUNER_LOCK_KEY, table, cutoff, limit).await? {
+                    // Perhaps not another replica: the server works on a try
+                    // whose connection was lost, and holds its lock, until it
+                    // has an answer to send.
+                    None if again => Err(gave_up()),
+                    batch => Ok(batch),
+                }
+            }
         })
         .await
         .map_err(AuditError::Write)?;

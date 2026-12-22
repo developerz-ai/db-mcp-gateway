@@ -50,7 +50,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -108,7 +108,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -165,7 +165,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -228,7 +228,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -285,7 +285,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -343,7 +343,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -399,7 +399,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -458,7 +458,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -515,7 +515,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -578,7 +578,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -635,7 +635,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -693,7 +693,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -752,7 +752,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -809,7 +809,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -891,7 +891,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -947,7 +947,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -1004,7 +1004,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -1062,7 +1062,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Refusal"
@@ -1121,7 +1121,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -1177,7 +1177,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -1225,7 +1225,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -1281,7 +1281,7 @@
             "$ref": "#/components/responses/Refusal"
           },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -1403,6 +1403,23 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/Refusal"
+            }
+          }
+        }
+      },
+      "Internal": {
+        "description": "The gateway failed: in the admin API, or in the bearer check in front of it.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "$ref": "#/components/schemas/Refusal"
+                }
+              ]
             }
           }
         }
@@ -2070,6 +2087,7 @@
       },
       "DocumentGrant": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
           "subject",
           "server",
@@ -2205,7 +2223,10 @@
               "schema_read",
               "query_read",
               "query_write",
-              "history_read"
+              "history_read",
+              "cluster_read",
+              "cluster_act",
+              "mint"
             ]
           },
           "target_declared": {
@@ -2234,6 +2255,7 @@
       },
       "PermissionsDocument": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
           "grants"
         ],

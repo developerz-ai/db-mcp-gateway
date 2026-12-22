@@ -180,9 +180,10 @@ async fn a_refresh_past_groups_max_age_requires_a_new_login() {
     let gw = spawn(&pool, "30m").await;
     let (status, pair) = gw.redeem(&gw.auth_code().await, None).await;
     assert_eq!(status, StatusCode::OK, "{pair}");
-    assert_eq!(
-        pair["expires_in"], 1800,
-        "a session never outlives the bound"
+    let expires_in = pair["expires_in"].as_u64().expect("expires_in");
+    assert!(
+        (1790..=1800).contains(&expires_in),
+        "a session never outlives the bound: {pair}"
     );
     let access = str_of(&pair, "access_token");
     assert_eq!(gw.list_servers(access).await, StatusCode::OK);

@@ -91,7 +91,9 @@ tls:
 workerThreads: 4
 
 # Anything else the gateway reads (website/docs/deployment/quickstart.md env
-# table): plain values or valueFrom refs.
+# table): plain values or valueFrom refs. TOKIO_WORKER_THREADS here replaces
+# `workerThreads`; any other name the chart sets itself is refused, since
+# Kubernetes would let the second entry win.
 extraEnv: []
 #  - name: TRUSTED_PROXIES
 #    value: 10.0.0.0/8
@@ -149,6 +151,8 @@ resources:
     # (spec 03, Resource safety).
     memory: 512Mi
 
+# Neither of the next two sections may be null. To leave a field to the
+# platform (OpenShift picks `runAsUser` and `fsGroup`), set that field to null.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532

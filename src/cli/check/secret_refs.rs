@@ -4,7 +4,7 @@
 //! deployment mounts, and see a missing one before a pod does. CA files are no
 //! secrets: the check reads those itself.
 
-use db_mcp_gateway::config::{ConfigFile, Password, PermissionsStoreDriver, shown};
+use db_mcp_gateway::config::{ConfigFile, Password, PermissionsStoreDriver, shown, shown_path};
 use serde::Serialize;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -29,14 +29,18 @@ pub(super) fn collect(config: &ConfigFile) -> Vec<SecretRef> {
     let mut add = |used_by: String, password: &Password| {
         let source = match password {
             Password::EnvVar(name) => Source::Env(shown(name).to_owned()),
-            Password::File(path) => Source::File(shown(&path.to_string_lossy()).to_owned()),
+            Password::File(path) => Source::File(shown_path(path)),
             Password::Literal(_) | Password::SecretBackend { .. } => return,
         };
         refs.push(SecretRef { used_by, source });
     };
     for server in &config.servers {
         for db in &server.databases {
-            let at = format!("servers[{}].databases[{}]", server.name, db.name);
+            let at = format!(
+                "servers[{}].databases[{}]",
+                shown(&server.name),
+                shown(&db.name)
+            );
             add(format!("{at}.password"), &db.password);
             if let Some(password) = &db.write_password {
                 add(format!("{at}.write_password"), password);
@@ -44,7 +48,7 @@ pub(super) fn collect(config: &ConfigFile) -> Vec<SecretRef> {
         }
         if let Some(cluster) = &server.kubernetes {
             add(
-                format!("servers[{}].kubernetes.token_file", server.name),
+                format!("servers[{}].kubernetes.token_file", shown(&server.name)),
                 &Password::File(cluster.token_file.clone()),
             );
         }

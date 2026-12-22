@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, RwLock};
@@ -33,9 +34,8 @@ use crate::state::permissions::{PermissionsChange, PermissionsRepo};
 
 use super::loader::{LoadError, load_db_grants_for};
 
-/// Loads attempted per cold miss before the newest result is returned
-/// uncached. Each retry means an invalidation of this subject landed
-/// mid-load; churn that persistent must not pin a request in a loop.
+/// Loads per cold miss before the newest result is returned uncached. Each
+/// retry means this subject was invalidated mid-load, which can go on.
 const MAX_LOAD_ATTEMPTS: u32 = 3;
 
 /// A turn this long is not repeated either. A lost listener flushes the cache
@@ -81,8 +81,7 @@ impl Flown {
 
 #[derive(Debug)]
 struct CacheEntry {
-    /// When the load *began*. The store's answer is at least that old when it
-    /// arrives, so a load a stalled store held for seconds must not get them
+    /// When the load *began*: the seconds a stalled store held it do not come
     /// on top of the TTL.
     loaded_at: Instant,
     grants: Arc<Vec<Grant>>,
@@ -94,12 +93,12 @@ pub struct PermissionsCache {
     repo: Option<Arc<dyn PermissionsRepo>>,
     ttl: Duration,
     slots: Arc<RwLock<HashMap<String, Slot>>>,
+    changes: Arc<AtomicU64>,
     detached: DetachedTasks,
 }
 
 impl std::fmt::Debug for PermissionsCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Debug must be cheap and infallible: no lock, no repo recursion.
         f.debug_struct("PermissionsCache")
             .field("ttl", &self.ttl)
             .finish_non_exhaustive()
@@ -108,28 +107,26 @@ impl std::fmt::Debug for PermissionsCache {
 
 impl PermissionsCache {
     pub fn new(repo: Arc<dyn PermissionsRepo>, ttl: Duration) -> Self {
-        Self {
-            repo: Some(repo),
-            ttl,
-            slots: Arc::new(RwLock::new(HashMap::new())),
-            detached: DetachedTasks::new(),
-        }
+        Self::over(Some(repo), ttl)
     }
 
-    /// The cache for the explicit YAML-only permissions mode (spec 12): YAML
-    /// is the only grant source, so [`Self::get_for`] answers empty for every
-    /// identity and never reaches a store — not even a failing one.
+    /// For the YAML-only permissions mode (spec 12): [`Self::get_for`] answers
+    /// empty for every identity and never reaches a store.
     pub fn yaml_only() -> Self {
+        Self::over(None, Duration::ZERO)
+    }
+
+    fn over(repo: Option<Arc<dyn PermissionsRepo>>, ttl: Duration) -> Self {
         Self {
-            repo: None,
-            ttl: Duration::ZERO,
-            slots: Arc::new(RwLock::new(HashMap::new())),
+            repo,
+            ttl,
+            slots: Arc::default(),
+            changes: Arc::default(),
             detached: DetachedTasks::new(),
         }
     }
 
-    /// Track [`Self::spawn_apply`] work in the app's shared set, so the
-    /// shutdown drain waits for in-flight invalidations.
+    /// Have the shutdown drain wait for [`Self::spawn_apply`]'s work.
     pub fn with_detached(mut self, detached: DetachedTasks) -> Self {
         self.detached = detached;
         self
@@ -198,10 +195,9 @@ impl PermissionsCache {
                 }
                 Err(_) => true,
             };
-            // Not settled, yet the last try: the load ran concurrently with
-            // the writes that kept invalidating it, so serving it uncached is
-            // as current as this request can be ordered — caching it would
-            // not be.
+            // Not settled, yet the last try: it ran concurrently with the
+            // writes that invalidated it, so it is current enough for this
+            // request, though not to be cached.
             if settled || attempt == MAX_LOAD_ATTEMPTS || turn.elapsed() >= RETRY_WITHIN {
                 return Flown {
                     began,
@@ -224,12 +220,19 @@ impl PermissionsCache {
             }
             PermissionsChange::All => slots.values_mut().for_each(invalidate),
         }
+        // Last: whoever sees the new count no longer finds the old grants.
+        self.changes.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// [`Self::apply`] on a detached, drain-tracked task. An admin handler
-    /// calls this after commit; detaching means a client disconnect cannot
-    /// drop the future between commit and invalidation and leave a stale
-    /// entry until TTL.
+    /// Changes applied so far, of anyone's grants. Those read after asking
+    /// this are current while it stays the same.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
+    }
+
+    /// [`Self::apply`] on a detached, drain-tracked task, for an admin handler
+    /// after its commit: a client that disconnects between the two cannot
+    /// leave a stale entry until TTL.
     pub fn spawn_apply(&self, change: PermissionsChange) {
         let cache = self.clone();
         self.detached
@@ -285,6 +288,11 @@ impl PermissionsCache {
 fn invalidate(slot: &mut Slot) {
     slot.revision += 1;
     slot.entry = None;
+    // The last turn holds the same grants. If the lock is taken, a call is
+    // about to use that turn's outcome or to write its own over it.
+    if let Ok(mut last) = slot.flight.try_lock() {
+        *last = None;
+    }
 }
 
 #[cfg(test)]

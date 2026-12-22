@@ -65,8 +65,8 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- $n -}}
 {{- end }}
 
-{{/* The container environment, shared by the Deployment and the config check. */}}
-{{- define "gateway.env" -}}
+{{/* What the chart itself sets in the container environment. */}}
+{{- define "gateway.ownEnv" -}}
 - name: DB_MCP_GATEWAY_CONFIG
   value: /etc/gateway/config/config.yml
 - name: GATEWAY_BIND
@@ -112,6 +112,19 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- else }}
 - name: TLS_DISABLED
   value: "true"
+{{- end }}
+{{- end -}}
+
+{{/* The container environment, shared by the Deployment and the config check.
+Of two entries with one name Kubernetes takes the last, so extraEnv may not name
+one of the chart's own: the probes, for one, ask the port the chart gave. */}}
+{{- define "gateway.env" -}}
+{{- $own := include "gateway.ownEnv" . }}
+{{- $own }}
+{{- range .Values.extraEnv }}
+{{- if contains (printf "- name: %s\n" .name) $own }}
+{{- fail (printf "the chart sets %s itself, so extraEnv may not: see metrics.port, stateDb, secrets, oidc and tls" .name) }}
+{{- end }}
 {{- end }}
 {{- with .Values.extraEnv }}
 {{- toYaml . | nindent 0 }}

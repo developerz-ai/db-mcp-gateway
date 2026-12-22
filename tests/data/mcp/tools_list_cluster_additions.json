@@ -48,10 +48,12 @@
             "type": "string"
           },
           "label_selector": {
-            "type": "string"
+            "type": "string",
+            "description": "Of a list, not with `name`."
           },
           "field_selector": {
-            "type": "string"
+            "type": "string",
+            "description": "Of a list, not with `name`."
           },
           "limit": {
             "type": "integer",
@@ -82,7 +84,7 @@
     {
       "name": "k8s_logs",
       "title": "Container logs",
-      "description": "The tail of one container's log, with timestamps, up to 256 KiB: the last line written is always there, and `truncated_by` says what left older ones out. `previous` reads the instance before the last restart. Needs cluster_read on the namespace.",
+      "description": "The tail of one container's log, with timestamps, up to 256 KiB: the last line written is always there (one of over 4 MiB may be refused), and `truncated_by` says what left older ones out. `previous` reads the instance before the last restart. Needs cluster_read on the namespace.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -104,7 +106,8 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 5000,
-            "default": 200
+            "default": 200,
+            "description": "Counted as `kubectl logs --tail` does: a line of over 16 KiB is several, so a few may start inside one."
           },
           "since_seconds": {
             "type": "integer",
@@ -427,7 +430,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 86400,
-            "default": 300
+            "description": "Needs `function`, which looks back over it; 300 when left out."
           },
           "aggregate": {
             "type": "string",
@@ -458,7 +461,7 @@
           "step_seconds": {
             "type": "integer",
             "minimum": 1,
-            "default": 60
+            "description": "Needs `since_seconds`: between the points of that range; 60 when left out. Raised where that makes more than 500 points."
           },
           "limit": {
             "type": "integer",

@@ -24,7 +24,7 @@ use super::request_id::{GatewayRequestId, REQUEST_ID_HEADER};
 use crate::auth::Identity;
 use crate::exec::answer_memory::{AnswerMemory, SENT_AHEAD_BYTES};
 use crate::mcp::in_flight::InFlight;
-pub(super) use patience::Deadlines;
+pub use patience::Deadlines;
 use patience::Patience;
 
 /// How many frames the connection holds at a time, and the largest: what one
@@ -94,7 +94,8 @@ pub(super) struct Timed;
 /// made before a permit was taken, has to be read in time too. It holds
 /// nothing but itself, its task and its connection, but anybody can ask for
 /// it, and over HTTP/2 a client that grants no window would keep all three.
-pub(super) async fn cut_off_unread(
+/// For every router that is served, the metrics listener's included.
+pub async fn cut_off_unread(
     State(deadlines): State<Deadlines>,
     req: Request,
     next: Next,

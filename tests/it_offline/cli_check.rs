@@ -230,8 +230,9 @@ fn a_pasted_token_is_in_no_output() {
             let output = check_stdin(config.replace("TOKEN", &token).as_bytes(), format);
             let text = format!("{output:?}");
             assert!(!text.contains(&token), "{text}");
-            let named = text.contains(place) || format == ["--no-secrets"];
-            assert!(named, "{place} not in {text}");
+            // As text, a check without secrets lists no reference.
+            let unlisted = place.starts_with("servers[") && format == ["--no-secrets"];
+            assert_eq!(text.contains(place), !unlisted, "{place}: {text}");
         }
     }
 }

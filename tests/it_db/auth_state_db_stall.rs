@@ -76,6 +76,8 @@ pub(crate) async fn pool_through(url: &str, addr: SocketAddr, size: u32) -> PgPo
     let mut url = url::Url::parse(url).expect("state DB URL");
     url.set_host(Some("127.0.0.1")).expect("host");
     url.set_port(Some(addr.port())).expect("port");
+    // In plaintext from the first message on, for a proxy that reads along.
+    url.set_query(Some("sslmode=disable"));
     state::connect(url.as_str(), NonZeroU32::new(size).expect("size"))
         .await
         .expect("state DB through the proxy")
@@ -223,12 +225,14 @@ async fn a_cached_session_rides_out_a_stall_until_its_window_ends() {
     store.lookup(session.id).await.expect("cache it");
 
     proxy.set_stalled(true);
+    // Only a call from inside the window has to be answered from the cache.
+    let fresh = cached_at.elapsed() < window;
     let served = store.lookup(session.id).await;
-    // Only an answer from inside the window has to come from the cache.
-    if cached_at.elapsed() < window {
+    if fresh {
         served.expect("served from cache");
     }
-    tokio::time::sleep(window.saturating_sub(cached_at.elapsed())).await;
+    // Whole, from here: the entry's own window began a little after `cached_at`.
+    tokio::time::sleep(window).await;
     let stale = store.lookup(session.id).await;
     assert!(
         matches!(stale, Err(AuthError::StateUnavailable)),

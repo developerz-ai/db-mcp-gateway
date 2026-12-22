@@ -37,12 +37,17 @@ fn rolled_back(by: Option<TruncatedBy>) -> String {
     let more = match by {
         Some(TruncatedBy::Limit) => "a larger `limit` shows more of those it would return",
         Some(TruncatedBy::GrantRowLimit) => "your grant caps how many of them are shown",
-        Some(TruncatedBy::ByteCap) | None => {
-            "RETURNING fewer or narrower columns shows more of what it would return"
+        Some(TruncatedBy::ByteCap) => {
+            "RETURNING fewer or narrower columns, or a larger `max_bytes` where you set one, shows \
+             more of what it would return"
         }
+        // Every row is there, only cells are cut.
+        None => "a larger `max_cell_bytes` shows the cut cells whole",
     };
     format!(
-        "the statement was rolled back: `rows_affected` says how many rows it would change; {more}"
+        "the statement was rolled back: `rows_affected` says how many rows it would change; \
+         {more}. Every run, this one too, advances sequences for good, and what its triggers do \
+         outside the transaction stays done"
     )
 }
 

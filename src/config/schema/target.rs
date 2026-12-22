@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use super::super::pool::PoolConfig;
 use super::super::secret::Password;
+use super::super::shown::Name;
 use super::KubernetesTarget;
 use super::database::{DatabaseDefaults, DatabaseEntry};
 
@@ -75,7 +76,8 @@ impl TryFrom<ServerSpec> for Server {
     fn try_from(spec: ServerSpec) -> Result<Self, String> {
         check_kind_fields(&spec)?;
         let kubernetes = spec.kubernetes.map(KubernetesTarget::read_ca).transpose();
-        let kubernetes = kubernetes.map_err(|what| format!("server `{}`: {what}", spec.name))?;
+        let kubernetes =
+            kubernetes.map_err(|what| format!("server {}: {what}", Name(&spec.name)))?;
         let defaults = DatabaseDefaults {
             server: &spec.name,
             role: spec.role.as_deref(),
@@ -105,18 +107,18 @@ impl TryFrom<ServerSpec> for Server {
 /// field beside it would be silently unused, so it is refused, and so is the
 /// block on any other kind.
 fn check_kind_fields(spec: &ServerSpec) -> Result<(), String> {
-    let name = &spec.name;
+    let name = Name(&spec.name);
     if spec.kind != ServerKind::Kubernetes {
         return match spec.kubernetes {
             Some(_) => Err(format!(
-                "server `{name}` sets `kubernetes:`, which only `kind: kubernetes` takes"
+                "server {name} sets `kubernetes:`, which only `kind: kubernetes` takes"
             )),
             None => Ok(()),
         };
     }
     if spec.kubernetes.is_none() {
         return Err(format!(
-            "server `{name}` is `kind: kubernetes` and needs a `kubernetes:` block"
+            "server {name} is `kind: kubernetes` and needs a `kubernetes:` block"
         ));
     }
     let unused = [
@@ -128,12 +130,12 @@ fn check_kind_fields(spec: &ServerSpec) -> Result<(), String> {
     ];
     if let Some((field, _)) = unused.into_iter().find(|(_, set)| *set) {
         return Err(format!(
-            "server `{name}` is `kind: kubernetes`, which does not take `{field}:`"
+            "server {name} is `kind: kubernetes`, which does not take `{field}:`"
         ));
     }
     if spec.tls == Tls::Insecure {
         return Err(format!(
-            "server `{name}` is `kind: kubernetes` with `tls: insecure`; the API is only \
+            "server {name} is `kind: kubernetes` with `tls: insecure`; the API is only \
              ever reached over verified TLS"
         ));
     }

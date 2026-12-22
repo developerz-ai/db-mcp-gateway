@@ -29,7 +29,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use super::shown::{Name, path_name};
+use super::shown::{Name, path_name, shown};
 
 /// A secret reference as written in YAML. The variant tells us where the real
 /// value lives; we resolve eagerly at startup.
@@ -144,14 +144,18 @@ impl std::fmt::Display for SecretSite {
         match self {
             Self::ReadPassword { server, database } => write!(
                 f,
-                "servers[{server}].databases[{database}].password (read tier)"
+                "servers[{}].databases[{}].password (read tier)",
+                shown(server),
+                shown(database)
             ),
             Self::WritePassword { server, database } => write!(
                 f,
-                "servers[{server}].databases[{database}].write_password (write tier)"
+                "servers[{}].databases[{}].write_password (write tier)",
+                shown(server),
+                shown(database)
             ),
             Self::ClusterToken { server } => {
-                write!(f, "servers[{server}].kubernetes.token_file")
+                write!(f, "servers[{}].kubernetes.token_file", shown(server))
             }
             Self::ServiceToken { account, index } => {
                 write!(f, "service_accounts[{account}].tokens[{index}]")

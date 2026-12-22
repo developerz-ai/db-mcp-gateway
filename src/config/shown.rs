@@ -8,6 +8,8 @@
 use std::fmt;
 use std::path::Path;
 
+use crate::scrub;
+
 /// What every service token starts with (`auth::service_token`).
 const TOKEN_PREFIX: &str = "dbmcp_svc_";
 
@@ -15,13 +17,17 @@ const TOKEN_PREFIX: &str = "dbmcp_svc_";
 /// identity providers use for a group, has dashes.
 const HEX_RUN: usize = 32;
 
-const HELD_BACK: &str = "(not shown: it looks like a credential)";
+/// Worded for the masker, which the boot log passes: a colon right behind
+/// "credential" would hide the rest of the message.
+const HELD_BACK: &str = "(not shown: a credential by its look)";
 
-/// A service token somewhere in `text`, or `text` is one long run of hex digits.
+/// A service token somewhere in `text`, or `text` is one long run of hex
+/// digits, or the masker finds something in it, such as a URL with a password.
 pub(crate) fn looks_like_credential(text: &str) -> bool {
     let bare = text.trim();
     text.contains(TOKEN_PREFIX)
         || (bare.len() >= HEX_RUN && bare.bytes().all(|b| b.is_ascii_hexdigit()))
+        || scrub::shared().map_or(true, |scrubber| scrubber.scrub_str(text) != text)
 }
 
 /// `text`, unless it looks like a credential.
@@ -31,6 +37,11 @@ pub fn shown(text: &str) -> &str {
     } else {
         text
     }
+}
+
+/// [`shown`] for a path.
+pub fn shown_path(path: &Path) -> String {
+    shown(&path.to_string_lossy()).to_owned()
 }
 
 /// [`shown`], a name in backquotes.
@@ -63,10 +74,12 @@ mod tests {
         for name in [
             "engineers",
             "okta|00u1oncall",
+            "alice@example.com",
             // An Entra group.
             "6f1d2c3b-4a59-4e6f-8a7b-9c0d1e2f3a4b",
             "review-0123456789abcdef0123456789abcdef",
             "APP_RO_PASSWORD",
+            "/run/secrets/app/password",
             "",
         ] {
             assert_eq!(shown(name), name);
@@ -79,12 +92,17 @@ mod tests {
             hex.clone(),
             format!(" {} ", hex.to_uppercase()),
             hex[..HEX_RUN].to_string(),
+            "postgres://app:hunter2@db/app".to_string(),
+            "host=db password=hunter2".to_string(),
         ] {
             for text in [shown(&secret).to_string(), Name(&secret).to_string()] {
                 assert_eq!(text, HELD_BACK, "{secret}");
             }
         }
         assert_eq!(shown(&hex[..HEX_RUN - 1]), &hex[..HEX_RUN - 1]);
+        // The boot log keeps what follows a name held back.
+        let message = format!("kubernetes server {HELD_BACK}: `host` is wrong");
+        assert_eq!(shown(&message), message);
     }
 
     /// The prefix is private to `auth`: a token of this shape is one it takes.

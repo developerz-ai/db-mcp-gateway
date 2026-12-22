@@ -109,12 +109,7 @@ fn a_page_has_its_objects_and_says_where_the_next_one_goes_on() {
     let both = vec![r#"{"a":1}"#.to_owned(), "2".to_owned()];
     let more = json!({ "kind": "PodList", "metadata": { "continue": "t" }, "items": items });
     assert_eq!(of(more), Some((both.clone(), Some("t".to_owned()))));
-    for metadata in [
-        json!({ "continue": "" }),
-        json!({}),
-        json!(null),
-        json!({ "continue": 1 }),
-    ] {
+    for metadata in [json!({ "continue": "" }), json!({}), json!(null)] {
         let last = json!({ "metadata": metadata, "items": items });
         assert_eq!(of(last), Some((both.clone(), None)), "{metadata}");
     }
@@ -124,8 +119,19 @@ fn a_page_has_its_objects_and_says_where_the_next_one_goes_on() {
         json!({}),
         json!({ "items": null }),
         json!({ "items": {} }),
+        json!({ "metadata": { "continue": 1 }, "items": [] }),
         json!("a"),
     ] {
         assert_eq!(of(other.clone()), None, "{other}");
     }
+}
+
+/// Nothing of it is charged, so it stays small whatever was sent.
+#[test]
+fn a_page_of_any_size_is_found_in_little_memory() {
+    let zeros = "0,".repeat(1_000_000);
+    let text = format!(r#"{{"metadata":{{"x":[{zeros}0]}},"items":[{zeros}0]}}"#);
+    let (page, _, most) = measure(|| Page::of(text.as_bytes()).unwrap());
+    assert_eq!(page.items.len(), PAGE_OBJECTS_MAX);
+    assert!(most < 512 * 1024, "{most}");
 }

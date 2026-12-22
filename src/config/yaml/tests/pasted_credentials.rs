@@ -124,18 +124,20 @@ const PASTED: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The two shapes a credential is told by, in every key an operator can paste
+/// The shapes a credential is told by, in every key an operator can paste
 /// one into and a message would name.
 #[test]
 fn a_credential_in_the_wrong_key_is_placed_and_not_repeated() {
     let token = service_token();
-    for secret in [token.as_str(), &token["dbmcp_svc_".len()..][..40]] {
+    let half = &token["dbmcp_svc_".len()..][..40];
+    for secret in [token.as_str(), half, "postgres://app:Hunter2@db/app"] {
         for (yaml, says) in PASTED {
             let told = told(&yaml.replace("TOKEN", secret));
             let [message] = told.as_slice() else {
                 panic!("one message for\n{yaml}\n{told:#?}");
             };
             assert!(!message.contains(secret), "repeated: {message}");
+            assert!(!message.contains("Hunter2"), "repeated: {message}");
             for part in *says {
                 // The hex alone has the shape of an account name.
                 assert!(message.contains(part), "{part:?} not in {message}");
@@ -214,7 +216,7 @@ fn no_value_of_any_key_is_repeated() {
     collect_leaves(&full, String::new(), &mut leaves);
     assert!(leaves.len() > 70, "{leaves:?}");
     let mut refusals = 0;
-    for leaf in leaves.iter().filter(|leaf| !is_declared_name(&full, leaf)) {
+    for leaf in &leaves {
         let mut pasted = full.clone();
         *pasted.pointer_mut(leaf).expect("the leaf") = json!(token);
         let (parent, _) = leaf.rsplit_once('/').expect("a pointer");
@@ -248,15 +250,37 @@ fn no_value_of_any_key_is_repeated() {
     assert!(refusals > 500, "{refusals}: the sweep reached no messages");
 }
 
-/// A server's or a database's own name: agents, metrics and the audit log show
-/// it, and it is what an operator finds the entry by.
-fn is_declared_name(full: &Value, leaf: &str) -> bool {
-    let parts: Vec<&str> = leaf.split('/').skip(1).collect();
-    match parts.as_slice() {
-        ["servers", _, "name"] | ["servers", _, "databases", _, "name"] => true,
-        ["servers", _, "databases", _] => full.pointer(leaf).is_some_and(Value::is_string),
-        _ => false,
+/// Every server and database is named by a token, in the grants too, and any
+/// one key of the config is gone or wrong: no message names one.
+#[test]
+fn no_declared_name_is_repeated() {
+    let token = service_token();
+    let full: Value = serde_saphyr::from_str(FULL).expect("full.yaml parses");
+    let mut named = full.to_string();
+    for name in ["prod", "reports", "app", "cluster"] {
+        named = named.replace(&format!("{name:?}"), &format!("\"{token}{name}\""));
     }
+    let named: Value = serde_json::from_str(&named).expect("still JSON");
+    let mut leaves = Vec::new();
+    collect_leaves(&named, String::new(), &mut leaves);
+    let mut messages = std::collections::BTreeSet::new();
+    for leaf in &leaves {
+        let (parent, key) = leaf.rsplit_once('/').expect("a pointer");
+        let mut without = named.clone();
+        if let Some(Value::Object(map)) = without.pointer_mut(parent) {
+            map.remove(key);
+        }
+        messages.extend(told(&without.to_string()));
+        let wrong = ["", "*", "postgres", "redis", "kubernetes", "verify_full"].map(Value::from);
+        for value in wrong.into_iter().chain([json!(0), json!(true)]) {
+            let mut changed = named.clone();
+            *changed.pointer_mut(leaf).expect("the leaf") = value;
+            messages.extend(told(&changed.to_string()));
+        }
+    }
+    assert!(messages.len() > 100, "{messages:#?}");
+    let repeated: Vec<_> = messages.iter().filter(|m| m.contains(&token)).collect();
+    assert!(repeated.is_empty(), "{repeated:#?}");
 }
 
 fn collect_leaves(value: &Value, at: String, leaves: &mut Vec<String>) {

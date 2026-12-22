@@ -35,7 +35,8 @@ fn a_rejected_write_is_not_called_indeterminate() {
 }
 
 /// Without memory for its rows a write is a success that says not to send it
-/// again. A dry run was rolled back: refused like a read, to be sent again.
+/// again. A dry run says that it was rolled back, and is no read to be refused
+/// and sent again either: that would advance its sequences once more.
 #[tokio::test]
 async fn a_dry_run_without_memory_is_not_told_that_it_ran() {
     let answer = async |dry_run| {
@@ -75,20 +76,18 @@ async fn a_dry_run_without_memory_is_not_told_that_it_ran() {
             })
             .await
     };
-    let rolled_back = answer(true).await;
-    assert_eq!(rolled_back.code, OutcomeCode::Unavailable);
-    assert!(
-        matches!(rolled_back.reply, Reply::Overloaded(_)),
-        "{:?}",
-        rolled_back.reply
-    );
-    let committed = answer(false).await;
-    assert_eq!(committed.code, OutcomeCode::Success);
-    let Reply::Response(response) = committed.reply else {
-        panic!("an answer: {:?}", committed.reply);
-    };
-    let response = serde_json::to_string(&response).expect("serializes");
-    assert!(response.contains("the statement ran, once"), "{response}");
+    for (dry_run, code, says) in [
+        (true, OutcomeCode::DryRun, "the statement was rolled back"),
+        (false, OutcomeCode::Success, "the statement ran, once"),
+    ] {
+        let answered = answer(dry_run).await;
+        assert_eq!(answered.code, code);
+        let Reply::Response(response) = answered.reply else {
+            panic!("an answer: {:?}", answered.reply);
+        };
+        let response = serde_json::to_string(&response).expect("serializes");
+        assert!(response.contains(says), "{response}");
+    }
 }
 
 #[test]

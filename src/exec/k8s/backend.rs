@@ -171,8 +171,18 @@ fn endpoint(base: &Url, path: &str) -> Url {
 }
 
 /// What each says, in Loki 3 and Prometheus 2 and 3. A regular expression and
-/// an empty selector are parse errors too, so they come first.
+/// an empty selector are parse errors too, so they come first. Read up to its
+/// first brace only: there it starts to quote a series, whose labels can hold
+/// any of these phrases. Prometheus' JSON is searched as text, since a long one
+/// comes without its end.
 fn fault_of(refusal: &str) -> QueryFault {
+    let json = refusal.trim_start().starts_with('{');
+    let said = json.then(|| error_field(refusal)).flatten();
+    let refusal = said
+        .unwrap_or(refusal)
+        .split('{')
+        .next()
+        .unwrap_or_default();
     let says = |phrases: &[&str]| phrases.iter().any(|phrase| refusal.contains(phrase));
     if says(&["error parsing regexp"]) {
         QueryFault::Regex
@@ -195,6 +205,14 @@ fn fault_of(refusal: &str) -> QueryFault {
     } else {
         QueryFault::Unknown
     }
+}
+
+/// The text of the `error` field, up to wherever `json` ends.
+fn error_field(json: &str) -> Option<&str> {
+    json.match_indices(r#""error""#).find_map(|(at, key)| {
+        let value = json[at + key.len()..].trim_start().strip_prefix(':')?;
+        value.trim_start().strip_prefix('"')
+    })
 }
 
 /// `parse error at line 1, col 17: …` or `…: 1:17: parse error: …`.

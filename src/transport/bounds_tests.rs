@@ -1,3 +1,4 @@
+use axum::body::Bytes;
 use axum::routing::post;
 use tower::ServiceExt;
 
@@ -45,16 +46,18 @@ async fn other_routes_time_out_in_their_own_error_shape() {
     assert_eq!(admin["error"]["request_id"], id.to_string());
 }
 
-/// A handler counts from where its timeout does, not from its own start.
+/// A handler counts from where its timeout does, not from its own start: that
+/// is after the body, which this client takes its time to send.
 #[tokio::test]
 async fn a_request_knows_when_its_timeout_began() {
-    let waited = || async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        request_clock::began().elapsed().as_millis().to_string()
-    };
+    let waited = |_: Bytes| async { request_clock::began().elapsed().as_millis().to_string() };
     let router = Router::new().route("/", post(waited));
     let app = Bounds::Mcp.apply(router);
-    let request = Request::post("/").body(Body::empty()).unwrap();
+    let slow = futures::stream::once(async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        Ok::<_, std::io::Error>("late")
+    });
+    let request = Request::post("/").body(Body::from_stream(slow)).unwrap();
     let response = app.oneshot(request).await.unwrap();
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let elapsed: u64 = std::str::from_utf8(&body).unwrap().parse().unwrap();

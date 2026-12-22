@@ -14,7 +14,7 @@ use db_mcp_gateway::state;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use sqlx::PgPool;
 
-/// Three batches and a bit.
+/// Many batches and a bit.
 const INTENTS: i64 = 32_000;
 
 /// Rows sequential scans have read from the two tables, once every other
@@ -133,6 +133,18 @@ async fn a_clock_that_goes_back_hides_no_intent_from_the_reaper() {
     assert_eq!(reaped.unwrap(), Some(1), "the intent written since");
     let again = reaper::run_once(&pool, grace, &mut cursor).await;
     assert_eq!(again.unwrap(), Some(0), "no call is recorded twice");
+
+    // The clock was right again before a sweep could see that it was not.
+    orphan(&pool, "unseen", 3.0 * 86_400.0).await;
+    let passed_over = reaper::run_once(&pool, grace, &mut cursor).await;
+    assert_eq!(passed_over.unwrap(), Some(0), "it is behind the position");
+    cursor.start_over();
+    let reaped = reaper::run_once(&pool, grace, &mut cursor).await;
+    assert_eq!(
+        reaped.unwrap(),
+        Some(1),
+        "found when the reaper starts over"
+    );
     pool.close().await;
     scratch.drop_database().await;
 }
@@ -154,6 +166,7 @@ async fn a_lost_answer_to_a_committed_batch_loses_no_row() {
     proxy.when_sent("COMMIT", Fault::LoseAnswer);
     let mut cursor = ReapCursor::default();
     let reaped = reaper::run_once(&background, Duration::from_secs(60), &mut cursor).await;
+    let answer_lost = proxy.fault_met();
     let next = reaper::run_once(&background, Duration::from_secs(60), &mut cursor).await;
 
     let rows: i64 =
@@ -164,6 +177,7 @@ async fn a_lost_answer_to_a_committed_batch_loses_no_row() {
     background.close().await;
     direct.close().await;
     scratch.drop_database().await;
+    assert!(answer_lost, "the first sweep sent no COMMIT");
     assert_eq!(rows, 1);
     assert_eq!(
         reaped.unwrap(),
@@ -199,11 +213,11 @@ async fn a_sweep_that_fails_midway_reports_the_batches_it_committed() {
            server_name, database_name, access) \
          SELECT 'r' || g, now() - interval '2 hours' + g * interval '1 ms', 'u', 'u@example.com', \
                 'run_query', 's', 'd', 'read' \
-         FROM generate_series(1, 10001) g; \
+         FROM generate_series(1, 1001) g; \
          CREATE FUNCTION refuse_row() RETURNS trigger LANGUAGE plpgsql AS \
            $$ BEGIN RAISE EXCEPTION 'refused'; END $$; \
          CREATE TRIGGER refuse_last BEFORE INSERT ON audit_calls FOR EACH ROW \
-           WHEN (NEW.request_id = 'r10001') EXECUTE FUNCTION refuse_row()",
+           WHEN (NEW.request_id = 'r1001') EXECUTE FUNCTION refuse_row()",
     )
     .execute(&pool)
     .await
@@ -217,7 +231,7 @@ async fn a_sweep_that_fails_midway_reports_the_batches_it_committed() {
     }
     pool.close().await;
     scratch.drop_database().await;
-    assert_eq!(sample(&handle, "audit_abandoned_total"), Some(10_000.0));
+    assert_eq!(sample(&handle, "audit_abandoned_total"), Some(1_000.0));
     assert!(sample(&handle, "audit_reaper_last_progress_timestamp").is_some());
     assert_eq!(sample(&handle, "audit_reaper_last_success_timestamp"), None);
 }

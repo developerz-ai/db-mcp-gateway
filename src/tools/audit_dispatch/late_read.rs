@@ -12,8 +12,9 @@ use crate::audit::{self, AuditRow};
 pub(in crate::tools) struct LateRead(Arc<OnceLock<String>>);
 
 impl LateRead {
-    /// Name what is read, before the intent row, whose `sql` is what this
-    /// returns. The first name stays.
+    /// Name what is read. Known before the intent row, its `sql` is what this
+    /// returns; known later, only the completion row has it. The first name
+    /// stays.
     pub fn name(&self, read: String) -> &str {
         self.0.get_or_init(|| read)
     }

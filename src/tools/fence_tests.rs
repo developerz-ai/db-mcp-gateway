@@ -23,7 +23,7 @@ fn validate_parses_into_the_newtypes() {
 }
 
 /// A write that got its turn at the last moment, and then met every wait a
-/// send can meet, still ends inside its request.
+/// send can meet, has its answer from the target inside its request.
 #[test]
 fn the_longest_send_fits_behind_the_longest_wait() {
     let statement = Duration::from_millis(u64::from(DEFAULT_STATEMENT_TIMEOUT_MS) + 500);
@@ -41,11 +41,16 @@ fn a_refusal_says_what_the_call_waited_for_and_that_nothing_was_sent() {
             TurnError::KeyBusy,
             "waited 30 s for a turn on the fence key",
         ),
-        (TurnError::NoSlot, "too many fenced writes"),
+        // An `advance_fence` takes no part of its caller's share.
+        (TurnError::NoSlot, "3 of yours if this call is a write"),
         (TurnError::TooLate, "too little of this call's time"),
         (
             TurnError::State(sqlx::Error::PoolTimedOut),
             "write fence store unavailable",
+        ),
+        (
+            TurnError::Unconfirmed(sqlx::Error::PoolTimedOut),
+            "which may be recorded: call again with the same one",
         ),
     ] {
         let message = refusal(&err);

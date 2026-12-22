@@ -11,7 +11,7 @@ use db_mcp_gateway::auth::config::AuthConfigError;
 use db_mcp_gateway::auth::{LoginOptionsError, ServiceTokenError};
 use db_mcp_gateway::config::{
     BoolFlagError, ConfigError, ConfigFileError, ConfigLoadError, PermissionsDsnMissing,
-    SecretError,
+    SecretError, shown_path,
 };
 use db_mcp_gateway::exec::pg::InvalidCancelPoolSize;
 use db_mcp_gateway::scrub;
@@ -54,7 +54,7 @@ pub(crate) fn report(err: &anyhow::Error, config_path: &Path) {
         code,
         cause,
         remedy,
-        config_path = %config_path.display(),
+        config_path = shown_path(config_path),
         version = VERSION,
         "gateway failed to start"
     );
@@ -104,6 +104,14 @@ fn of_config(source: &(dyn Error + 'static)) -> Option<Diagnosis> {
     }
     if let Some(err) = source.downcast_ref::<SyslogTlsError>() {
         return syslog_ca(err);
+    }
+    if let Some(ConfigLoadError::PermissionsDsnInvalid) = source.downcast_ref() {
+        return Some(Diagnosis {
+            code: "database_url_invalid",
+            remedy: "Set PERMISSIONS_DB_DSN to a `mysql://` URL, with the reserved characters in \
+                     its user name and password percent-encoded."
+                .to_owned(),
+        });
     }
     // The other variants wrap an error that is told apart further down the
     // chain.

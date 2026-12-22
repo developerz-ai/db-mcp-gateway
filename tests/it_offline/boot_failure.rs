@@ -100,6 +100,29 @@ fn an_unreachable_state_db_never_shows_its_url() {
     assert!(!failure.to_string().contains(&password), "{failure}");
 }
 
+/// A typo that needs no database is refused before one is waited for, and
+/// migrated for a gateway that then does not start.
+#[test]
+fn a_bad_setting_is_refused_before_the_state_db_is_asked() {
+    let not_pem = tempfile::NamedTempFile::new().unwrap();
+    let not_pem = not_pem.path().to_str().unwrap();
+    let tls = [
+        ("TLS_DISABLED", "false"),
+        ("TLS_CERT_PATH", not_pem),
+        ("TLS_KEY_PATH", not_pem),
+    ];
+    for (env, code) in [
+        (&[("TRUSTED_PROXIES", "nowhere")][..], "environment_invalid"),
+        (&[("MCP_ALLOWED_ORIGINS", "nowhere")], "environment_invalid"),
+        (&[("PG_CANCEL_POOL_SIZE", "many")], "environment_invalid"),
+        (&[("GROUPS_MAX_AGE", "soon")], "environment_invalid"),
+        (&tls, "tls_unreadable"),
+    ] {
+        let failure = boot_failure(EMPTY, env);
+        assert_eq!(failure["code"], code, "{env:?}: {failure}");
+    }
+}
+
 #[test]
 fn a_taken_port_names_the_listener() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -175,6 +198,25 @@ fn what_boot_refuses_the_check_refuses() {
         assert!(!valid && errors.contains(says), "{yaml}{errors}");
         let (valid, errors) = check(&["--no-secrets"]);
         assert_eq!(valid, needs_secrets, "{yaml}{errors}");
+    }
+}
+
+/// Either names the variable, and neither repeats what is in it.
+#[test]
+fn a_permissions_dsn_that_does_not_parse_is_refused_by_both() {
+    let yaml = "permissions_store: { driver: mysql }\n";
+    let dsn = ("PERMISSIONS_DB_DSN", "hunter2-is-no-url");
+    let failure = boot_failure(yaml, &[dsn]);
+    assert_eq!(failure["code"], "database_url_invalid", "{failure}");
+
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(config.path(), yaml).unwrap();
+    let path = config.path().display().to_string();
+    let output = gateway(&["--config", &path, "--check"], &[ENV[0], dsn]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    for told in [failure.to_string(), format!("{output:?}")] {
+        assert!(told.contains("PERMISSIONS_DB_DSN does not parse"), "{told}");
+        assert!(!told.contains("hunter2"), "{told}");
     }
 }
 

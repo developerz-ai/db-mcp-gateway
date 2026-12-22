@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use super::schema::{Grant, LoggingBlock, Permission, Server, ServiceAccount, Subject};
 use super::secret::SecretError;
+use super::shown_path;
 use outline::Outline;
 use raw::RawConfigFile;
 
@@ -132,7 +133,7 @@ impl ConfigFile {
             tracing::warn!("{warning}");
         }
         for warning in config.expired_grants(Utc::now()) {
-            tracing::warn!(path = %path.display(), "{warning}");
+            tracing::warn!(path = shown_path(path), "{warning}");
         }
         Ok(config)
     }

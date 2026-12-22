@@ -101,6 +101,17 @@ fn names_and_full_rows_render_one_table_each() {
     assert_eq!(rendered["tables"][0]["kind"], "table");
     assert_eq!(rendered["schemas"], serde_json::json!(["public"]));
 
+    // What the size asks for does not hide that the schemas are missing.
+    let cap = Some(MaxBytes::try_from(2).unwrap());
+    let unread = Some("no schemas".to_owned());
+    let cut = render(Detail::Names, &names, None, cap, unread).unwrap();
+    let rendered: Value = serde_json::from_str(&cut.text).unwrap();
+    let hint = rendered["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("`omitted`") && hint.ends_with("; no schemas"),
+        "{hint}"
+    );
+
     let full = result(vec![vec![
         "public".into(),
         "users".into(),

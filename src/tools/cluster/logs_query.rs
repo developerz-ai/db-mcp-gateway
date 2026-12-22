@@ -36,10 +36,10 @@ struct Arguments {
     #[serde(default, deserialize_with = "args::matchers")]
     matchers: Vec<Matcher>,
     /// Keep lines holding every one of these texts.
-    #[serde(default, deserialize_with = "args::texts")]
+    #[serde(default, deserialize_with = "args::filters")]
     contains: Vec<String>,
     /// Drop lines holding any of these.
-    #[serde(default, deserialize_with = "args::texts")]
+    #[serde(default, deserialize_with = "args::filters")]
     excludes: Vec<String>,
     /// Free LogQL, instead of a namespace and its parts.
     #[serde(default)]
@@ -98,11 +98,12 @@ async fn compute(
     bad_part: Option<String>,
 ) -> Answer {
     let namespace = args.namespace.as_deref();
-    let whole = match args.query {
-        Some(_) => &FREE_QUERY,
-        None => &EVERY_NAMESPACE,
+    // A `namespace` beside a free query does not hold it there.
+    let (scope, whole) = match args.query {
+        Some(_) => (None, &FREE_QUERY),
+        None => (namespace, &EVERY_NAMESPACE),
     };
-    let cluster = call.read(&args.server, namespace, whole)?;
+    let cluster = call.read(&args.server, scope, whole)?;
     let Some(base) = &cluster.target.loki_url else {
         return Err(call.not_configured(&LOKI));
     };
@@ -167,9 +168,7 @@ async fn newest(
     let end = chrono::Utc::now();
     let start = end - chrono::Duration::seconds(i64::from(since));
     let (start, end) = (start.to_rfc3339(), end.to_rfc3339());
-    // A metric query, which starts with a function, has no lines to limit:
-    // asked again it would be as large.
-    let of_lines = query.trim_start().starts_with('{');
+    let of_lines = asks_for_lines(query);
     let mut lines = limit;
     loop {
         let asked = lines.to_string();
@@ -219,9 +218,35 @@ fn newest_lines(streams: &[Value], limit: usize) -> Option<(Vec<Value>, bool)> {
     Some((lines, entries.len() >= limit))
 }
 
+/// Whether a LogQL query starts with its selector, comments and parentheses
+/// aside. A metric query does not, and has no lines to limit: asked again it
+/// would be as large.
+fn asks_for_lines(query: &str) -> bool {
+    let mut lines = query
+        .lines()
+        .map(|line| line.trim_start_matches(|c: char| c == '(' || c.is_whitespace()));
+    let first = lines.find(|line| !line.is_empty() && !line.starts_with('#'));
+    first.is_some_and(|line| line.starts_with('{'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_query_for_lines_is_asked_for_fewer() {
+        for lines in ["{a=\"b\"} |= `x`", "# a\n #b\r\n ((\n {a=\"b\"} ))"] {
+            assert!(asks_for_lines(lines), "{lines}");
+        }
+        for metric in [
+            "(rate({a=\"b\"}[1m]))",
+            "# {\nrate({a=\"b\"}[1m])",
+            "# {",
+            "",
+        ] {
+            assert!(!asks_for_lines(metric), "{metric}");
+        }
+    }
 
     #[test]
     fn lines_of_all_streams_are_merged_newest_first() {

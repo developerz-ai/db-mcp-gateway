@@ -93,7 +93,7 @@ One reason to change per layer. Don't blur these.
 
 The gateway is the shared substrate for an *entire engineering org* hammering away from multiple agents at once. Every layer is built for that load shape from the start.
 
-- **All I/O is async.** Tokio runtime, axum HTTP, sqlx async driver. One slow query never blocks another developer's request.
+- **All I/O is async.** Tokio runtime, axum HTTP, sqlx async driver. One slow query never blocks another developer's request, with one exception: fenced writes share 4 state-DB connections per replica, whatever their databases ([03 §Write fences](03-mcp-tools.md#write-fences)).
 - **No per-user serialization.** A developer can run multiple agents (Claude Code in one repo, Cursor in another) under the same SSO identity, and they share the session token but not the connection — every request gets a fresh pooled connection.
 - **Per-database concurrency cap.** The pool `max_connections` is the upper bound. Bursts beyond that queue at the gateway with the `acquire_timeout` ceiling — agents see a clean `unavailable` error instead of cascading timeouts down to the DB.
 - **Tool dispatch is non-blocking.** Each MCP request is its own tokio task. Cancellations (agent disconnect, statement timeout) propagate cleanly down to the DB driver — `pg_cancel_backend` on Postgres — so an abandoned query doesn't burn a connection until it finishes on its own.
@@ -121,7 +121,7 @@ For organizations that need to survive a single gateway instance going down: run
 
 ## Statelessness
 
-The gateway process is stateless apart from in-memory caches (JWKS, sessions, decoded permissions). Login state (pending logins, consents, authorization codes), client registrations and refresh-token chains live in the state DB, so all of it persists across restarts. Restarting the binary loses nothing that isn't reloadable from config + state DB — not even a login that is mid-round-trip, as long as its next step's state is unconsumed and unexpired: its callback, consent or `/token` step completes on another replica or on the restarted one. A replica stopped in the middle of a step it had already taken (a code redemption after the take, before the answer) leaves nothing to retry; the client restarts authorization. Two replicas behind a load balancer is the path to HA, with no sticky sessions for any route (see [HA](#ha) above).
+The gateway process is stateless apart from in-memory caches (JWKS, sessions, decoded permissions). Login state (pending logins, consents, authorization codes), client registrations and refresh-token chains live in the state DB, so all of it persists across restarts. Restarting the binary loses nothing that isn't reloadable from config + state DB — not even a login that is mid-round-trip, as long as its next step's state is unconsumed and unexpired: its callback, consent or `/token` step completes on another replica or on the restarted one. A replica stopped in the middle of a step leaves nothing to retry in three cases, and the client restarts authorization: `/auth/callback` spends the pending login as it starts, an approval past its `COMMIT` has spent the consent (also when only the answer to that `COMMIT` was lost), and a code redemption past its `COMMIT` has spent the code. Cut off before its `COMMIT`, an approval leaves the consent for the retry, and a redemption the code. Two replicas behind a load balancer is the path to HA, with no sticky sessions for any route (see [HA](#ha) above).
 
 ## What's deliberately not here
 

@@ -12,7 +12,7 @@ What the gateway does today, with a pointer to the page that specifies each part
 
 - **Any OIDC provider** whose ID token carries a verified email and a groups claim: [Okta](deployment/idp/okta.md), [Entra ID](deployment/idp/entra.md), [Keycloak](deployment/idp/keycloak.md), [Zitadel](deployment/idp/zitadel.md), and [Google Workspace](deployment/idp/google.md) through a broker. The gateway keeps no accounts of its own and speaks no SAML or SCIM.
 - **Every call has a name on it.** The audit row carries the person's subject, email and groups, or `service:<name>`. A service token can add which run it is and who asked for it; both are recorded as claims, never used for access.
-- **Groups are read at login.** Someone removed from a group keeps the old one until the session chain ends, one day by default. `GROUPS_MAX_AGE` shortens that, and an admin can end a person's sessions at once.
+- **Groups are read at login.** Someone removed from a group keeps the old one until their last session ends: up to `REFRESH_TTL_DAYS` plus `SESSION_TTL_HOURS` after the login, 32 hours by default. `GROUPS_MAX_AGE` shortens that, and an admin can end a person's sessions at once.
 
 ## Permissions
 
@@ -77,4 +77,4 @@ PostgreSQL, YugabyteDB, MongoDB and Redis-protocol servers (Redis, Dragonfly, Va
 - **One container and one Postgres** for its own state. Amd64 and arm64 images, signed, with an SBOM and build provenance ([releasing](deployment/releasing.md)). A Helm chart, a kustomize base, alerts and a dashboard ship in the repository ([Kubernetes](deployment/kubernetes.md)).
 - **Replicas need no sticky routing.** Sessions and logins live in the state DB.
 - **Config errors stop the boot** and name their place in the file. `--check` finds them in CI, without the secrets ([CLI](deployment/cli.md)). `SIGHUP` reloads config and certificates in place.
-- **Probes and metrics.** `/healthz`, `/readyz` (rides out a state-DB stall of up to 15 s; a target's outage never takes the gateway out of rotation) and Prometheus metrics on a listener of their own ([metric catalogue](deployment/quickstart.md#probes--metrics)).
+- **Probes and metrics.** `/healthz`, `/readyz` (rides out a state-DB stall of up to 15 s, counted from the first probe that fails; a target's outage never takes the gateway out of rotation) and Prometheus metrics on a listener of their own ([metric catalogue](deployment/quickstart.md#probes--metrics)).

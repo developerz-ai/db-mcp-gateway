@@ -16,9 +16,11 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::http::{HeaderValue, header};
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use db_mcp_gateway::tools::audit_dispatch::failure_hold::audit_failures;
+use db_mcp_gateway::transport::{ReadDeadlines, cut_off_unread};
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 use metrics_util::MetricKindMask;
 use tokio_util::sync::CancellationToken;
@@ -49,8 +51,6 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// `install_recorder` starts no upkeep task; without one, histogram samples
 /// recorded between scrapes accumulate unbounded.
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
-/// What a scrape under way at shutdown has left to end.
-const LAST_SCRAPE: Duration = Duration::from_secs(5);
 const PROM_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// The recorder configuration the gateway ships with.
@@ -109,19 +109,21 @@ pub(crate) fn install_recorder(shutdown: CancellationToken) -> anyhow::Result<Pr
 }
 
 /// Bind the metrics listener now (a taken port fails boot) and serve it until
-/// `shutdown` fires.
+/// `shutdown` fires, when the process ends: a scrape under way is cut off.
 pub(crate) async fn spawn_listener(
     bind: SocketAddr,
     handle: PrometheusHandle,
     shutdown: CancellationToken,
 ) -> anyhow::Result<SocketAddr> {
-    spawn_listener_with(bind, handle, probes::probe_state(), shutdown).await
+    let deadlines = ReadDeadlines::default();
+    spawn_listener_with(bind, handle, probes::probe_state(), deadlines, shutdown).await
 }
 
 async fn spawn_listener_with(
     bind: SocketAddr,
     handle: PrometheusHandle,
     probe: &'static probes::ProbeState,
+    deadlines: ReadDeadlines,
     shutdown: CancellationToken,
 ) -> anyhow::Result<SocketAddr> {
     let listener = tokio::net::TcpListener::bind(bind)
@@ -138,13 +140,11 @@ async fn spawn_listener_with(
         .handle(running.clone());
     tokio::spawn(async move {
         shutdown.cancelled().await;
-        running.graceful_shutdown(Some(LAST_SCRAPE));
+        running.shutdown();
     });
+    let app = router(handle, probe).layer(from_fn_with_state(deadlines, cut_off_unread));
     tokio::spawn(async move {
-        let served = server
-            .serve(router(handle, probe).into_make_service())
-            .await;
-        if let Err(error) = served {
+        if let Err(error) = server.serve(app.into_make_service()).await {
             tracing::error!(%error, "metrics listener stopped");
         }
     });
@@ -199,6 +199,8 @@ async fn render(handle: PrometheusHandle) -> Response {
     response
 }
 
+#[cfg(test)]
+mod bounds_tests;
 #[cfg(test)]
 mod docs_tests;
 #[cfg(test)]

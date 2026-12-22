@@ -20,10 +20,10 @@ use db_mcp_gateway::transport::tls;
 use tracing_appender::non_blocking::ErrorCounter;
 
 use startup::{
-    AuthGcTargets, OwnDb, Shutdown, boot_db_error, build_app_state, connect_state_db, init_logging,
-    install_recorder, report_boot_error, serve, spawn_audit_pruner, spawn_audit_reaper,
-    spawn_auth_state_gc, spawn_dropped_lines_exporter, spawn_fence_sweeper, spawn_metrics_listener,
-    spawn_shutdown_signal,
+    AuthGcTargets, OwnDb, Settings, Shutdown, boot_db_error, build_app_state, connect_state_db,
+    init_logging, install_recorder, report_boot_error, serve, spawn_audit_pruner,
+    spawn_audit_reaper, spawn_auth_state_gc, spawn_dropped_lines_exporter, spawn_fence_sweeper,
+    spawn_metrics_listener, spawn_shutdown_signal,
 };
 
 fn main() -> ExitCode {
@@ -79,7 +79,8 @@ fn start(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Result<
             return Err(err.into());
         }
     };
-    let result = runtime.block_on(run(config_path, dropped_log_lines));
+    let shutdown = Shutdown::default();
+    let result = runtime.block_on(run(config_path, dropped_log_lines, &shutdown));
 
     // `run()` returns `Err` for config-load / DB-connect / bind failures. Those
     // are normal returns, not panics, so the sentry `panic` integration never
@@ -93,12 +94,17 @@ fn start(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Result<
         let err_ref: &(dyn std::error::Error + Send + Sync + 'static) = err.as_ref();
         sentry::capture_error(err_ref);
     }
+    shutdown.end(runtime);
     result
 }
 
-async fn run(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Result<()> {
-    let shutdown = Shutdown::default();
+async fn run(
+    config_path: &Path,
+    dropped_log_lines: ErrorCounter,
+    shutdown: &Shutdown,
+) -> anyhow::Result<()> {
     spawn_shutdown_signal(shutdown.stop.clone())?;
+    let hangups = startup::hangups()?;
 
     // rustls 0.23 needs an explicit CryptoProvider; install before any TLS
     // path touches `RustlsConfig` (issue #12).
@@ -129,6 +135,7 @@ async fn run(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Res
     startup::warn_if_memory_is_tight(config.answer_memory_bytes);
     let auth_config = AuthConfig::from_env()?;
     auth_config.check_bind(config.bind)?;
+    let settings = Settings::read(&config).await?;
 
     // Install the Prometheus recorder before anything starts emitting metrics.
     // `install_recorder` registers a process-wide global — tests bootstrap
@@ -141,13 +148,15 @@ async fn run(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Res
     )
     .await?;
     spawn_dropped_lines_exporter(dropped_log_lines, shutdown.finished.clone());
+    startup::record_boot_load(config_path, &config.tls).await;
 
-    // The one long wait of boot: a signal ends it. One that comes later finds
-    // `serve` watching the same token.
+    // The longest wait of boot: a signal ends it, and Postgres undoes a
+    // migration it cuts. One that comes later finds `serve` watching the same
+    // token: a migration of the MySQL store must not be cut, MySQL undoes none.
     let state_db = tokio::select! {
         connected = connect_state_db(&config) => connected?,
         () = shutdown.stop.cancelled() => {
-            tracing::info!("stopped before the state DB was reached; nothing to drain");
+            tracing::info!("stopped before the state DB was ready; nothing to drain");
             return Ok(());
         }
     };
@@ -156,7 +165,9 @@ async fn run(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Res
     let background_db = state::connect_background(&config.state_db.url)
         .await
         .map_err(|err| boot_db_error(OwnDb::StateBackground, err))?;
-    let app_state = build_app_state(ready, &config, auth_config, &shutdown, &state_db).await?;
+    let login = settings.login.clone();
+    let app_state =
+        build_app_state(ready, &config, auth_config, login, shutdown, &state_db).await?;
 
     spawn_audit_pruner(
         background_db.clone(),
@@ -187,8 +198,10 @@ async fn run(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Res
 
     let served = serve(
         &config,
+        settings,
         app_state,
         config_path.to_path_buf(),
+        hangups,
         shutdown.stop.clone(),
     )
     .await;

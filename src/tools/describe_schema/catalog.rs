@@ -9,12 +9,16 @@ use uuid::Uuid;
 use crate::exec::adapter::effective_timeout_ms;
 use crate::exec::{DbAdapter, ExecError, ExecResult, SchemaDetail, SchemaQuery};
 
+use super::MAX_CATALOG_ROWS;
+
 #[derive(Debug)]
 pub(super) struct Catalog {
     pub result: ExecResult,
     /// The schemas the read role may use; `None` when they were not wanted,
-    /// or could not be read.
+    /// or could not be read whole.
     pub schemas: Option<Vec<String>>,
+    /// Whether schema names were read, whole or not.
+    pub schemas_read: bool,
     /// Milliseconds all of it took.
     pub elapsed_ms: u64,
 }
@@ -41,6 +45,8 @@ pub(super) async fn read(
 ) -> Result<Catalog, ExecError> {
     let schemas = SchemaQuery {
         detail: SchemaDetail::Schemas,
+        // Not the listing's, which at `full` is for far heavier rows.
+        row_limit: MAX_CATALOG_ROWS,
         ..query
     };
     let result = adapter.describe_schema(query).await?;
@@ -54,6 +60,7 @@ pub(super) async fn read(
         return Ok(Catalog {
             result,
             schemas: None,
+            schemas_read: false,
             elapsed_ms,
         });
     }
@@ -71,18 +78,21 @@ pub(super) async fn read(
     let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(Catalog {
         result,
+        schemas_read: listed.is_ok(),
         schemas: names_in(listed, request_id)?,
         elapsed_ms: elapsed_ms.saturating_add(took_ms),
     })
 }
 
-/// The schemas in `listed`; `None` where they could not be read, unless
+/// The schemas in `listed`; `None` where they could not all be read, unless
 /// because the call was cancelled.
 fn names_in(
     listed: Result<ExecResult, ExecError>,
     request_id: Uuid,
 ) -> Result<Option<Vec<String>>, ExecError> {
     match listed {
+        // Some of them would read as all there are.
+        Ok(listed) if listed.truncated => Ok(None),
         Ok(listed) => {
             let names = listed.rows.iter();
             let names = names.filter_map(|row| row.first()?.as_str().map(str::to_owned));

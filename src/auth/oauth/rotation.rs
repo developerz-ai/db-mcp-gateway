@@ -192,7 +192,6 @@ impl RefreshTokens {
         .await?;
         let minted = Minted {
             session,
-            session_ttl: ttl,
             refresh_token,
         };
         Ok(Written::NewPair {

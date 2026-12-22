@@ -84,6 +84,7 @@ A request refused before it reaches the admin API — by the bearer check or a [
 | 429 | `rate_limited` | Too many of your requests in flight. `Retry-After: 1` |
 | 503 | `overloaded` | The gateway is at its concurrency cap. `Retry-After: 1` |
 | 503 | `unavailable` | The state DB could not say whether the session is valid. `Retry-After: 5`; signing in again does not help |
+| 500 | `internal` | The state DB answered the session check with an error of its own. Look it up in the logs by the request id |
 
 ## Pagination
 
@@ -315,10 +316,10 @@ Alice can now `list_servers` from Claude Code and see `prod/billing`.
 `POST /admin/v1/users/:id/revoke-sessions` (no body) — the operator kill switch for one subject. In one audited transaction it revokes every live session of that user's `user_sub` (`sessions.revoked_at`) and deletes every refresh chain and login in progress (unanswered consents, unredeemed codes), so no client can refresh or finish a login back in. That includes a refresh, an approval or a code redemption running at that moment: it either completes first and is revoked with the rest, or is refused. A login still at the IdP names no subject here yet, so it is the IdP that decides that one; one just back from it is revoked with the rest if it was stored first, and counts as a new sign-in if not.
 
 ```json
-{ "revoked_sessions": 2, "revoked_refresh_tokens": 3 }
+{ "revoked_sessions": 2, "revoked_refresh_tokens": 3, "revoked_logins": 1 }
 ```
 
-The `permissions_audit` row is an `update` of the user, with `before`/`after` carrying `live_sessions` and `refresh_tokens`. Grants are untouched — the user can sign in again, and that new session gets whatever their groups and grants allow then. Deleting the user's permissions-store row does not keep them out on its own: a YAML `permissions:` grant naming their `user:` or one of their groups still matches their next session. To keep them out, revoke their sessions **and** remove every grant that applies to them — store grants, YAML grants (by PR) and their IdP group memberships — or disable their sign-in at the IdP. The replica that served the call stops honouring the sessions at once; other replicas within `SESSION_CACHE_TTL_SECONDS` (default 30 s).
+`revoked_logins` counts the logins in progress. The `permissions_audit` row is an `update` of the user, with `before`/`after` carrying `live_sessions`, `refresh_tokens` and `logins_in_progress`. Grants are untouched — the user can sign in again, and that new session gets whatever their groups and grants allow then. Deleting the user's permissions-store row does not keep them out on its own: a YAML `permissions:` grant naming their `user:` or one of their groups still matches their next session. To keep them out, revoke their sessions **and** remove every grant that applies to them — store grants, YAML grants (by PR) and their IdP group memberships — or disable their sign-in at the IdP. The replica that served the call stops honouring the sessions at once; other replicas within `SESSION_CACHE_TTL_SECONDS` (default 30 s).
 
 ## Storage backend
 

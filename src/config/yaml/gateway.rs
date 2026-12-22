@@ -6,6 +6,7 @@ use serde::Deserialize;
 use super::faults::{Faults, Place};
 use super::{ConfigFile, ConfigFileError};
 use crate::config::secret::Password;
+use crate::config::shown;
 
 /// Deployment-wide settings. Bind address, state DB and TLS stay env-driven
 /// (`GATEWAY_BIND`, `STATE_DB_URL`, `TLS_*`); only what has no env twin lives here.
@@ -43,7 +44,11 @@ impl ConfigFile {
                     ("write_password", db.write_password.as_ref()),
                 ];
                 for (field, secret) in secrets {
-                    let site = format!("servers[{}].databases[{}].{field}", server.name, db.name);
+                    let site = format!(
+                        "servers[{}].databases[{}].{field}",
+                        shown(&server.name),
+                        shown(&db.name)
+                    );
                     if production && secret.is_some_and(is_literal) {
                         faults.add(place, literal_error(&site));
                     } else if secret.is_some_and(Password::is_broken_reference) {

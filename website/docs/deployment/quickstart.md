@@ -230,7 +230,7 @@ Note the `client_id` and `client_secret`. The gateway requests `openid email pro
 
 ## 3. Configure the gateway
 
-`config.yml` holds servers and permissions. Start from [`examples/gateway.yaml`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/examples/gateway.yaml), which is commented, or from this. An unknown key anywhere in the file aborts boot with a `line:column` pointer. A `password` is `${ENV:NAME}` or `${FILE:/path}`, resolved at boot.
+`config.yml` holds servers and permissions. Start from [`examples/gateway.yaml`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/examples/gateway.yaml), which is commented, or from this. An unknown key aborts boot with a `line:column` pointer (on a `kind: stdout` sink it only [warns until 3.0](../initial-idea/08-config.md#refused-from-30)). A `password` is `${ENV:NAME}` or `${FILE:/path}`, resolved at boot.
 
 ```yaml
 gateway:
@@ -287,7 +287,7 @@ Most restrictive value wins when multiple grants match. See [../initial-idea/06-
 
 ## 4. Bring it up with docker-compose
 
-The same file, with comments, is [`examples/docker-compose.yml`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/examples/docker-compose.yml). Every variable below is one the gateway refuses to boot without (or, for `OIDC_REDIRECT_URL` and `OIDC_CLIENT_SECRET`, one the login breaks without). The gateway terminates TLS itself here; behind a TLS-terminating proxy, drop the two cert variables and the volume, and set `TLS_DISABLED=true` only if the proxy-to-gateway hop never leaves a trusted network.
+A fuller version, with comments, is [`examples/docker-compose.yml`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/examples/docker-compose.yml). Every variable below is one the gateway refuses to boot without (or, for `OIDC_REDIRECT_URL` and `OIDC_CLIENT_SECRET`, one the login breaks without). The gateway terminates TLS itself here; behind a TLS-terminating proxy, drop the two cert variables and the volume, and set `TLS_DISABLED=true` only if the proxy-to-gateway hop never leaves a trusted network.
 
 ```yaml
 # docker-compose.yml
@@ -321,6 +321,7 @@ services:
       test: ["CMD", "/usr/local/bin/db-mcp-gateway", "--healthcheck"]
       interval: 10s
       timeout: 6s
+      start_period: 60s
 
   state-db:
     image: postgres:16
@@ -333,6 +334,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U gateway -d gateway"]
       interval: 5s
       retries: 10
+    restart: unless-stopped
     volumes:
       - state-db-data:/var/lib/postgresql/data
 
@@ -393,9 +395,26 @@ Point them at [../usage/first-query.md](../usage/first-query.md) — 5-minute ha
 |---|---|
 | Change permissions / service accounts | PR against the gateway config repo. Operator merges and sends `SIGHUP` to every replica (`docker kill --signal=HUP <container>`; the distroless image has no `kill` inside). The reload is atomic: a bad file is logged, counted in `config_reloads_total{result="error"}`, and the old config keeps serving. Admin API mount/group and `permissions_store` need a restart. |
 | Rotate a DB password | Update in secret manager. `${FILE:…}` refs are re-read whenever a pool opens; to force it, change the ref (or anything else on that database) and send `SIGHUP` — changed databases get a fresh pool, old connections drain. |
-| Revoke a user's sessions | With the admin API on: `POST /admin/v1/users/<id>/revoke-sessions` — every session and refresh chain of that subject, audited ([admin-api.md](admin-api.md#revoke-a-users-sessions)). Without it: `update sessions set revoked_at = now() where user_sub = '<sub>' and revoked_at is null;` and, for each of `oauth_refresh_tokens`, `oauth_pending_consents` and `oauth_auth_codes`, `delete from <table> where user_sub = '<sub>';`, all in one transaction, in the state DB (unaudited — prefer the API). The last two are logins under way, which would sign the user in again. Either way other replicas stop honouring a cached session within `SESSION_CACHE_TTL_SECONDS` (30 s). |
+| Revoke a user's sessions | With the admin API on: `POST /admin/v1/users/<id>/revoke-sessions` — every session, refresh chain and login in progress of that subject, audited ([admin-api.md](admin-api.md#revoke-a-users-sessions)). Without it: [in the state DB](#revoke-sessions-without-the-admin-api) (unaudited — prefer the API). Either way other replicas stop honouring a cached session within `SESSION_CACHE_TTL_SECONDS` (30 s). |
 | Audit a query | `psql` into the state DB → `select occurred_at, user_email, tool, server_name, database_name, outcome, sql from audit_calls where ... order by occurred_at desc;` (see [../initial-idea/07-logging-retention.md](../initial-idea/07-logging-retention.md)) |
 | Back up, restore, upgrade, roll back | [operations.md](operations.md) |
+
+### Revoke sessions without the admin API
+
+With `psql` in the state DB. Write a quote or a backslash in the `user_sub` twice (`O''Connor`):
+
+```sql
+\set sub '<user_sub>'
+begin isolation level read committed;
+select pg_advisory_xact_lock(hashtextextended('oauth_subject:' || :'sub', 0));
+update sessions set revoked_at = now() where user_sub = :'sub' and revoked_at is null;
+delete from oauth_refresh_tokens where user_sub = :'sub';
+delete from oauth_pending_consents where user_sub = :'sub';
+delete from oauth_auth_codes where user_sub = :'sub';
+commit;
+```
+
+The lock comes first: it waits for a login or refresh of that user that is being stored, whose new session the statements after it would otherwise not see. At a stricter isolation level they would not see it even so. The last two tables hold logins in progress, which would sign the user in again.
 
 ## Production hardening checklist
 
@@ -486,7 +505,7 @@ Names are fixed — dashboards and alerts are written against them. No label car
 | `audit_failure_recent` | gauge (`0`/`1`) | `kind` (`write`: an MCP tool call answered `audit_unavailable`, or an admin API request whose audit row could not be written, held 15 min; `fallback`: a detached write failed, after a disconnect or after the completion write failed, held 30 min) — `1` from a failure until the hold after the last one ends, timed on the gateway's monotonic clock; evaluated on every scrape, `0` from boot. A restart drops it, so a failure on a pod replaced before any scrape is not seen. This listener serves through the shutdown drain, so a failure during it is seen if a scrape lands before the process exits |
 | `audit_abandoned_total` | counter | — (intents the reaper recorded as `abandoned`; only the lock-holding replica increments it, so `sum()` across replicas counts each once. A replica that stops right after a batch commits can leave that batch out; `audit_calls` is the authority) |
 | `audit_reaper_last_success_timestamp` | gauge | — (Unix seconds of the last completed reaper sweep; alert when it falls behind) |
-| `audit_reaper_last_progress_timestamp` | gauge | — (Unix seconds of the last batch a reaper sweep committed, whether or not the sweep is done or the batch had a call to record: the state DB answers and is not read-only. The first sweep after a start walks every retained intent, so it can move for minutes before the one above does) |
+| `audit_reaper_last_progress_timestamp` | gauge | — (Unix seconds of the last batch a reaper sweep committed, whether or not the sweep is done or the batch had a call to record: the state DB answers and is not read-only. The first sweep after a start, and one a day, walks every retained intent, so it can move for minutes before the one above does) |
 | `audit_pruner_runs_total` | counter | `result` (`ok`/`error`) |
 | `audit_pruner_last_success_timestamp` | gauge (unix seconds) | — |
 | `audit_stream_dropped_total` | counter | `sink` (`syslog`) |

@@ -110,7 +110,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 **Means.** No reaper sweep completed in 10 minutes (`audit_reaper_last_success_timestamp`, 60 s interval), or none since boot, in one gateway deployment (`job`, `namespace`, `service`; a healthy deployment on the same Prometheus, even another release under the same `job`, never hides it). Crashed calls stay open intents.
 
-**First checks.** Gateway logs for `audit_reaper` errors or `background task panicked; restarting`; the background state-DB pool (fixed size 2) blocked by a long lock on `audit_call_intents`.
+**First checks.** Gateway logs for `audit_reaper` errors or `background task panicked; restarting`; the background state-DB pool (fixed size 2) blocked by a long lock on `audit_call_intents`. `audit_reaper_last_progress_timestamp` moves with each batch. Without `audit_reaper` errors in the logs it is the first sweep after a start, or the one a day later, which walk every retained intent and are only long: it ends, and the alert with it. With them a batch fails, and those before it moved the gauge all the same.
 
 **Fixes.** Clear the lock or the state DB fault; the supervisor restarts a panicked reaper after 5 s. A reaper that keeps failing is a bug: file it with the log line.
 
@@ -208,7 +208,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 ### GatewayStateDbPoolWait
 
-**Means.** Of the connections the gateway takes from a state DB pool to try it, one every 15 s the way a request takes one, for 5 minutes half took over 1 s (`state_db_pool_acquire_wait_seconds`; the acquire timeout is 5 s), or more than half did not come (`state_db_pool_acquire_failures_total`: timed out, or refused at once). Every call waits on the `request` pool for its session and its audit row, so all of them are slow, and refused with `audit_unavailable` once the wait passes 5 s or no connection is given.
+**Means.** Of the connections the gateway takes from a state DB pool to try it, one every 15 s the way a request takes one, for 5 minutes half took over 1 s (`state_db_pool_acquire_wait_seconds`; the acquire timeout is 5 s), or more than half did not come (`state_db_pool_acquire_failures_total`: timed out, or refused at once). Every call waits on the `request` pool for its session and its audit row, so all of them are slow, and refused with `audit_unavailable` once the wait passes 5 s or no connection is given. An image before 2.10 exports neither series: this cannot fire for it, and [GatewayOlderThanRules](#gatewayolderthanrules) does not name it.
 
 **First checks.**
 - Which of the two: `rate(state_db_pool_acquire_failures_total[5m])` above 0 with short waits is a state DB that refuses. A password that was changed there and not in `STATE_DB_URL`, a name that no longer resolves, a certificate that no longer verifies: `class` in the gateway's `ERROR` and `WARN` lines says which (`database/28P01`, `io/…`, `tls`). Connections opened before that go on working until the pool replaces them, within half an hour.
@@ -222,7 +222,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 **Means.** Over 25 % of calls to one database (`tool_calls_by_db{outcome="unavailable"}`) answered `unavailable` for 10 minutes. `/readyz` checks only the state DB, so the pods stay ready.
 
-**First checks.** See [`unavailable`](#unavailable). `pool_acquire_wait_seconds` for that `db` tells the way to the target from its queries: a slow wait with a pool that is not full is the network, DNS, TLS or a pooler. Target reachable from the pod (NetworkPolicy `egress.targets`); the role's password still valid (a rotated password not yet in the mounted Secret); the target's `max_connections`; a pooler in front of it.
+**First checks.** The database, or memory: `sum by (scope) (rate(requests_shed_total{scope=~"answers_.*"}[10m]))` above 0 counts reads that ran and found no memory for their answer. They are `unavailable` too, with an `audit_calls.error_message` that begins `read, then dropped for lack of memory`. If those are the rows of this database, it is healthy: go to [GatewayRequestsShed](#gatewayrequestsshed). Otherwise see [`unavailable`](#unavailable). `pool_acquire_wait_seconds` for that `db` tells the way to the target from its queries: a slow wait with a pool that is not full is the network, DNS, TLS or a pooler. Target reachable from the pod (NetworkPolicy `egress.targets`); the role's password still valid (a rotated password not yet in the mounted Secret); the target's `max_connections`; a pooler in front of it.
 
 **Fixes.** Restore the target or the path; update the password file and roll (or `SIGHUP`) so pools reopen with it.
 
@@ -296,7 +296,7 @@ The database rejected the statement (message carries the SQLSTATE in the gateway
 
 ### `unavailable`
 
-The database was unreachable, refused the role's credentials, had no pooled connection free within 5 s, or rolled back for a retryable reason (`40001`, `40P01`, classes `08`, `53`, `57P`). Retryable only when the body carries no `write` or `write: not_applied` (a read, or a write that never reached a commit). With `write: unknown` the commit may have landed (the connection dropped around the commit): verify the change on the target (the row, the key, the statement in `audit_calls.sql`) before resending, or the write may apply twice. **Checks:** the gateway's `WARN`/`ERROR` lines for that `server`/`db` (they never name the role); pool saturation ([GatewayPoolSaturated](#gatewaypoolsaturated)); credentials (a rotated password); network path. **Fix:** see [GatewayTargetUnavailable](#gatewaytargetunavailable).
+The database was unreachable, refused the role's credentials, had no pooled connection free within 5 s, or rolled back for a retryable reason (`40001`, `40P01`, classes `08`, `53`, `57P`); or the database answered and the gateway had no memory for it (`error_message` begins `read, then dropped for lack of memory`: [GatewayRequestsShed](#gatewayrequestsshed)). A call with a write fence also gets it with a healthy target, and `error_message` then ends `; nothing was sent`: its key was busy for 30 s, no fence connection came free within 5 s, or the state DB did not answer. Retryable only when the body carries no `write` or `write: not_applied` (a read, or a write that never reached a commit). With `write: unknown` the commit may have landed (the connection dropped around the commit): verify the change on the target (the row, the key, the statement in `audit_calls.sql`) before resending, or the write may apply twice. **Checks:** the gateway's `WARN`/`ERROR` lines for that `server`/`db` (they never name the role); pool saturation ([GatewayPoolSaturated](#gatewaypoolsaturated)); credentials (a rotated password); network path. **Fix:** see [GatewayTargetUnavailable](#gatewaytargetunavailable).
 
 ### `unsupported_backend`
 

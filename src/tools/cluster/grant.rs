@@ -7,6 +7,8 @@
 //! server that is no cluster and one the caller holds nothing on answer alike,
 //! and nothing tells whether a namespace exists.
 
+use std::collections::HashSet;
+
 use crate::auth::Identity;
 use crate::authz::{self, CLUSTER_WIDE_TARGET, Decision};
 use crate::config::{Action, ConfigFile, Constraints, GrantScope, KubernetesTarget, Server};
@@ -186,17 +188,16 @@ fn denial(
 }
 
 /// `names` once each, as many as a message holds; `None` without any.
-fn listed<'n>(names: impl Iterator<Item = &'n String>) -> Option<String> {
-    let mut once: Vec<&str> = Vec::new();
+pub(super) fn listed<'n>(names: impl Iterator<Item = &'n String>) -> Option<String> {
+    let (mut seen, mut shown) = (HashSet::new(), Vec::new());
     for name in names {
-        if !once.contains(&name.as_str()) {
-            once.push(name);
+        if seen.insert(name.as_str()) && shown.len() < NAMES_MAX {
+            shown.push(name.as_str());
         }
     }
-    let more = once.len().saturating_sub(NAMES_MAX);
-    once.truncate(NAMES_MAX);
-    let names = once.join(", ");
-    match (once.is_empty(), more) {
+    let more = seen.len() - shown.len();
+    let names = shown.join(", ");
+    match (shown.is_empty(), more) {
         (true, _) => None,
         (false, 0) => Some(names),
         (false, more) => Some(format!("{names} and {more} more")),

@@ -4,8 +4,9 @@
 use std::error::Error;
 use std::fmt;
 
-use db_mcp_gateway::state::{StateDbError, connect_error_class};
+use db_mcp_gateway::state::{StateDbError, StillMigrating, connect_error_class};
 use sqlx::migrate::MigrateError;
+use sqlx::postgres::{PgDatabaseError, PgSeverity};
 
 use super::Diagnosis;
 
@@ -62,7 +63,8 @@ struct NoConnection {
     class: String,
 }
 
-/// Boot waits for a database to connect to, not for one to migrate.
+/// How long boot tries to migrate has nothing to do with how long it was told
+/// to wait for its first connection.
 const LOST_MIGRATING: &str = "no connection to migrate on";
 
 /// What a migration fails with names versions and what the server said, never
@@ -89,12 +91,20 @@ pub(crate) fn boot_db_error(db: OwnDb, err: StateDbError) -> anyhow::Error {
     NoConnection { db, what, class }.into()
 }
 
-/// Whether a statement failed for its connection rather than for itself.
+/// Whether a statement failed for its connection rather than for itself. A
+/// refused login names the host, the user and the database: on Postgres it is
+/// a `FATAL` whatever its SQLSTATE, and no migration's own error is one.
 fn is_of_the_connection(err: &sqlx::Error) -> bool {
     match err {
-        sqlx::Error::Database(db) => db.code().is_some_and(|code| {
-            is_away(&code) || code.starts_with("28") || code == "3D000" // the login
-        }),
+        sqlx::Error::Database(db) => {
+            let ends_the_session = db
+                .try_downcast_ref::<PgDatabaseError>()
+                .is_some_and(|db| matches!(db.severity(), PgSeverity::Fatal | PgSeverity::Panic));
+            ends_the_session
+                || db.code().is_some_and(|code| {
+                    is_away(&code) || code.starts_with("28") || code == "3D000" // the login
+                })
+        }
         sqlx::Error::Io(_)
         | sqlx::Error::Tls(_)
         | sqlx::Error::Protocol(_)
@@ -147,9 +157,9 @@ fn of_connection(NoConnection { db, what, class }: &NoConnection) -> (&'static s
             "database_refused",
             format!(
                 "The database answered and refused; `cause` has its SQLSTATE. 28P01 or 28000: the \
-                 user, its password, or where it may connect from. 3D000 or 42000: the database \
-                 name, or the right to use it. Check them in {variable}, and for any other code \
-                 the database's own log."
+                 user, its password, or where it may connect from. 3D000, 42501 or 42000: the \
+                 database name, or the right to use it. Check them in {variable}, and for any \
+                 other code the database's own log."
             ),
         ),
         ("tls", _) => (
@@ -202,9 +212,17 @@ fn of_migration(MigrationFailed { db, source }: &MigrationFailed) -> (&'static s
 }
 
 /// What to do when the migration's `lock_timeout` ran out (SQLSTATE 55P03).
-/// Before the first migration, the lock is the migrator's own.
+/// Before the first migration, the lock is the migrator's own. On MySQL that
+/// is the only one with a limit.
 fn waited_for_a_lock(err: &MigrateError) -> Option<&'static str> {
     let (source, remedy) = match err {
+        MigrateError::Source(why) if why.is::<StillMigrating>() => {
+            return Some(
+                "Another replica was still migrating after the minute boot waited. Let it finish, \
+                 then start again. Do not end its session: this database does not undo a \
+                 migration that is cut off.",
+            );
+        }
         MigrateError::Execute(source) => (
             source,
             "Another replica was still migrating after the minute boot waited. Let it finish, then \

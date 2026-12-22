@@ -224,7 +224,24 @@ async fn compute_outcome(
     if let Err(refused) = record_intent(ctx, header, &target, access, stored).await {
         return *refused;
     }
+    // Start the wall clock BEFORE pool open so error paths (timeout,
+    // unavailable, syntax_error, a refusal of the fence) still surface
+    // `duration_ms` in the audit row — spec 07 requires it for every tool
+    // invocation.
     let asked = Instant::now();
+    let mut sent = Sent {
+        access,
+        dry_run: args.dry_run,
+        timeout_ms,
+        started: asked,
+    };
+    // Before the wait for the fence: a target that cannot be reached is told
+    // at once, and keeps no other holder of the key waiting.
+    let adapter = match ctx.registry.get_or_open(server, database).await {
+        Ok(adapter) => adapter,
+        Err(err) => return ended(id, Err(err), shaping, sent),
+    };
+    let opened = Instant::now();
     // Held across the send: no newer epoch is recorded until it returns.
     let mut hold = match fence {
         Some(fence) => match fence::hold_for_write(ctx, &target, fence).await {
@@ -233,12 +250,12 @@ async fn compute_outcome(
         },
         None => None,
     };
-
-    // Start the wall clock BEFORE pool open so error paths (timeout,
-    // unavailable, syntax_error) still surface `duration_ms` in the audit
-    // row — spec 07 requires it for every tool invocation. A refusal of the
-    // fence counts from before the hold.
-    let started = Instant::now();
+    // Waiting for the fence does not make a statement a slow one.
+    sent.started += opened.elapsed();
+    // Dropping `hold` on a refusal rolls it back.
+    if let Err(refused) = fence::confirm(ctx, &target, hold.as_mut()).await {
+        return fence::timed(*refused, asked);
+    }
     let query = ExecQuery {
         sql: &args.sql,
         binds: &[],
@@ -248,25 +265,10 @@ async fn compute_outcome(
         dry_run: args.dry_run,
         request_id: ctx.request.request_id,
     };
-    let executed = match ctx.registry.get_or_open(server, database).await {
-        Ok(adapter) => {
-            // Dropping `hold` on a refusal rolls it back.
-            if let Err(refused) = fence::confirm(ctx, &target, hold.as_mut()).await {
-                return fence::timed(*refused, asked);
-            }
-            adapter.execute_with_params(query, params).await
-        }
-        Err(err) => Err(err),
-    };
+    let executed = adapter.execute_with_params(query, params).await;
     if let Some(hold) = hold {
-        fence::release(ctx, hold).await;
+        fence::release(ctx, hold);
     }
-    let sent = Sent {
-        access,
-        dry_run: args.dry_run,
-        timeout_ms,
-        started,
-    };
     ended(id, executed, shaping, sent)
 }
 

@@ -46,6 +46,7 @@ use metrics::histogram;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::audit::intent::ACCESS_NOT_KNOWN;
 use crate::audit::{self, AuditRow};
 use crate::auth::Identity;
 use crate::mcp::jsonrpc::Response;
@@ -217,6 +218,10 @@ where
 fn audit_failure_message(note: Option<&str>) -> String {
     const REJECTED: &str = "audit write failed; request rejected";
     match note {
+        // It may have been a read, so only the note speaks of a write.
+        Some(ACCESS_NOT_KNOWN) => {
+            format!("{REJECTED}; check the target before retrying ({ACCESS_NOT_KNOWN})")
+        }
         Some(note) => format!(
             "{REJECTED}, but the write may already be in the target: check before retrying ({note})"
         ),

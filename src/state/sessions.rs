@@ -83,13 +83,14 @@ pub async fn insert(
 }
 
 pub async fn fetch(pool: &PgPool, id: Uuid) -> Result<Option<SessionRow>, sqlx::Error> {
-    stall::read(pool, || {
+    stall::read(pool, |mut conn| async move {
         sqlx::query_as(
             "SELECT id, user_sub, user_email, groups, issued_at, expires_at, revoked_at \
              FROM sessions WHERE id = $1",
         )
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
+        .await
     })
     .await
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::audit_state_support::{Fault, ScratchDatabase, StallProxy};
+use crate::audit_state_support::{Conn, Fault, ScratchDatabase, StallProxy};
 use crate::common::audit::{calls_for_request, find_intent};
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::{state_db_url, state_pool};
@@ -25,7 +25,7 @@ use db_mcp_gateway::state::fences::{
 use db_mcp_gateway::state::permissions::pg::notify::{self, Liveness};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection, PgPool};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 const ONE: NonZeroU32 = NonZeroU32::new(1).expect("1 is non-zero");
@@ -129,6 +129,30 @@ async fn a_warm_audit_write_costs_one_round_trip() {
 
     assert_eq!((intent_cost, completion_cost), (1, 1));
     delete_audit_calls(&state_pool().await, &user).await;
+}
+
+/// A read asks its connection first, and that is all its caller waits for. Two
+/// more follow the answer, before another call can have the connection: the
+/// pool's check, which has a time limit, and the driver's, which has none.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_warm_read_costs_two_round_trips() {
+    let proxy = StallProxy::start().await;
+    let pool = state::connect(&proxy.url(&state_db_url()), ONE)
+        .await
+        .expect("connects through the proxy");
+    let mut cost = (0, 0);
+    returned(&pool).await;
+    // The first one prepares the statement.
+    for _ in 0..2 {
+        let before = proxy.round_trips();
+        let session = state::sessions::fetch(&pool, Uuid::new_v4()).await;
+        let answered = proxy.round_trips() - before;
+        returned(&pool).await;
+        cost = (answered, proxy.round_trips() - before);
+        assert!(matches!(session, Ok(None)), "{session:?}");
+    }
+    assert_eq!(cost, (2, 4), "until answered, until returned");
 }
 
 /// The work is done when its completion row is written: a stall that outlasts
@@ -449,7 +473,8 @@ async fn until_only_live_ones_are_left(proxy: &StallProxy, pool: &PgPool) {
 
 /// The last try of a call that waits for a busy key is cut short by the end of
 /// its patience. It waited for the key, and says so: it has learned nothing
-/// about the state DB.
+/// about the state DB. Nor has one that began with too little time left, as
+/// the second turn of a write may.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_try_cut_short_by_the_calls_patience_is_a_busy_key() {
@@ -465,7 +490,7 @@ async fn a_try_cut_short_by_the_calls_patience_is_a_busy_key() {
     let fence = fence_on("work:1");
     let holder = hold(&direct, scope, &fence).await;
 
-    let mut patience = Patience::until(Instant::now() + Duration::from_millis(1500));
+    let mut patience = Patience::until(Instant::now() + Duration::from_secs(5));
     let waiting = fences::take_turn(&pool, None, scope, &fence, &mut patience);
     // Once turned away, the call asks again, and that try is not answered
     // before its patience is over.
@@ -475,13 +500,16 @@ async fn a_try_cut_short_by_the_calls_patience_is_a_busy_key() {
     };
     let (refused, ()) = tokio::join!(waiting, stall);
     assert!(matches!(refused, Err(TurnError::KeyBusy)), "{refused:?}");
+    let mut patience = Patience::until(Instant::now() + Duration::from_millis(100));
+    let late = fences::take_turn(&pool, None, scope, &fence, &mut patience).await;
+    assert!(matches!(late, Err(TurnError::TooLate)), "{late:?}");
     proxy.resume();
     holder.release().await.expect("release");
     forget_fences(&direct, &server).await;
 }
 
-/// A turn that comes too late for its request is not used: opening the target
-/// took the time that was left.
+/// A turn that comes too late for its request is not used: reading the grants
+/// again took the time that was left.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_write_that_no_longer_fits_its_request_is_not_confirmed() {
@@ -492,10 +520,11 @@ async fn a_write_that_no_longer_fits_its_request_is_not_confirmed() {
         database: "app",
     };
     let fence = fence_on("work:1");
-    let mut patience = Patience::until(Instant::now() + Duration::from_secs(1));
+    let send_by = Instant::now() + Duration::from_secs(5);
+    let mut patience = Patience::until(send_by);
     let turn = fences::take_turn(&pool, None, scope, &fence, &mut patience).await;
     let mut turn = turn.expect("fence store answers").expect("not stale");
-    sleep(Duration::from_millis(1100)).await;
+    sleep_until(send_by + Duration::from_millis(1)).await;
     let late = turn.confirm().await;
     assert!(matches!(late, Err(TurnError::TooLate)), "{late:?}");
     turn.release().await.expect("release");
@@ -580,6 +609,7 @@ async fn the_lookup_of_an_intents_access_replaces_silent_connections() {
         .await
         .expect("one silent connection takes 5 s of the lookup's time");
     assert_eq!(access.expect("answered"), Some(Access::ReadOnly));
+    delete_audit_calls(&direct, &user).await;
 }
 
 async fn forget_fences(pool: &PgPool, server: &str) {
@@ -662,4 +692,64 @@ async fn a_dead_listener_is_cut_off_without_a_goodbye() {
     .await;
     assert!(!listening.has_sent("UNLISTEN"));
     listener.abort();
+}
+
+/// The server goes on with a batch whose connection was lost, and holds the
+/// pruner's lock until it is done. That is no other replica at work: a run that
+/// stopped there would leave the backlog to the next hour.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_pruner_waits_for_the_lock_of_its_own_lost_batch() {
+    let (scratch, proxy) = (ScratchDatabase::create().await, StallProxy::start().await);
+    let direct = state::connect(&scratch.url, TWO).await.expect("migrates");
+    sqlx::raw_sql(
+        "INSERT INTO audit_calls (id, request_id, user_sub, user_email, tool, outcome, occurred_at) \
+         VALUES (gen_random_uuid(), 'expired', 'stall', 'stall@example.com', 'list_servers', \
+                 'success', now() - interval '100 days')",
+    )
+    .execute(&direct)
+    .await
+    .unwrap();
+    let mut held = direct.begin().await.unwrap();
+    sqlx::raw_sql("SELECT id FROM audit_calls FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+
+    let pool = state::connect_background(&proxy.url(&scratch.url)).await;
+    let pool = pool.expect("connects through the proxy");
+    let mut run = Box::pin(audit::pruner::run_once(&pool, 90));
+    let lose_the_batch = async {
+        eventually("the batch waits for the row", || async {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                 WHERE a.datname = current_database() AND NOT l.granted)",
+            )
+            .fetch_one(&direct)
+            .await
+            .unwrap()
+        })
+        .await;
+        proxy.cut();
+        eventually("a later try meets the lock", || async {
+            let turned_away =
+                |conn: &Arc<Conn>| conn.has_sent("pg_try_advisory") && conn.has_sent("ROLLBACK");
+            proxy.conns().iter().any(turned_away)
+        })
+        .await;
+    };
+    tokio::select! {
+        pruned = &mut run => panic!("left the backlog: {pruned:?}"),
+        () = lose_the_batch => {}
+    }
+    held.rollback().await.unwrap();
+    run.await.expect("prunes");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_calls")
+        .fetch_one(&direct)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    pool.close().await;
+    direct.close().await;
+    scratch.drop_database().await;
 }

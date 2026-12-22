@@ -133,8 +133,8 @@ The whole evaluation is checked against a second, plain reading of the steps abo
 
 - **Judged at every call**, against the replica's clock, so a grant ends by itself: no reload, and no cache delay, since the per-replica cache holds grants and never decisions. A call already running finishes, and a token `mint_kube_token` issued before then lives out its own few minutes.
 - **Everything that answers the caller reads `authz::live_grants`**, which judges subject and expiry in one place. An expired grant authorizes nothing, shows no server and is not named in a refusal.
-- **It never allows a call that would be refused without it** (proptested). When a grant ends, its constraints end with it, so put the tighter limit on the grant that stays.
-- **Bad and past values differ.** One that does not parse, has no offset or is empty fails boot at its line. One already past is a `WARN` at boot and at each reload, naming its place in the file, subject, action, target and time: an old grant left in the file must not stop the gateway.
+- **It never allows a call by itself**: an expired grant matches nothing, as if it were not in the file (proptested). Its constraints end with it: where another grant matches too, a call its `require_reason` refused can now pass, and one its `row_limit` capped can return more. So put the tighter limit on the grant that stays.
+- **Bad and past values differ.** One that does not parse, has no offset or is empty fails boot at its line. One already past is a `WARN` at boot and at each reload, naming its place in the file, subject, action, target and time: an old grant left in the file must not stop the gateway, not even when its server, database or cluster has been removed.
 
 ### Refusals
 

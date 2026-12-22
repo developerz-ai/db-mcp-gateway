@@ -19,15 +19,15 @@ use crate::exec::sql_guard::GuardError;
 use crate::exec::{Access, ExplainQuery, GuardedSql, QueryParam};
 use crate::mcp::jsonrpc::Response;
 
-use super::ToolCtx;
 use super::args::parse_arguments;
 use super::audit_dispatch::{
-    AuditHeader, Outcome, OutcomeCode, ToolErrorMessages, WriteEffect, WriteState, audit_outcome,
-    error_outcome, guard_rejected, invalid_arguments, outcome_from_exec_error, reject_arguments,
-    run_audited_with_params, success_outcome,
+    AuditHeader, Outcome, OutcomeCode, Reply, ToolErrorMessages, WriteEffect, WriteState,
+    audit_outcome, error_outcome, guard_rejected, invalid_arguments, outcome_from_exec_error,
+    reject_arguments, run_audited_with_params, success_outcome,
 };
 use super::query_params::parse_params;
 use super::target::{ensure_reason, record_intent, refuse_target, resolve_target};
+use super::{DATA_NOTICE, ToolCtx};
 
 const TOOL_NAME: &str = "explain";
 const ERROR_MESSAGES: ToolErrorMessages = ToolErrorMessages {
@@ -54,8 +54,13 @@ pub struct Arguments {
 const PREFIX_DROPPED: &str = "the EXPLAIN in `sql` was dropped, this tool adds its own: send the \
                               bare statement, and `analyze: true` for real timings";
 
+const BARE_STATEMENT: &str = "send the bare statement, this tool adds its own EXPLAIN; for real \
+                              timings of a read, `analyze: true`";
+
 #[derive(Debug, Serialize)]
 struct SuccessPayload {
+    /// A plan can quote a literal out of a view.
+    data_notice: &'static str,
     /// The Postgres query plan as a JSON value (passed through verbatim from
     /// `EXPLAIN (FORMAT JSON)`'s single text column).
     plan: Value,
@@ -146,7 +151,15 @@ async fn compute_outcome(
     } else {
         Access::ReadOnly
     };
-    let explained = strip_explain(&args.sql);
+    let explained = match strip_explain(&args.sql) {
+        Ok(explained) => explained,
+        Err(why) => {
+            let message = format!("SQL rejected by gateway: {why}");
+            let mut refused = error_outcome(OutcomeCode::ForbiddenSql, &message);
+            refused.reply = Reply::Hinted(BARE_STATEMENT);
+            return refused;
+        }
+    };
     let analyze = args.analyze || explained.analyze;
     let caller = &ctx.identity.user_sub;
     let parsed = GuardedSql::parse_explained_for(caller, &explained.statement, grant_access);
@@ -222,6 +235,7 @@ fn plan_outcome(
             };
 
             let payload = SuccessPayload {
+                data_notice: DATA_NOTICE,
                 summary: summarize(&plan),
                 plan,
                 elapsed_ms: result.elapsed_ms,

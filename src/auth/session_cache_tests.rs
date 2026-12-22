@@ -152,6 +152,50 @@ async fn sweep_drops_stale_entries_and_keeps_tombstones() {
     ));
 }
 
+/// The read saw the session live, another replica revoked it, and the revoke
+/// was repeated here before the read got to the cache.
+#[tokio::test]
+async fn a_read_from_before_a_subject_was_forgotten_is_not_cached() {
+    let cache = cache(3600, 16);
+    let (early, late) = (identity(), identity());
+    let (early_sid, late_sid) = (early.session_id, late.session_id);
+    let read_at = Instant::now();
+    cache.forget_subject(&early.user_sub).await;
+    cache.insert(early, expires_in(3600), read_at).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    cache.insert(late, expires_in(3600), Instant::now()).await;
+
+    assert!(matches!(
+        cache.get(early_sid, Utc::now()).await,
+        Cached::Miss
+    ));
+    assert!(matches!(
+        cache.get(late_sid, Utc::now()).await,
+        Cached::Live(_)
+    ));
+}
+
+/// What the auth GC calls, whether or not the state DB answers it.
+#[tokio::test]
+async fn the_stores_gc_makes_room_in_its_cache() {
+    let pool = sqlx::PgPool::connect_lazy("postgres://offline.invalid/state").expect("a URL");
+    pool.close().await;
+    let config = SessionCacheConfig {
+        ttl: Duration::ZERO,
+        max_entries: 1,
+    };
+    let store = crate::auth::SessionStore::with_cache_config(pool, config);
+    let (stale, next) = (identity(), identity());
+    let expires_at = expires_in(3600);
+    store.cache.insert(stale, expires_at, Instant::now()).await;
+
+    assert!(store.gc_expired().await.is_err());
+    let (sid, before) = (next.session_id, Instant::now());
+    store.cache.insert(next, expires_at, Instant::now()).await;
+    let found = store.cache.get_since(sid, Utc::now(), before).await;
+    assert!(matches!(found, Cached::Live(_)), "{found:?}");
+}
+
 #[tokio::test]
 async fn zero_capacity_is_clamped_to_one() {
     let cache = cache(3600, 0);

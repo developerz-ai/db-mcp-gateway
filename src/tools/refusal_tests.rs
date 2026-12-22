@@ -133,6 +133,25 @@ fn a_database_tool_on_a_granted_cluster_is_told_the_kind_and_the_tools() {
     assert!(hint.contains("prod (postgres: app)"), "{hint}");
 }
 
+/// Each grant is an entry with its tools, so a grant a namespace adds up.
+#[test]
+fn many_grants_on_one_cluster_are_cut_and_counted() {
+    let mut config = config();
+    let operators = config.permissions.last_mut().expect("a group");
+    let grant = operators.grants[0].clone();
+    operators.grants.resize(MAX_NAMES + 3, grant);
+    let asked = Asked {
+        tool: RUN_QUERY,
+        server: "cluster",
+        database: Some("web"),
+    };
+    let outcome = refuse(&caller(&["operators"]), &config, &[], asked);
+    let Reply::Directed(hint) = outcome.reply else {
+        panic!("a refusal gives directions: {:?}", outcome.reply);
+    };
+    assert!(hint.contains(" and 3 more; "), "{hint}");
+}
+
 #[test]
 fn a_grant_too_narrow_for_the_tool_is_named() {
     let (code, message, hint) = refused(&["readers"], "prod", "app");

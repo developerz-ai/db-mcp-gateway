@@ -110,6 +110,10 @@ pub enum TurnError {
     /// The source can name the state DB's host and role: log its class only.
     #[error("the fence store did not answer")]
     State(#[from] sqlx::Error),
+    /// The commit of the epoch failed or got no answer: it may be recorded.
+    /// Of the source, log the class only.
+    #[error("the fence store did not confirm the epoch")]
+    Unconfirmed(#[source] sqlx::Error),
 }
 
 #[cfg(test)]

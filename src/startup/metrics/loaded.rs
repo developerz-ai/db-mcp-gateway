@@ -5,6 +5,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
+use db_mcp_gateway::config::TlsConfig;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -58,6 +59,15 @@ pub(crate) fn record_process_start() {
 /// password in the YAML would otherwise make the label a fingerprint a
 /// metrics reader could test guesses against.
 const CREDENTIAL_KEYS: &[&str] = &["password", "write_password", "token", "tokens"];
+
+/// The files boot has just read. Before it waits for the state DB: after that
+/// one of them may be newer than what is served.
+pub(crate) async fn record_boot_load(config: &Path, tls: &TlsConfig) {
+    record_config_loaded(config).await;
+    if let TlsConfig::Enabled { cert_path, .. } = tls {
+        record_cert_loaded(cert_path).await;
+    }
+}
 
 /// After a successful boot load or reload of `path`: the reload timestamp and
 /// `config_info{hash}`. The hash is of the file as read now, parsed, with

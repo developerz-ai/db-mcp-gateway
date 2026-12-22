@@ -15,7 +15,8 @@
 //! is ever skipped. It lives in process memory; a restarted replica starts
 //! from the oldest intent and catches up batch by batch, with a pause between
 //! batches that leaves the state DB to live requests. So does one that finds
-//! the state DB's clock behind its cursor.
+//! the state DB's clock behind its cursor, and once a day every replica
+//! ([`ReapCursor::start_over`]).
 
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -56,11 +57,16 @@ fn unix_now() -> f64 {
 }
 
 /// Intents one batch examines: a short index range plus key probes, so a
-/// batch stays far below the background pool's statement timeout.
-const REAP_BATCH_ROWS: u32 = 10_000;
+/// batch stays far below the background pool's statement timeout. The rows it
+/// writes are in memory until its commit is answered, each with up to 128 KiB
+/// of SQL and params.
+const REAP_BATCH_ROWS: u32 = 1_000;
 
 /// How often a replica attempts a sweep.
 pub const REAP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often a replica examines all intents again.
+const START_OVER_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Opening the target pool and acquiring a connection happen after the intent
 /// is written and are not bounded by the statement ceiling.
@@ -87,6 +93,15 @@ pub struct ReapCursor {
     /// Rows of a batch that may or may not have committed: they are counted
     /// and streamed once a later batch finds them.
     unanswered: Vec<AuditRow>,
+}
+
+impl ReapCursor {
+    /// Go on from the oldest intent. A state DB that took over with its clock
+    /// behind may have dated one before this position, and its clock may be
+    /// right again before a sweep can see that it was not.
+    pub fn start_over(&mut self) {
+        self.after = None;
+    }
 }
 
 /// [`sweep`] with no stream sinks: the abandoned rows land in `audit_calls`
@@ -201,8 +216,13 @@ pub async fn run_streaming(pool: PgPool, sinks: Arc<ArcSwap<StreamSinks>>, tasks
     let mut ticker = tokio::time::interval(REAP_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cursor = ReapCursor::default();
+    let mut started_over = Instant::now();
     loop {
         ticker.tick().await;
+        if started_over.elapsed() >= START_OVER_EVERY {
+            cursor.start_over();
+            started_over = Instant::now();
+        }
         let current = sinks.load_full();
         match sweep_report(&pool, REAPER_GRACE, &mut cursor, &current, &tasks).await {
             // A replica that lost the lock vouches for nothing: the holder may

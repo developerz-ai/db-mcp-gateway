@@ -23,7 +23,8 @@ const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(500);
 /// the sessions `revoked`. `Ok` once the pair is known to exist. After an
 /// `Err` the caller asks for a retry; it finds the presented code or token as
 /// it was, unless the state DB stayed out of reach for all of
-/// [`SETTLE_DEADLINE`].
+/// [`SETTLE_DEADLINE`], or a revoke of the subject ended the new pair before it
+/// was found: that retry is refused, as it should be.
 pub(super) async fn commit_pair(
     pool: &PgPool,
     sessions: &SessionStore,

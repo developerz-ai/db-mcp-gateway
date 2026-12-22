@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use chrono::Utc;
 
 use super::{
     AuthCode, AuthCodes, Minted, PendingConsent, PendingFlows, RefreshTokens, Rotation, StoreError,
@@ -88,29 +89,17 @@ impl AuthFacade {
         minted.map(|minted| self.bearer_pair(minted)).transpose()
     }
 
-    /// The user approved `consent`: store `code` for its login, then spend it.
-    /// `false`, with the code withdrawn, when the consent is no longer there:
-    /// answered elsewhere, lapsed, or revoked with its subject since it was
-    /// read. The code may be handed out only on `true`. Stored first, so that
-    /// a revoke before that point finds the consent, and one after it the code.
+    /// The user approved `consent`: spend it for `code`. `false` when it is no
+    /// longer there: answered elsewhere, lapsed, or revoked with its subject
+    /// since it was read. The code may be handed out only on `true`.
     pub async fn approve_consent(
         &self,
         consent_id: &str,
         consent: &PendingConsent,
         code: &str,
     ) -> Result<bool, StoreError> {
-        let bridge = &consent.bridge;
-        self.codes
-            .insert(
-                code,
-                consent.identity.clone(),
-                bridge.code_challenge.clone(),
-                bridge.client_redirect_uri.clone(),
-                bridge.client_id.clone(),
-            )
-            .await?;
         self.flows
-            .spend_consent(consent_id, &consent.identity.sub, &self.codes, code)
+            .spend_consent(consent_id, consent, &self.codes, code)
             .await
     }
 
@@ -169,16 +158,43 @@ impl AuthFacade {
             .await
     }
 
+    /// Good for what is left of the stored session: the COMMIT may have taken
+    /// its time. With nothing left the client refreshes at once, and is told
+    /// whether it has to sign in again.
     fn bearer_pair(&self, minted: Minted) -> Result<IssuedTokens, AuthError> {
-        let access_token = self.jwt.issue(
-            minted.session.id,
-            &minted.session.user_sub,
-            minted.session_ttl,
-        )?;
+        let session = minted.session;
+        let left = (session.expires_at - Utc::now())
+            .to_std()
+            .unwrap_or_default();
         Ok(IssuedTokens {
-            access_token,
+            access_token: self.jwt.issue(session.id, &session.user_sub, left)?,
             refresh_token: minted.refresh_token,
-            expires_in_secs: minted.session_ttl.as_secs(),
+            expires_in_secs: left.as_secs(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::app_state::offline_for_tests;
+
+    #[tokio::test]
+    async fn a_pair_delivered_late_ends_with_its_stored_session() {
+        let auth = offline_for_tests().oauth.auth;
+        for (left, expected) in [(90, 80..=90), (-2, 0..=0)] {
+            let mut session =
+                SessionStore::prepare("u", "u@example.com", &[], Duration::ZERO, None);
+            session.expires_at += chrono::Duration::seconds(left);
+            let refresh_token = "r".to_owned();
+            let minted = Minted {
+                session,
+                refresh_token,
+            };
+            let pair = auth.bearer_pair(minted).expect("signed");
+            let claims = auth.jwt.verify(&pair.access_token).expect("in the leeway");
+            assert!(expected.contains(&pair.expires_in_secs), "{pair:?}");
+            assert_eq!(claims.exp - claims.iat, pair.expires_in_secs);
+        }
     }
 }

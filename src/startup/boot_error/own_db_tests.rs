@@ -3,6 +3,10 @@
 
 use std::io::ErrorKind;
 
+use sqlx::{Connection, PgConnection};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
 use super::*;
 
 fn connect(db: OwnDb, err: sqlx::Error) -> Diagnosis {
@@ -90,6 +94,8 @@ fn a_timeout_is_not_taken_for_a_server_that_does_not_answer() {
     }
     let refusal = connect(OwnDb::State, refused("28P01")).remedy;
     assert!(!refusal.contains("53300"), "{refusal}");
+    // Postgres' code for a role that may log in, but not use this database.
+    assert!(refusal.contains("42501"), "{refusal}");
 }
 
 /// Whoever is told to change the role after a dropped connection looks in the
@@ -117,10 +123,33 @@ fn a_connection_lost_while_migrating_is_no_matter_of_the_schemas_owner() {
         let Diagnosis { code: got, remedy } = migrate(OwnDb::State, err);
         assert_eq!(got, code, "{shown}");
         assert!(!remedy.contains("owner"), "{shown}: {remedy}");
-        // That is the wait for the first connection; this is tried once.
+        // That is the wait for the first connection; this one is a minute.
         let wait = "STATE_DB_CONNECT_TIMEOUT_SECONDS";
         assert!(!remedy.contains(wait), "{shown}: {remedy}");
     }
+}
+
+/// A role that may not use the database is refused with the SQLSTATE of a role
+/// that does not own a table, and with the names of both.
+#[tokio::test]
+async fn a_login_refused_while_migrating_shows_only_its_class() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let refuse = async {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let _ = client.read(&mut [0; 1024]).await;
+        let fields = b"SFATAL\0VFATAL\0C42501\0Mdenied for database \"hunter\"\0\0";
+        let length = u32::try_from(fields.len() + 4).unwrap().to_be_bytes();
+        let answer = [b"E", &length[..], fields].concat();
+        client.write_all(&answer).await.unwrap();
+        client
+    };
+    let url = format!("postgres://app@127.0.0.1:{port}/app?sslmode=disable");
+    let (refused, _client) = tokio::join!(PgConnection::connect(&url), refuse);
+    let source = MigrateError::Execute(refused.expect_err("refused"));
+    let err = boot_db_error(OwnDb::State, StateDbError::Migrate(source));
+    assert_eq!(diagnosed(&err).code, "database_refused");
+    assert!(!format!("{err:#}").contains("hunter"), "{err:#}");
 }
 
 #[test]
@@ -159,6 +188,11 @@ fn a_migration_that_never_got_its_lock_says_who_to_look_for() {
     let Diagnosis { code, remedy } = migrate(OwnDb::State, migrating);
     assert_eq!(code, "migration_blocked");
     assert!(remedy.contains("Another replica"), "{remedy}");
+    // MySQL's migrations are not undone with their session.
+    let migrating = MigrateError::Source(Box::new(StillMigrating));
+    let Diagnosis { code, remedy } = migrate(OwnDb::MysqlPermissions, migrating);
+    assert_eq!(code, "migration_blocked");
+    assert!(remedy.contains("Do not end its session"), "{remedy}");
 }
 
 #[test]

@@ -16,7 +16,7 @@ use db_mcp_gateway::auth::{
 };
 use db_mcp_gateway::authz::PermissionsCache;
 use db_mcp_gateway::config::{Config, PermissionsDsnMissing, PermissionsStoreDriver, Ready};
-use db_mcp_gateway::exec::{AdapterRegistry, pg};
+use db_mcp_gateway::exec::AdapterRegistry;
 use db_mcp_gateway::state;
 use db_mcp_gateway::state::permissions::PermissionsRepo;
 use db_mcp_gateway::state::permissions::mysql::MysqlPermissionsRepo;
@@ -36,6 +36,7 @@ pub(crate) async fn build_app_state(
     ready: Ready,
     config: &Config,
     auth_config: AuthConfig,
+    login: LoginOptions,
     shutdown: &Shutdown,
     state_db: &PgPool,
 ) -> anyhow::Result<AppState> {
@@ -52,7 +53,7 @@ pub(crate) async fn build_app_state(
             ..SessionCacheConfig::default()
         },
     );
-    let oidc = OidcClient::with_options(auth_config.clone(), LoginOptions::from_env()?)?;
+    let oidc = OidcClient::with_options(auth_config.clone(), login)?;
     // Captured before `auth_config` moves into the facade below.
     let refresh_ttl = auth_config.refresh_ttl;
     // One drain set: detached audit writes and target-side cancels both
@@ -61,7 +62,6 @@ pub(crate) async fn build_app_state(
     let store = (config_file.permissions_store_driver(), permissions_dsn);
     let (permissions_repo, permissions_cache) =
         build_permissions(store, config, state_db, &detached, shutdown).await?;
-    pg::init_cancel_pool_size_from_env()?;
     metrics::preregister::register_targets(&config_file);
     metrics::state_pools::spawn_state_pool_sampler(
         "request",

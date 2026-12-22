@@ -295,6 +295,7 @@ async fn the_callers_own_explain_is_taken_off() {
         let timed = body["plan"][0]["Plan"]["Actual Total Time"].is_number();
         assert_eq!(timed, analyzed, "{sql}: {body}");
         assert!(body["note"].as_str().is_some_and(|n| n.contains("EXPLAIN")));
+        assert!(body["data_notice"].is_string(), "{sql}: {body}");
         assert_audit_outcome(pool, sub, "explain", "success", sql).await;
     }
 
@@ -328,7 +329,9 @@ async fn as_postgres_reads(target: &sqlx::PgPool, sql: &str) -> Option<(bool, bo
 }
 
 /// The audit row holds the text as it came, so what the gateway takes from it
-/// is what Postgres would, or nothing: each text is put to both.
+/// is what Postgres would, or nothing: each text is put to both. The options
+/// and their values were checked with 16.16. Those a later version brought are
+/// refused whatever the target is.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn an_explain_is_read_as_postgres_reads_it() {
@@ -337,9 +340,51 @@ async fn an_explain_is_read_as_postgres_reads_it() {
         .await
         .expect("target-db reachable; run `bin/dev up`");
     let mut wrong = Vec::new();
+    let mut cases = Vec::new();
+    for (option, with) in [
+        ("ANALYZE", ""),
+        ("ANALYSE", ""),
+        ("VERBOSE", ""),
+        ("COSTS", ""),
+        ("SETTINGS", ""),
+        ("BUFFERS", ""),
+        ("SUMMARY", ""),
+        ("WAL", "ANALYZE, "),
+        ("TIMING", "ANALYZE, "),
+    ] {
+        for value in ["", "TRUE", "on", "1", "false", "OFF", "0"] {
+            cases.push((format!("EXPLAIN ({with}{option} {value}) SELECT 1"), true));
+        }
+        for value in ["2", "yes", "'1'", "''"] {
+            cases.push((format!("EXPLAIN ({with}{option} {value}) SELECT 1"), false));
+        }
+    }
     for (sql, taken) in [
-        ("EXPLAIN (ANALYZE 'off') SELECT 1", true),
-        ("EXPLAIN (ANALYZE 'on', FORMAT 'json') SELECT 1", true),
+        (
+            "EXPLAIN (FORMAT TEXT, FORMAT xml, FORMAT json, FORMAT yaml) SELECT 1",
+            true,
+        ),
+        ("EXPLAIN (FORMAT bogus) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, FORMAT bogus) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, FORMAT) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, BOGUS) SELECT 1", false),
+        ("EXPLAIN (GENERIC_PLAN) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, SERIALIZE) SELECT 1", false),
+        ("EXPLAIN (MEMORY) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, WAL, ANALYZE off) SELECT 1", false),
+        ("EXPLAIN (TIMING) SELECT 1", false),
+        ("EXPLAIN (VERBOSE) VERBOSE SELECT 1", false),
+        ("EXPLAIN ANALYSE VERBOSE SELECT 1", true),
+        ("EXPLAIN VERBOSE ANALYZE SELECT 1", false),
+        ("EXPLAIN ANALYZE ANALYZE SELECT 1", false),
+        ("EXPLAIN ANALYZE off SELECT 1", false),
+        ("EXPLAIN ANALYZE VERBOSE BUFFERS SELECT 1", false),
+        ("EXPLAIN ANALYZE FORMAT json SELECT 1", false),
+        ("EXPLAIN ANALYZE, VERBOSE SELECT 1", false),
+        ("EXPLAIN ANALYZE (VERBOSE) SELECT 1", false),
+        ("EXPLAIN VERBOSE (ANALYZE) SELECT 1", false),
+        ("EXPLAIN ANALYZE; SELECT 1", false),
+        ("EXPLAIN (ANALYZE 'off') SELECT 1", false),
         ("EXPLAIN (ANALYZE, ANALYZE off) SELECT 1", true),
         ("EXPLAIN (ANALYZE /* on, ) */ off) SELECT 1", true),
         ("/* a /* b */ c */ EXPLAIN ANALYZE SELECT 1", true),
@@ -360,6 +405,10 @@ async fn an_explain_is_read_as_postgres_reads_it() {
             false,
         ),
     ] {
+        cases.push((sql.to_owned(), taken));
+    }
+    for (sql, taken) in cases {
+        let sql = sql.as_str();
         let theirs = as_postgres_reads(&target, sql).await;
         let resp = call_explain(&booted.url, &booted.bearer, sql).await;
         let body = payload(&resp);
@@ -369,7 +418,17 @@ async fn an_explain_is_read_as_postgres_reads_it() {
         });
         let outcome = body["code"].as_str().unwrap_or("success");
         assert_audit_outcome(&booted.state_db, &booted.user_sub, "explain", outcome, sql).await;
-        if ours.is_some() != taken || (taken && ours != theirs) {
+        // That a statement is missing before the `;` is left to Postgres.
+        let code = match sql {
+            "EXPLAIN ANALYZE; SELECT 1" => "syntax_error",
+            _ => "forbidden_sql",
+        };
+        let right = if taken {
+            ours.is_some() && ours == theirs
+        } else {
+            ours.is_none() && outcome == code
+        };
+        if !right {
             wrong.push(format!("{sql:?}: {theirs:?}, taken as {ours:?}: {body}"));
         }
     }

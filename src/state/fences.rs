@@ -69,16 +69,21 @@ pub use types::{
 const BEGIN_SQL: &str = "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '120s'; \
      SET LOCAL lock_timeout = '100ms'";
 
-/// How often a waiting call asks for its turn on a key.
-const TURN_POLL: Duration = Duration::from_millis(50);
+/// How often a waiting call asks for its turn on a key: less often the longer
+/// it has `waited`. Nobody queues: a key that comes free goes to whoever asks
+/// next. `advance_fence`, which shuts an old holder out, asks more often than
+/// a write that has waited as long.
+fn ask_every(caller: Option<&str>, waited: Duration) -> Duration {
+    let write = (waited / 10).clamp(Duration::from_millis(50), Duration::from_millis(500));
+    caller.map_or(write * 2 / 5, |_| write)
+}
 
 /// One try at a turn: the wait for a connection to the state DB (5 s), and
 /// three round trips, milliseconds each. On one that went silent the call
 /// would otherwise hang until its request is cut off, its place still taken.
 const TRY_DEADLINE: Duration = Duration::from_secs(7);
 
-/// How long a turn's session has to answer. The write waits on its proof,
-/// and the write's own audit row waits on its release.
+/// How long a turn's session has to answer. The write waits on its proof.
 const HOLD_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Lock the key's row and move its epoch. No row comes back while another call
@@ -145,8 +150,8 @@ impl FenceTurn {
     /// held. Call immediately before the target send: a session lost since
     /// [`take_turn`] (a state-DB failover or restart, a killed backend)
     /// released the lock with it, and a newer epoch may already be recorded.
-    /// Refused too once the call's [`Patience`] is over: opening the target
-    /// can take long as well. `Err` means the write MUST NOT be sent.
+    /// Refused too once the call's [`Patience`] is over: reading the grants
+    /// again can take long as well. `Err` means the write MUST NOT be sent.
     pub async fn confirm(&mut self) -> Result<(), TurnError> {
         let proof = sqlx::query("SELECT 1").execute(&mut *self.tx);
         within(HOLD_DEADLINE, proof).await?;
@@ -169,8 +174,8 @@ impl FenceTurn {
 /// a caller retrying a stale epoch does not postpone the row's retention.
 ///
 /// `caller` counts the connection against that caller's share of the pool:
-/// name it for a turn held until a target has answered. `None` for one
-/// released at once.
+/// name it for a write. `None` for `advance_fence`, whose turn is released at
+/// once and which asks more often.
 ///
 /// While another call holds the key, the connection and the place in the
 /// share go back between tries.
@@ -181,20 +186,26 @@ pub async fn take_turn(
     fence: &Fence,
     patience: &mut Patience,
 ) -> Result<Result<FenceTurn, Stale>, TurnError> {
+    let asked = Instant::now();
     let (mut key_busy, mut lost_one) = (false, false);
     loop {
+        if patience.left().is_zero() {
+            return Err(if key_busy {
+                TurnError::KeyBusy
+            } else {
+                TurnError::TooLate
+            });
+        }
         match try_turn(pool, caller, scope, fence, patience).await {
             Ok(Some(answer)) => return Ok(answer),
             Ok(None) => {
                 key_busy = true;
-                if patience.left() < TURN_POLL {
-                    return Err(TurnError::KeyBusy);
-                }
-                tokio::time::sleep(TURN_POLL).await;
+                let pause = ask_every(caller, asked.elapsed());
+                tokio::time::sleep(pause.min(patience.left())).await;
             }
             // The end of the call's patience cut this try short, nothing that
             // happened to the state DB or the pool.
-            Err(_) if key_busy && patience.left().is_zero() => return Err(TurnError::KeyBusy),
+            Err(_) if patience.left().is_zero() => {}
             // After a restart or a failover the pool may hold only broken
             // connections. Nothing is committed yet, so asking again is safe.
             Err(TurnError::State(err)) if is_connection_lost(&err) && !lost_one => {
@@ -278,4 +289,12 @@ pub async fn prune_idle(pool: &PgPool, idle_days: i32) -> Result<u64, sqlx::Erro
             return Ok(deleted);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_call_asks_less_often_the_longer_it_waits_and_advance_fence_the_most_often() {
+    let at = |caller| [0, 1, 30].map(|s| ask_every(caller, Duration::from_secs(s)).as_millis());
+    assert_eq!(at(Some("user")), [50, 100, 500]);
+    assert_eq!(at(None), [20, 40, 200]);
 }

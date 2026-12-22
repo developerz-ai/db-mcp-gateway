@@ -36,6 +36,9 @@ fn what_2_x_boots_with_warns_at_boot_and_fails_check() {
     };
     let literal = "servers[pg].databases[app].password is not a valid secret reference, so its \
                    text is used as a literal password";
+    let large = tempfile::NamedTempFile::new().unwrap();
+    let bundle = include_str!("../data/test_ca.pem").repeat(2_000);
+    std::fs::write(large.path(), bundle).unwrap();
     // The config, the `line:column` of the key, and what the message says.
     let cases = [
         (
@@ -62,6 +65,19 @@ fn what_2_x_boots_with_warns_at_boot_and_fails_check() {
             format!("{SERVER}    tls: verify_full\n    tls_ca_file: /\n"),
             "6:5",
             "`tls_ca_file` `/` cannot be read (not a regular file)",
+        ),
+        (
+            format!("{SERVER}    tls: verify_full\n    tls_ca_file: tests/data/test_idp_pub.pem\n"),
+            "6:5",
+            "`tls_ca_file` `tests/data/test_idp_pub.pem` holds no usable PEM certificate",
+        ),
+        (
+            format!(
+                "{SERVER}    tls: verify_full\n    tls_ca_file: {}\n",
+                large.path().display()
+            ),
+            "6:5",
+            "is larger than 1 MiB",
         ),
         (password("${ENV:HUNTER2} "), "8:9", literal),
         (password("hunter2-${ENV:PW}"), "8:9", literal),
@@ -96,7 +112,9 @@ fn warns_then_fails_check(yaml: &str, at: &str, says: &str) {
     for needle in [format!("{path}:{at}: "), says.to_string()] {
         assert!(warning.contains(&needle), "{needle}: {warning}");
     }
-    assert!(log.contains("config loaded"), "did not boot: {yaml}\n{log}");
+    // Nothing answers at the state DB's address, and nothing before it failed.
+    let reached = log.contains("\"code\":\"database_unreachable\"");
+    assert!(reached, "did not boot: {yaml}\n{log}");
 
     let (code, report, path) = run(yaml, &["--check"]);
     let error = report

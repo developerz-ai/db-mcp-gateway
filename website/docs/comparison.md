@@ -7,7 +7,7 @@ The gateway next to the other ways an AI agent gets at a database: a connection 
 | **Credential on the developer's machine** | No | Yes | Yes when it runs there, no when you host it | Depends on the product |
 | **What the agent sees** | MCP tools | A driver or CLI | MCP tools | The database's wire protocol; Teleport also offers MCP tools for PostgreSQL |
 | **Whose name is on a query** | The person, or `service:<name>` | The shared role | Usually the server's role | The person |
-| **Audit** | One row per call, committed before the answer; no row, no answer | Whatever the database logs | Traces and metrics at best | Depends on the product; Teleport records every query |
+| **Audit** | One row per call, committed before its result goes out; no row, no result | Whatever the database logs | Traces and metrics at best | Depends on the product; Teleport records every query |
 | **Read-only** | By default: role, read-only transaction and statement guard | If the role is | Differs, see below | If the role is |
 
 ## A connection string

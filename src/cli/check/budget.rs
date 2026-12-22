@@ -2,7 +2,7 @@
 //! target server and to the state DB, at full load. Pools are lazy (min 0),
 //! so this is the ceiling, not the steady state.
 
-use db_mcp_gateway::config::{Config, ConfigFile, Database, Server, ServerKind};
+use db_mcp_gateway::config::{Config, ConfigFile, Database, Server, ServerKind, shown};
 use db_mcp_gateway::exec::PoolSizing;
 use db_mcp_gateway::exec::pg::init_cancel_pool_size_from_env;
 use db_mcp_gateway::state::FENCE_POOL_SIZE;
@@ -28,13 +28,17 @@ pub fn print(config: &ConfigFile, cancel: u32) {
             let Some((line, count)) = database_line(server, db, cancel) else {
                 continue;
             };
-            println!("  {}/{}: {line} = {count}", server.name, db.name);
+            println!(
+                "  {}/{}: {line} = {count}",
+                shown(&server.name),
+                shown(&db.name)
+            );
             total += count;
         }
         println!(
             "  {} total: {total} — keep below the target's max_connections \
              (`db-mcp-gateway doctor` reads it)",
-            server.name
+            shown(&server.name)
         );
     }
     print_state_db();

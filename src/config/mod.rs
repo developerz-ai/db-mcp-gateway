@@ -27,7 +27,7 @@ pub use schema::{
 };
 pub use secret::{Password, SecretError};
 pub(crate) use shown::path_name;
-pub use shown::shown;
+pub use shown::{shown, shown_path};
 pub use yaml::{
     AdminConfig, AdminGroup, ConfigFile, ConfigFileError, Environment, GatewayBlock,
     PermissionsStoreBlock, PermissionsStoreDriver,
