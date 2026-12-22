@@ -10,16 +10,16 @@ use serde_json::{Value, json};
 use crate::authz::CLUSTER_WIDE_TARGET;
 use crate::exec::Access;
 use crate::exec::k8s::selector::{Matcher, log_query};
-use crate::exec::k8s::{ClusterError, get_backend_json};
+use crate::exec::k8s::{Backend, BackendError, ClusterError};
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
-use super::call::{Answer, Call, RESULT_MAX_BYTES, audited, budget, fit, header, target_of};
-use super::metrics_query::{
-    endpoint, not_configured, not_confined, result_of, series_of, shared_backend,
-};
+use super::args;
+use super::backend::{ANSWER_MAX_BYTES, LOKI, not_confined, result_of, series_of, shared_backend};
+use super::call::{Answer, Call, RESULT_MAX_BYTES, audited, fit, header, target_of};
+use super::grant::{EVERY_NAMESPACE, FREE_QUERY};
 
 const TOOL: &str = crate::mcp::protocol::LOGS_QUERY_TOOL;
 const DEFAULT_LINES: u32 = 100;
@@ -31,23 +31,23 @@ const MAX_SINCE_S: u32 = 24 * 3600;
 #[serde(deny_unknown_fields)]
 struct Arguments {
     server: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::namespace")]
     namespace: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::matchers")]
     matchers: Vec<Matcher>,
     /// Keep lines holding every one of these texts.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::texts")]
     contains: Vec<String>,
     /// Drop lines holding any of these.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::texts")]
     excludes: Vec<String>,
     /// Free LogQL, instead of a namespace and its parts.
     #[serde(default)]
     query: Option<String>,
     /// The range starts this many seconds ago.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::seconds")]
     since_seconds: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::count")]
     limit: Option<u32>,
     #[serde(default)]
     reason: Option<String>,
@@ -86,7 +86,7 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
     );
     let (args, query) = (&args, query.as_str());
     audited(ctx, id, header, |call| async move {
-        compute(call, args, scope, query, built.err()).await
+        compute(call, args, query, built.err()).await
     })
     .await
 }
@@ -94,49 +94,48 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
 async fn compute(
     call: Call<'_>,
     args: &Arguments,
-    scope: &str,
     query: &str,
-    bad_part: Option<&'static str>,
+    bad_part: Option<String>,
 ) -> Answer {
-    let cluster = call.read(&args.server, scope)?;
-    if args.namespace.is_some() && args.query.is_some() {
+    let namespace = args.namespace.as_deref();
+    let whole = match args.query {
+        Some(_) => &FREE_QUERY,
+        None => &EVERY_NAMESPACE,
+    };
+    let cluster = call.read(&args.server, namespace, whole)?;
+    let Some(base) = &cluster.target.loki_url else {
+        return Err(call.not_configured(&LOKI));
+    };
+    if namespace.is_some() && args.query.is_some() {
         return Err(not_confined());
     }
     if args.query.is_some() && cluster.target.loki_selector.is_some() {
         return Err(shared_backend());
     }
+    call.check_namespace(namespace)?;
     if let Some(message) = bad_part {
-        return Err(call.invalid(message));
+        return Err(call.invalid(&message));
     }
-    if args.namespace.is_none() && (args.query.is_none() || args.has_parts()) {
-        return Err(call.invalid("pass `namespace` with its parts, or `query` alone"));
+    if namespace.is_none() && (args.query.is_none() || args.has_parts()) {
+        return Err(call.invalid(
+            "pass `namespace` with `matchers`, `contains` and `excludes`, e.g. \"namespace\": \
+             \"web\", \"contains\": [\"error\"]; or LogQL in `query` and none of those",
+        ));
     }
     let since = args.since_seconds.unwrap_or(DEFAULT_SINCE_S);
     if since == 0 || since > MAX_SINCE_S {
-        return Err(call.invalid("`since_seconds` must be from 1 to 86400"));
+        return Err(call.invalid(
+            "`since_seconds` must be from 1 to 86400, 24 h back from now, e.g. 3600; no older log \
+             can be read",
+        ));
     }
     let grant = &cluster.constraints;
     let limit = call.limit("limit", args.limit, DEFAULT_LINES, grant, MAX_LINES)?;
-    let Some(base) = &cluster.target.loki_url else {
-        return Err(not_configured("loki_url"));
-    };
     call.intent(cluster.server, Access::ReadOnly).await?;
-    let end = chrono::Utc::now();
-    let start = end - chrono::Duration::seconds(i64::from(since));
-    let (start, end, lines) = (start.to_rfc3339(), end.to_rfc3339(), limit.to_string());
-    let params = [
-        ("query", query),
-        ("start", &start),
-        ("end", &end),
-        ("limit", &lines),
-        ("direction", "backward"),
-    ];
-    let url = endpoint(base, "loki/api/v1/query_range");
-    let wait = budget(&cluster.constraints);
-    let answer = get_backend_json(cluster.target, url, &params, wait, 4 * RESULT_MAX_BYTES)
+    let backend = call.open_backend(&LOKI, &cluster, base).await?;
+    let (answer, limit) = newest(&backend, query, since, limit)
         .await
-        .map_err(|err| call.failed(err))?;
-    let limit = limit as usize;
+        .map_err(|err| call.query_failed(&LOKI, err))?;
     let read = if answer["data"]["resultType"] == "streams" {
         result_of(answer).and_then(|(_, streams)| newest_lines(&streams, limit))
     } else {
@@ -147,11 +146,50 @@ async fn compute(
             (series, more)
         })
     };
-    let (mut rows, more) = read.ok_or_else(|| call.failed(ClusterError::Malformed))?;
+    let malformed = || call.query_failed(&LOKI, ClusterError::Malformed.into());
+    let (mut rows, more) = read.ok_or_else(malformed)?;
     let truncated = fit(&mut rows) || more;
     let count = rows.len();
     let payload = json!({ "query": query, "lines": rows, "truncated": truncated });
-    Ok(call.ok(&payload, Some(count), Some(truncated)))
+    Ok(call.content(payload, count, truncated))
+}
+
+/// Loki's answer to `query` over the last `since` seconds, and the number of
+/// lines it was asked for: `limit`, or fewer where that many are more bytes
+/// than are read. A line is shown with its labels, so a quarter of an answer
+/// four times too large is about what the result holds anyway.
+async fn newest(
+    backend: &Backend,
+    query: &str,
+    since: u32,
+    limit: u32,
+) -> Result<(Value, usize), BackendError> {
+    let end = chrono::Utc::now();
+    let start = end - chrono::Duration::seconds(i64::from(since));
+    let (start, end) = (start.to_rfc3339(), end.to_rfc3339());
+    // A metric query, which starts with a function, has no lines to limit:
+    // asked again it would be as large.
+    let of_lines = query.trim_start().starts_with('{');
+    let mut lines = limit;
+    loop {
+        let asked = lines.to_string();
+        let params = [
+            ("query", query),
+            ("start", &start),
+            ("end", &end),
+            ("limit", &asked),
+            ("direction", "backward"),
+        ];
+        let answer = backend
+            .get("loki/api/v1/query_range", &params, ANSWER_MAX_BYTES)
+            .await;
+        match answer {
+            Err(BackendError::Failed(ClusterError::TooLarge)) if lines > 1 && of_lines => {
+                lines = (lines / 4).max(1);
+            }
+            answer => return Ok((answer?, lines as usize)),
+        }
+    }
 }
 
 /// The newest `limit` lines of all streams together, as many as the result

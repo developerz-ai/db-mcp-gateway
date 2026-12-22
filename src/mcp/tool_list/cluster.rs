@@ -9,7 +9,11 @@ use crate::mcp::protocol::{
     METRICS_QUERY_TOOL, ROLLOUT_STATUS_TOOL, Tool, ToolAnnotations,
 };
 
-const NAMESPACE_OR_ALL: &str = "Omit to span the cluster; that needs a cluster_wide grant.";
+pub(super) const NAMESPACE: &str =
+    "One namespace your grant covers: see `capabilities` in list_servers.";
+const NAMESPACE_OR_ALL: &str = "One namespace your grant covers: see `capabilities` in \
+                                list_servers. Without it the call spans the cluster, which \
+                                needs a cluster_wide grant.";
 
 pub(super) fn tools() -> Vec<Tool> {
     vec![
@@ -93,11 +97,12 @@ fn k8s_logs() -> Tool {
     read(
         K8S_LOGS_TOOL,
         "Container logs",
-        "The tail of one container's log, with timestamps, up to 256 KiB. `previous` reads \
+        "The tail of one container's log, with timestamps, up to 256 KiB: the last line written \
+         is always there, and `truncated_by` says what left older ones out. `previous` reads \
          the instance before the last restart. Needs cluster_read on the namespace.",
         &["namespace", "pod"],
         json!({
-            "namespace": { "type": "string" },
+            "namespace": { "type": "string", "description": NAMESPACE },
             "pod":       { "type": "string" },
             "container": { "type": "string" },
             "tail_lines": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 200 },
@@ -150,7 +155,7 @@ fn rollout_status() -> Tool {
          cluster_read on the namespace.",
         &["namespace", "name"],
         json!({
-            "namespace": { "type": "string" },
+            "namespace": { "type": "string", "description": NAMESPACE },
             "name":      { "type": "string" }
         }),
     )
@@ -170,7 +175,10 @@ fn matchers() -> Value {
             "required": ["label", "value"],
             "additionalProperties": false
         },
-        "description": "Label matchers added to the namespace's."
+        "description": "Label matchers added to the namespace's, e.g. \
+                        [{\"label\": \"app\", \"value\": \"web\"}]. Not `namespace`, which \
+                        the gateway sets. Labels are the backend's: \
+                        `app_kubernetes_io_name`, not `app.kubernetes.io/name`."
     })
 }
 
@@ -197,12 +205,16 @@ fn logs_query() -> Tool {
          24 h. Needs cluster_read.",
         &[],
         json!({
-            "namespace": { "type": "string" },
+            "namespace": { "type": "string", "description": NAMESPACE },
             "matchers":  matchers(),
-            "contains":  { "type": "array", "items": { "type": "string" } },
-            "excludes":  { "type": "array", "items": { "type": "string" } },
+            "contains":  { "type": "array", "items": { "type": "string" },
+                           "description": "Keep lines holding every one of these texts (plain \
+                                           text, no regular expression)." },
+            "excludes":  { "type": "array", "items": { "type": "string" },
+                           "description": "Drop lines holding any of these texts." },
             "query":     { "type": "string", "description": "LogQL; cluster_wide grants only." },
-            "since_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600 },
+            "since_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600,
+                               "description": "Range back from now; at most 24 h." },
             "limit":     { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100 }
         }),
     );
@@ -220,15 +232,17 @@ fn metrics_query() -> Tool {
          a series. Needs cluster_read.",
         &[],
         json!({
-            "namespace": { "type": "string" },
-            "metric":    { "type": "string" },
+            "namespace": { "type": "string", "description": NAMESPACE },
+            "metric":    { "type": "string",
+                           "description": "One metric name, no braces or functions." },
             "matchers":  matchers(),
             "function":  { "type": "string",
                            "enum": ["rate", "increase", "avg_over_time", "max_over_time",
                                     "min_over_time"] },
             "window_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 300 },
             "aggregate": { "type": "string", "enum": ["sum", "avg", "max", "min", "count"] },
-            "by":        { "type": "array", "items": { "type": "string" } },
+            "by":        { "type": "array", "items": { "type": "string" },
+                           "description": "Labels to group by; needs `aggregate`." },
             "query":     { "type": "string", "description": "PromQL; cluster_wide grants only." },
             "since_seconds": { "type": "integer", "minimum": 1, "maximum": 604800 },
             "step_seconds":  { "type": "integer", "minimum": 1, "default": 60 },

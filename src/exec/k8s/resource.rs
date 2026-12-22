@@ -62,8 +62,12 @@ pub const SERVED: [Resource; 24] = [
 ];
 
 impl Resource {
-    pub fn served(plural: &str) -> Option<&'static Self> {
-        SERVED.iter().find(|resource| resource.plural == plural)
+    /// By its plural (`pods`), or by its kind in any case (`Pod`, `pod`),
+    /// which no other kind served shares.
+    pub fn served(name: &str) -> Option<&'static Self> {
+        SERVED
+            .iter()
+            .find(|served| served.plural == name || served.kind.eq_ignore_ascii_case(name))
     }
 
     pub fn path(
@@ -132,5 +136,22 @@ mod tests {
                 "{namespace} {name}"
             );
         }
+    }
+
+    #[test]
+    fn a_kind_is_known_by_its_plural_and_by_its_own_name() {
+        for name in ["networkpolicies", "NetworkPolicy", "networkpolicy"] {
+            let found = Resource::served(name).map(|resource| resource.plural);
+            assert_eq!(found, Some("networkpolicies"), "{name}");
+        }
+        for name in ["", "po", "Pods", "pods/log", "pod ", "widgets"] {
+            assert_eq!(Resource::served(name), None, "{name:?}");
+        }
+        let names: std::collections::BTreeSet<_> = SERVED
+            .iter()
+            .flat_map(|r| [r.plural.to_owned(), r.kind.to_ascii_lowercase()])
+            .collect();
+        // `Endpoints` is its own plural.
+        assert_eq!(names.len(), 2 * SERVED.len() - 1);
     }
 }

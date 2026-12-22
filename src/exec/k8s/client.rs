@@ -8,15 +8,17 @@
 
 use std::time::{Duration, Instant};
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::{Method, RequestBuilder, Response};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use url::Url;
 
-use crate::config::{KubernetesTarget, Password, Server};
+use crate::config::{Password, Server};
 
 use super::ClusterError;
+use super::body::{read_capped, read_json, read_whole};
+use crate::exec::answer_memory::AnswerMemory;
 
 /// Most bytes read from one API answer, or from all the pages of one list.
 pub const BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -114,22 +116,27 @@ impl ClusterClient {
             .timeout(remaining))
     }
 
-    pub async fn get(&self, path: &str) -> Result<Value, ClusterError> {
-        let (body, _) = self.get_page(path, &[], BODY_MAX_BYTES).await?;
-        Ok(body)
+    /// Ask for JSON.
+    async fn ask(&self, path: &str, query: &[(&str, &str)]) -> Result<Response, ClusterError> {
+        let request = self.request(Method::GET, path, query)?;
+        send(request.header(ACCEPT, "application/json")).await
     }
 
-    /// One page of a list in at most `max` bytes, and how many it took.
+    pub async fn get(&self, path: &str) -> Result<Value, ClusterError> {
+        let response = self.ask(path, &[]).await?;
+        read_json(response, BODY_MAX_BYTES, AnswerMemory::current().as_ref()).await
+    }
+
+    /// The text of one page of a list ([`super::Page`]), in at most `max`
+    /// bytes. Charged to the call until its caller is done with it.
     pub async fn get_page(
         &self,
         path: &str,
         query: &[(&str, &str)],
         max: usize,
-    ) -> Result<(Value, usize), ClusterError> {
-        let request = self
-            .request(Method::GET, path, query)?
-            .header(ACCEPT, "application/json");
-        read_json(send(request).await?, max).await
+    ) -> Result<Vec<u8>, ClusterError> {
+        let response = self.ask(path, query).await?;
+        read_whole(response, max, AnswerMemory::current().as_ref()).await
     }
 
     /// A body that is not JSON (a container log), read up to `max` bytes; the
@@ -141,8 +148,11 @@ impl ClusterClient {
         max: usize,
     ) -> Result<(String, bool), ClusterError> {
         let response = send(self.request(Method::GET, path, query)?).await?;
-        let (bytes, cut) = read_capped(response, max).await?;
-        Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
+        let memory = AnswerMemory::current();
+        let (bytes, cut) = read_capped(response, max, memory.as_ref()).await?;
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+        Ok((text, cut))
     }
 
     /// One change. `dry_run` asks the API to validate and admit it without
@@ -160,33 +170,12 @@ impl ClusterClient {
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, write.content_type())
             .body(body.to_string());
-        Ok(read_json(send(request).await?, BODY_MAX_BYTES).await?.0)
+        read_json(send(request).await?, BODY_MAX_BYTES, None).await
     }
 }
 
-/// GET JSON from an observability backend: its own client, so the cluster
-/// token is never in reach of it. An https URL may chain to the cluster's CA
-/// or to the system roots.
-pub async fn get_backend_json(
-    target: &KubernetesTarget,
-    url: Url,
-    query: &[(&str, &str)],
-    budget: Duration,
-    max: usize,
-) -> Result<Value, ClusterError> {
-    let http = plain_builder()
-        .tls_certs_merge(target.ca.clone())
-        .build()
-        .map_err(|_| ClusterError::Config("ca_file"))?;
-    let request = http
-        .get(url)
-        .query(query)
-        .header(ACCEPT, HeaderValue::from_static("application/json"))
-        .timeout(budget);
-    Ok(read_json(send(request).await?, max).await?.0)
-}
-
-fn plain_builder() -> reqwest::ClientBuilder {
+/// What every client here has in common: no redirect, no proxy.
+pub(super) fn plain_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -206,32 +195,4 @@ async fn send(request: RequestBuilder) -> Result<Response, ClusterError> {
     } else {
         Err(ClusterError::from_status(status.as_u16()))
     }
-}
-
-/// The body as JSON, and its size.
-async fn read_json(response: Response, max: usize) -> Result<(Value, usize), ClusterError> {
-    let (bytes, cut) = read_capped(response, max).await?;
-    if cut {
-        return Err(ClusterError::TooLarge);
-    }
-    let body = serde_json::from_slice(&bytes).map_err(|_| ClusterError::Malformed)?;
-    Ok((body, bytes.len()))
-}
-
-/// At most `max` bytes of the body, and whether there was more.
-async fn read_capped(mut response: Response, max: usize) -> Result<(Vec<u8>, bool), ClusterError> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| ClusterError::from_transport(&err))?
-    {
-        let room = max - body.len();
-        if chunk.len() > room {
-            body.extend_from_slice(&chunk[..room]);
-            return Ok((body, true));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok((body, false))
 }

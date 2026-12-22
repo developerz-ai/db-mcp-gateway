@@ -11,8 +11,10 @@ use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
+use super::args;
 use super::call::{Answer, Call, audited, fit, header};
 use super::get::MAX_ITEMS;
+use super::grant::{EVERY_NAMESPACE, NO_NAMESPACE};
 use super::list::list;
 
 const TOOL: &str = crate::mcp::protocol::K8S_TOP_TOOL;
@@ -32,9 +34,9 @@ struct Arguments {
     server: String,
     #[serde(default)]
     resource: What,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::namespace")]
     namespace: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::count")]
     limit: Option<u32>,
     #[serde(default)]
     reason: Option<String>,
@@ -52,15 +54,23 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
     let scope = args.namespace.as_deref().unwrap_or(CLUSTER_WIDE_TARGET);
     let header = header(ctx, TOOL, &args.server, scope, what, args.reason.as_deref());
     let args = &args;
-    audited(ctx, id, header, |call| compute(call, args, scope)).await
+    audited(ctx, id, header, |call| compute(call, args)).await
 }
 
-async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
-    let cluster = call.read(&args.server, scope)?;
+async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
+    let whole = match args.resource {
+        What::Pods => &EVERY_NAMESPACE,
+        What::Nodes => &NO_NAMESPACE,
+    };
+    let cluster = call.read(&args.server, args.namespace.as_deref(), whole)?;
+    call.check_namespace(args.namespace.as_deref())?;
     let (plural, kind) = match args.resource {
         What::Pods => ("pods", "PodMetrics"),
         What::Nodes if args.namespace.is_some() => {
-            return Err(call.invalid("nodes belong to no namespace; drop `namespace`"));
+            return Err(call.invalid(
+                "nodes belong to no namespace; drop `namespace`, which then needs a cluster_wide \
+                 grant",
+            ));
         }
         What::Nodes => ("nodes", "NodeMetrics"),
     };

@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use crate::authz::CLUSTER_WIDE_TARGET;
 use crate::exec::Access;
-use crate::exec::k8s::name::{is_label, is_object_name};
+use crate::exec::answer_memory::Checkpoint;
+use crate::exec::k8s::name::is_object_name;
 use crate::exec::k8s::resource::{Resource, SERVED};
 use crate::exec::k8s::{ClusterError, scrub};
 use crate::mcp::jsonrpc::Response;
@@ -20,7 +21,9 @@ use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
+use super::args;
 use super::call::{Answer, Call, RESULT_MAX_BYTES, audited, fit, header};
+use super::grant::{EVERY_NAMESPACE, NO_NAMESPACE};
 use super::list::list;
 
 const TOOL: &str = crate::mcp::protocol::K8S_GET_TOOL;
@@ -31,9 +34,9 @@ pub(super) const MAX_ITEMS: u32 = 500;
 #[serde(deny_unknown_fields)]
 struct Arguments {
     server: String,
-    /// Plural: `pods`, `deployments`.
+    /// Plural: `pods`, `deployments`; or the kind: `Pod`.
     resource: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::namespace")]
     namespace: Option<String>,
     #[serde(default)]
     name: Option<String>,
@@ -41,7 +44,7 @@ struct Arguments {
     label_selector: Option<String>,
     #[serde(default)]
     field_selector: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::count")]
     limit: Option<u32>,
     /// The `continue` of the answer before.
     #[serde(default, rename = "continue")]
@@ -60,7 +63,7 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
     let reason = args.reason.as_deref();
     let header = header(ctx, TOOL, &args.server, scope, &what, reason);
     let args = &args;
-    audited(ctx, id, header, |call| compute(call, args, scope)).await
+    audited(ctx, id, header, |call| compute(call, args)).await
 }
 
 fn describe(args: &Arguments) -> String {
@@ -79,21 +82,27 @@ fn describe(args: &Arguments) -> String {
     what
 }
 
-async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
-    let cluster = call.read(&args.server, scope)?;
-    let Some(resource) = Resource::served(&args.resource) else {
+async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
+    let resource = Resource::served(&args.resource);
+    let whole = match resource {
+        Some(resource) if !resource.namespaced => &NO_NAMESPACE,
+        _ => &EVERY_NAMESPACE,
+    };
+    let cluster = call.read(&args.server, args.namespace.as_deref(), whole)?;
+    let Some(resource) = resource else {
         let served: Vec<&str> = SERVED.iter().map(|resource| resource.plural).collect();
         return Err(call.invalid(&format!("`resource` must be one of {}", served.join(", "))));
     };
-    if args.namespace.as_deref().is_some_and(|ns| !is_label(ns)) {
-        return Err(call.invalid("`namespace` is not a namespace name"));
-    }
+    call.check_namespace(args.namespace.as_deref())?;
     if args
         .name
         .as_deref()
         .is_some_and(|name| !is_object_name(name))
     {
-        return Err(call.invalid("`name` is not an object name"));
+        return Err(call.invalid(
+            "`name` takes the name of one object, e.g. \"web-1\"; to match several leave it out \
+             and pass `label_selector`",
+        ));
     }
     let grant = &cluster.constraints;
     let limit = call.limit("limit", args.limit, DEFAULT_ITEMS, grant, MAX_ITEMS)?;
@@ -101,7 +110,11 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
     // namespaces must not be read on the strength of one.
     match (&args.namespace, resource.namespaced, &args.name) {
         (Some(_), false, _) => {
-            return Err(call.invalid("this kind belongs to no namespace; drop `namespace`"));
+            return Err(call.invalid(&format!(
+                "{} belong to no namespace; drop `namespace`, which then needs a cluster_wide \
+                 grant",
+                resource.plural
+            )));
         }
         (None, true, Some(_)) => return Err(call.invalid("`name` needs its `namespace`")),
         // A list of Secrets is every value of them in one answer; only its
@@ -124,7 +137,7 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
         if object.to_string().len() > RESULT_MAX_BYTES {
             return Err(call.failed(ClusterError::TooLarge));
         }
-        return Ok(call.ok(&json!({ "object": object }), Some(1), Some(false)));
+        return Ok(call.content(json!({ "object": object }), 1, false));
     }
     let client = call.open(&cluster, Access::ReadOnly).await?;
     let selectors = [
@@ -133,9 +146,18 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
     ];
     let (from, want) = (args.from.as_deref(), limit as usize);
     let target = (path.as_str(), resource.kind);
+    let failed = |err| match err {
+        ClusterError::Invalid => call.invalid(
+            "the cluster API refused the list: check `label_selector`, e.g. \"app=web,tier!=db\", \
+             `field_selector`, which knows few fields of a kind, e.g. \"status.phase=Running\" of \
+             pods or \"metadata.name=web\", and `continue`, which goes back unchanged",
+        ),
+        err => call.failed(err),
+    };
+    let before = Checkpoint::here();
     let mut listed = list(&client, target, &selectors, from, want, |item| item)
         .await
-        .map_err(|err| call.failed(err))?;
+        .map_err(failed)?;
     // The token leads past everything that was read. Where the answer holds
     // less, ask again for what it holds, so that nothing is skipped.
     while fit(&mut listed.items) {
@@ -143,9 +165,12 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
         if want == 0 {
             return Err(call.failed(ClusterError::TooLarge));
         }
+        // Dropped first, and its charge with it: this is not held twice.
+        drop(listed);
+        before.restore();
         listed = list(&client, target, &selectors, from, want, |item| item)
             .await
-            .map_err(|err| call.failed(err))?;
+            .map_err(failed)?;
     }
     let (count, truncated) = (listed.items.len(), listed.more);
     let mut payload = json!({
@@ -157,5 +182,5 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
     } else if truncated {
         payload["hint"] = "narrow with namespace, name or a selector".into();
     }
-    Ok(call.ok(&payload, Some(count), Some(truncated)))
+    Ok(call.content(payload, count, truncated))
 }

@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::REASON_DESCRIPTION;
-use super::cluster::schema;
+use super::cluster::{NAMESPACE, schema};
 use crate::mcp::protocol::{
     JOB_RUN_TOOL, MINT_KUBE_TOKEN_TOOL, MINT_SECRET_TOOL, Tool, ToolAnnotations,
 };
@@ -22,7 +22,7 @@ fn job_run() -> Tool {
          name is chosen before the create and is in the answer, failed or not.",
         &["namespace", "cronjob", "reason"],
         json!({
-            "namespace": { "type": "string" },
+            "namespace": { "type": "string", "description": NAMESPACE },
             "cronjob": { "type": "string" },
             "dry_run": dry_run()
         }),
@@ -39,7 +39,7 @@ fn mint_kube_token() -> Tool {
          every token of the account early by deleting or recreating the service account.",
         &["namespace", "service_account"],
         json!({
-            "namespace": { "type": "string" },
+            "namespace": { "type": "string", "description": NAMESPACE },
             "service_account": { "type": "string" },
             "ttl_seconds": { "type": "integer", "minimum": 600, "maximum": 900, "default": 600 }
         }),
@@ -55,7 +55,7 @@ fn mint_secret() -> Tool {
          refused conflict; so is a value the cluster stored changed (write: applied).",
         &["namespace", "secret", "key"],
         json!({
-            "namespace": { "type": "string" },
+            "namespace": { "type": "string", "description": NAMESPACE },
             "secret": { "type": "string" },
             "key": { "type": "string" }
         }),

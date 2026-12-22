@@ -21,6 +21,8 @@ const EXPORTED_LABEL: &str = "exported_namespace";
 
 const MATCHERS_MAX: usize = 20;
 const FILTERS_MAX: usize = 20;
+/// A Kubernetes label key: a prefix of 253 bytes, `/`, a name of 63.
+const LABEL_KEY_MAX_BYTES: usize = 317;
 
 /// `label op value`, e.g. `{"label": "app", "op": "=", "value": "web"}`.
 #[derive(Debug, Clone, Deserialize)]
@@ -56,52 +58,82 @@ impl MatchOp {
     }
 }
 
-/// `{namespace="<ns>",app="web"}`, with the gateway's own matchers `own`
-/// between the two. `Err` names the matcher rule broken.
-fn selector(namespace: &str, own: &[String], matchers: &[Matcher]) -> Result<String, &'static str> {
-    if matchers.len() > MATCHERS_MAX {
-        return Err("at most 20 `matchers`");
+impl Matcher {
+    /// Whether it says `label="value"` and nothing else.
+    fn is(&self, label: &str, value: &str) -> bool {
+        self.label == label && matches!(self.op, MatchOp::Equal) && self.value == value
     }
-    let mut out = format!("{{{NAMESPACE_LABEL}={}", quoted(namespace));
-    for own in own {
-        out.push(',');
-        out.push_str(own);
-    }
-    for matcher in matchers {
-        // A second namespace matcher could only narrow, but a caller that
-        // sends one expects it to choose.
-        if matcher.label == NAMESPACE_LABEL {
-            return Err("`matchers` must not name `namespace`; pass the `namespace` argument");
-        }
-        if !is_label_name(&matcher.label) {
-            return Err("a matcher `label` must match ^[a-zA-Z_][a-zA-Z0-9_]*$");
-        }
-        out.push(',');
-        out.push_str(&matcher.label);
-        out.push_str(matcher.op.as_str());
-        out.push_str(&quoted(&matcher.value));
-    }
-    out.push('}');
-    Ok(out)
 }
 
-/// The server's own cluster matcher, for a backend other clusters share; a
-/// caller's matcher on its label could only restate or contradict it.
-fn cluster_matcher(
+/// `{namespace="<ns>",cluster="<own>",app="web"}`: the gateway's own matchers
+/// first, then the caller's. `cluster` is the server's own label, for a
+/// backend other clusters share. `Err` says which matcher to change, and how.
+fn selector(
+    namespace: &str,
+    others_out: Option<String>,
     cluster: Option<&ClusterSelector>,
     matchers: &[Matcher],
-) -> Result<Option<String>, &'static str> {
-    let Some(cluster) = cluster else {
-        return Ok(None);
-    };
-    if matchers.iter().any(|m| m.label == cluster.label) {
-        return Err("`matchers` must not name the server's own cluster label");
+) -> Result<String, String> {
+    if matchers.len() > MATCHERS_MAX {
+        return Err(format!(
+            "at most {MATCHERS_MAX} `matchers`; join the values of one label with `=~`, e.g. \
+             `web|api`"
+        ));
     }
-    Ok(Some(format!(
-        "{}={}",
-        cluster.label,
-        quoted(&cluster.value)
-    )))
+    let mut parts = vec![format!("{NAMESPACE_LABEL}={}", quoted(namespace))];
+    parts.extend(others_out);
+    parts.extend(cluster.map(|own| format!("{}={}", own.label, quoted(&own.value))));
+    for matcher in matchers {
+        // Said again, the gateway's own two change nothing. Anything else on
+        // their labels could only contradict them, while a caller that sends
+        // it expects it to choose.
+        if matcher.is(NAMESPACE_LABEL, namespace)
+            || cluster.is_some_and(|own| matcher.is(&own.label, &own.value))
+        {
+            continue;
+        }
+        if matcher.label == NAMESPACE_LABEL {
+            return Err(
+                "`matchers` must not name `namespace`: the `namespace` argument already does, \
+                 one namespace a call; drop that matcher"
+                    .into(),
+            );
+        }
+        if cluster.is_some_and(|own| own.label == matcher.label) {
+            return Err(format!(
+                "`matchers` must not name `{}`: the gateway sets it to this server's own cluster; \
+                 drop that matcher",
+                matcher.label
+            ));
+        }
+        if !is_label_name(&matcher.label) {
+            return Err(not_a_label(&matcher.label));
+        }
+        parts.push(format!(
+            "{}{}{}",
+            matcher.label,
+            matcher.op.as_str(),
+            quoted(&matcher.value)
+        ));
+    }
+    Ok(format!("{{{}}}", parts.join(",")))
+}
+
+/// What is wrong with `label`, and, for a Kubernetes label key, the name the
+/// usual scrape configs store it under.
+fn not_a_label(label: &str) -> String {
+    let mut message =
+        "a `matchers` label holds letters, digits and `_`, and starts with no digit, \
+                       e.g. `app`"
+            .to_owned();
+    let is_key = |b: u8| b.is_ascii_alphanumeric() || b"_./-".contains(&b);
+    if label.len() <= LABEL_KEY_MAX_BYTES && label.bytes().all(is_key) {
+        let stored = label.replace(['.', '/', '-'], "_");
+        if is_label_name(&stored) {
+            message.push_str(&format!("; `{stored}` may be the one you mean"));
+        }
+    }
+    message
 }
 
 /// A LogQL query: the selector, then line filters, which only ever drop lines.
@@ -112,12 +144,13 @@ pub fn log_query(
     matchers: &[Matcher],
     contains: &[String],
     excludes: &[String],
-) -> Result<String, &'static str> {
+) -> Result<String, String> {
     if contains.len() + excludes.len() > FILTERS_MAX {
-        return Err("at most 20 `contains` and `excludes` together");
+        return Err(format!(
+            "at most {FILTERS_MAX} `contains` and `excludes` together"
+        ));
     }
-    let own: Vec<String> = cluster_matcher(cluster, matchers)?.into_iter().collect();
-    let mut query = selector(namespace, &own, matchers)?;
+    let mut query = selector(namespace, None, cluster, matchers)?;
     for (op, texts) in [("|=", contains), ("!=", excludes)] {
         for text in texts {
             query.push_str(&format!(" {op} {}", quoted(text)));
@@ -187,37 +220,47 @@ pub struct MetricParts<'a> {
 
 /// `sum by (pod) (rate(metric{namespace="ns",exported_namespace=~"|ns"}[300s]))`:
 /// a series that says it is about another namespace is left out.
-pub fn metric_query(namespace: &str, parts: MetricParts<'_>) -> Result<String, &'static str> {
-    let others_out = format!("{EXPORTED_LABEL}=~{}", quoted(&format!("|{namespace}")));
-    let valid = parts
-        .metric
-        .split(':')
-        .all(|p| p.is_empty() || is_label_tail(p));
-    if !valid || parts.metric.is_empty() || parts.metric.starts_with(|c: char| c.is_ascii_digit()) {
-        return Err("`metric` must be a metric name");
+pub fn metric_query(namespace: &str, parts: MetricParts<'_>) -> Result<String, String> {
+    if !is_metric_name(parts.metric) {
+        return Err(
+            "`metric` is one bare name, e.g. `container_memory_working_set_bytes`: labels go in \
+             `matchers`, a function in `function`, an aggregation in `aggregate`"
+                .into(),
+        );
     }
     if parts.by.len() > MATCHERS_MAX || !parts.by.iter().all(|label| is_label_name(label)) {
-        return Err("`by` must list at most 20 label names");
+        return Err(format!(
+            "`by` lists at most {MATCHERS_MAX} label names, e.g. [\"pod\"]"
+        ));
     }
-    let mut own = vec![others_out];
-    own.extend(cluster_matcher(parts.cluster, parts.matchers)?);
-    let mut query = format!(
-        "{}{}",
-        parts.metric,
-        selector(namespace, &own, parts.matchers)?
-    );
+    if parts.aggregate.is_none() && !parts.by.is_empty() {
+        return Err(
+            "`by` needs an `aggregate` to group, e.g. \"aggregate\": \"sum\", \"by\": [\"pod\"]"
+                .into(),
+        );
+    }
+    let others_out = format!("{EXPORTED_LABEL}=~{}", quoted(&format!("|{namespace}")));
+    let selected = selector(namespace, Some(others_out), parts.cluster, parts.matchers)?;
+    let mut query = format!("{}{selected}", parts.metric);
     if let Some(function) = parts.function {
         query = format!("{}({query}[{}s])", function.as_str(), parts.window_s);
     }
-    match parts.aggregate {
-        Some(aggregate) if parts.by.is_empty() => Ok(format!("{}({query})", aggregate.as_str())),
+    Ok(match parts.aggregate {
+        None => query,
+        Some(aggregate) if parts.by.is_empty() => format!("{}({query})", aggregate.as_str()),
         Some(aggregate) => {
             let by = parts.by.join(", ");
-            Ok(format!("{} by ({by}) ({query})", aggregate.as_str()))
+            format!("{} by ({by}) ({query})", aggregate.as_str())
         }
-        None if parts.by.is_empty() => Ok(query),
-        None => Err("`by` needs an `aggregate`"),
-    }
+    })
+}
+
+/// `[a-zA-Z_:][a-zA-Z0-9_:]*`.
+fn is_metric_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.split(':')
+            .all(|part| part.is_empty() || is_label_tail(part))
 }
 
 fn is_label_name(s: &str) -> bool {

@@ -1,5 +1,5 @@
-//! What every cluster tool shares: the audited dispatch, the authorization
-//! preamble of each action, and turning a cluster failure into an outcome.
+//! What every cluster tool shares: the audited dispatch, the intent row before
+//! the cluster is asked, the caps, and the finished answer.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -7,20 +7,22 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::authz::{self, CLUSTER_WIDE_TARGET, Decision};
-use crate::config::{Action, Constraints, KubernetesTarget, Server};
+use crate::authz::CLUSTER_WIDE_TARGET;
+use crate::config::{Constraints, KubernetesTarget, Server};
 use crate::exec::Access;
 use crate::exec::adapter::effective_timeout_ms;
 use crate::exec::k8s::ClusterClient;
+use crate::exec::k8s::name::is_label;
 use crate::mcp::jsonrpc::Response;
-use crate::tools::ToolCtx;
 use crate::tools::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, WriteState, elapsed_ms_since, invalid_arguments,
-    run_with_grants, success_outcome,
+    run_with_grants, success_outcome, written_outcome,
 };
-use crate::tools::target::{ensure_reason, record_intent_on, run_scope};
+use crate::tools::target::record_intent_on;
+use crate::tools::{DATA_NOTICE, ToolCtx};
 
-use super::failure::{no_grant, with_state};
+use super::failure::with_state;
+use super::grant::Cluster;
 
 /// Most bytes of JSON one cluster answer returns.
 pub(super) const RESULT_MAX_BYTES: usize = 1024 * 1024;
@@ -28,14 +30,6 @@ pub(super) const RESULT_MAX_BYTES: usize = 1024 * 1024;
 /// A finished refusal. Boxed: `Outcome` is large, and this is the cold path.
 pub(super) type Refused = Box<Outcome>;
 pub(super) type Answer = Result<Outcome, Refused>;
-
-/// A cluster the caller may use this way, with the merged constraints.
-#[derive(Debug)]
-pub(super) struct Cluster<'a> {
-    pub server: &'a Server,
-    pub target: &'a KubernetesTarget,
-    pub constraints: Constraints,
-}
 
 /// One dispatch of one cluster tool.
 #[derive(Debug)]
@@ -99,72 +93,7 @@ where
     .await
 }
 
-impl<'a> Call<'a> {
-    /// The cluster `server`, when the caller holds `action` there for
-    /// `scope`. Unknown, not a cluster and not granted answer alike.
-    fn authorize(&self, action: Action, server: &str, scope: &str) -> Result<Cluster<'a>, Refused> {
-        let config = self.ctx.config;
-        let found = config.servers.iter().find(|s| s.name == server);
-        let Some((server, target)) = found.and_then(|s| Some((s, s.kubernetes.as_ref()?))) else {
-            return Err(no_grant());
-        };
-        let decision = authz::evaluate_effective(
-            self.ctx.identity,
-            action,
-            &server.name,
-            scope,
-            &config.permissions,
-            &[],
-        );
-        match decision {
-            Decision::Allow { constraints } => Ok(Cluster {
-                server,
-                target,
-                constraints,
-            }),
-            Decision::Deny => Err(no_grant()),
-        }
-    }
-
-    /// `cluster_read` on `scope`.
-    pub fn read(&self, server: &str, scope: &str) -> Result<Cluster<'a>, Refused> {
-        let cluster = self.authorize(Action::ClusterRead, server, scope)?;
-        ensure_reason(&cluster.constraints, self.header.reason)?;
-        Ok(cluster)
-    }
-
-    /// `cluster_act` on `scope`: also a run to attribute it to, and a reason
-    /// whatever the grant says.
-    pub fn act(&self, server: &str, scope: &str) -> Result<Cluster<'a>, Refused> {
-        let cluster = self.authorize(Action::ClusterAct, server, scope)?;
-        self.needs_run()?;
-        let always = Constraints {
-            require_reason: true,
-            ..cluster.constraints.clone()
-        };
-        ensure_reason(&always, self.header.reason)?;
-        Ok(cluster)
-    }
-
-    /// `mint` on namespace `scope`, under a run.
-    pub fn mint(&self, server: &str, scope: &str) -> Result<Cluster<'a>, Refused> {
-        let cluster = self.authorize(Action::Mint, server, scope)?;
-        self.needs_run()?;
-        ensure_reason(&cluster.constraints, self.header.reason)?;
-        Ok(cluster)
-    }
-
-    /// An act or a mint must claim its run (spec 14 §Upstream attribution):
-    /// without one it could not be traced.
-    fn needs_run(&self) -> Result<(), Refused> {
-        match run_scope(self.ctx) {
-            Some(_) => Ok(()),
-            None => Err(self.invalid(
-                "this tool needs a service-account call that carries the `x-dbmcp-run-id` header",
-            )),
-        }
-    }
-
+impl Call<'_> {
     /// Commit the intent row. On `Err` the cluster MUST NOT be called.
     pub async fn intent(&self, server: &Server, access: Access) -> Result<(), Refused> {
         let scope = self.header.database.unwrap_or(CLUSTER_WIDE_TARGET);
@@ -196,6 +125,15 @@ impl<'a> Call<'a> {
         Box::new(invalid_arguments(self.id.clone(), message))
     }
 
+    pub fn check_namespace(&self, namespace: Option<&str>) -> Result<(), Refused> {
+        match namespace {
+            Some(name) if !is_label(name) => {
+                Err(self.invalid("`namespace` takes the name of one namespace, e.g. \"web\""))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// [`cap`] on what the caller asked for in `field`. Zero is refused: to the
     /// servers behind this it means "no limit".
     pub fn limit(
@@ -224,9 +162,20 @@ impl<'a> Call<'a> {
         )
     }
 
+    /// [`Self::ok`] for `rows` of what somebody in the cluster wrote (a log
+    /// line, a name, a label), marked as data where there are any.
+    pub fn content(&self, mut payload: Value, rows: usize, truncated: bool) -> Outcome {
+        if rows > 0 {
+            payload["data_notice"] = DATA_NOTICE.into();
+        }
+        self.ok(&payload, Some(rows), Some(truncated))
+    }
+
     /// A change that went through, or, under `dry_run`, would have.
     pub fn changed(&self, payload: &Value, dry_run: bool) -> Outcome {
-        let mut outcome = self.ok(payload, None, None);
+        let elapsed = Some(elapsed_ms_since(self.started));
+        let text = payload.to_string();
+        let mut outcome = written_outcome(self.id.clone(), text, elapsed, None, None);
         let state = if dry_run {
             outcome.code = OutcomeCode::DryRun;
             WriteState::NotApplied

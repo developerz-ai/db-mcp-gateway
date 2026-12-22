@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::exec::Access;
+use crate::exec::k8s::name::is_object_name;
 use crate::exec::k8s::resource::object_path;
 use crate::exec::k8s::scrub;
 use crate::mcp::jsonrpc::Response;
@@ -13,6 +14,7 @@ use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
 use super::call::{Answer, Call, audited, header};
+use super::grant::EVERY_NAMESPACE;
 
 const TOOL: &str = crate::mcp::protocol::ROLLOUT_STATUS_TOOL;
 
@@ -39,8 +41,14 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
 }
 
 async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
-    let cluster = call.read(&args.server, &args.namespace)?;
     let (namespace, name) = (Some(args.namespace.as_str()), Some(args.name.as_str()));
+    let cluster = call.read(&args.server, namespace, &EVERY_NAMESPACE)?;
+    call.check_namespace(namespace)?;
+    if !is_object_name(&args.name) {
+        return Err(call.invalid(
+            "`name` takes the bare name of one Deployment, e.g. \"web\", without its kind",
+        ));
+    }
     let path =
         object_path("apps/v1", namespace, "deployments", name).map_err(|err| call.failed(err))?;
     let client = call.open(&cluster, Access::ReadOnly).await?;

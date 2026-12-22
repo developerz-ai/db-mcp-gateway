@@ -118,6 +118,24 @@ spec:
   terminationGracePeriodSeconds: 0
   containers: [{ name: main, image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028, command: [sleep, "86400"] }]
 ---
+# 300 lines, short and of 2 KB, and one line of 300 KB: more of each than one
+# k8s_logs answer holds.
+apiVersion: v1
+kind: Pod
+metadata: { name: chatty, namespace: web }
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: short
+      image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+      command: [sh, -c, "for i in $(seq 300); do echo line-$i; done; sleep 86400"]
+    - name: long
+      image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+      command: [sh, -c, "x=$(head -c 2000 /dev/zero | tr '\\0' x); for i in $(seq 300); do echo line-$i $x; done; sleep 86400"]
+    - name: huge
+      image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+      command: [sh, -c, "echo first; echo HEAD $(head -c 300000 /dev/zero | tr '\\0' x) TAIL; sleep 86400"]
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata: { name: report, namespace: web }

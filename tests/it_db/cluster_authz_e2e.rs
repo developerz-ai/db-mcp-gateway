@@ -163,6 +163,66 @@ async fn a_namespaced_read_grant_cannot_look_outside_its_namespace() {
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
+/// A refusal is enough to make the next call right: it names the namespaces of
+/// the caller's own grant, whether it asked for another one, for all of them or
+/// for a free query. A server without a grant and one that does not exist read
+/// the same.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_refusal_names_what_the_callers_grant_covers() {
+    let stub = stub().await;
+    let servers = stub.server_yaml("k", &["loki_url: http://127.0.0.1:9"])
+        + &stub.server_yaml("bare", &[])
+        + &stub.server_yaml("hidden", &[]);
+    let grants = "      - { server: k, action: cluster_read, scope: { namespaces: [web, api] } }\n      \
+                  - { server: bare, action: cluster_read, scope: { namespaces: [web] } }\n";
+    let agent = boot(&servers, grants).await;
+    for (tool, args, next) in [
+        ("k8s_get", json!({ "resource": "pods" }), "`namespace`"),
+        (
+            "k8s_get",
+            json!({ "resource": "pods", "namespace": "*" }),
+            "`namespace`",
+        ),
+        (
+            "k8s_get",
+            json!({ "resource": "pods", "namespace": "other" }),
+            "one of those",
+        ),
+        ("k8s_get", json!({ "resource": "nodes" }), "does not help"),
+        ("k8s_events", json!({}), "`namespace`"),
+        ("logs_query", json!({ "query": "{app=\"a\"}" }), "parts"),
+    ] {
+        let mut args = args;
+        args["server"] = "k".into();
+        let (code, body) = agent.call(RUN, tool, args.clone()).await;
+        assert_eq!(code, "forbidden", "{tool} {args}: {body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.ends_with("web, api"), "{tool} {args}: {message}");
+        assert!(body["hint"].as_str().unwrap().contains(next), "{body}");
+        assert!(!body.to_string().contains("other"), "{body}");
+    }
+
+    let on = |server: &str| {
+        let args = json!({ "server": server, "resource": "pods", "namespace": "web" });
+        agent.call(RUN, "k8s_get", args)
+    };
+    let (_, hidden) = on("hidden").await;
+    let (_, unknown) = on("no-such-server").await;
+    assert_eq!(hidden["message"], unknown["message"]);
+    let message = unknown["message"].as_str().unwrap();
+    assert!(message.ends_with("on: k, bare"), "{message}");
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+
+    // Nor does a server without the backend leave the caller guessing.
+    let args = json!({ "server": "bare", "namespace": "web" });
+    let (code, body) = agent.call(RUN, "logs_query", args).await;
+    assert_eq!(code, "unsupported_backend", "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.ends_with("logs_query works on: k"), "{message}");
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
 /// What reaches further than a namespace check can see has the operator's
 /// list; a grant alone opens neither.
 #[tokio::test]
