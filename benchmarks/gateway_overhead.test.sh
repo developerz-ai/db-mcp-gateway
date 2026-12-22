@@ -111,10 +111,11 @@ STUB_STACK_UP=0 run "$base_commit"
 only_its_own 'a stack of its own'
 
 # Interrupted while measuring. The signal goes to the script's process group,
-# as a terminal's Ctrl-C does; `set -m` gives it one and leaves SIGINT live.
+# as a terminal's Ctrl-C does; `set -m` gives it one. CI starts this test in
+# the background, where a shell hands SIGINT down ignored: `env` undoes that.
 : > "$STUB_LOG"
 set -m
-STUB_HARNESS='exec sleep 60' "$tmp/repo/benchmarks/gateway_overhead.sh" \
+STUB_HARNESS='exec sleep 60' env --default-signal=INT "$tmp/repo/benchmarks/gateway_overhead.sh" \
   --reference "$base_commit" > "$tmp/out" 2>&1 &
 script=$!
 set +m
