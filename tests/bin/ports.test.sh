@@ -213,6 +213,21 @@ grep -qx 'TARGET_DB_URL=postgres://app:p@127.0.0.1:5436/app?sslmode=disable' .en
   && ok 'TARGET_DB_URL follows the target port' || bad "target port and URL disagree: $(<.env)"
 grep -qx 'PERMISSIONS_DB_DSN=mysql://p:p@localhost:3308/permissions' .env \
   && ok 'PERMISSIONS_DB_DSN follows the MySQL port' || bad "MySQL port and DSN disagree: $(<.env)"
+# Whatever the URL leaves out or a shell needs around it, and nothing that only
+# looks alike.
+moves() {
+  printf 'TARGET_DB_URL=%s\n' "$1" > .env
+  ./resolve.sh reserve >/dev/null 2>&1
+  if grep -qxF "TARGET_DB_URL=$2" .env; then ok "$1 -> $2"; else bad "$1 became $(grep URL .env)"; fi
+}
+moves 'postgres://localhost:5434/app?user=app' 'postgres://localhost:5436/app?user=app'
+moves 'postgres://app:p@localhost:5434?sslmode=disable' 'postgres://app:p@localhost:5436?sslmode=disable'
+moves 'postgres://localhost:5434' 'postgres://localhost:5436'
+moves '"postgres://app@[::1]:5434/app?a=1&b=2"' '"postgres://app@[::1]:5436/app?a=1&b=2"'
+for other in postgres://localhost:54340/app 'postgres://db.example.invalid:5434/app' \
+  'postgres://db.example.invalid/app?host=x@localhost:5434' postgres://notlocalhost:5434/app; do
+  moves "$other" "$other"
+done
 printf 'PERMISSIONS_DB_DSN=mysql://p:p@db.example.invalid:3307/x\n' > .env
 ./resolve.sh reserve >/dev/null 2>&1
 grep -qx 'PERMISSIONS_DB_DSN=mysql://p:p@db.example.invalid:3307/x' .env \

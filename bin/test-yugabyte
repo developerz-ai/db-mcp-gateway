@@ -16,6 +16,8 @@ cd "$(dirname "$0")/.."
 . bin/lib/queue.sh
 # shellcheck source=bin/lib/report.sh
 . bin/lib/report.sh
+# shellcheck source=bin/lib/published.sh
+. bin/lib/published.sh
 if [[ ${1:-} == --verbose ]]; then
   export DBMCP_VERBOSE=1
   shift
@@ -52,6 +54,7 @@ if (( up_rc != 0 )); then
   echo "Inspect with: docker compose -f docker-compose.dev.yml --profile yugabyte logs target-yugabyte" >&2
   exit 75
 fi
+require_published "${services[@]}"
 
 # Point the Postgres fixtures (tests/common/pg_target.rs) at Yugabyte. A
 # TARGET_DB_URL from .env names target-db, so it must not leak in.

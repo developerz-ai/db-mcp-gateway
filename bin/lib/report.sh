@@ -33,6 +33,8 @@ report_begin() {
   mkdir -p "$dir"
   find "$dir" -name '*.log' -mtime +2 -delete
   report_log=$dir/${name##*/}-$$.log
+  # Created anew: one that an earlier process of this number left keeps its mode.
+  rm -f "$report_log"
   (umask 077 && : > "$report_log")
   trap 'report_verdict $?' EXIT
   # Without these a killed run reaches the EXIT trap with the last status, 0,

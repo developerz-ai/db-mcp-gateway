@@ -13,8 +13,8 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 mkdir -p "$work/repo/bin/lib" "$work/repo/.config" "$work/tools"
 cp bin/test "$work/repo/bin/"
 cp .config/nextest.toml "$work/repo/.config/"
-cp bin/lib/dotenv.sh bin/lib/queue.sh bin/lib/report.sh bin/lib/resources.sh "$work/repo/bin/lib/"
-for tool in bash dirname awk nproc sed head mkdir find rm tee; do
+cp bin/lib/{dotenv,published,queue,report,resources}.sh "$work/repo/bin/lib/"
+for tool in bash dirname awk grep nproc sed head mkdir find rm tee; do
   ln -s "$(command -v "$tool")" "$work/tools/$tool"
 done
 printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc-stub"
@@ -99,7 +99,11 @@ ln -s cargo "$work/tools/cargo-nextest"
 # there is no extra build.
 cat > "$work/tools/docker" <<'STUB'
 #!/usr/bin/env bash
-printf 'docker %s\n' "$*" >> "$CALLS"
+case "$*" in
+  *' config') printf '  state-db:\n        target: 5432\n        published: "%s"\n' "${STATE_DB_PORT:-5433}" ;;
+  *' ps --format '*) echo 'state-db 127.0.0.1:5433->5432/tcp' ;;
+  *) printf 'docker %s\n' "$*" >> "$CALLS" ;;
+esac
 STUB
 chmod +x "$work/tools/docker"
 db() {
@@ -130,5 +134,10 @@ db --test it_db a:: || fail 'bin/test failed'
 ! grep -q -- --no-run "$work/calls" || fail 'the shared checkout builds twice'
 grep -qxF 'docker compose -f docker-compose.dev.yml up -d --wait --no-recreate' "$work/calls" || fail "the checkout's stack: $(<"$work/calls")"
 [[ $(tail -1 "$work/output") == 'bin/test: PASSED in '* ]] || fail "no verdict: $(<"$work/output")"
+# What runs keeps its port, and the tests would dial the one asked for.
+slot=(STATE_DB_PORT=5443)
+rc=0; db --test it_db a:: || rc=$?
+[[ $rc == 75 ]] && grep -q 'not published where .*: state-db:5443$' "$work/output" && ! grep -q '^cargo' "$work/calls" \
+  || fail "a port nothing is published on, rc=$rc: $(<"$work/output")"
 
 echo 'ok: bin/test'

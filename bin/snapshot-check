@@ -15,13 +15,13 @@
 #             it_offline guard, or -- bin/test --test it_db <module>:: against
 #             the dev stack)
 # Other agents' uncommitted edits stay out (the scripts in bin/ are HEAD's too:
-# list bin to run a wrapper you changed), their lines in the shared
-# tests/it_*/main.rs included: a new test module there needs only its own file
-# listed. A listed .rs file no target compiled fails the default run. A rerun
-# rewrites only the files whose content changed, so cargo rebuilds just those; a
-# new slot starts with the dependencies another build here already compiled. One
-# run per slot at a time (flock): pass --slot to run beside another agent
-# (default: default).
+# list bin to run a wrapper you changed). The one file they share, tests/it_*/
+# main.rs, comes along when you list a file beside it, with an empty file for
+# each module others are adding. A listed .rs file, or one in a listed directory,
+# that no target compiled fails the default run. A rerun rewrites only the files
+# whose content changed, so cargo rebuilds just those; a new slot starts with the
+# dependencies another build here already compiled. One run per slot at a time
+# (flock): pass --slot to run beside another agent (default: default).
 # A slot unused for two days, or for an hour when less than 20 GB of disk is
 # free, is deleted by the next run of any slot.
 set -euo pipefail
@@ -98,11 +98,11 @@ mkdir -p "$base"
 # The slot first, the machine's ledger second: a run waiting for its slot must
 # not hold memory the ledger could give away. The lock stays with this process
 # (fd 7) through the exec below, so the run under `heavy` does not take it.
-if [[ ${DBMCP_SLOT_HELD:-} != "$slot" ]] && command -v flock >/dev/null 2>&1; then
+if [[ ${DBMCP_SLOT_HELD:-} != "$slot" ]] && queue_can_flock; then
   exec 7>>"$base/lock"
   if ! flock -n 7; then
     echo "queued: snapshot slot '$slot' is in use (--slot NAME runs beside it)" >&2
-    flock 7
+    queue_flock 7
   fi
 fi
 # Re-run under `heavy` with the paths already resolved against the root.
@@ -152,35 +152,22 @@ slot_git overlay "$root" read-tree HEAD
 # directory.
 slot_git overlay "$root" -c advice.addIgnoredFile=false add --all -- "${files[@]}" || exit 2
 
-# tests/it_*/main.rs is everyone's: each agent adds its `mod` line. Listed with
-# changes, it is the submitted one, less the lines of other agents: those HEAD
-# does not have and whose file is not here. Otherwise it is HEAD's, plus a line
-# for each module that is here without one.
-declared_modules() { sed -nE 's/^(pub )?mod ([a-z0-9_]+);.*/\2/p' | sort -u; }
-fit_test_root() {
-  local group=$1 main=tests/$1/main.rs here head_text declared module text blob
-  text=$(slot_git overlay "$root" cat-file blob ":$main" 2>/dev/null) || return 0
-  head_text=$(git cat-file blob "HEAD:$main" 2>/dev/null) || head_text=''
-  here=$(slot_git overlay "$root" ls-files "tests/$group" | sed -nE "s,^tests/$group/([a-z0-9_]+)(/mod)?\\.rs\$,\\1,p" | sort -u)
-  declared=$(declared_modules <<< "$text")
-  if [[ $text != "$head_text" ]]; then
-    for module in $(comm -23 <(echo "$declared") <(sort -u <<< "$here"$'\n'"$(declared_modules <<< "$head_text")")); do
-      text=$(sed -E "/^(pub )?mod $module;/d" <<< "$text")
-    done
-  else
-    for module in $(comm -13 <(echo "$declared") <(echo "$here")); do
-      [[ $module != main ]] || continue
-      text+=$'\n'"mod $module;"
-      grep -qE "^(pub )?mod $module;" "$root/$main" \
-        || echo "snapshot-check: add 'mod $module;' to $main, without it tests/$group/$module.rs never runs"
-    done
-  fi
-  blob=$(slot_git overlay "$root" hash-object -w --stdin <<< "$text")
-  slot_git overlay "$root" update-index --cacheinfo "100644,$blob,$main"
-}
-for group in $(printf '%s\n' "${files[@]}" | sed -nE 's,^tests/(it_[a-z0-9]+)(/.*)?$,\1,p' | sort -u); do
-  fit_test_root "$group"
+# tests/it_*/main.rs is everyone's: each agent adds its `mod` line there. So it is
+# the checkout's, and a module that is neither listed nor in HEAD, which another
+# agent is adding, is an empty file here.
+roots=()
+for main in $(printf '%s\n' "${files[@]}" | sed -nE 's,^(tests/it_[a-z0-9]+)(/.*)?$,\1/main.rs,p' | sort -u); do
+  if [[ -f $main ]]; then roots+=("$main"); fi
 done
+if (( ${#roots[@]} > 0 )); then
+  slot_git overlay "$root" add -- "${roots[@]}"
+  empty=$(slot_git overlay "$root" hash-object -w --stdin < /dev/null)
+  absent=$(slot_git overlay "$root" ls-files --others --exclude-standard -- tests | grep -E '^tests/[^/]+/.*\.rs$' || true)
+  if [[ -n $absent ]]; then
+    echo "snapshot-check: empty here, being added by others and not listed: ${absent//$'\n'/ }"
+    sed "s/^/100644 $empty\t/" <<< "$absent" | slot_git overlay "$root" update-index --add --index-info
+  fi
+fi
 snapshot=$(slot_git overlay "$root" write-tree)
 [[ -e $base/index ]] || rm -rf "$tree"
 mkdir -p "$tree"
@@ -249,6 +236,7 @@ cd "$tree"
 # that is never compiled cannot change clippy's verdict, only a test that reads
 # it. The drift guards (tests/*.rs, one target each) hold the docs against the
 # code, so either side can break them. promtool runs in Docker: bin/check-deploy.
+clippy=() # `cargo clippy` over those targets, for uncompiled_paths
 default_checks() {
   local path group only_groups=true compiled=false
   local -a groups=() guards=()
@@ -267,10 +255,12 @@ default_checks() {
     esac
   done
   if [[ $only_groups == true ]]; then
-    report_run cargo clippy "${groups[@]}" --test it_offline --all-features -- -D warnings
+    clippy=(cargo clippy "${groups[@]}" --test it_offline --all-features)
+    report_run "${clippy[@]}" -- -D warnings
     report_run cargo test --test it_offline --all-features
   else
-    if [[ $compiled == true ]]; then report_run cargo clippy --all-targets --all-features -- -D warnings; fi
+    clippy=(cargo clippy --all-targets --all-features)
+    if [[ $compiled == true ]]; then report_run "${clippy[@]}" -- -D warnings; fi
     report_run cargo test --lib --bins --test it_offline "${guards[@]}" --all-features -- --skip promtool
   fi
 }
@@ -278,31 +268,24 @@ default_checks() {
 unrun_groups() {
   printf '%s\n' "${files[@]}" | sed -nE 's,^tests/(it_[a-z0-9]+)(/.*)?$,\1,p' | grep -vxF it_offline | sort -u | tr '\n' ' ' || true
 }
-# The files the builds of this snapshot read, from cargo's dep-info. One that is
-# older than a file it names, or names one that is gone, is an earlier
-# snapshot's, left by a build of another profile or feature set.
-compiled_files() {
-  local info
-  local -a read_files
-  while IFS= read -r info; do
-    mapfile -t read_files < <(sed -n 's/:$//p' "$info")
-    if [[ -z $(find "${read_files[@]}" -newer "$info" -print -quit 2>&1) ]]; then printf '%s\n' "${read_files[@]}"; fi
-  done < <(grep -rlE --include='*.d' '^[^/#].*:$' "$CARGO_TARGET_DIR")
-}
-# The listed .rs files no target read: a new file without its `mod` line builds
-# green and proves nothing.
+# The listed .rs files the clippy run did not read: a new file without its `mod`
+# line builds green and proves nothing. Asked again, cargo compiles nothing and
+# names the artifacts of exactly that run; the dep-info beside each lists what it
+# read, a `#[path]` module spelled through its includer (tests/it_db/../common/x.rs).
 uncompiled_paths() {
-  local file read_files
-  # A `#[path]` module is spelled through its includer: tests/it_db/../common/x.rs.
-  read_files=$(compiled_files | sed -E 's,[^/]+/\.\./,,g' | sort -u)
-  for file in "${files[@]}"; do
-    if [[ $file == *.rs && -f $file ]] && ! grep -qxF "$file" <<< "$read_files"; then echo "$file"; fi
-  done
+  local listed unit read_files
+  listed=$(slot_git overlay "$root" ls-files -- "${files[@]}" | grep '\.rs$' | sort) || return 0
+  read_files=$("${clippy[@]}" --message-format=json -- -D warnings 2>/dev/null \
+    | sed -nE '/"package_id":"path\+file:/ s,.*"filenames":\["([^"]*)/[^/"]*".*,\1,p' \
+    | while IFS= read -r unit; do cat "$unit"/*.d; done \
+    | sed -n 's/:$//p' | sed -E 's,[^/]+/\.\./,,g' | sort -u)
+  comm -23 <(echo "$listed") <(echo "$read_files")
 }
 if (( ${#command[@]} == 0 )); then
   report_begin bin/snapshot-check
   if [[ $lib_only == true ]]; then
-    report_run cargo clippy --lib --bins --all-features -- -D warnings
+    clippy=(cargo clippy --lib --bins --all-features)
+    report_run "${clippy[@]}" -- -D warnings
   else
     default_checks
     unrun=$(unrun_groups)
@@ -310,7 +293,7 @@ if (( ${#command[@]} == 0 )); then
   fi
   missed=$(uncompiled_paths)
   if [[ -n $missed ]]; then
-    printf 'not compiled, so not checked: %s\n' "${missed//$'\n'/ }"
+    printf 'not compiled, so not checked: %.1000s\n' "${missed//$'\n'/ }"
     [[ $lib_only == true ]] || { report_detail='a listed file was not compiled'; exit 1; }
   fi
   exit 0

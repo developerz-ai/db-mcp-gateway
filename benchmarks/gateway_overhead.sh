@@ -28,11 +28,12 @@
 # scaling — the load generator, the gateways and the database all share the
 # same cores. The harness labels it as such.
 #
-# `--reference REF` answers a different question: is this checkout slower than
-# commit REF? REF's gateway is built from `git archive` (its own toolchain, its
-# own target directory) and both gateways run side by side, interleaved, each
-# on a throwaway database in the dev stack's state-db (their migrations may
-# differ). The result carries a verdict; `load_gate.sh` reads it.
+# `--reference REF` answers a different question: is HEAD slower than commit
+# REF? Both gateways are built from `git archive` (their own toolchain, their own
+# target directory), so uncommitted changes are not measured, and run side by
+# side, interleaved, each on a throwaway database in the dev stack's state-db
+# (their migrations may differ). The result carries a verdict; `load_gate.sh`
+# reads it.
 #
 # `--mysql-rejection` adds a check that the gateway refuses a `kind: mysql`
 # query target at boot (there is no mysql query adapter). It is reported in
@@ -82,7 +83,6 @@ METRICS_BASE_PORT=9899
 # The reference gateway of a paired run, clear of any instance's ports.
 REFERENCE_PORT=8898
 REFERENCE_METRICS_PORT=9898
-REFERENCE_DIR=target/bench-reference
 
 # Config declaring a `kind: mysql` query target. Never booted as a working
 # target — it exists so the harness can prove the boot-time rejection.
@@ -122,9 +122,10 @@ Options:
                             (default: 1000)
   --mysql-rejection         Also verify that a `kind: mysql` query target is
                             refused at boot, reported in its own section
-  --reference REF           Compare this checkout's gateway with commit REF's,
-                            interleaved on this host, instead of measuring the
-                            overhead. One instance, no --mysql-rejection.
+  --reference REF           Compare the gateway of HEAD, without uncommitted
+                            changes, with commit REF's, interleaved on this
+                            host, instead of measuring the overhead. One
+                            instance, no --mysql-rejection.
                             --queries counts the lone caller's requests,
                             rounded up to full rounds; --concurrent sizes the
                             crowd, 1 leaves it out. REF is a commit, or a branch
@@ -261,6 +262,7 @@ if [[ -n "$REFERENCE" ]]; then
     commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
   fi
   REFERENCE="$commit"
+  CANDIDATE="$(git rev-parse --verify 'HEAD^{commit}')"
 fi
 
 # A port something else holds stops our gateway from booting, or answers in its
@@ -462,27 +464,41 @@ export TLS_DISABLED=1
 # Quiet: per-request span logging would be measured as gateway latency.
 export RUST_LOG="${RUST_LOG:-warn}"
 
-echo "-- building release gateway + harness"
-# Built where it is run from below: with another target directory in the
-# environment, an older gateway left in ./target would be measured instead.
-export CARGO_TARGET_DIR="$PWD/target"
-# One command, so the library is compiled and link-optimised once: the feature
-# only switches the harness binary on, no gateway code depends on it.
-cargo build --release --quiet --features bench-harness --bin db-mcp-gateway --bin bench-harness
+# build_commit NAME COMMIT CARGO-ARGUMENT... — build COMMIT into
+# target/bench-NAME/target, from inside its own tree, so that the
+# rust-toolchain.toml it shipped with picks the compiler.
+build_commit() {
+  local dir="target/bench-$1" commit="$2"
+  echo "-- building the $1 ($commit)"
+  shift 2
+  rm -rf "$dir/tree"
+  mkdir -p "$dir/tree"
+  # -m dates the files now. Under the commit's date the tree of an older commit
+  # looks unchanged to cargo, which then keeps what it built from a newer one.
+  git archive "$commit" | tar -xm -C "$dir/tree"
+  (cd "$dir/tree" && CARGO_TARGET_DIR=../target cargo build --release --locked --quiet "$@")
+}
 
+# Gateway and harness in one command, so the library is compiled and
+# link-optimised once: the feature only switches the harness binary on, no
+# gateway code depends on it.
+GATEWAY_AND_HARNESS=(--features bench-harness --bin db-mcp-gateway --bin bench-harness)
 if [[ -n "$REFERENCE" ]]; then
-  echo "-- building the reference gateway ($REFERENCE)"
-  rm -rf "$REFERENCE_DIR/tree"
-  mkdir -p "$REFERENCE_DIR/tree"
-  git archive "$REFERENCE" | tar -x -C "$REFERENCE_DIR/tree"
-  # From inside the tree, so its own rust-toolchain.toml picks the compiler
-  # that commit shipped with.
-  (cd "$REFERENCE_DIR/tree" && CARGO_TARGET_DIR=../target \
-    cargo build --release --locked --quiet --bin db-mcp-gateway)
+  build_commit candidate "$CANDIDATE" "${GATEWAY_AND_HARNESS[@]}"
+  build_commit reference "$REFERENCE" --bin db-mcp-gateway
+  BUILT=target/bench-candidate/target/release
+  GATEWAY_CONFIG=target/bench-candidate/tree/benchmarks/gateway.bench.yaml
   new_state_db reference
   REFERENCE_STATE_DB_URL="$state_db_server/$NEW_STATE_DB"
   new_state_db candidate
   STATE_DB_URL="$state_db_server/$NEW_STATE_DB"
+else
+  echo "-- building release gateway + harness"
+  # Built where it is run from: with another target directory in the
+  # environment, an older gateway left in ./target would be measured instead.
+  CARGO_TARGET_DIR="$PWD/target" cargo build --release --quiet "${GATEWAY_AND_HARNESS[@]}"
+  BUILT=target/release
+  GATEWAY_CONFIG=benchmarks/gateway.bench.yaml
 fi
 
 GATEWAY_URLS=()
@@ -502,7 +518,7 @@ for i in $(seq 0 $((INSTANCES - 1))); do
   echo "-- booting gateway on 127.0.0.1:${port}"
   GATEWAY_BIND="127.0.0.1:${port}" \
   METRICS_BIND="127.0.0.1:$((METRICS_BASE_PORT + i))" \
-    ./target/release/db-mcp-gateway --config benchmarks/gateway.bench.yaml &
+    "$BUILT/db-mcp-gateway" --config "$GATEWAY_CONFIG" &
   GATEWAY_PIDS+=($!)
 done
 if [[ -n "$REFERENCE" ]]; then
@@ -510,12 +526,13 @@ if [[ -n "$REFERENCE" ]]; then
   GATEWAY_BIND="127.0.0.1:${REFERENCE_PORT}" \
   METRICS_BIND="127.0.0.1:${REFERENCE_METRICS_PORT}" \
   STATE_DB_URL="$REFERENCE_STATE_DB_URL" \
-    "$REFERENCE_DIR/target/release/db-mcp-gateway" --config benchmarks/gateway.bench.yaml &
+    target/bench-reference/target/release/db-mcp-gateway --config "$GATEWAY_CONFIG" &
   GATEWAY_PIDS+=($!)
 fi
 
-# await_gateway INDEX — wait until that gateway serves. One that does not in a
-# minute is stopped, and the status is 1.
+# await_gateway INDEX DEADLINE — wait until that gateway serves. One that does
+# not by DEADLINE is stopped, and the status is 1. It is asked once even after
+# DEADLINE, which may have passed while an earlier one was waited for.
 #
 # PID check first — an /healthz reply from a stale process on port 8899 must
 # not satisfy readiness for a gateway that already exited.
@@ -526,8 +543,7 @@ fi
 # caps the whole request; a single stalled probe can no longer wedge the loop.
 await_gateway() {
   local pid="${GATEWAY_PIDS[$1]}" port="${GATEWAY_PORTS[$1]}"
-  local deadline=$(( $(date +%s) + 60 ))
-  while (( $(date +%s) < deadline )); do
+  while true; do
     if ! kill -0 "$pid" 2>/dev/null; then
       echo "gateway on port ${port} exited during boot" >&2
       return 1
@@ -536,23 +552,27 @@ await_gateway() {
          "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
       return 0
     fi
+    (( $(date +%s) < $2 )) || break
     sleep 1
   done
-  echo "gateway on port ${port} did not become ready in 60s" >&2
+  echo "gateway on port ${port} did not become ready in time" >&2
   kill -KILL "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   return 1
 }
 
-# The reference first. Both were started together, so the candidate then gets a
-# minute more than the reference took, and one that still does not serve is not
-# just on a slow host. It is measured like any other: all its requests fail, and
-# that is a regression. Without a reference there is nothing to compare.
+# All were started together and share one minute. In a paired run the reference
+# goes first, and the candidate gets a minute more than it took: one that still
+# does not serve is not just on a slow host. It is measured like any other: all
+# its requests fail, and that is a regression. Without a reference there is
+# nothing to compare.
+deadline=$(( $(date +%s) + 60 ))
 if [[ -n "$REFERENCE" ]]; then
-  await_gateway "$INSTANCES" || exit 1
+  await_gateway "$INSTANCES" "$deadline" || exit 1
+  deadline=$(( $(date +%s) + 60 ))
 fi
 for i in $(seq 0 $((INSTANCES - 1))); do
-  await_gateway "$i" || [[ -n "$REFERENCE" ]] || exit 1
+  await_gateway "$i" "$deadline" || [[ -n "$REFERENCE" ]] || exit 1
 done
 
 # Best-effort channel for the harness's resource sampler: the PIDs of the
@@ -596,6 +616,7 @@ fi
 if [[ -n "$REFERENCE" ]]; then
   export BENCH_REFERENCE_PID="${GATEWAY_PIDS[INSTANCES]}"
   HARNESS_ARGS+=(
+    --candidate "$CANDIDATE"
     --reference "$REFERENCE"
     --reference-gateway-url "http://127.0.0.1:${REFERENCE_PORT}"
     --rounds "$ROUNDS"
@@ -603,4 +624,4 @@ if [[ -n "$REFERENCE" ]]; then
 fi
 
 echo "-- measuring (backend=$BACKEND queries=$QUERIES concurrent=$CONCURRENT warmup=$WARMUP instances=$INSTANCES)"
-./target/release/bench-harness "${HARNESS_ARGS[@]}"
+"$BUILT/bench-harness" "${HARNESS_ARGS[@]}"

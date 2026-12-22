@@ -27,13 +27,13 @@ status_missing() {
   command -v cargo-nextest >/dev/null 2>&1 || absent 'cargo-nextest: bin/test falls back to cargo test, bin/test-yugabyte and bin/test-k8s stop. bin/setup'
   command -v cargo-audit >/dev/null 2>&1 || absent "cargo-audit: bin/check reports the audit NOT RUN. bin/setup"
   command -v python3 >/dev/null 2>&1 || absent 'python3: the Claude Code hooks, bin/mcp-call, bin/regen-serial. Install it'
-  command -v flock >/dev/null 2>&1 || absent 'flock: runs do not queue and share the dev databases. Install util-linux'
+  queue_can_flock || absent 'flock and setpriv: runs do not queue and share the dev databases. Install util-linux'
   command -v shellcheck >/dev/null 2>&1 || absent 'shellcheck: bin/ edits are not linted. Install it'
   [[ -x website/node_modules/.bin/docusaurus ]] || absent 'website dependencies: bin/check reports the Pages job NOT RUN. cd website && npm ci'
   [[ -e .env ]] || absent '.env: defaults apply. cp .env.example .env'
   # The tests and bin/run read STATE_DB_URL before STATE_DB_PORT.
-  if [[ ${STATE_DB_URL:-} =~ @(localhost|127\.0\.0\.1):([0-9]+) && ${BASH_REMATCH[2]} != "${STATE_DB_PORT:-5433}" ]]; then
-    absent "a state DB on port ${BASH_REMATCH[2]}: STATE_DB_URL names it, STATE_DB_PORT is ${STATE_DB_PORT:-5433}. Make them agree in .env"
+  if [[ ${STATE_DB_URL:-} =~ ^[a-z]+://([^/?#]*@)?(localhost|127\.0\.0\.1|\[::1]):([0-9]+) && ${BASH_REMATCH[3]} != "${STATE_DB_PORT:-5433}" ]]; then
+    absent "a state DB on port ${BASH_REMATCH[3]}: STATE_DB_URL names it, STATE_DB_PORT is ${STATE_DB_PORT:-5433}. Make them agree in .env"
   fi
   free=$(df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }')
   if (( free < 15 )); then absent "disk: ${free} GB free, a cold build needs about 5. The next bin/snapshot-check deletes every slot unused for an hour"; fi

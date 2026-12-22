@@ -138,7 +138,9 @@ pub struct PairedReport {
     /// This run and no other, so that a copy of its result is known for one.
     pub run_id: Uuid,
     pub environment: Environment,
-    /// What the reference gateway was built from, as the runner named it.
+    /// The commits the two gateways were built from, as the runner named them.
+    /// `environment` knows only the checkout the run was started in.
+    pub candidate: String,
     pub reference: String,
     pub effective_config: EffectiveConfig,
     /// Rounds the lone caller's requests were to be spread over.
@@ -518,6 +520,7 @@ impl PeakRss {
 impl PairedReport {
     pub fn new(
         environment: Environment,
+        candidate: String,
         reference: String,
         effective_config: EffectiveConfig,
         rounds: u32,
@@ -533,6 +536,7 @@ impl PairedReport {
         PairedReport {
             run_id: Uuid::new_v4(),
             environment,
+            candidate,
             reference,
             effective_config,
             rounds,

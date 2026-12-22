@@ -82,7 +82,7 @@ chmod +x "$work/tools/"*
 (cd "$repo" && . bin/lib/queue.sh && unset DBMCP_QUEUE_HELD DBMCP_NO_QUEUE && queue_lock heavy 'bin/test --unit' && touch "$work/held" && sleep 30) &
 for _ in $(seq 100); do [[ -e $work/held ]] && break; sleep 0.05; done
 before=$(git -C "$repo" status --porcelain)
-(cd "$repo" && PATH="$work/tools:$PATH" STATE_DB_URL=postgres://g@localhost:5999/g STATE_DB_PORT=5433 bin/dev status src/x.rs) > "$work/out" 2>&1 \
+(cd "$repo" && PATH="$work/tools:$PATH" STATE_DB_URL='postgres://localhost:5999/g?user=g' STATE_DB_PORT=5433 bin/dev status src/x.rs) > "$work/out" 2>&1 \
   || fail "bin/dev status failed: $(<"$work/out")"
 for want in 'missing   rustc: ' 'missing   a state DB on port 5999' 'stack     not healthy: target-db. bin/dev up' \
   "s by pid $$: bin/test --unit, 0 waiting" 'db        free' 'bin/snapshot-check --slot <you> src/x.rs'; do

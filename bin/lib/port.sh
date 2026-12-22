@@ -100,8 +100,8 @@ __dbmcp_write_env_port() {
         (( ! found )) || continue
         line=$name=$port
         found=1
-      elif [[ -n $url && $line =~ ^($url=.*@(localhost|127\.0\.0\.1):)$previous(/.*)?$ ]]; then
-        line=${BASH_REMATCH[1]}$port${BASH_REMATCH[3]}
+      elif [[ -n $url && $line =~ ^($url=[\"\']?[a-z]+://([^/?#]*@)?(localhost|127\.0\.0\.1|\[::1]):)$previous([^0-9].*)?$ ]]; then
+        line=${BASH_REMATCH[1]}$port${BASH_REMATCH[4]}
       fi
       if [[ -n $line || -n $contents ]]; then
         printf '%s\n' "$line" >> "$env_tmp" || { rm -f "$env_tmp"; return 1; }

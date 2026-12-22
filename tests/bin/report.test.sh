@@ -165,6 +165,19 @@ for verbose in '' 1; do
   [[ $(stat -c %a "$log") == 600 ]] || fail "the log is $(stat -c %a "$log"), not 600"
 done
 
+# So is one whose name an earlier process of the same number left behind.
+cat > reused <<'REUSED'
+mkdir -p target/logs
+echo old > "target/logs/x-$$.log"
+chmod 644 "target/logs/x-$$.log"
+. "$LIB"
+report_begin bin/x
+stat -c %a "$report_log" > mode
+grep -c old "$report_log" >> mode
+REUSED
+LIB=$lib bash reused > out 2>&1 || true
+[[ $(<mode) == $'600\n0' ]] || fail "a reused log: $(<mode)"
+
 # The diagnosis of a huge log keeps the lines it prints, not the log.
 awk 'BEGIN { for (i = 1; i <= 700000; i++) print i, "a line of about a hundred characters, as a chatty test would print it, over and over again" }' > huge
 # shellcheck source=bin/lib/report.sh

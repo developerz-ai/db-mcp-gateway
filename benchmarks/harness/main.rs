@@ -169,10 +169,15 @@ struct Cli {
 
     /// Base URL of a second gateway, built from the reference commit. Selects
     /// paired mode: `--gateway-url` is the candidate, compared with this one.
-    #[arg(long, requires = "reference")]
+    #[arg(long, requires_all = ["candidate", "reference"])]
     reference_gateway_url: Option<String>,
 
-    /// What the reference gateway was built from, for the result file.
+    /// Paired mode: the commit the candidate gateway was built from, for the
+    /// result file.
+    #[arg(long)]
+    candidate: Option<String>,
+
+    /// Paired mode: the commit the reference gateway was built from.
     #[arg(long)]
     reference: Option<String>,
 
@@ -291,12 +296,11 @@ async fn main() -> anyhow::Result<()> {
              with other tenants and its percentiles describe them too."
         );
     }
-    if environment.git_dirty {
-        eprintln!("WARNING: working tree is dirty; the recorded commit does not identify this run");
-    }
-
     if let Some(url) = &cli.reference_gateway_url {
         return run_paired(&cli, plan, url, &baseline, gw, environment).await;
+    }
+    if environment.git_dirty {
+        eprintln!("WARNING: working tree is dirty; the recorded commit does not identify this run");
     }
 
     let mut measurements = Vec::new();
@@ -447,6 +451,7 @@ async fn run_paired(
 
     let report = paired::PairedReport::new(
         environment,
+        cli.candidate.clone().unwrap_or_default(),
         cli.reference.clone().unwrap_or_default(),
         effective_config(cli, plan),
         cli.rounds,
@@ -863,10 +868,9 @@ mod tests {
         Cli::parse_from(argv)
     }
 
-    /// `load_gate.sh` refuses the same run twice and a candidate that its commit
-    /// does not name.
+    /// `load_gate.sh` refuses the same run twice, and results on other commits.
     #[test]
-    fn a_paired_result_says_which_run_and_whether_it_was_committed() {
+    fn a_paired_result_says_which_run_it_is_and_what_it_compared() {
         let cli = cli_with(&[]);
         let plan = Plan {
             concurrency: 8,
@@ -880,7 +884,8 @@ mod tests {
         let written = || {
             serde_json::to_value(paired::PairedReport::new(
                 env::Environment::capture(),
-                "abc".into(),
+                "new".into(),
+                "old".into(),
                 effective_config(&cli, plan),
                 cli.rounds,
                 Vec::new(),
@@ -891,7 +896,8 @@ mod tests {
         let (one, other) = (written(), written());
         assert!(one["run_id"].is_string());
         assert_ne!(one["run_id"], other["run_id"]);
-        assert!(one["environment"]["git_dirty"].is_boolean());
+        assert_eq!(one["candidate"], "new");
+        assert_eq!(one["reference"], "old");
     }
 
     /// The effective configuration must name the target the run measured —

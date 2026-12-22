@@ -17,14 +17,22 @@ repo=$work/repo
 mkdir -p "$repo/bin" "$repo/src/sub" "$work/tools"
 cp bin/snapshot-check "$repo/bin/"
 cp -r bin/lib "$repo/bin/"
-# Like cargo, it leaves a dep-info file naming what it compiled: every .rs file
-# but $UNCOMPILED.
+# Asked for JSON, it names one artifact, with the dep-info of what it compiled
+# beside it: every .rs file but $UNCOMPILED, a shared module through its includer.
 cat > "$work/tools/cargo" <<'CARGO'
 #!/usr/bin/env bash
-{ printf '%s %s\n' "${0##*/}" "$*"; echo "cwd=$PWD target=$CARGO_TARGET_DIR"; } >> "$CALLS"
+if [[ " $* " != *' --message-format=json '* ]]; then
+  { printf '%s %s\n' "${0##*/}" "$*"; echo "cwd=$PWD target=$CARGO_TARGET_DIR"; } >> "$CALLS"
+  exit
+fi
+args=$*
+[[ $(grep '^cargo clippy' "$CALLS" | tail -1) == "cargo ${args/--message-format=json /}" ]] || exit 9
 out=$CARGO_TARGET_DIR/debug/build/db-mcp-gateway/x/out
 mkdir -p "$out"
-find src tests -name '*.rs' 2> /dev/null | grep -vxF "${UNCOMPILED:-none}" | sed 's/$/:/' > "$out/lib.d"
+{ echo "$out/lib.rmeta: src/lib.rs"; echo
+  find src tests -name '*.rs' 2> /dev/null | grep -vxF "${UNCOMPILED:-none}" | sed 's/$/:/; s,^tests/common/,tests/it_db/../common/,'; } > "$out/lib.d"
+printf '{"reason":"compiler-artifact","package_id":"registry+https://x#serde","filenames":["/nowhere/libserde.rmeta"],"fresh":true}\n'
+printf '{"reason":"compiler-artifact","package_id":"path+file://%s#0.1.0","target":{"name":"x"},"filenames":["%s/lib.rmeta"],"executable":null,"fresh":true}\n' "$PWD" "$out"
 CARGO
 chmod +x "$work/tools/cargo"
 
@@ -93,54 +101,52 @@ snap --slot n --lib src/new.rs || fail '--lib failed'
 [[ $(ran) == 'cargo clippy --lib --bins --all-features -- -D warnings' ]] || fail "--lib: $(ran)"
 git_ rm -rq --cached tests && git_ commit -qm no-guards && rm -r "$repo/tests" "$repo/README.md"
 
-# tests/it_*/main.rs is shared: another agent's `mod` line without its file is
-# dropped, a listed module gets its line, listed main.rs or not.
-mkdir -p "$repo/tests/it_db"
+# tests/it_*/main.rs is shared: it comes along, as it is, with any file beside it.
+# A module another agent is adding is there but empty, however it is declared.
+mkdir -p "$repo/tests/it_db" "$repo/tests/common"
 printf '#[path = "../common/mod.rs"]\nmod common;\nmod old;\n' > "$repo/tests/it_db/main.rs"
-echo old > "$repo/tests/it_db/old.rs"
+echo old > "$repo/tests/it_db/old.rs"; echo common > "$repo/tests/common/mod.rs"
 git_ add tests && git_ commit -qm it_db
-printf '#[path = "../common/mod.rs"]\nmod common;\nmod mine;\nmod old;\nmod theirs;\n' > "$repo/tests/it_db/main.rs"
-echo mine > "$repo/tests/it_db/mine.rs"; echo theirs > "$repo/tests/it_db/theirs.rs"
-modules() { sed -n 's/^mod //p' "$repo/target/snapshot/n/tree/tests/it_db/main.rs" | sort | tr -d '\n'; }
-for paths in tests/it_db/mine.rs 'tests/it_db/mine.rs tests/it_db/main.rs'; do
+shared=$repo/target/snapshot/n/tree/tests
+printf '#[path = "../common/mod.rs"]\nmod common;\n#[path = "../common/extra.rs"]\nmod extra;\nmod mine;\nmod old;\n#[path = "../common/their.rs"]\nmod their;\nmod theirs;\n' \
+  > "$repo/tests/it_db/main.rs"
+for f in it_db/mine it_db/theirs common/extra common/their; do echo "$f" > "$repo/tests/$f.rs"; done
+for paths in 'tests/it_db/mine.rs tests/common/extra.rs' 'tests/it_db/mine.rs tests/common/extra.rs tests/it_db/main.rs'; do
   # shellcheck disable=SC2086
-  snap --slot n $paths -- true || fail "'$paths' failed: $(<"$work/out")"
-  [[ $(modules) == 'common;mine;old;' ]] || fail "main.rs for '$paths': $(modules)"
-  ! grep -qF "add 'mod" "$work/out" || fail 'asked for a mod line that is there'
+  snap --slot n $paths || fail "'$paths' failed: $(<"$work/out")"
+  cmp "$repo/tests/it_db/main.rs" "$shared/it_db/main.rs" || fail "'$paths': main.rs is not the checkout's"
+  [[ $(<"$shared/it_db/mine.rs") == it_db/mine && $(<"$shared/common/extra.rs") == common/extra && $(<"$shared/it_db/old.rs") == old ]] \
+    || fail "'$paths': a listed module, or HEAD's, is not there"
+  for f in it_db/theirs common/their; do
+    [[ -e $shared/$f.rs && ! -s $shared/$f.rs ]] || fail "'$paths': $f.rs is not an empty file"
+  done
+  grep -qxF 'snapshot-check: empty here, being added by others and not listed: tests/common/their.rs tests/it_db/theirs.rs' "$work/out" \
+    || fail "the empty files are not named: $(<"$work/out")"
 done
-# Listed with a change of its own, the root is what is graded: a module whose
-# line is gone stays out though its file is still there.
+# A line taken out stays out, though its module's file is still there.
 sed -i '/^mod old;/d' "$repo/tests/it_db/main.rs"
-snap --slot n tests/it_db/main.rs -- true || fail "a listed root failed: $(<"$work/out")"
-[[ $(modules) == 'common;' ]] || fail "the removed line came back: $(modules)"
-! grep -qF "add 'mod" "$work/out" || fail 'asked for the line that was removed'
-echo new > "$repo/tests/it_db/orphan.rs"
-snap --slot n tests/it_db/orphan.rs -- true || fail 'orphan module failed'
-grep -qF "add 'mod orphan;' to tests/it_db/main.rs" "$work/out" || fail "missing mod line not reported: $(<"$work/out")"
-snap --slot n src/new.rs -- true && [[ $(modules) == 'common;old;' ]] || fail 'main.rs changed for a run that lists no test'
+snap --slot n tests/it_db/mine.rs -- true && ! grep -q '^mod old;' "$shared/it_db/main.rs" || fail 'the removed line came back'
+snap --slot n src/new.rs -- true && [[ $(tail -1 "$shared/it_db/main.rs") == 'mod old;' && ! -e $shared/it_db/theirs.rs ]] \
+  || fail 'main.rs changed for a run that lists no test'
 
-# A listed file no target compiled is not a pass.
-snap --slot n src/mine.rs || fail "a compiled file was refused: $(<"$work/out")"
+# A listed file no target compiled is not a pass, listed itself or in a directory.
+snap --slot n src/mine.rs tests/common/extra.rs || fail "a compiled file was refused: $(<"$work/out")"
 export UNCOMPILED=src/new.rs
-rc=0; snap --slot n src/mine.rs src/new.rs || rc=$?
-[[ $rc == 1 ]] && grep -qxF 'not compiled, so not checked: src/new.rs' "$work/out" || fail "uncompiled file passed (rc=$rc)"
+for paths in 'src/mine.rs src/new.rs' src; do
+  # shellcheck disable=SC2086
+  rc=0; snap --slot n $paths || rc=$?
+  [[ $rc == 1 ]] && grep -qxF 'not compiled, so not checked: src/new.rs' "$work/out" || fail "'$paths': uncompiled file passed (rc=$rc)"
+done
 snap --slot n --lib src/new.rs || fail '--lib must only note a file it does not compile'
-# Another profile's build of the same slot proves it only while nothing it read
-# has changed since: here lib.rs, which then loses the module's line.
-other=$repo/target/snapshot/n/target/ci/build/db-mcp-gateway/y/out
-mkdir -p "$other" "$repo/tests/common"
-echo shared > "$repo/tests/common/shared.rs"; echo 'mod new;' > "$repo/src/lib.rs"
-snap --slot n src/new.rs src/lib.rs tests -- true || fail "$(<"$work/out")"
-printf 'lib.rmeta: src/lib.rs src/new.rs\n\nsrc/lib.rs:\nsrc/new.rs:\n' > "$other/lib.d"
-snap --slot n src/new.rs src/lib.rs tests || fail "a file another profile compiled was refused: $(<"$work/out")"
-sleep 0.05; : > "$repo/src/lib.rs"
-rc=0; snap --slot n src/new.rs src/lib.rs tests || rc=$?
-[[ $rc == 1 ]] && grep -qxF 'not compiled, so not checked: src/new.rs' "$work/out" || fail "an old build proved a file nothing compiles now (rc=$rc)"
-# A `#[path]` module is spelled through its includer.
-export UNCOMPILED=tests/common/shared.rs
-printf 'it_db: tests/it_db/../common/shared.rs\n\ntests/it_db/../common/shared.rs:\n' > "$other/it_db.d"
-snap --slot n tests/common/shared.rs tests/it_db || fail "a file compiled through its includer was refused: $(<"$work/out")"
-unset UNCOMPILED; rm "$repo/src/lib.rs"
+grep -qxF 'not compiled, so not checked: src/new.rs' "$work/out" || fail '--lib does not note it'
+# What an earlier build of the slot left, for another profile or a target that is
+# gone since, proves nothing: only what cargo names as this run's.
+other=$repo/target/snapshot/n/target/debug/build/db-mcp-gateway/y/out
+mkdir -p "$other"
+printf 'gone.rmeta: src/new.rs\n\nsrc/new.rs:\n' > "$other/gone.d"
+rc=0; snap --slot n src/new.rs || rc=$?
+[[ $rc == 1 ]] || fail "an old build proved a file nothing compiles now (rc=$rc)"
+unset UNCOMPILED
 git_ rm -rq --cached tests && git_ commit -qm no-tests && rm -r "$repo/tests"
 
 # A new slot takes finished dependency units from another build directory, and
@@ -201,6 +207,16 @@ second=$!
 for _ in $(seq 200); do [[ -s $work/second.err ]] && break; sleep 0.05; done
 grep -qF "slot 'q' is in use" "$work/second.err" || fail 'the second run did not say it waits for the slot'
 [[ $(grep -c heavy "$work/calls") == 1 ]] || fail 'a run waiting for its slot already took a ledger place'
+# One stopped while it waits leaves nobody in that queue.
+(cd "$repo" && exec env PATH="$work/tools:$PATH" bash bin/snapshot-check --slot q src/new.rs -- true) > /dev/null 2> "$work/third.err" &
+third=$!
+# shellcheck source=bin/lib/queue.sh
+slot_waiters() { (. bin/lib/queue.sh && queue_waiters "$repo/target/snapshot/q/lock"); }
+for _ in $(seq 200); do [[ $(slot_waiters) == 2 ]] && break; sleep 0.05; done
+[[ $(slot_waiters) == 2 ]] || fail "the third run never queued: $(<"$work/third.err")"
+kill -TERM "$third"; wait "$third" 2> /dev/null || true
+for _ in $(seq 40); do [[ $(slot_waiters) == 1 ]] && break; sleep 0.05; done
+[[ $(slot_waiters) == 1 ]] || fail 'a stopped run still waits for the slot'
 touch "$repo/target/snapshot/q/go"
 wait "$second" || fail 'the waiting run never finished'
 wait

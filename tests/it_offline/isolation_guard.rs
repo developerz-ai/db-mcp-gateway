@@ -247,7 +247,8 @@ fn test_groups_bound_every_integration_test() {
     );
 }
 
-/// The ways `source` steps around the per-process state DB and ports.
+/// The ways `source` reaches for what other tests hold: a state DB, a port,
+/// their tables.
 fn sharing(source: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
     let reads_url = ["var", "var_os"]
@@ -266,11 +267,14 @@ fn sharing(source: &str) -> Vec<&'static str> {
     if drops_listener {
         found.push("picks a port by dropping its listener: call `common::ports::reserve_port`");
     }
+    if source.contains("ON ALL TABLES IN SCHEMA public") {
+        found.push("grants on other tests' tables, which they drop meanwhile: name your own");
+    }
     found
 }
 
 #[test]
-fn no_test_shares_its_state_db_or_races_for_a_port() {
+fn no_test_shares_its_state_db_or_races_for_a_port_or_a_grant() {
     let offenders: Vec<_> = test_sources()
         .into_iter()
         // The helper itself, and this file's own fixtures.
@@ -332,6 +336,10 @@ fn sharing_is_found_and_the_helpers_are_not() {
                   .and_then(|listener| listener.local_addr()).unwrap().port();";
     assert_eq!(sharing(picked).len(), 1);
     assert_eq!(sharing("std::env::var(\"STATE_DB_URL\")").len(), 1);
+    assert_eq!(
+        sharing("GRANT SELECT ON ALL TABLES IN SCHEMA public TO r").len(),
+        1
+    );
     let held = "let listener = TcpListener::bind(\"127.0.0.1:0\").await.unwrap();\n\
                 let port = listener.local_addr().unwrap().port();\n\
                 command.env(\"STATE_DB_URL\", state_db_url());";
@@ -342,25 +350,41 @@ fn sharing_is_found_and_the_helpers_are_not() {
 fn each_slot_but_the_first_has_its_own_database() {
     let configured = "postgres://gateway:s3cret@localhost:5433/gateway?sslmode=disable";
     assert_eq!(slot_database(configured, 0), (configured.into(), None));
+    let (url, database) = slot_database(configured, 3);
+    let database = database.expect("a database of its own");
     assert_eq!(
-        slot_database(configured, 3),
-        (
-            "postgres://gateway:s3cret@localhost:5433/gateway_slot3?sslmode=disable".into(),
-            Some("gateway_slot3".into())
-        )
+        url,
+        format!("postgres://gateway:s3cret@localhost:5433/{database}?sslmode=disable")
     );
 }
 
-/// Postgres cuts a name at 63 bytes, and a URL escapes what an identifier does
-/// not: a name made from the configured one was then another database's.
+/// Whatever the configured database is called, a name Postgres would cut, one
+/// a URL escapes, or that of another run's slot: no two slots of a run share
+/// one, nor do two runs.
 #[test]
-fn a_slots_database_does_not_depend_on_the_configured_name() {
-    for name in ["n".repeat(63), "my%20state".into()] {
-        let configured = format!("postgres://gateway:s3cret@localhost:5433/{name}");
-        assert_eq!(
-            slot_database(&configured, 15).1.as_deref(),
-            Some("gateway_slot15")
-        );
+fn no_two_slots_share_a_database() {
+    let configured = |name: &str| format!("postgres://gateway:s3cret@localhost:5433/{name}");
+    let sibling = slot_database(&configured("gateway"), 1).1.expect("a slot");
+    let names = [
+        "gateway".into(),
+        "gateway_slot1".into(),
+        "n".repeat(63),
+        format!("{}m", "n".repeat(62)),
+        "my%20state".into(),
+        sibling,
+    ];
+    let mut seen: BTreeSet<String> = names.iter().cloned().collect();
+    // In use by the first name's slot 1 already, as it must be.
+    assert!(seen.remove(&names[5]));
+    for name in &names {
+        for slot in 1..=15 {
+            let database = slot_database(&configured(name), slot).1.expect("a slot");
+            let plain = database
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            assert!(plain && database.len() <= 63, "{database}");
+            assert!(seen.insert(database), "{name}: slot {slot} is taken");
+        }
     }
 }
 

@@ -10,8 +10,7 @@
 # that died; it counts against the gate like any result that is not a pass.
 # All of them have to compare the same two commits under the same load, and each
 # is one run: votes on different questions, or one vote cast twice, are not a
-# majority. A candidate with uncommitted changes is refused: its commit does not
-# say what was measured.
+# majority.
 #
 # Exit 0: a majority passed. Exit 1: a majority regressed, or no majority —
 # the two print different messages, because the second means "measure again",
@@ -33,22 +32,18 @@ for result in "$@"; do
     printf 'no result (the measuring run failed)\n\n'
     continue
   fi
-  verdict=$(jq -r .verdict "$result")
+  verdict=$(jq -r 'if .candidate and .reference then .verdict else null end' "$result")
   case $verdict in
     pass) passed=$((passed + 1)) ;;
     regressed) regressed=$((regressed + 1)) ;;
     inconclusive) ;;
-    *) echo "load gate: $result has no verdict" >&2; exit 2 ;;
+    *) echo "load gate: $result has no verdict on two named commits" >&2; exit 2 ;;
   esac
-  if [[ $(jq .environment.git_dirty "$result") != false ]]; then
-    echo "load gate: $result measured a checkout that \`git status\` did not call clean" >&2
-    exit 2
-  fi
   results+=("$result")
   jq -r '
     def x: if . == null then "?" else (. * 100 | round / 100 | tostring) end;
     def mib: if . == null then "gone" else "\(. / 1048576 | round) MiB" end;
-    "\(.environment.cpu_model), candidate `\(.environment.git_commit[:7])` against reference `\(.reference[:7])`: **\(.verdict)**",
+    "\(.environment.cpu_model), candidate `\(.candidate[:7])` against reference `\(.reference[:7])`: **\(.verdict)**",
     "",
     "| shape | callers | figure | reference | candidate | ratio | 95% interval | verdict |",
     "|---|---|---|---|---|---|---|---|",
@@ -72,7 +67,7 @@ if ((${#results[@]} > 0)); then
   fi
   # What was compared, under which load and by which thresholds; the database's
   # address is no part of that.
-  compared=$(jq -cS '{candidate: .environment.git_commit, reference, rounds, noise_floor, limit}
+  compared=$(jq -cS '{candidate, reference, rounds, noise_floor, limit}
     + (.effective_config | del(.direct_target_host))' "${results[@]}" | sort -u)
   if [[ $compared == *$'\n'* ]]; then
     printf 'load gate: the results do not compare the same commits under the same load:\n%s\n' "$compared" >&2

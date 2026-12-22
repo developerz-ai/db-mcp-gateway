@@ -12,8 +12,8 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 # reads, with one figure of that ratio.
 result() {
   jq -n --arg run "$1" --arg verdict "$2" --argjson median "$3" --argjson low "$4" '{
-    run_id: $run, environment: {cpu_model: "test cpu", git_commit: "aaaaaaaaaa", git_dirty: false},
-    reference: "bbbbbbbbbb", verdict: $verdict, rounds: 100, noise_floor: 1.05, limit: 1.15,
+    run_id: $run, environment: {cpu_model: "test cpu"},
+    candidate: "aaaaaaaaaa", reference: "bbbbbbbbbb", verdict: $verdict, rounds: 100, noise_floor: 1.05, limit: 1.15,
     effective_config: {backend: "postgres", concurrency: 8, requests_per_phase: 2000, warmup: 200,
       row_limit_per_shape: [{shape: "point_lookup", limit: 10}], direct_target_host: "localhost:5434"},
     shapes: [{shape: "point_lookup", callers: 1, direct_errors: 0, reference_errors: 0, candidate_errors: 0,
@@ -107,7 +107,7 @@ refused() {
 }
 # Two passes for other commits, another load or other thresholds do not outvote a
 # regression here.
-for other in '.environment.git_commit = "c"' '.reference = "c"' '.rounds = 50' '.limit = 2' \
+for other in '.candidate = "c"' '.reference = "c"' '.rounds = 50' '.limit = 2' \
   '.effective_config.backend = "mongo"' '.effective_config.concurrency = 1' \
   '.effective_config.requests_per_phase = 200' '.effective_config.warmup = 0' \
   '.effective_config.row_limit_per_shape[0].shape = "aggregate"'; do
@@ -119,17 +119,11 @@ done
 jq -c . "$tmp/ok1.json" > "$tmp/copy.json"
 refused 'the same run is given more than once: ok1' ok1 ok1 slow1
 refused 'the same run is given more than once: ok1' ok1 slow1 copy
-# Nor do two passes of something that was never committed, or may not have been.
-for dirty in '.environment.git_dirty = true' 'del(.environment.git_dirty)'; do
-  amend dirty1 ok1 "$dirty"
-  amend dirty2 ok2 "$dirty"
-  refused 'did not call clean' dirty1 dirty2 slow1
+# Nor does a result that names no commit, or one without a verdict (an overhead
+# run, a format change).
+for missing in candidate reference verdict; do
+  amend odd ok1 "del(.$missing)"
+  refused 'has no verdict on two named commits' odd
 done
-
-# A result without a verdict (an overhead run, a format change) is refused.
-echo '{"environment":{"cpu_model":"x","git_commit":"a"},"reference":"b","shapes":[],"peak_rss":{"reference_bytes":1,"candidate_bytes":1}}' > "$tmp/odd.json"
-status=0
-./load_gate.sh "$tmp/odd.json" >/dev/null 2>&1 || status=$?
-[[ $status -eq 2 ]] || fail "a result without a verdict: exit $status, want 2"
 
 echo 'ok: load gate'

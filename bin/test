@@ -21,6 +21,8 @@ cd "$(dirname "$0")/.."
 . bin/lib/queue.sh
 # shellcheck source=bin/lib/report.sh
 . bin/lib/report.sh
+# shellcheck source=bin/lib/published.sh
+. bin/lib/published.sh
 
 if [[ ${1:-} == --verbose ]]; then
   export DBMCP_VERBOSE=1
@@ -207,5 +209,6 @@ if (( up_rc != 0 )); then
   echo "docker compose up -d --wait failed (rc=$up_rc) without an unhealthy service" >&2
   exit "$up_rc"
 fi
+require_published
 
 run_tests "${targets[@]}" --all-features "$@"

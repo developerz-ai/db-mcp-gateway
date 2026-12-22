@@ -16,22 +16,16 @@ x-check-times: &check-times
 # callers opens dozens of connections: more than the default 100 in all.
 x-postgres-command: &postgres-command ["postgres", "-c", "max_connections=300"]
 
-# What Postgres runs once, as the owner, on a new volume.
 configs:
-  # A login costs its client the password hash's iterations, 4096 by default:
-  # 20 ms in a test build, a quarter of the suite's time. The passwords below
-  # are public, so one will do. Any other password keeps the hash it has.
+  # Run once by Postgres, as the owner, on a new volume. A login costs its client
+  # the password hash's iterations, 4096 by default: 20 ms in a test build, a
+  # quarter of the suite's time. The passwords below are public, so one will do.
+  # Any other password keeps the hash it has.
   cheap-login:
     content: |
       \getenv password POSTGRES_PASSWORD
       SELECT 'SET scram_iterations = 1', format('ALTER ROLE CURRENT_USER PASSWORD %L', :'password')
         WHERE :'password' IN ('gateway-dev-only', 'app-dev-only') \gexec
-  # The tests' read-only role (tests/common/pg_target.rs), there before the
-  # first test: a `GRANT` made while they run fails what others are dropping.
-  read-role:
-    content: |
-      CREATE ROLE dbmcp_test_ro LOGIN PASSWORD 'ro-dev-only';
-      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO dbmcp_test_ro;
 
 services:
   state-db:
@@ -58,9 +52,7 @@ services:
   target-db:
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     command: *postgres-command
-    configs:
-      - {source: cheap-login, target: /docker-entrypoint-initdb.d/cheap-login.sql}
-      - {source: read-role, target: /docker-entrypoint-initdb.d/read-role.sql}
+    configs: [{source: cheap-login, target: /docker-entrypoint-initdb.d/cheap-login.sql}]
     environment:
       POSTGRES_USER: ${TARGET_DB_USER:-app}
       POSTGRES_PASSWORD: ${TARGET_DB_PASSWORD:-app-dev-only}

@@ -127,16 +127,14 @@ pub async fn writable_adapter() -> PgAdapter {
     .expect("target-db reachable; run `bin/dev up`")
 }
 
-/// Make sure [`READ_ROLE`] is there, as the operator would create it: LOGIN,
-/// SELECT on every current and future table in `public`.
+/// Make sure [`READ_ROLE`] is there: LOGIN, and SELECT on every table the
+/// owner creates in `public` from here on. So a test calls this before it
+/// creates one.
 ///
-/// `target-db` has it before any test runs (docker-compose.dev.yml, checked by
-/// tests/bin/dev-postgres.test.sh), because granting it later fails whatever other
-/// tests drop or grant meanwhile ("tuple concurrently updated"). So this only
-/// looks, unless the target is another server, an older volume, or YugabyteDB,
-/// whose suite runs one test at a time. There one test provisions, under an
-/// advisory lock (YugabyteDB refuses those: `0A000`, preview flag off as in
-/// production), and the others find it done.
+/// The first test to come creates it, beside others that run. Nothing here
+/// touches what those create or drop: a `GRANT` on the tables there are, or on
+/// the database, fails them or is failed by them ("tuple concurrently
+/// updated"). `PUBLIC` may connect and use `public` as it is.
 pub async fn ensure_read_role() {
     static READY: OnceCell<()> = OnceCell::const_new();
     READY
@@ -144,79 +142,30 @@ pub async fn ensure_read_role() {
             let mut owner = PgConnection::connect(&owner_url())
                 .await
                 .expect("target-db reachable; run `bin/dev up`");
-            if read_role_provisioned(&mut owner).await {
-                return;
-            }
-            // `GRANT … ON ALL TABLES` fails when a table it is rewriting is
-            // dropped under it ("tuple concurrently deleted"). That is
-            // retried, anything else fails the test.
-            let mut attempt = 0;
-            while let Err(err) = provision_read_role(&mut owner).await {
-                attempt += 1;
-                assert!(
-                    attempt < 5 && err.to_string().contains("concurrently"),
-                    "provision {READ_ROLE}: {err}"
-                );
-            }
+            // One test at a time. YugabyteDB refuses the lock (`0A000`, preview
+            // flag off as in production); its suite runs one test at a time.
+            let lock = if is_yugabyte() {
+                ""
+            } else {
+                "SELECT pg_advisory_xact_lock(424242);"
+            };
+            let sql = format!(
+                "BEGIN; {lock} \
+                 DO $$ BEGIN \
+                   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{READ_ROLE}') THEN \
+                     CREATE ROLE {READ_ROLE} LOGIN PASSWORD '{READ_ROLE_PASSWORD}'; \
+                     ALTER DEFAULT PRIVILEGES IN SCHEMA public \
+                       GRANT SELECT ON TABLES TO {READ_ROLE}; \
+                   END IF; \
+                 END $$; \
+                 COMMIT"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&mut owner)
+                .await
+                .unwrap_or_else(|err| panic!("provision {READ_ROLE}: {err}"));
         })
         .await;
-}
-
-/// Read-only: the role can connect and read every table in `public`, those
-/// the owner creates later included — so nothing is left for
-/// [`provision_read_role`] to write.
-async fn read_role_provisioned(owner: &mut PgConnection) -> bool {
-    let sql = format!(
-        "SELECT EXISTS (SELECT FROM pg_roles r WHERE r.rolname = '{READ_ROLE}' \
-           AND has_database_privilege(r.oid, '{TARGET_DB}', 'CONNECT') \
-           AND has_schema_privilege(r.oid, 'public', 'USAGE') \
-           AND NOT EXISTS (SELECT FROM pg_class c \
-             WHERE c.relnamespace = 'public'::regnamespace \
-               AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
-               AND NOT has_table_privilege(r.oid, c.oid, 'SELECT')) \
-           AND EXISTS (SELECT FROM pg_default_acl d \
-             JOIN pg_namespace n ON n.oid = d.defaclnamespace \
-             JOIN pg_roles o ON o.oid = d.defaclrole \
-             WHERE n.nspname = 'public' AND o.rolname = '{TARGET_USER}' \
-               AND d.defaclobjtype = 'r' \
-               AND array_to_string(d.defaclacl, ',') LIKE '%{READ_ROLE}=r/%'))"
-    );
-    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .fetch_one(owner)
-        .await
-        .expect("read the role's privileges")
-}
-
-async fn provision_read_role(owner: &mut PgConnection) -> Result<(), sqlx::Error> {
-    let mut tx = owner.begin().await?;
-    if !is_yugabyte() {
-        sqlx::query("SELECT pg_advisory_xact_lock(424242)")
-            .execute(&mut *tx)
-            .await?;
-        if read_role_provisioned(&mut tx).await {
-            return Ok(());
-        }
-    }
-    for sql in [
-        format!(
-            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{READ_ROLE}') \
-             THEN CREATE ROLE {READ_ROLE} LOGIN PASSWORD '{READ_ROLE_PASSWORD}'; END IF; END $$"
-        ),
-        format!("GRANT CONNECT ON DATABASE {TARGET_DB} TO {READ_ROLE}"),
-        format!("GRANT USAGE ON SCHEMA public TO {READ_ROLE}"),
-        format!(
-            "ALTER DEFAULT PRIVILEGES FOR ROLE {TARGET_USER} IN SCHEMA public \
-             GRANT SELECT ON TABLES TO {READ_ROLE}"
-        ),
-        // Last: from here to the commit, another test's DROP of a table this
-        // rewrote fails.
-        format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {READ_ROLE}"),
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await
 }
 
 /// Wait until the target runs a statement containing `marker` — read off

@@ -33,6 +33,13 @@ queue_heavy_reexec() {
     --label "db-mcp-gateway ${1##*/}" "$@"
 }
 
+# Whether queue_flock works here: both tools are util-linux.
+queue_can_flock() { setpriv --pdeathsig TERM flock --version >/dev/null 2>&1; }
+# Wait for the lock on file descriptor <fd>. In the background, or bash would act
+# on a signal only once it has the lock; and the kernel ends the wait when the
+# script ends, however that comes, or it would go on in the queue.
+queue_flock() { report_spawn setpriv --pdeathsig TERM flock "$1"; }
+
 # How long the current holder has had <lock>: it wrote the holder file on entry.
 queue_held_seconds() {
   local since
@@ -55,8 +62,8 @@ queue_lock() {
     db) fd=9 ;;
     *) echo "queue: unknown lock '$name'" >&2; return 2 ;;
   esac
-  if ! command -v flock >/dev/null 2>&1; then
-    echo "queue: flock(1) not found; running without the $name queue" >&2
+  if ! queue_can_flock; then
+    echo "queue: util-linux's flock(1) and setpriv(1) not found; running without the $name queue" >&2
     return 0
   fi
   if ! lock=$(git rev-parse --git-common-dir 2>/dev/null); then
@@ -70,8 +77,7 @@ queue_lock() {
     printf 'queued: waiting for %.160s, running for %ss, %s more waiting before you (lock %s)\n' \
       "$holder" "$(queue_held_seconds "$lock")" "$(queue_waiters "$lock")" "$lock" >&2
     from=$SECONDS
-    # Not in the foreground: bash would act on a signal only once it has the lock.
-    report_spawn flock "$fd"
+    queue_flock "$fd"
     queue_waited=$((${queue_waited:-0} + SECONDS - from))
   fi
   # Every waiter prints it, and cargo's --config may carry a registry token.

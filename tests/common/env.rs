@@ -10,6 +10,7 @@ use std::num::NonZeroU32;
 use std::sync::OnceLock;
 
 use db_mcp_gateway::state;
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, MySqlPool, PgConnection, PgPool};
 
 /// Five connections: plenty for one test binary's concurrent tests.
@@ -74,8 +75,9 @@ pub fn parse_slot(value: Option<OsString>) -> u32 {
 }
 
 /// The URL `slot` uses in place of `configured`, and the database to create
-/// for it, or none for slot 0. Its name owes nothing to the configured one,
-/// which may be as long as Postgres allows, or need escaping in a URL.
+/// for it, or none for slot 0. Its name holds a hash of the configured one,
+/// which may be as long as Postgres allows, need escaping in a URL, or be
+/// another run's slot.
 pub fn slot_database(configured: &str, slot: u32) -> (String, Option<String>) {
     if slot == 0 {
         return (configured.to_owned(), None);
@@ -83,7 +85,9 @@ pub fn slot_database(configured: &str, slot: u32) -> (String, Option<String>) {
     // The parse error only: the URL holds the password.
     let mut url =
         url::Url::parse(configured).unwrap_or_else(|err| panic!("the state DB URL: {err}"));
-    let database = format!("gateway_slot{slot}");
+    let digest: [u8; 32] = Sha256::digest(url.path()).into();
+    let run = u128::from_be_bytes(*digest.first_chunk().expect("32 bytes hold 16"));
+    let database = format!("dbmcp_{run:032x}_slot{slot}");
     url.set_path(&database);
     (url.into(), Some(database))
 }
