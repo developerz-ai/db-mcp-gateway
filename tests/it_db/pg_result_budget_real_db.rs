@@ -87,10 +87,11 @@ fn resident() -> usize {
 }
 
 /// A call dropped in the middle of a huge row leaves the rest for the reset to
-/// read, and the connection keeps none of it for the next caller.
+/// read, and the connection keeps none of it for the next caller. Alone in its
+/// process, whose memory is what it measures.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[serial_test::parallel(world)]
+#[serial_test::serial(world, state)]
 async fn a_dropped_call_does_not_leave_its_row_in_memory() {
     const ROW: usize = 192 * 1024 * 1024;
     let a = Arc::new(single_connection_adapter().await);
@@ -113,14 +114,6 @@ async fn a_dropped_call_does_not_leave_its_row_in_memory() {
 
     // Served once the connection has been reset, on the same one.
     assert_eq!(run(&a, backend).await.rows, before);
-    // Under `cargo test` others of this process hold memory for a while too.
-    let by = Instant::now() + Duration::from_secs(20);
-    loop {
-        let kept = resident().saturating_sub(base);
-        if kept < ROW / 3 {
-            break;
-        }
-        assert!(Instant::now() < by, "{} MiB kept", kept >> 20);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let kept = resident().saturating_sub(base);
+    assert!(kept < ROW / 3, "{} MiB kept", kept >> 20);
 }

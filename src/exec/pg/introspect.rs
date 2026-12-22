@@ -5,16 +5,13 @@
 use std::time::Duration;
 
 use sqlx::{Executor, PgConnection, Row};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 
 use super::super::adapter::{ExecError, ExecResult};
 use super::cancel::{BackendTag, RequestPrefix};
 use super::error::{Origin, classify};
 use super::tier::TierKind;
-
-/// Bound on the cancel's one round trip, on a connection already acquired.
-const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a cancel waits for a call that is between two of its round trips,
 /// and how often it looks. Up to seven come before the statement runs (a
@@ -99,7 +96,8 @@ pub(super) fn merge_activity(read: ExecResult, write: ExecResult, row_limit: u32
 /// Postgres ignores a cancel of a backend that is idle in its transaction, as
 /// a call's is between two round trips: that one is waited for, not signalled.
 /// A signal can come just too late as well, for a round trip that has ended.
-/// So it is sent until no transaction goes on: it is over, or aborted.
+/// So it is sent until no transaction goes on: it is over, or aborted. What is
+/// not seen to end within [`BETWEEN_TRIPS`] is a timeout.
 pub(super) async fn cancel_request(
     conn: &mut PgConnection,
     origin: &Origin<'_>,
@@ -117,7 +115,7 @@ pub(super) async fn cancel_request(
     let mut signalled = false;
     loop {
         let cancel = conn.fetch_one(sqlx::AssertSqlSafe(sql.as_str()));
-        let row = match timeout(CANCEL_TIMEOUT, cancel).await {
+        let row = match timeout_at(until, cancel).await {
             Ok(row) => row.map_err(|err| classify(err, origin, ""))?,
             Err(_elapsed) => return Err(ExecError::Timeout),
         };
@@ -129,9 +127,6 @@ pub(super) async fn cancel_request(
         signalled |= ran;
         if !goes_on {
             return Ok(signalled);
-        }
-        if Instant::now() >= until {
-            return Ok(ran);
         }
         sleep(LOOK_AGAIN).await;
     }

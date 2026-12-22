@@ -227,6 +227,10 @@ fn an_ambiguous_column_is_offered_from_each_table() {
     assert_eq!(told(&ambiguous, JOINED, &ids[..1]), nothing);
     let sql = "WITH r AS (SELECT 1 AS id) SELECT @id FROM a, b, r";
     assert_eq!(told(&ambiguous, sql, &ids), nothing);
+    // The merged one has values where neither table's has.
+    let sql = "SELECT @id FROM a FULL JOIN b USING (id), c";
+    assert_eq!(told(&ambiguous, sql, &ids), nothing);
+    assert_eq!(told(&no_column(None, "idd"), sql, &ids), nothing);
 }
 
 #[test]

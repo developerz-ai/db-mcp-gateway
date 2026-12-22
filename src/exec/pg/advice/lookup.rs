@@ -98,7 +98,12 @@ pub(super) struct Column {
 /// The relations named like `typed`, and those `schema` — or without one the
 /// database — holds, one more than a list has room for.
 pub(super) fn relations(schema: Option<&str>, typed: &str) -> Vec<String> {
-    let Some(near) = RELATION.named_like(schema, typed) else {
+    // A CTE can have the bare name of a table: who typed a schema is told one.
+    let relation = Object {
+        visible: schema.map_or(RELATION.visible, |_| "false"),
+        ..RELATION
+    };
+    let Some(near) = relation.named_like(schema, typed) else {
         return Vec::new();
     };
     let within = schema.and_then(literal);
@@ -110,7 +115,7 @@ pub(super) fn relations(schema: Option<&str>, typed: &str) -> Vec<String> {
     );
     let listed = Object {
         kind: "listed",
-        ..RELATION
+        ..relation
     };
     vec![near, listed.usable(&candidates, MAX_LISTED + 1)]
 }
@@ -217,8 +222,8 @@ fn entry(row: &PgRow) -> Result<Entry, sqlx::Error> {
 }
 
 /// The `oid` of the table a statement calls `relation`. A bare name is the one
-/// the search path finds or, when that is another role's, the only one of the
-/// name there is.
+/// the search path finds or, when that is another role's and none is set, the
+/// only one of the name there is: `pg_catalog` is searched without a path too.
 fn resolved(relation: &[Name]) -> Option<String> {
     let tables = "pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND c.relname =";
@@ -230,7 +235,8 @@ fn resolved(relation: &[Name]) -> Option<String> {
             literal(&schema.text)?
         )),
         [table] => Some(format!(
-            "coalesce(to_regclass(quote_ident({name}))::oid, \
+            "coalesce(CASE WHEN current_schemas(false) <> '{{}}' \
+                 THEN to_regclass(quote_ident({name}))::oid END, \
                (SELECT min(c.oid) FROM {tables} {name} HAVING count(*) = 1 AND bool_and({usable})))",
             name = literal(&table.text)?
         )),

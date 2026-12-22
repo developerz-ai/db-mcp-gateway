@@ -208,7 +208,10 @@ fn fit_rows(
     for (index, row) in rows.iter_mut().enumerate() {
         let cells = row.get_mut(whole..).unwrap_or_default();
         let row_replaced = cell_cap.map_or(0, |cell_cap| cap_cells(cells, cell_cap));
-        used = used.saturating_add(json_len(row)).saturating_add(1);
+        // The `null` a cut puts for a cursor is longer than `"0"`.
+        let cursor = row.iter().take(whole).map(json_len);
+        let more: usize = cursor.map(|bytes| 4_usize.saturating_sub(bytes)).sum();
+        used = used.saturating_add(json_len(row)).saturating_add(1 + more);
         if used > cap + 1 {
             keep = index;
             break;

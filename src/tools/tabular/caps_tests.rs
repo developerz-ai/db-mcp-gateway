@@ -164,6 +164,25 @@ fn max_cell_bytes_leaves_the_cursor_of_a_redis_page_whole() {
     assert!(kept[0][0].get(CELL_MARKER).is_some(), "{kept:?}");
 }
 
+/// Cut, a page has `null` where its cursor was, one byte more than `"0"`: it
+/// is what is sent that keeps to `max_bytes`.
+#[test]
+fn a_cut_redis_page_keeps_to_max_bytes_without_its_cursor() {
+    let columns = ["next_cursor", "key"].map(str::to_owned);
+    for cap in 2..60 {
+        let caps = ByteCaps {
+            max_bytes: max_bytes(cap),
+            ..ByteCaps::default()
+        };
+        let page = vec![vec![json!("0"), json!("a")]; 4];
+        let kind = ServerKind::Redis;
+        let (mut kept, mut sizing) = super::shape(page, false, ASKED_10, caps, kind, &columns);
+        sizing.withhold_cursor(kind, &columns, &mut kept);
+        let sent = json!(kept).to_string();
+        assert!(sent.len() <= cap as usize, "{cap}: {sent}");
+    }
+}
+
 /// Rows past the byte cut are dropped before their cells are shaped: only
 /// the returned rows' cells become markers, and only they are counted.
 #[test]

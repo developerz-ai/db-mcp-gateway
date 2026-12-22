@@ -99,31 +99,34 @@ pub(super) async fn ensure_set_algebra_fits(
     if keys.is_empty() {
         return Ok(());
     }
+    let mut keys: Vec<&String> = keys.iter().collect();
+    if name == "SDIFF" {
+        keys.truncate(1);
+    }
+    // A set named twice is in the result once.
+    keys.sort_unstable();
+    keys.dedup();
+    let bound = |numbers: &[i64]| match name {
+        "SINTER" => numbers.iter().copied().min().unwrap_or(0),
+        _ => numbers.iter().fold(0_i64, |sum, n| sum.saturating_add(*n)),
+    };
     let mut pipe = redis::pipe();
-    for key in keys {
+    for key in &keys {
         pipe.cmd("SCARD").arg(key);
     }
     let sizes: Vec<i64> = pipe.query_async(conn).await?;
-    let mut bounding: Vec<(&String, i64)> = keys.iter().zip(sizes).collect();
-    match name {
-        "SUNION" => {}
-        "SINTER" => {
-            bounding.sort_by_key(|(_, size)| *size);
-            bounding.truncate(1);
-        }
-        _ => bounding.truncate(1),
-    }
-    let members = total(bounding.iter().map(|(_, size)| *size));
+    let members = bound(&sizes);
     if members > i64::from(row_limit) {
         return Err(BoundError::Refused(format!(
             "`{name}` could return up to {members} members, past this call's row limit of \
              {row_limit}; read the sets with SSCAN, or count with SINTERCARD"
         )));
     }
-    // Only now: the server walks every member it weighs (`SAMPLES 0`), and
-    // these are within the row limit.
+    // Only sets within the row limit: the server walks every member it weighs
+    // (`SAMPLES 0`).
     let mut pipe = redis::pipe();
-    for (key, _) in bounding {
+    let small = |size: i64| size <= i64::from(row_limit);
+    for (key, _) in keys.iter().zip(sizes).filter(|(_, size)| small(*size)) {
         pipe.cmd("MEMORY")
             .arg("USAGE")
             .arg(key)
@@ -141,7 +144,9 @@ pub(super) async fn ensure_set_algebra_fits(
         }
         Err(err) => return Err(err.into()),
     };
-    let bytes = total(weights.into_iter().flatten());
+    // A set that is not there weighs nothing.
+    let weights: Vec<i64> = weights.into_iter().map(Option::unwrap_or_default).collect();
+    let bytes = bound(&weights);
     if bytes > byte_budget() {
         return Err(BoundError::Refused(format!(
             "`{name}` could return all of {bytes} bytes of members, too large for any answer \
@@ -149,8 +154,4 @@ pub(super) async fn ensure_set_algebra_fits(
         )));
     }
     Ok(())
-}
-
-fn total(numbers: impl Iterator<Item = i64>) -> i64 {
-    numbers.fold(0, i64::saturating_add)
 }

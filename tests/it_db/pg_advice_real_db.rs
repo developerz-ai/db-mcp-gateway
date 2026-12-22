@@ -420,6 +420,11 @@ async fn a_name_is_found_however_many_the_catalog_holds() {
         ("SELECT * FROM zzinvoices", "back.zzinvoices"),
         ("SELECT * FROM public.zzinvoices", "back.zzinvoices"),
         ("SELECT * FROM archived_zzorders", "zzorders"),
+        // Bare it would be the CTE.
+        (
+            "WITH zzorders AS (SELECT 1) SELECT * FROM public.zzordres",
+            "public.zzorders",
+        ),
         ("SELECT ruond(1.5)", "round"),
         // Its own table is no CTE to it.
         (
@@ -580,8 +585,9 @@ async fn a_refused_write_is_answered_from_the_table_it_named() {
     let database = OwnDatabase::open(&[
         "CREATE SCHEMA sales; CREATE SCHEMA shut; GRANT USAGE ON SCHEMA sales TO $r; \
          CREATE TABLE sales.orders (net_total int); CREATE TABLE public.orders (gross_total int); \
+         CREATE TABLE sales.pg_class (note text); \
          CREATE TABLE sales.bills (email text); CREATE TABLE shut.notes (email text)",
-        "DO $$ BEGIN EXECUTE format('ALTER ROLE %I IN DATABASE %I SET search_path = sales', \
+        "DO $$ BEGIN EXECUTE format('ALTER ROLE %I IN DATABASE %I SET search_path = sales, pg_catalog', \
            current_user, current_database()); END $$",
     ])
     .await;
@@ -593,12 +599,14 @@ async fn a_refused_write_is_answered_from_the_table_it_named() {
         )
     };
     let unknown = write("UPDATE orders SET totla = 1").await;
+    let shadowed = write("UPDATE pg_class SET relnme = 'x'").await;
     let single = write("UPDATE bills SET emial = 'x'").await;
     let shut = "UPDATE bills b SET email = n.email FROM shut.notes n WHERE b.emial = 'x'";
     let shut = write(shut).await;
     let relation = write("UPDATE ordesr SET x = 1").await;
     database.close().await;
     assert_eq!(unknown, (vec![], None), "either table could be meant");
+    assert_eq!(shadowed, unknown, "sales has a pg_class of its own");
     assert_eq!(single.0, ["email"], "{single:?}");
     assert_eq!(shut.0, ["b.email"], "{shut:?}");
     assert_eq!(
