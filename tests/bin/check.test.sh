@@ -7,8 +7,9 @@
 #                grading the rest and still reaches a verdict (exit 0).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-# Logs go where the caller's own setting says; here they belong in the fixture.
-unset CARGO_TARGET_DIR
+# The caller's own settings win, and bin/ci, which runs this file, has some: here
+# logs belong in the fixture, and the number of build jobs is under test.
+unset CARGO_TARGET_DIR CARGO_BUILD_JOBS
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
