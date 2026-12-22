@@ -5,6 +5,8 @@ use tokio::io::AsyncRead;
 
 use super::*;
 use crate::exec::adapter::MAX_RESULT_BYTES;
+use crate::exec::answer_memory::LARGEST_SENT_BYTES;
+use crate::mcp::answer::AnswerText;
 use crate::transport::bounds::MCP_TIMEOUT;
 
 const DATA: u8 = 0;
@@ -115,7 +117,12 @@ fn a_connection_outlasts_the_slowest_other_answer_on_it() {
         bytes_per_second,
         wind_down,
     } = Deadlines::default();
-    let read = Duration::from_secs(MAX_RESULT_BYTES as u64 / u64::from(bytes_per_second));
+    // Quotes alone, as many as their JSON, `\"` each, may be. Sent is `\\\"`.
+    let mut largest = AnswerText::default();
+    largest.push_value("\"".repeat(MAX_RESULT_BYTES / 2).into());
+    let (sent, _) = largest.into_frames();
+    assert!(sent <= LARGEST_SENT_BYTES, "{sent}");
+    let read = Duration::from_secs(sent as u64 / u64::from(bytes_per_second));
     assert!(wind_down > MCP_TIMEOUT + stall + read, "{wind_down:?}");
 }
 

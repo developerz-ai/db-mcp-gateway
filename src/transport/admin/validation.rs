@@ -7,15 +7,20 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::config::ConfigFile;
+use crate::exec::answer_memory::AnswerMemory;
 use crate::state::permissions::RepoError;
 
 use super::error::AdminError;
 
 /// A body the JSON extractor refused, surfaced in the stable admin envelope
 /// instead of Axum's default: `payload_too_large` (413) past the route's
-/// byte bound, `invalid_request` (400) for anything malformed.
+/// byte bound, `invalid_request` (400) for anything malformed. One there was no
+/// memory for, which is charged as it is read, is neither.
 pub(super) fn invalid_body(rejection: &JsonRejection, request_id: &str) -> AdminError {
-    let error = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+    let refused = AnswerMemory::current().and_then(|memory| memory.refused());
+    let error = if let Some(full) = refused {
+        AdminError::no_memory(full)
+    } else if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         AdminError::payload_too_large()
     } else {
         AdminError::invalid("invalid JSON body")
@@ -147,8 +152,12 @@ pub(super) fn is_conflict(err: &RepoError) -> bool {
 }
 
 /// Map a store failure: a deadlock or serialization abort is a retryable
-/// `conflict`; everything else is a redacted `internal`.
+/// `conflict`, more rows than there is memory for a refusal; everything else
+/// is a redacted `internal`.
 pub(super) fn store_error(stage: &'static str, err: RepoError, request_id: &str) -> AdminError {
+    if let RepoError::NoMemory(full) = err {
+        return AdminError::no_memory(full).with_request_id(request_id);
+    }
     if is_conflict(&err) {
         return AdminError::conflict("concurrent admin change; retry").with_request_id(request_id);
     }

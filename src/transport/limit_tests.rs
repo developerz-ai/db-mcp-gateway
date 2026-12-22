@@ -1,13 +1,18 @@
 use std::time::Duration;
 
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::middleware::from_fn_with_state;
+use axum::routing::get;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::*;
 use crate::audit::drain::DetachedTasks;
 use crate::audit::stream::StreamSinks;
 use crate::auth::{IdentityKind, SessionId};
-use crate::exec::answer_memory::Full;
+use crate::exec::answer_memory::{AnswerMemory, Full};
 use crate::tools::RequestContext;
 use crate::tools::audit_dispatch::{AuditHeader, AuditStore, Upstream, audit_dispatch};
 
@@ -168,6 +173,38 @@ async fn a_share_outlives_a_reload_of_the_cap_while_an_answer_has_some_of_it() {
     assert_eq!(answer_for(2).await.hold(BUDGET / 4), Ok(()));
 }
 
+fn caller() -> Identity {
+    Identity {
+        session_id: SessionId::new(),
+        user_sub: "caller".into(),
+        user_email: "caller@example.com".into(),
+        groups: Vec::new(),
+        issued_at: chrono::Utc::now(),
+        kind: IdentityKind::Sso,
+    }
+}
+
+/// A tool's answer is charged no more than the largest there is, 40 MiB, and
+/// always fits its caller's half. An admin's is charged all it is.
+#[tokio::test]
+async fn only_a_tools_answer_is_charged_less_than_it_is() {
+    let fits = || async {
+        let memory = AnswerMemory::current().expect("a caller");
+        memory.hold(60 * 1024 * 1024).is_ok().to_string()
+    };
+    let limiter = ConcurrencyLimiter::with_limits(4, 4, 16).with_mcp_path("/mcp");
+    let app = Router::new()
+        .route("/mcp", get(fits))
+        .route("/admin", get(fits))
+        .layer(from_fn_with_state(Arc::new(limiter), enforce));
+    for (path, expected) in [("/mcp", "true"), ("/admin", "false")] {
+        let request = Request::get(path).extension(caller()).body(Body::empty());
+        let answer = app.clone().oneshot(request.unwrap()).await.unwrap();
+        let body = to_bytes(answer.into_body(), 100).await.unwrap();
+        assert_eq!(body, expected, "{path}");
+    }
+}
+
 async fn held_permits(
     limiter: &ConcurrencyLimiter,
     user_sub: &str,
@@ -200,14 +237,7 @@ async fn a_dropped_call_keeps_its_place_until_its_audit_work_is_done() {
         sinks: &sinks,
         tasks: &tasks,
     };
-    let identity = Identity {
-        session_id: SessionId::new(),
-        user_sub: "caller".into(),
-        user_email: "caller@example.com".into(),
-        groups: Vec::new(),
-        issued_at: chrono::Utc::now(),
-        kind: IdentityKind::Sso,
-    };
+    let identity = caller();
     let request = RequestContext {
         ip: None,
         agent_client: None,

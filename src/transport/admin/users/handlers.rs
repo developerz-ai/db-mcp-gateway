@@ -91,9 +91,9 @@ pub async fn list(
         .repo
         .list_users(page)
         .await
-        .map_err(|err| internal("list_users", err, &actor.request_id))?;
+        .map_err(|err| store_error("list_users", err, &actor.request_id))?;
     let users: Vec<_> = users.into_iter().map(UserResponse::from).collect();
-    Ok(charged(&users, &actor.request_id).unwrap_or_else(|refused| *refused))
+    charged(users, &actor.request_id)
 }
 
 pub async fn get_one(

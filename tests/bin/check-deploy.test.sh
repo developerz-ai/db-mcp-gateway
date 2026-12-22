@@ -47,12 +47,13 @@ check() {
 }
 
 check || fail "bin/check-deploy failed: $(<"$work/out")"
-[[ $(wc -l < "$work/calls") == 26 ]] || fail "expected 26 docker runs: $(<"$work/calls")"
+[[ $(wc -l < "$work/calls") == 27 ]] || fail "expected 27 docker runs: $(<"$work/calls")"
 while IFS= read -r call; do
   [[ $call =~ \ [^\ ]+:[^\ ]+@sha256:[0-9a-f]{64}( |$) ]] || fail "image not pinned by digest: $call"
   [[ $call == *kubeconform* || $call == *'/deploy:ro '* ]] || fail "deploy/ not mounted read-only: $call"
 done < "$work/calls"
-for stage in 'promtool prom/prometheus' '-w /deploy/prometheus --entrypoint promtool' 'test rules rules.test.yaml' \
+for stage in 'promtool prom/prometheus' '-w /deploy/prometheus --entrypoint promtool prom/prometheus:v2' \
+  '-w /deploy/prometheus --entrypoint promtool prom/prometheus:v3' 'test rules rules.test.yaml' \
   '--set networkPolicy.ingress.gatewayFrom=null' '--set networkPolicy.ingress.gatewayFrom=all' '--set tls.certManager.dnsNames=null' \
   '--set tls=null' '--set networkPolicy=null' '--set configCheck=null' '--set tolerations=null' 'lint --strict /deploy/helm/db-mcp-gateway -f /deploy/helm/db-mcp-gateway/ci/full-values.yaml' \
   'template db-mcp-gateway' 'kustomize /deploy/kustomize/base' '-strict'; do

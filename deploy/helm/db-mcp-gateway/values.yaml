@@ -30,13 +30,13 @@ config: |
 
 # Check `config` before it is rolled out: a hook Job runs the release's own
 # image with `--check`, the same environment, the same `secretMounts` and the TLS
-# Secret, if it is there yet. A key this image does not know, a reference that
-# does not resolve, a missing secret or a certificate that does not load then
-# fails `helm upgrade` instead of the new pods. So does a mistake
-# that a pod still boots with, and logs as a `WARN`, until 3.0 refuses it: a
-# release that runs can fail its next upgrade once this is on. Run `--check` on
-# its config first. Off by default: it adds a pod to every install and upgrade.
-# (Argo CD runs it as a PreSync hook.)
+# Secret (cert-manager's may still be missing: that is a warning). A key this
+# image does not know, a reference that does not resolve, a missing secret or a
+# certificate that does not load then fails `helm upgrade` instead of the new
+# pods. So does a mistake that a pod still boots with, and logs as a `WARN`,
+# until 3.0 refuses it: a release that runs can fail its next upgrade once this
+# is on. Run `--check` on its config first. Off by default: it adds a pod to
+# every install and upgrade. (Argo CD runs it as a PreSync hook.)
 configCheck:
   enabled: false
   timeoutSeconds: 120
@@ -151,6 +151,8 @@ resources:
     # (spec 03, Resource safety).
     memory: 512Mi
 
+# `null` for either section leaves it out, for a platform that fills it in
+# (OpenShift). Anywhere else the pods then run without these limits.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -176,11 +178,11 @@ affinity: {}
 topologySpreadConstraints: []
 priorityClassName: ""
 
-# With a single replica `minAvailable: 1` would block every node drain: there the
-# budget says `maxUnavailable: 1` instead. Any other value is used as given.
+# Unset, `minAvailable` is 1, or with a single replica `maxUnavailable: 1`, since
+# a floor of 1 would block every node drain there. A value set here is used as given.
 podDisruptionBudget:
   enabled: true
-  minAvailable: 1
+  # minAvailable: 1
 
 autoscaling:
   enabled: false

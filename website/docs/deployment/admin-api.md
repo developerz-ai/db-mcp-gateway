@@ -86,6 +86,8 @@ A request refused before it reaches the admin API — by the bearer check or a [
 | 503 | `unavailable` | The state DB could not say whether the session is valid. `Retry-After: 5`; signing in again does not help |
 | 500 | `internal` | The state DB answered the session check with an error of its own. Look it up in the logs by the request id |
 
+Where there was no memory for the answer, `message` says what helps. Retry; if it stays so, ask a list for less with `limit`, or raise `ANSWER_MEMORY_MIB` for an export or a diff. One caller gets half of it: at the default 96, about 24,000 grants in an export, or 14,000 on each side of a diff.
+
 ## Pagination
 
 `GET` on `/users`, `/databases` and `/grants` takes `?limit=&offset=`. `limit` defaults to `100` and is clamped to `1..=1000`; `offset` defaults to `0`. The body is a bare JSON array — no total, no cursor. Advance `offset` by the number of rows received, and stop when a page comes back shorter than the **clamped** limit (`min(limit, 1000)`): a `limit=2000` request returns at most 1000 rows, and a full 1000-row page is not the end. On `/users` and `/databases` an unknown query parameter is ignored, with a `WARN` log line that counts it but does not repeat it, as it could be a pasted credential, so watch for a misspelt `offset`: it returns the first page for ever. 3.0 will refuse it. On `/grants` and `/audit/calls`, where a misspelt filter would answer everyone's rows, it is `400 invalid_request` already. Order is stable: users and grants by `(created_at, id)`, databases by `(server, db_name)`.

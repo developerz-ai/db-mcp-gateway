@@ -163,57 +163,75 @@ fn the_rendered_chart_keeps_the_probe_contract() {
 }
 
 /// Values that 2.x has rendered since before the chart named a health port: the
-/// entry stands once, and the probes ask a port that surely answers them.
+/// entry stands once, and the probes ask the metrics port where it answers the
+/// kubelet, else the gateway's.
 #[test]
 fn extra_env_replaces_what_the_chart_sets() {
-    let bind = "extraEnv[0].name=METRICS_BIND,extraEnv[0].value=127.0.0.1:9191";
-    let Some(manifests) = rendered("full-values.yaml", &[bind]) else {
-        return;
-    };
-    let pod = &of_kind(&manifests, "Deployment")["spec"]["template"]["spec"];
-    let gateway = &pod["containers"][0];
-    let env = gateway["env"].as_array().unwrap();
-    let binds: Vec<_> = env.iter().filter(|e| e["name"] == "METRICS_BIND").collect();
-    assert_eq!(binds.len(), 1, "{binds:?}");
-    assert_eq!(binds[0]["value"], "127.0.0.1:9191");
-    for probe in ["startupProbe", "livenessProbe"] {
-        let asked = serde_json::json!({"path": "/healthz", "port": "gateway", "scheme": "HTTPS"});
-        assert_eq!(gateway[probe]["httpGet"], asked, "{probe}");
+    let metrics = serde_json::json!({"path": "/healthz", "port": "metrics"});
+    let own = serde_json::json!({"path": "/healthz", "port": "gateway", "scheme": "HTTPS"});
+    for (bind, asked) in [
+        ("0.0.0.0:9090", &metrics),
+        ("[::]:9090", &metrics),
+        ("0.0.0.0:9191", &own),
+        ("127.0.0.1:9090", &own),
+    ] {
+        let set = format!("extraEnv[0].name=METRICS_BIND,extraEnv[0].value={bind}");
+        let Some(manifests) = rendered("full-values.yaml", &[set.as_str()]) else {
+            return;
+        };
+        let pod = &of_kind(&manifests, "Deployment")["spec"]["template"]["spec"];
+        let gateway = &pod["containers"][0];
+        let env = gateway["env"].as_array().unwrap();
+        let binds: Vec<_> = env.iter().filter(|e| e["name"] == "METRICS_BIND").collect();
+        assert_eq!(binds.len(), 1, "{binds:?}");
+        assert_eq!(binds[0]["value"], bind);
+        for probe in ["startupProbe", "livenessProbe"] {
+            assert_eq!(gateway[probe]["httpGet"], *asked, "{bind}: {probe}");
+        }
     }
 }
 
-/// The default floor needs every replica where there is one, and would block
-/// every node drain. A floor the operator chose is kept, whatever it blocks.
+/// A floor of 1 needs every replica where there is one, and would block every
+/// node drain: so not there, unless the operator set it. What is set is kept,
+/// whatever it blocks.
 #[test]
-fn one_replica_can_always_be_evicted() {
+fn a_single_replica_can_be_evicted_unless_a_floor_is_set() {
     // Two replicas, and the field that overlays of 2.x patch.
     let base = yaml("deploy/kustomize/base/pdb.yaml");
     assert_eq!(base["spec"]["minAvailable"], 1);
     const FLOOR: &str = "podDisruptionBudget.minAvailable";
-    for (replicas, floor, kept) in [
-        ("replicaCount=1", "1", false),
-        ("replicaCount=2", "1", true),
-        ("replicaCount=2", "2", true),
-        ("replicaCount=1", "100%", true),
+    let one = Value::from(1);
+    for (set, min, max) in [
+        ("replicaCount=1".to_owned(), Value::Null, &one),
+        ("replicaCount=2".to_owned(), one.clone(), &Value::Null),
         (
-            "autoscaling.enabled=true,autoscaling.minReplicas=1",
-            "1",
-            false,
+            "autoscaling.enabled=true,autoscaling.minReplicas=1".to_owned(),
+            Value::Null,
+            &one,
         ),
-        ("autoscaling.enabled=true,replicaCount=1", "1", true),
+        (
+            "autoscaling.enabled=true,replicaCount=1".to_owned(),
+            one.clone(),
+            &Value::Null,
+        ),
+        (
+            format!("replicaCount=1,{FLOOR}=1"),
+            one.clone(),
+            &Value::Null,
+        ),
+        (format!("replicaCount=1,{FLOOR}=0"), 0.into(), &Value::Null),
+        (
+            format!("replicaCount=2,{FLOOR}=100%"),
+            "100%".into(),
+            &Value::Null,
+        ),
     ] {
-        let set = format!("{replicas},{FLOOR}={floor}");
         let Some(manifests) = rendered("plain-http-values.yaml", &[set.as_str()]) else {
             return;
         };
         let spec = &of_kind(&manifests, "PodDisruptionBudget")["spec"];
-        let (min, max) = (&spec["minAvailable"], &spec["maxUnavailable"]);
-        if kept {
-            let floor = floor.parse::<u64>().map_or(floor.into(), Value::from);
-            assert_eq!((min, max), (&floor, &Value::Null), "{set}");
-        } else {
-            assert_eq!((min, max), (&Value::Null, &1.into()), "{set}");
-        }
+        assert_eq!(spec["minAvailable"], min, "{set}");
+        assert_eq!(spec["maxUnavailable"], *max, "{set}");
     }
 }
 
@@ -221,10 +239,10 @@ fn one_replica_can_always_be_evicted() {
 /// it must never be sent the gateway's traffic.
 #[test]
 fn the_config_check_runs_what_the_deployment_runs() {
-    // As long as a name may be, and what it would be cut to for the check.
-    let name = format!("fullnameOverride={}-config-check", "a".repeat(50));
-    let set = ["configCheck.enabled=true", name.as_str()];
-    let Some(manifests) = rendered("full-values.yaml", &set) else {
+    // As long as a name may be, and what a cut one becomes with the suffix.
+    let long = format!("{}-config-check", "a".repeat(50));
+    let set = format!("nameOverride={long},fullnameOverride={long}");
+    let Some(manifests) = rendered("full-values.yaml", &[set.as_str()]) else {
         return;
     };
     let job = of_kind(&manifests, "Job");
@@ -242,10 +260,6 @@ fn the_config_check_runs_what_the_deployment_runs() {
         kept.cloned().collect()
     };
     assert_eq!(mounts(check), mounts(gateway));
-    // cert-manager writes the TLS Secret only once the release is installed.
-    let volumes = job["spec"]["template"]["spec"]["volumes"].as_array();
-    let tls = volumes.unwrap().iter().find(|v| v["name"] == "tls");
-    assert_eq!(tls.unwrap()["secret"]["optional"], true);
     let config = |name: &Value| {
         let maps = manifests.iter().filter(|doc| doc["kind"] == "ConfigMap");
         let map = maps.clone().find(|doc| doc["metadata"]["name"] == *name);
@@ -265,6 +279,30 @@ fn the_config_check_runs_what_the_deployment_runs() {
         selector.iter().any(|(key, value)| labels[key] != *value),
         "the check's pod matches the gateway's selector"
     );
+
+    // A second release in the namespace, with a TLS Secret of the operator's.
+    let set = format!(
+        "fullnameOverride={},tls.certManager.enabled=false,tls.secretName=own",
+        "a".repeat(50)
+    );
+    let Some(neighbour) = rendered("full-values.yaml", &[set.as_str()]) else {
+        return;
+    };
+    let other = of_kind(&neighbour, "Job");
+    assert_ne!(
+        volume(other),
+        volume(deployment),
+        "its hook deletes the first one's live config"
+    );
+    let tls = |job: &Value| {
+        let volumes = job["spec"]["template"]["spec"]["volumes"].as_array();
+        let tls = volumes.unwrap().iter().find(|v| v["name"] == "tls");
+        tls.unwrap()["secret"].clone()
+    };
+    // cert-manager writes its Secret only once the release is installed.
+    let own = serde_json::json!({"secretName": "own", "optional": false});
+    assert_eq!(tls(other), own);
+    assert_eq!(tls(job)["optional"], true);
 }
 
 fn assert_restricted(pod: &Value, container: &Value, at: &str) {

@@ -64,7 +64,7 @@ pub async fn list(
         .await
         .map_err(|err| internal("list_databases", err, &actor.request_id))?;
     let databases: Vec<_> = databases.into_iter().map(DatabaseResponse::from).collect();
-    Ok(charged(&databases, &actor.request_id).unwrap_or_else(|refused| *refused))
+    charged(databases, &actor.request_id)
 }
 
 pub async fn get_one(

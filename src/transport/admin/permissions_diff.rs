@@ -7,13 +7,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value as JsonValue, json};
 
 use crate::config::schema::{GrantScope, Subject};
 use crate::config::{Action, Constraints, Grant};
+use crate::exec::answer_memory::{AnswerMemory, Full};
+use crate::exec::weight::buffer;
 
-use super::grant_view::{constraints_json, subject_json};
+use super::grant_view::{Each, Unusable, constraints_json, subject_json};
 
 /// `{"group": …}` or `{"user": …}`.
 #[derive(Debug, Clone, Deserialize)]
@@ -128,35 +131,113 @@ pub(super) fn desired_entry(doc: DocGrant) -> Result<Entry, String> {
     Ok(entry(&subject, &grant))
 }
 
-/// `{add, remove, change, unchanged}`.
-pub(super) fn diff(current: Vec<Entry>, desired: Vec<Entry>) -> JsonValue {
-    let (current, desired) = (group(current), group(desired));
-    let mut add = Vec::new();
-    let mut change = Vec::new();
-    let mut unchanged = 0usize;
-    for (key, want) in &desired {
-        match current.get(key) {
-            None => add.extend(want.iter().map(|body| render(key, body))),
-            Some(have) if have == want => unchanged += want.len(),
-            Some(have) => change.push(json!({
-                "key": render_key(key),
-                "current": have.iter().map(render_body).collect::<Vec<_>>(),
-                "desired": want.iter().map(render_body).collect::<Vec<_>>(),
-            })),
-        }
+/// One grant of a desired document as it is read: an entry, or what is wrong
+/// with it. There is no reading on where there is no memory for more.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "DocGrant")]
+pub struct Desired(pub(super) Result<Entry, String>);
+
+impl TryFrom<DocGrant> for Desired {
+    type Error = &'static str;
+
+    fn try_from(doc: DocGrant) -> Result<Self, Self::Error> {
+        let entry = desired_entry(doc);
+        let bytes = entry.as_ref().map_or(ENTRY_BYTES, entry_bytes);
+        AnswerMemory::charge(bytes).map_err(|_| "no memory for the document")?;
+        Ok(Self(entry))
     }
-    let remove: Vec<_> = current
-        .iter()
-        .filter(|(key, _)| !desired.contains_key(*key))
-        .flat_map(|(key, bodies)| bodies.iter().map(move |body| render(key, body)))
-        .collect();
-    json!({ "add": add, "remove": remove, "change": change, "unchanged": unchanged })
 }
 
-fn group(entries: Vec<Entry>) -> BTreeMap<Key, Vec<Body>> {
-    let mut grouped: BTreeMap<Key, Vec<Body>> = BTreeMap::new();
+/// What an entry takes beside its texts, in a list and then among the
+/// [`Grouped`], by the allocator.
+const ENTRY_BYTES: usize = 720;
+/// And each name it lists: in a tree a little more than its place.
+const LISTED_BYTES: usize = 32;
+
+fn entry_bytes((key, body): &Entry) -> usize {
+    let (Subject::Group(subject) | Subject::User(subject)) = &key.subject;
+    let texts = [subject, &key.server, &key.database].map(|text| buffer(text.capacity()));
+    let listed = |name: &String| LISTED_BYTES + buffer(name.capacity());
+    let namespaces = match &body.scope {
+        Some(Scope::Namespaces(names)) => names.iter().map(listed).sum(),
+        _ => 0,
+    };
+    let except: usize = body.except.iter().map(listed).sum();
+    ENTRY_BYTES + texts.iter().sum::<usize>() + except + namespaces
+}
+
+pub(super) fn charged_entry(entry: Entry) -> Result<Entry, Full> {
+    AnswerMemory::charge(entry_bytes(&entry))?;
+    Ok(entry)
+}
+
+type Grouped = BTreeMap<Key, Vec<Body>>;
+
+/// `{add, remove, change, unchanged, unusable}`.
+pub(super) struct Diff {
+    current: Grouped,
+    desired: Grouped,
+    unusable: Vec<Unusable>,
+}
+
+impl Diff {
+    pub(super) fn new(current: Vec<Entry>, desired: Vec<Entry>, unusable: Vec<Unusable>) -> Self {
+        Self {
+            current: group(current),
+            desired: group(desired),
+            unusable,
+        }
+    }
+}
+
+impl Serialize for Diff {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            current,
+            desired,
+            unusable,
+        } = self;
+        let both = desired
+            .iter()
+            .filter_map(|(key, want)| Some((key, current.get(key)?, want)));
+        let change = both.clone().filter(|(_, have, want)| have != want);
+        let change = change.map(|(key, have, want)| Change {
+            key: render_key(key),
+            current: Each(have.iter().map(render_body)),
+            desired: Each(want.iter().map(render_body)),
+        });
+        let unchanged = both.filter(|(_, have, want)| have == want);
+        let unchanged: usize = unchanged.map(|(_, _, want)| want.len()).sum();
+        let mut out = serializer.serialize_map(Some(5))?;
+        out.serialize_entry("add", &Each(only_in(desired, current)))?;
+        out.serialize_entry("remove", &Each(only_in(current, desired)))?;
+        out.serialize_entry("change", &Each(change))?;
+        out.serialize_entry("unchanged", &unchanged)?;
+        out.serialize_entry("unusable", unusable)?;
+        out.end()
+    }
+}
+
+#[derive(Serialize)]
+struct Change<C, D> {
+    key: JsonValue,
+    current: C,
+    desired: D,
+}
+
+/// The grants of `one` whose key `other` does not have.
+fn only_in(one: &Grouped, other: &Grouped) -> impl Iterator<Item = JsonValue> + Clone {
+    one.iter()
+        .filter(|(key, _)| !other.contains_key(*key))
+        .flat_map(|(key, bodies)| bodies.iter().map(move |body| render(key, body)))
+}
+
+fn group(entries: Vec<Entry>) -> Grouped {
+    let mut grouped = Grouped::new();
     for (key, body) in entries {
-        grouped.entry(key).or_default().push(body);
+        // Mostly one, where a `Vec` left to itself has room for four.
+        let bodies = grouped.entry(key);
+        bodies.or_insert_with(|| Vec::with_capacity(1)).push(body);
     }
     grouped.values_mut().for_each(|bodies| bodies.sort());
     grouped
@@ -197,91 +278,5 @@ fn render(key: &Key, body: &Body) -> JsonValue {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::grant_view::{Origin, grant_json};
-    use super::*;
-
-    fn e(subject: Subject, db: &str, row_limit: Option<u32>) -> Entry {
-        let constraints = Constraints {
-            row_limit,
-            ..Constraints::default()
-        };
-        entry(
-            &subject,
-            &Grant::new("s", db, Action::QueryRead, constraints),
-        )
-    }
-
-    #[test]
-    fn diff_reports_adds_removes_changes_and_unchanged() {
-        let g = || Subject::Group("g".into());
-        let u = || Subject::User("u".into());
-        let current = vec![
-            e(g(), "app", None),
-            e(g(), "old", None),
-            e(u(), "app", Some(5)),
-        ];
-        let desired = vec![
-            e(g(), "app", None),
-            e(g(), "new", None),
-            e(u(), "app", Some(1)),
-        ];
-        let out = diff(current, desired);
-        assert_eq!(out["unchanged"], 1);
-        assert_eq!(out["add"][0]["database"], "new");
-        assert_eq!(out["remove"][0]["database"], "old");
-        assert_eq!(out["change"][0]["key"]["subject"]["user"], "u");
-        assert_eq!(
-            out["change"][0]["current"][0]["constraints"]["row_limit"],
-            5
-        );
-        assert_eq!(
-            out["change"][0]["desired"][0]["constraints"]["row_limit"],
-            1
-        );
-    }
-
-    /// An exported cluster grant posts back as it is, and only what its scope
-    /// reaches is compared, not the order it was written in.
-    #[test]
-    fn a_cluster_grant_round_trips_and_compares_its_scope() {
-        let subject = Subject::Group("ops".into());
-        let scoped = |scope: GrantScope| {
-            let mut grant = Grant::new("k", "", Action::ClusterRead, Constraints::default());
-            grant.scope = Some(scope);
-            grant
-        };
-        let namespaces =
-            |names: &[&str]| GrantScope::Namespaces(names.iter().map(|n| (*n).into()).collect());
-        let compare = |current: &Grant, desired: &Grant| {
-            let exported = grant_json(Origin::Yaml, &subject, desired, Utc::now());
-            let doc: DocGrant = serde_json::from_value(exported).unwrap();
-            diff(
-                vec![entry(&subject, current)],
-                vec![desired_entry(doc).unwrap()],
-            )
-        };
-        let two = scoped(namespaces(&["a", "b"]));
-        for same in [&two, &scoped(namespaces(&["b", "a"]))] {
-            let out = compare(&two, same);
-            assert_eq!(out["unchanged"], 1, "{out}");
-        }
-        let out = compare(&two, &scoped(GrantScope::ClusterWide));
-        let change = &out["change"][0];
-        assert_eq!(
-            change["current"][0]["scope"],
-            json!({ "namespaces": ["a", "b"] })
-        );
-        assert_eq!(change["desired"][0]["scope"], "cluster_wide", "{out}");
-    }
-
-    #[test]
-    fn desired_subject_must_be_exactly_one() {
-        let doc: DocGrant = serde_json::from_value(json!({
-            "subject": { "group": "g", "user": "u" },
-            "server": "s", "database": "*", "action": "query_read",
-        }))
-        .unwrap();
-        assert!(desired_entry(doc).is_err());
-    }
-}
+#[path = "permissions_diff_tests.rs"]
+mod tests;

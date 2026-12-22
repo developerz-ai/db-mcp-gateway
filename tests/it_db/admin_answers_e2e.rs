@@ -6,12 +6,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use db_mcp_gateway::auth::jwt;
+use db_mcp_gateway::exec::answer_memory::{AnswerBudget, Full};
+use db_mcp_gateway::state::permissions::pg::export::all_live_grants;
 use db_mcp_gateway::state::permissions::{
     LiveGrant, Page, PermissionsDatabase, PermissionsGrant, PermissionsRepo, PermissionsUser,
     RepoError,
 };
 use reqwest::StatusCode;
 use serde_json::json;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::admin_o10_support::{ADMIN_GROUP, O10, YAML, unique};
@@ -40,20 +43,34 @@ async fn a_large_answer_is_charged_and_refused_before_it_is_audited() {
     let long = json!({ "note": "x".repeat(LARGE) });
     h.wildcard_grant(user_id, long).await;
 
+    let offset = offset_of_the_newest_user(&h.pool).await;
+    let users = format!("/admin/v1/users?limit=1000&offset={offset}");
     let grants = format!("/admin/v1/grants?user_id={user_id}");
+    // The document of before: next to nothing to say about it.
+    let desired: Vec<_> = (0..500)
+        .map(|n| {
+            json!({ "subject": { "group": format!("o10-{n}") }, "server": "prod",
+                    "database": "app", "action": "query_read" })
+        })
+        .collect();
     for (path, body) in [
-        ("/admin/v1/users?limit=1000", None),
+        (users.as_str(), None),
         (&grants, None),
         ("/admin/v1/permissions/export", None),
-        ("/admin/v1/permissions/diff", Some(json!({ "grants": [] }))),
+        (
+            "/admin/v1/permissions/diff",
+            Some(json!({ "grants": desired })),
+        ),
     ] {
         let (status, answer) = match body {
             None => h.get(path).await,
             Some(body) => h.post(path, &body).await,
         };
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}: {answer}");
-        let error = json!({ "category": "rate_limited", "code": "concurrency_limit_exceeded" });
-        assert_eq!(answer["error"], error, "{path}");
+        let error = &answer["error"];
+        assert_eq!(error["category"], "rate_limited", "{path}: {answer}");
+        assert_eq!(error["code"], "concurrency_limit_exceeded", "{path}");
+        assert!(error["message"].is_string(), "{path}: {answer}");
         assert!(answer["request_id"].is_string(), "{path}: {answer}");
     }
     assert_eq!(h.admin_reads("admin.permissions_export").await, 0);
@@ -70,6 +87,38 @@ async fn a_large_answer_is_charged_and_refused_before_it_is_audited() {
     assert_eq!(written.status(), StatusCode::OK);
     assert!(written.text().await.expect("the row").len() > LARGE);
     h.cleanup().await;
+}
+
+/// Where a page of 1000 begins that has the newest user in it, however many
+/// others have left in the store, or take out of it meanwhile.
+async fn offset_of_the_newest_user(pool: &PgPool) -> u32 {
+    let sql = "SELECT count(*) FROM permissions_users WHERE deleted_at IS NULL";
+    let users: i64 = sqlx::query_scalar(sql).fetch_one(pool).await.expect(sql);
+    u32::try_from(users).expect("a count").saturating_sub(500)
+}
+
+/// They are charged as they arrive: a store there is no memory for is not read
+/// to its end, and then found to be too large.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn rows_there_is_no_memory_for_are_refused_by_the_store() {
+    let mut h = O10::spawn().await;
+    let (user_id, _) = h.user("o10-rows", &["g".repeat(LARGE).as_str()]).await;
+    let long = json!({ "note": "x".repeat(LARGE) });
+    h.wildcard_grant(user_id, long).await;
+
+    let budget = AnswerBudget::new(0);
+    let call = || budget.uncapped(&budget.share());
+    let page = Page::new(Some(1000), Some(offset_of_the_newest_user(&h.pool).await));
+    let users = call().scope(h.repo.list_users(page)).await;
+    let grants = call().scope(all_live_grants(&h.pool)).await;
+    h.cleanup().await;
+    for read in [users.map(|rows| rows.len()), grants.map(|rows| rows.len())] {
+        assert!(
+            matches!(read, Err(RepoError::NoMemory(Full::Caller))),
+            "{read:?}"
+        );
+    }
 }
 
 /// A store with a defect, for the one answer that no handler makes.

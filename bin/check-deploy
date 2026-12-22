@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bin/check-deploy — validate deploy/ with the real tools, each a digest-pinned
 # image (Docker only, no Rust): `promtool check rules` and the rule unit tests
-# (rules.test.yaml), `helm lint --strict` on the chart with every optional
+# (rules.test.yaml, by Prometheus 2 and 3), `helm lint --strict` on the chart with every optional
 # template on (ci/full-values.yaml), the values the chart must refuse to
 # render, and kubeconform --strict on the rendered chart, the chart with each
 # top-level key of values.yaml set to null, and the rendered kustomize base. CI's `deploy` job runs exactly this. The
@@ -10,6 +10,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PROMTOOL=prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3
+# Its range windows are open on the left: a sample fewer than version 2 has.
+PROMTOOL_3=prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
 HELM=alpine/helm:3.16.4@sha256:9b25e60ae264940b276e32866d37e3088e70c4e2d1784b964dc3f90346281a74
 KUBECTL=registry.k8s.io/kubectl:v1.31.0@sha256:99b37df34bc4f99ee322521d4c85cb98c1ceb8f70ff0618bef84eec9fe1ebc20
 KUBECONFORM=ghcr.io/yannh/kubeconform:v0.6.7@sha256:0925177fb05b44ce18574076141b5c3d83235e1904d3f952182ac99ddc45762c
@@ -50,7 +52,9 @@ echo '→ promtool check rules'
 tool --entrypoint promtool "$PROMTOOL" check rules /deploy/prometheus/rules.yaml
 
 echo '→ promtool test rules'
-tool -w /deploy/prometheus --entrypoint promtool "$PROMTOOL" test rules rules.test.yaml
+for promtool in "$PROMTOOL" "$PROMTOOL_3"; do
+  tool -w /deploy/prometheus --entrypoint promtool "$promtool" test rules rules.test.yaml
+done
 
 echo '→ helm lint --strict'
 tool "$HELM" lint --strict "$CHART" -f "$CHART/ci/full-values.yaml"

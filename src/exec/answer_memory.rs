@@ -47,13 +47,18 @@ pub const DEFAULT_ANSWER_MEMORY_BYTES: usize = 96 * MIB;
 /// them: what a pod needs beside answers and rows.
 pub const BESIDE_ANSWERS_BYTES: usize = (229 + 40) * MIB;
 
-/// The most one call is charged: the rows, or the text made of them, and the
+/// The most a tool call is charged: the rows, or the text made of them, and the
 /// text around them. A call that holds more (tiny values, which take up to
 /// twice what the result cap counts) is charged this much, or it could never
 /// be answered at all.
-pub(crate) const LARGEST_ANSWER_BYTES: usize = MAX_RESULT_BYTES + 8 * MIB;
+const LARGEST_ANSWER_BYTES: usize = MAX_RESULT_BYTES + 8 * MIB;
 
-/// The least that lets a caller with nothing else in flight have any answer:
+/// The most a tool answer is as it is sent. Its text goes out inside a JSON
+/// string, and being JSON itself has nothing in it that takes more than two
+/// bytes there: a quote or a backslash.
+pub(crate) const LARGEST_SENT_BYTES: usize = 2 * LARGEST_ANSWER_BYTES;
+
+/// The least that lets a caller with nothing else in flight have any tool's answer:
 /// each may take half ([`AnswerBudget::share`]).
 pub const MIN_ANSWER_MEMORY_BYTES: usize = 2 * LARGEST_ANSWER_BYTES;
 
@@ -92,11 +97,22 @@ impl AnswerBudget {
         AnswerShare(Arc::new(Pool::new(self.0.cap() / 2)))
     }
 
-    /// The account of one call by the caller `share` belongs to.
+    /// The account of one tool call by the caller `share` belongs to.
     pub fn call(&self, share: &AnswerShare) -> AnswerMemory {
+        self.account(share, LARGEST_ANSWER_BYTES)
+    }
+
+    /// The account of a request whose answer no result cap bounds: charged all
+    /// it is, so that one larger than `share` is refused.
+    pub fn uncapped(&self, share: &AnswerShare) -> AnswerMemory {
+        self.account(share, usize::MAX)
+    }
+
+    fn account(&self, share: &AnswerShare, most: usize) -> AnswerMemory {
         AnswerMemory(Arc::new(Account {
             process: self.0.clone(),
             caller: share.0.clone(),
+            most,
             held: AtomicUsize::new(0),
             full: OnceLock::new(),
         }))
@@ -121,6 +137,8 @@ pub struct AnswerMemory(Arc<Account>);
 struct Account {
     process: Arc<Pool>,
     caller: Arc<Pool>,
+    /// What it is charged at most.
+    most: usize,
     held: AtomicUsize,
     full: OnceLock<Full>,
 }
@@ -139,6 +157,11 @@ impl AnswerMemory {
     /// gateway's own work is not counted.
     pub fn current() -> Option<Self> {
         CALL.try_with(Self::clone).ok()
+    }
+
+    /// Have the call being served hold `bytes` more.
+    pub(crate) fn charge(bytes: usize) -> Result<(), Full> {
+        Self::current().map_or(Ok(()), |memory| memory.grow(bytes))
     }
 
     /// Hold `bytes` more.
@@ -193,14 +216,13 @@ impl AnswerMemory {
 
     /// Hold `bytes` in all, or `refused` where there is no room for them.
     fn swap(&self, bytes: usize, refused: usize) -> Result<(), Full> {
-        let Account {
-            process, caller, ..
-        } = &*self.0;
-        let (before, after) = (counted(self.held()), counted(bytes));
+        let account = &*self.0;
+        let (before, after) = (account.counted(self.held()), account.counted(bytes));
         let swapped = if before == after {
             Ok(())
         } else {
-            swap(caller, process, before, after, counted(refused))
+            let refused = account.counted(refused);
+            swap(&account.caller, &account.process, before, after, refused)
         };
         let held = if swapped.is_ok() { bytes } else { refused };
         self.0.held.store(held, Ordering::Release);
@@ -208,16 +230,15 @@ impl AnswerMemory {
     }
 }
 
-/// What a call that holds `bytes` is charged: past what is free, also for the
-/// frames its answer will be sent in.
-fn counted(bytes: usize) -> usize {
-    if bytes <= UNCOUNTED_BYTES {
-        return 0;
+impl Account {
+    /// What a call that holds `bytes` is charged: past what is free, also for
+    /// the frames its answer will be sent in.
+    fn counted(&self, bytes: usize) -> usize {
+        if bytes <= UNCOUNTED_BYTES {
+            return 0;
+        }
+        bytes.saturating_add(SENT_AHEAD_BYTES).min(self.most) - UNCOUNTED_BYTES
     }
-    bytes
-        .saturating_add(SENT_AHEAD_BYTES)
-        .min(LARGEST_ANSWER_BYTES)
-        - UNCOUNTED_BYTES
 }
 
 /// What the call being served held before it read something: where it goes back
@@ -253,7 +274,8 @@ impl Checkpoint {
 
 impl Drop for Account {
     fn drop(&mut self) {
-        let held = counted(*self.held.get_mut());
+        let held = *self.held.get_mut();
+        let held = self.counted(held);
         if held > 0 {
             // Never refused: it takes nothing.
             let _ = swap(&self.caller, &self.process, held, 0, 0);

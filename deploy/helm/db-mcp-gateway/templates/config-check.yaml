@@ -1,8 +1,8 @@
 {{- /* The brackets: `--reuse-values` from a release before this section leaves it out. */}}
 {{- if (.Values.configCheck).enabled }}
-{{- /* Uncut, so longer than the live ConfigMap's name and never the same: the
-hook deletes what has this name. */}}
-{{- $configMap := printf "%s-config-check" (include "gateway.fullname" .) }}
+{{- /* The hook deletes what has this name. The dot keeps it from being the live
+ConfigMap of any release: that one's name is its Services' too, and they take none. */}}
+{{- $configMap := printf "%s.config-check" (include "gateway.fullname" .) }}
 # Runs `--check` with the release's own image, config, environment and secret
 # mounts before anything of the release changes. If it fails, so does the
 # install or upgrade, and the running pods keep their config.
@@ -38,9 +38,10 @@ spec:
   template:
     metadata:
       labels:
-        # Not the selector labels: no Service may route to this pod.
-        app.kubernetes.io/name: {{ include "gateway.name" . | trunc 50 | trimSuffix "-" }}-config-check
+        # No app.kubernetes.io/name: every selector of the chart asks for one, and
+        # no Service may route to this pod.
         app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: config-check
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
@@ -85,8 +86,8 @@ spec:
         - name: tls
           secret:
             secretName: {{ include "gateway.tlsSecretName" . }}
-            # cert-manager writes it only after a first install.
-            optional: true
+            # cert-manager writes its own only after a first install.
+            optional: {{ .Values.tls.certManager.enabled }}
         {{- end }}
         {{- range .Values.secretMounts }}
         - name: secret-{{ .name }}

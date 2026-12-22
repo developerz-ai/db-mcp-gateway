@@ -34,8 +34,8 @@ use super::write_out::{self, Connection, Deadlines, Held};
 use crate::auth::{Identity, ServicePolicy};
 use crate::exec::answer_memory::{AnswerBudget, AnswerShare, DEFAULT_ANSWER_MEMORY_BYTES};
 use crate::mcp::in_flight::InFlight;
+pub(super) use shed::no_memory;
 use shed::{insert_budget, limited};
-pub(super) use shed::{no_memory, no_memory_for_admin};
 
 /// Soft ceiling on tracked identities. `user_sub` values come from the SSO IdP,
 /// so real cardinality is the org's user count — but the map is still bounded so
@@ -255,9 +255,11 @@ pub async fn enforce(
     let report_budget = limiter.is_mcp(&req);
     let budget = per_identity.as_ref().map(|p| (p.limit, p.remaining));
     let connection = Connection::of(&req);
-    let memory = per_identity
-        .as_ref()
-        .map(|p| limiter.answers.call(&p.answers));
+    // Only a tool's answer has a cap of its own.
+    let memory = per_identity.as_ref().map(|p| match report_budget {
+        true => limiter.answers.call(&p.answers),
+        false => limiter.answers.uncapped(&p.answers),
+    });
     let held = Held {
         request: InFlight::new((global, per_identity.map(|p| p.permit))),
         memory: memory.clone(),

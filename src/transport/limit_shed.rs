@@ -86,8 +86,8 @@ pub(super) fn limited(req: &Request, scope: ShedScope, mcp: bool) -> Response {
     response
 }
 
-/// `body`, the JSON-RPC error of a call that ran and whose answer there was no
-/// memory for, as the answer to a shed request. Its audit row says so.
+/// `body`, the error of a call that ran and whose answer there was no memory
+/// for, as the answer to a shed request.
 pub(in crate::transport) fn no_memory(
     full: Full,
     body: &impl Serialize,
@@ -101,20 +101,6 @@ pub(in crate::transport) fn no_memory(
     metrics::counter!("requests_shed_total", "scope" => scope).increment(1);
     let retry_after = [(RETRY_AFTER, HeaderValue::from(RETRY_AFTER_S))];
     (status, retry_after, Json(body)).into_response()
-}
-
-/// [`no_memory`] for the admin API, in the shape of every shed request there.
-/// Nothing was told yet, so no audit row says that it was.
-pub(in crate::transport) fn no_memory_for_admin(full: Full, request_id: &str) -> Response {
-    let (category, code) = match full {
-        Full::Caller => ("rate_limited", "concurrency_limit_exceeded"),
-        Full::Process => ("overloaded", "service_overloaded"),
-    };
-    let body = json!({
-        "error": { "category": category, "code": code },
-        "request_id": request_id,
-    });
-    no_memory(full, &body, request_id)
 }
 
 fn shed_message(scope: ShedScope) -> String {

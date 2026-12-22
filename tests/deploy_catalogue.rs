@@ -225,6 +225,20 @@ fn every_alert_and_outcome_has_a_runbook_section() {
     }
 }
 
+/// The recording rules see what lies between two scrapes only if they run far
+/// more often than either. promtool runs every group at the interval of the
+/// test file, so its cases hold for these only while the two are the same.
+#[test]
+fn the_recording_rules_run_as_often_as_their_tests() {
+    let file = yaml("deploy/prometheus/rules.yaml");
+    let tests = yaml("deploy/prometheus/rules.test.yaml");
+    let mut groups = file["groups"].as_array().unwrap().iter();
+    let recording = groups.find(|group| group["rules"][0]["record"].is_string());
+    let interval = &recording.expect("a group of recording rules")["interval"];
+    assert_eq!(*interval, "15s");
+    assert_eq!(*interval, tests["evaluation_interval"]);
+}
+
 fn docker_is_up() -> bool {
     Command::new("docker")
         .arg("info")

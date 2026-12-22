@@ -1390,7 +1390,7 @@
         }
       },
       "Refusal": {
-        "description": "Refused in front of the admin API, by the bearer check (401, or 503 when the state DB cannot answer it) or a concurrency budget (429, 503). A 429 or 503 carries `Retry-After`.",
+        "description": "Refused in front of the admin API, by the bearer check (401, or 503 when the state DB cannot answer it) or a concurrency budget (429, 503), or for want of memory for the answer (429, 503, with a `message` that says what helps). A 429 or 503 carries `Retry-After`.",
         "headers": {
           "Retry-After": {
             "description": "Seconds to wait; on 429 and 503 only.",
@@ -1919,13 +1919,19 @@
             "description": "as it is; another value is refused"
           },
           "database_id": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "uuid",
-            "description": "as it is; another value is refused"
+            "description": "has to be the stored value: null for a wildcard grant"
           },
           "server": {
-            "type": "string",
-            "description": "as it is; another value is refused"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "has to be the stored value: null for a grant on one database"
           },
           "db_name_wildcard": {
             "type": "boolean",

@@ -11,7 +11,10 @@
 # is more than a stall: those cases are at the end.
 rule_files:
   - rules.yaml
-evaluation_interval: 1m
+# promtool knows no interval of a group's own: this is the recording rules' one,
+# and they come before the alert that reads them.
+evaluation_interval: 15s
+group_eval_order: [db-mcp-gateway.audit-refused, db-mcp-gateway.audit]
 tests:
   - interval: 1m
     input_series:
@@ -1120,7 +1123,7 @@ tests:
   - interval: 30s
     input_series:
       # The state DB answers, and sweeps, but takes no audit row: a call every
-      # 2m30s is refused, five in all. Paged after the third; gone 15m after the
+      # 2m30s is refused, five in all. Paged after the second; gone 15m after the
       # last.
       - series: 'build_info{version="1",git_sha="x",job="gw",namespace="ns",service="a",instance="a1"}'
         values: '1x400'
@@ -1137,7 +1140,7 @@ tests:
       - eval_time: 13m
         alertname: GatewayAuditUnavailable
         exp_alerts: []
-      - eval_time: 16m
+      - eval_time: 15m
         alertname: GatewayAuditUnavailable
         exp_alerts:
           - exp_labels: { severity: critical, job: gw, namespace: ns, service: a }
@@ -1602,11 +1605,42 @@ tests:
               summary: State DB pool request hands out connections late or not at all.
               description: 'Half of the connections the gateway takes from it to try it, one every 15 s, came after more than 1 s or not at all. Every call waits on the request pool for its session and its audit row, for 5 s at most; the audit reaper and the other sweeps wait on the background one.'
               runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaystatedbpoolwait
+  - interval: 1m
+    input_series:
+      # Scraped once a minute, a call refused every other: Prometheus 3 has two
+      # scrapes in 2m, so a rule that ran every 2m would never see one of them.
+      - series: 'build_info{version="1",git_sha="x",job="gw",namespace="ns",service="a",instance="a1"}'
+        values: '1x40'
+      - series: 'audit_reaper_last_success_timestamp{job="gw",namespace="ns",service="a",instance="a1"}'
+        values: '0+60x40'
+      - series: 'tool_calls{tool="run_query",outcome="audit_unavailable",access="read",job="gw",namespace="ns",service="a",instance="a1"}'
+        values: '0x10 1 1 2 2 3 3 4 4 5 5 6x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GatewayAuditUnavailable
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: GatewayAuditUnavailable
+        exp_alerts:
+          - exp_labels: { severity: critical, job: gw, namespace: ns, service: a }
+            exp_annotations:
+              summary: The gateway keeps refusing calls because it cannot write their audit rows.
+              description: 'Audit is synchronous (MUST #4), so calls are answered audit_unavailable while the state DB does not take their rows, and it has not recovered.'
+              runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewayauditunavailable
   - interval: 30s
     input_series:
       # Two bursts of refusals, at 10m and 20m, on `a`: its calls were answered
       # between them, so neither is part of an outage. `b` is quiet: one call
-      # answered, then one refused every 6m. The second of those pages.
+      # answered, then one refused every 6m. The second of those pages. `c` has
+      # the bursts of `a`, and a single call answered, right after the first.
+      - series: 'build_info{version="1",git_sha="x",job="gw",namespace="ns",service="c",instance="c1"}'
+        values: '1x80'
+      - series: 'audit_reaper_last_success_timestamp{job="gw",namespace="ns",service="c",instance="c1"}'
+        values: '0+30x80'
+      - series: 'tool_calls{tool="run_query",outcome="success",access="read",job="gw",namespace="ns",service="c",instance="c1"}'
+        values: '0x20 1x59'
+      - series: 'tool_calls{tool="run_query",outcome="audit_unavailable",access="read",job="gw",namespace="ns",service="c",instance="c1"}'
+        values: '0x19 10x19 20x40'
       - series: 'build_info{version="1",git_sha="x",job="gw",namespace="ns",service="a",instance="a1"}'
         values: '1x80'
       - series: 'audit_reaper_last_success_timestamp{job="gw",namespace="ns",service="a",instance="a1"}'

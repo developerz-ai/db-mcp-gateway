@@ -81,7 +81,7 @@ pub async fn list(
         .await
         .map_err(|err| internal("list_grants", err, &actor.request_id))?;
     let grants: Vec<_> = grants.into_iter().map(GrantResponse::from).collect();
-    Ok(charged(&grants, &actor.request_id).unwrap_or_else(|refused| *refused))
+    charged(grants, &actor.request_id)
 }
 
 pub async fn get_one(

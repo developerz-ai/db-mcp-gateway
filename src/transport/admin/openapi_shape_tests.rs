@@ -181,6 +181,11 @@ fn every_patch_body_takes_every_field_of_the_row() {
         let (patch, row) = (&schema(patch)["properties"], &schema(row)["properties"]);
         assert!(keys(row).is_subset(&keys(patch)), "{patch}");
     }
+    // Of a grant's target one is stored as null, and can be sent as that.
+    for name in ["server", "database_id"] {
+        let kind = &schema("UpdateGrant")["properties"][name]["type"];
+        assert_eq!(kind, &json!(["string", "null"]), "{name}");
+    }
 }
 
 async fn json_body(response: axum::response::Response) -> Value {
