@@ -19,7 +19,6 @@ use crate::exec::sql_guard::GuardError;
 use crate::exec::{Access, ExplainQuery, GuardedSql, QueryParam};
 use crate::mcp::jsonrpc::Response;
 
-use super::ToolCtx;
 use super::args::parse_arguments;
 use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, Reply, ToolErrorMessages, WriteEffect, WriteState,
@@ -27,7 +26,8 @@ use super::audit_dispatch::{
     reject_arguments, run_audited_with_params, success_outcome,
 };
 use super::query_params::parse_params;
-use super::target::{ensure_reason, forbidden, record_intent, resolve_target};
+use super::target::{ensure_reason, record_intent, refuse_target, resolve_target};
+use super::{DATA_NOTICE, ToolCtx};
 
 const TOOL_NAME: &str = "explain";
 const ERROR_MESSAGES: ToolErrorMessages = ToolErrorMessages {
@@ -59,6 +59,8 @@ const BARE_STATEMENT: &str = "send the bare statement, this tool adds its own EX
 
 #[derive(Debug, Serialize)]
 struct SuccessPayload {
+    /// A plan can quote a literal out of a view.
+    data_notice: &'static str,
     /// The Postgres query plan as a JSON value (passed through verbatim from
     /// `EXPLAIN (FORMAT JSON)`'s single text column).
     plan: Value,
@@ -117,7 +119,7 @@ async fn compute_outcome(
         &args.server,
         &args.database,
     ) else {
-        return forbidden();
+        return refuse_target(ctx, db_grants, TOOL_NAME, &args.server, &args.database);
     };
 
     // Same guard as `run_query`: a grant demanding a reason applies to every
@@ -233,6 +235,7 @@ fn plan_outcome(
             };
 
             let payload = SuccessPayload {
+                data_notice: DATA_NOTICE,
                 summary: summarize(&plan),
                 plan,
                 elapsed_ms: result.elapsed_ms,

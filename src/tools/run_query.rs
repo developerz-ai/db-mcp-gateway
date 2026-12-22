@@ -19,15 +19,16 @@ use crate::state::fences::Fence;
 use super::ToolCtx;
 use super::args::{LIMIT_AT_LEAST_ONE, parse_arguments};
 use super::audit_dispatch::{
-    AuditHeader, Outcome, ToolErrorMessages, WriteEffect, audit_outcome, invalid_arguments,
-    note_timeout_limit, outcome_from_exec_error, reject_arguments, run_audited_with_params,
-    write_state,
+    AuditHeader, Outcome, ToolErrorMessages, audit_outcome, invalid_arguments, reject_arguments,
+    run_audited_with_params,
 };
 use super::fence::{self, FenceArg};
 use super::query_params::{parse_params, unsupported_for};
 use super::tabular::RowShaping;
 use super::tabular::caps::{ByteCaps, MaxBytes, RowLimit};
-use super::target::{effective_row_limit, ensure_reason, forbidden, record_intent, resolve_target};
+use super::target::{
+    effective_row_limit, ensure_reason, record_intent, refuse_target, resolve_target,
+};
 
 const TOOL_NAME: &str = "run_query";
 const ERROR_MESSAGES: ToolErrorMessages = ToolErrorMessages {
@@ -133,7 +134,7 @@ async fn compute_outcome(
         &args.server,
         &args.database,
     ) else {
-        return forbidden();
+        return refuse_target(ctx, db_grants, TOOL_NAME, &args.server, &args.database);
     };
     let (server, database, constraints) = (target.server, target.database, &target.constraints);
 
@@ -223,19 +224,38 @@ async fn compute_outcome(
     if let Err(refused) = record_intent(ctx, header, &target, access, stored).await {
         return *refused;
     }
+    // Start the wall clock BEFORE pool open so error paths (timeout,
+    // unavailable, syntax_error, a refusal of the fence) still surface
+    // `duration_ms` in the audit row — spec 07 requires it for every tool
+    // invocation.
+    let asked = Instant::now();
+    let mut sent = Sent {
+        access,
+        dry_run: args.dry_run,
+        timeout_ms,
+        started: asked,
+    };
+    // Before the wait for the fence: a target that cannot be reached is told
+    // at once, and keeps no other holder of the key waiting.
+    let adapter = match ctx.registry.get_or_open(server, database).await {
+        Ok(adapter) => adapter,
+        Err(err) => return ended(id, Err(err), shaping, sent),
+    };
+    let opened = Instant::now();
     // Held across the send: no newer epoch is recorded until it returns.
     let mut hold = match fence {
         Some(fence) => match fence::hold_for_write(ctx, &target, fence).await {
             Ok(hold) => Some(hold),
-            Err(refused) => return *refused,
+            Err(refused) => return fence::timed(*refused, asked),
         },
         None => None,
     };
-
-    // Start the wall clock BEFORE pool open so error paths (timeout,
-    // unavailable, syntax_error) still surface `duration_ms` in the audit
-    // row — spec 07 requires it for every tool invocation.
-    let started = Instant::now();
+    // Waiting for the fence does not make a statement a slow one.
+    sent.started += opened.elapsed();
+    // Dropping `hold` on a refusal rolls it back.
+    if let Err(refused) = fence::confirm(ctx, &target, hold.as_mut()).await {
+        return fence::timed(*refused, asked);
+    }
     let query = ExecQuery {
         sql: &args.sql,
         binds: &[],
@@ -245,42 +265,11 @@ async fn compute_outcome(
         dry_run: args.dry_run,
         request_id: ctx.request.request_id,
     };
-    let executed = match ctx.registry.get_or_open(server, database).await {
-        Ok(adapter) => {
-            // Dropping `hold` on a refusal rolls it back.
-            if let Err(refused) = fence::confirm(ctx, hold.as_mut()).await {
-                return *refused;
-            }
-            adapter.execute_with_params(query, params).await
-        }
-        Err(err) => Err(err),
-    };
+    let executed = adapter.execute_with_params(query, params).await;
     if let Some(hold) = hold {
-        fence::release(ctx, hold).await;
+        fence::release(ctx, hold);
     }
-    let state = write_state(&executed, args.dry_run);
-    let (mut outcome, rows_affected) = match executed {
-        Ok(result) => {
-            let rows_affected = result.rows_affected;
-            (
-                result_outcome(id, result, shaping, args.dry_run),
-                rows_affected,
-            )
-        }
-        Err(err) => {
-            let mut outcome = outcome_from_exec_error(err, started, &ERROR_MESSAGES);
-            note_timeout_limit(&mut outcome, timeout_ms);
-            (outcome, None)
-        }
-    };
-    if access == Access::ReadWrite {
-        outcome.write = Some(WriteEffect {
-            rows_affected: rows_affected.map(|rows| i64::try_from(rows).unwrap_or(i64::MAX)),
-            state,
-        });
-        note_indeterminate_write(&mut outcome, args.dry_run);
-    }
-    outcome
+    ended(id, executed, shaping, sent)
 }
 
 #[path = "run_query_access.rs"]
@@ -289,7 +278,7 @@ use access::{mongo_access, redis_access, statement_access};
 
 #[path = "run_query_result.rs"]
 mod result;
-use result::{note_indeterminate_write, result_outcome};
+pub(in crate::tools) use result::{Sent, ended};
 
 #[cfg(test)]
 #[path = "run_query_tests.rs"]

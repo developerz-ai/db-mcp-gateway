@@ -33,13 +33,14 @@ use crate::authz::{self, Decision};
 use crate::config::{Action, ConfigFile, Grant};
 use crate::mcp::jsonrpc::Response;
 
-use super::ToolCtx;
 use super::args::{LIMIT_AT_LEAST_ONE, parse_arguments};
 use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, audit_outcome, elapsed_ms_since, error_outcome,
     invalid_arguments, reject_arguments, run_audited, success_outcome,
 };
-use super::target::{ensure_reason, forbidden};
+use super::refusal::{Asked, refuse};
+use super::target::ensure_reason;
+use super::{DATA_NOTICE, ToolCtx};
 pub use args::Arguments;
 use args::{effective_limit, limit_was_clamped, parse_since, parse_sql_sha256};
 
@@ -51,6 +52,9 @@ pub use crate::audit::HistoryEntry;
 
 #[derive(Debug, Serialize)]
 struct SuccessPayload {
+    /// Set with entries: their SQL may quote what a target once held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_notice: Option<&'static str>,
     entries: Vec<HistoryEntry>,
     /// Whether the caller's `limit` was lowered by the page ceiling.
     ///
@@ -145,13 +149,21 @@ fn authorize(
     db_grants: &[Grant],
     args: &Arguments,
 ) -> Result<(), Box<Outcome>> {
+    let refused = || {
+        let asked = Asked {
+            tool: TOOL_NAME,
+            server: &args.server,
+            database: Some(&args.database),
+        };
+        refuse(identity, config, db_grants, asked)
+    };
     let target_exists = config
         .servers
         .iter()
         .find(|s| s.name == args.server)
         .is_some_and(|s| s.databases.iter().any(|d| d.name == args.database));
     if !target_exists {
-        return Err(Box::new(forbidden()));
+        return Err(Box::new(refused()));
     }
     let decision = authz::evaluate_effective(
         identity,
@@ -162,7 +174,7 @@ fn authorize(
         db_grants,
     );
     let Decision::Allow { constraints } = decision else {
-        return Err(Box::new(forbidden()));
+        return Err(Box::new(refused()));
     };
     ensure_reason(&constraints, args.reason.as_deref())
 }
@@ -201,6 +213,7 @@ async fn compute_outcome(
     };
 
     let payload = SuccessPayload {
+        data_notice: (!page.entries.is_empty()).then_some(DATA_NOTICE),
         entries: page.entries,
         truncated: limit_was_clamped(args.limit, window.limit),
         next_cursor: page.next.map(|cursor| cursor.encode()),
@@ -215,84 +228,4 @@ async fn compute_outcome(
 }
 
 #[cfg(test)]
-mod authorize_tests {
-    use super::*;
-    use crate::auth::SessionId;
-
-    const YAML: &str = r#"
-servers:
-  - name: prod
-    kind: postgres
-    description: prod
-    host: prod.db.internal
-    databases:
-      - { name: app, role: ro, password: pw }
-
-permissions:
-  - group: auditors
-    grants:
-      - server: prod
-        database: app
-        action: history_read
-        constraints:
-          require_reason: true
-  - group: readers
-    grants:
-      - { server: prod, database: app, action: history_read }
-"#;
-
-    fn identity(group: &str) -> Identity {
-        Identity {
-            session_id: SessionId::new(),
-            user_sub: "u".to_string(),
-            user_email: "u@example.com".to_string(),
-            groups: vec![group.to_string()],
-            issued_at: chrono::Utc::now(),
-            kind: crate::auth::IdentityKind::Sso,
-        }
-    }
-
-    fn args(reason: Option<&str>) -> Arguments {
-        Arguments {
-            server: "prod".into(),
-            database: "app".into(),
-            since: None,
-            limit: None,
-            cursor: None,
-            sql_sha256: None,
-            reason: reason.map(str::to_string),
-        }
-    }
-
-    fn rejected_code(group: &str, reason: Option<&str>) -> Option<OutcomeCode> {
-        let config = ConfigFile::from_yaml_str(YAML).expect("yaml parses");
-        authorize(&identity(group), &config, &[], &args(reason))
-            .err()
-            .map(|outcome| outcome.code)
-    }
-
-    /// Same code as `run_query`'s missing-reason path; an empty string is
-    /// not a reason.
-    #[test]
-    fn require_reason_applies_to_history() {
-        assert_eq!(
-            rejected_code("auditors", None),
-            Some(OutcomeCode::ReasonRequired)
-        );
-        assert_eq!(
-            rejected_code("auditors", Some("")),
-            Some(OutcomeCode::ReasonRequired)
-        );
-        assert_eq!(rejected_code("auditors", Some("INC-7 review")), None);
-    }
-
-    #[test]
-    fn no_reason_needed_without_the_constraint() {
-        assert_eq!(rejected_code("readers", None), None);
-    }
-
-    #[test]
-    fn no_grant_is_forbidden_before_any_reason_check() {
-        assert_eq!(rejected_code("nobody", None), Some(OutcomeCode::Forbidden));
-    }
-}
+mod authorize_tests;

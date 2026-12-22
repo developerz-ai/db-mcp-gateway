@@ -10,7 +10,7 @@
 //!
 //! Also owns [`SafeDatabaseView`], the per-database view `list_servers` and
 //! `whoami` reuse, so all three report the same thing for one database, and
-//! [`can_write`], its `writes` alone, which decides the `tools/list` hints
+//! [`can_write`] and [`accepts_writes`], which decide the `tools/list` hints
 //! (`super::advertised`).
 
 use std::time::Instant;
@@ -30,6 +30,7 @@ use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, elapsed_ms_since, error_outcome, reject_arguments,
     run_audited, success_outcome,
 };
+use super::refusal::{Asked, refuse};
 use super::target::effective_row_limit;
 
 const TOOL_NAME: &str = "list_databases";
@@ -82,8 +83,6 @@ struct ListDatabasesResult {
 }
 
 pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
-    // Every argument is optional, so a call may omit `arguments` entirely.
-    let arguments = Some(arguments.unwrap_or_else(|| Value::Object(Default::default())));
     let args: Arguments = match parse_arguments(arguments) {
         Ok(args) => args,
         Err(message) => return reject_arguments(ctx, id, TOOL_NAME, &message).await,
@@ -124,7 +123,12 @@ fn compute_outcome(
                 .map(|server| visible_databases(identity, config, db_grants, server))
                 .unwrap_or_default();
             if listed.is_empty() {
-                return error_outcome(OutcomeCode::Forbidden, "no grants for this server");
+                let asked = Asked {
+                    tool: TOOL_NAME,
+                    server: name,
+                    database: None,
+                };
+                return refuse(identity, config, db_grants, asked);
             }
             listed
         }
@@ -205,7 +209,7 @@ pub(super) fn database_view(
 }
 
 /// Whether a data write can land on `database` at all, whoever asks.
-fn accepts_writes(server: &Server, database: &Database) -> bool {
+pub(super) fn accepts_writes(server: &Server, database: &Database) -> bool {
     server.kind == ServerKind::Postgres && database.write_role.is_some()
 }
 

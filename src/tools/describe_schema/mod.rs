@@ -10,9 +10,12 @@
 //! so that part needs `query_read`, and the audit row's `sql` says it read
 //! them: `<db> [detail=full, sampled ≤ <k> docs per collection]`.
 
+mod catalog;
+mod miss;
 mod mongo;
 mod pg;
 mod sampling;
+mod size;
 
 use std::time::Instant;
 
@@ -20,19 +23,20 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{Action, Grant, ServerKind};
-use crate::exec::adapter::effective_timeout_ms;
-use crate::exec::{Access, DbAdapter, ExecError, SchemaDetail, SchemaQuery};
+use crate::exec::{Access, SchemaDetail, SchemaQuery};
 use crate::mcp::jsonrpc::Response;
 
 use super::ToolCtx;
 use super::args::parse_arguments;
 use super::audit_dispatch::{
-    AuditHeader, Outcome, OutcomeCode, ToolErrorMessages, audit_outcome, error_outcome,
-    invalid_arguments, load_grants, outcome_from_exec_error, reject_arguments, run_with_grants,
+    AuditHeader, LateRead, Outcome, OutcomeCode, ToolErrorMessages, audit_outcome, error_outcome,
+    invalid_arguments, outcome_from_exec_error, reject_arguments, run_audited_naming_read,
     success_outcome,
 };
-use super::target::{ensure_reason, forbidden, record_intent, resolve_target};
-use sampling::{Sampling, document_sampling, sampled_read, tightest};
+use super::tabular::caps::MaxBytes;
+use super::target::{ensure_reason, record_intent, refuse_target, resolve_target};
+use catalog::ListSchemas;
+use sampling::{document_sampling, sampled_read, tightest};
 
 const TOOL_NAME: &str = "describe_schema";
 const ERROR_MESSAGES: ToolErrorMessages = ToolErrorMessages {
@@ -68,6 +72,9 @@ pub struct Arguments {
     pub search: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Cap on the JSON size of the listing; the rest is named, not shown.
+    #[serde(default)]
+    pub max_bytes: Option<MaxBytes>,
 }
 
 /// The caller's `detail`.
@@ -109,7 +116,7 @@ pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Respo
         (_, Some(table)) => format!("{schema}.{table}"),
         (_, None) => schema.to_string(),
     };
-    let mut header = AuditHeader {
+    let header = AuditHeader {
         tool: TOOL_NAME,
         server: Some(&args.server),
         database: Some(&args.database),
@@ -121,22 +128,21 @@ pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Respo
         let outcome = invalid_arguments(id.clone(), BLANK_SEARCH);
         return audit_outcome(ctx, id, header, outcome).await;
     }
-    // Grants first: whether Mongo's `full` samples documents is theirs to
-    // decide, and the audit row must say so from the intent row on.
-    let grants = match load_grants(ctx).await {
-        Ok(grants) => grants,
-        Err(outcome) => return audit_outcome(ctx, id, header, *outcome).await,
-    };
-    let sampling = document_sampling(ctx, &grants, &args);
-    let sampled_read = sampling.map(|s| sampled_read(&read, s));
-    if let Some(sampled) = sampled_read.as_deref() {
-        header.sql = Some(sampled);
-    }
     let args = &args;
-    run_with_grants(ctx, id, header, grants, |id, grants| async move {
-        compute_outcome(ctx, id, &grants, &header, args, sampling).await
+    run_audited_naming_read(ctx, id, header, |id, grants, read| async move {
+        compute_outcome(ctx, id, &grants, header, args, &read).await
     })
     .await
+}
+
+fn list_schemas(kind: ServerKind, args: &Arguments) -> ListSchemas {
+    if kind == ServerKind::Mongo {
+        ListSchemas::Never
+    } else if args.schema.is_none() && args.table.is_none() && args.search.is_none() {
+        ListSchemas::Always
+    } else {
+        ListSchemas::OnMiss
+    }
 }
 
 /// The schema read: the caller's, else `public` — unless a search with no
@@ -153,10 +159,18 @@ async fn compute_outcome(
     ctx: ToolCtx<'_>,
     id: Value,
     db_grants: &[Grant],
-    header: &AuditHeader<'_>,
+    header: AuditHeader<'_>,
     args: &Arguments,
-    sampling: Option<Sampling>,
+    read: &LateRead,
 ) -> Outcome {
+    // Whether Mongo's `full` samples documents is the grants' to decide, and
+    // every audit row of the call must say so, from the intent row on.
+    let sampling = document_sampling(ctx, db_grants, args);
+    let sampled = sampling.map(|s| sampled_read(header.sql.unwrap_or_default(), s));
+    let header = AuditHeader {
+        sql: sampled.map(|sampled| read.name(sampled)).or(header.sql),
+        ..header
+    };
     let Some(target) = resolve_target(
         ctx,
         db_grants,
@@ -164,13 +178,13 @@ async fn compute_outcome(
         &args.server,
         &args.database,
     ) else {
-        return forbidden();
+        return refuse_target(ctx, db_grants, TOOL_NAME, &args.server, &args.database);
     };
     if let Err(rejected) = ensure_reason(&target.constraints, args.reason.as_deref()) {
         return *rejected;
     }
 
-    if let Err(refused) = record_intent(ctx, header, &target, Access::ReadOnly, None).await {
+    if let Err(refused) = record_intent(ctx, &header, &target, Access::ReadOnly, None).await {
         return *refused;
     }
 
@@ -209,73 +223,44 @@ async fn compute_outcome(
         sample_limit: sampling.map_or(0, |s| s.documents),
         request_id: ctx.request.request_id,
     };
-    // Schema discovery and the catalog read share one statement budget.
-    let (schemas, spent_ms) = match (mongo, args.schema.is_none()) {
-        (false, true) => match schema_names(adapter.as_ref(), &query).await {
-            Ok((names, spent_ms)) => (Some(names), spent_ms),
-            Err(err) => return outcome_from_exec_error(err, started, &ERROR_MESSAGES),
-        },
-        _ => (None, 0),
-    };
-    let query = match remaining_budget(query.statement_timeout_ms, spent_ms) {
-        Ok(left_ms) => SchemaQuery {
-            statement_timeout_ms: Some(left_ms),
-            ..query
-        },
+    let list = list_schemas(target.server.kind, args);
+    let catalog = match catalog::read(adapter.as_ref(), query, list).await {
+        Ok(catalog) => catalog,
         Err(err) => return outcome_from_exec_error(err, started, &ERROR_MESSAGES),
     };
-    let result = match adapter.describe_schema(query).await {
-        Ok(result) => result,
-        Err(err) => return outcome_from_exec_error(err, started, &ERROR_MESSAGES),
-    };
-    let elapsed = i64::try_from(result.elapsed_ms.saturating_add(spent_ms)).unwrap_or(i64::MAX);
+    if catalog.schemas_read {
+        // Not known before, so the intent row does not say it.
+        let scope = header.sql.unwrap_or_default();
+        read.name(format!("{scope} [schemas listed]"));
+    }
+    let missed = catalog.result.rows.is_empty();
     let rendered = if mongo {
-        let omitted = args.detail == Detail::Full && sampling.is_none();
-        mongo::render(detail, &result, omitted)
+        let unsampled = args.detail == Detail::Full && sampling.is_none();
+        let on_miss = missed.then(|| miss::mongo(args));
+        mongo::render(detail, &catalog.result, unsampled, args.max_bytes, on_miss)
     } else {
-        pg::render(detail, &result, schemas)
+        let schemas = catalog.schemas;
+        let otherwise = if missed {
+            Some(miss::postgres(args, schemas.as_deref()))
+        } else {
+            let unread = list == ListSchemas::Always && schemas.is_none();
+            unread.then(|| miss::SCHEMAS_UNREAD.to_owned())
+        };
+        pg::render(detail, &catalog.result, schemas, args.max_bytes, otherwise)
     };
-    let Ok((count, text)) = rendered else {
+    let Ok(listing) = rendered else {
         return error_outcome(
             OutcomeCode::Internal,
             "catalog response shape changed unexpectedly",
         );
     };
-    let count = i64::try_from(count).unwrap_or(i64::MAX);
-    success_outcome(id, text, Some(elapsed), Some(count), Some(result.truncated))
+    let elapsed = i64::try_from(catalog.elapsed_ms).unwrap_or(i64::MAX);
+    let count = i64::try_from(listing.count).unwrap_or(i64::MAX);
+    success_outcome(
+        id,
+        listing.text,
+        Some(elapsed),
+        Some(count),
+        Some(listing.truncated),
+    )
 }
-
-/// The schemas the read role may use, for a call that named none, and the
-/// milliseconds the lookup took.
-async fn schema_names(
-    adapter: &dyn DbAdapter,
-    query: &SchemaQuery<'_>,
-) -> Result<(Vec<String>, u64), ExecError> {
-    let listed = adapter
-        .describe_schema(SchemaQuery {
-            detail: SchemaDetail::Schemas,
-            ..*query
-        })
-        .await?;
-    let names = listed
-        .rows
-        .iter()
-        .filter_map(|row| row.first()?.as_str().map(str::to_owned))
-        .collect();
-    Ok((names, listed.elapsed_ms))
-}
-
-/// What is left of the statement budget (`grant`, clamped as the adapter
-/// clamps it) after `spent_ms`; none left is a timeout.
-fn remaining_budget(grant: Option<u32>, spent_ms: u64) -> Result<u32, ExecError> {
-    let budget = effective_timeout_ms(grant);
-    let spent = u32::try_from(spent_ms).unwrap_or(u32::MAX);
-    match budget.saturating_sub(spent) {
-        0 => Err(ExecError::Timeout),
-        left => Ok(left),
-    }
-}
-
-#[cfg(test)]
-#[path = "budget_tests.rs"]
-mod budget_tests;

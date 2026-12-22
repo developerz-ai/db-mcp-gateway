@@ -21,6 +21,9 @@ pub struct ToolCtx<'a> {
     pub permissions_cache: &'a PermissionsCache,
     /// The audit store; also what `get_query_history` reads.
     pub state_db: &'a PgPool,
+    /// Write fences only (`state::fence_pool`): a fenced write keeps one of
+    /// these connections until its target has answered.
+    pub fence_db: &'a PgPool,
     /// Fed each audit row after its durable write.
     pub audit_sinks: &'a StreamSinks,
     /// Where detached audit work (the drop-guard fallback, sink deliveries)

@@ -167,6 +167,7 @@ pub(super) async fn post_handler(
         registry: &state.adapter_registry,
         permissions_cache: &state.permissions_cache,
         state_db: &state.state_db,
+        fence_db: &state.fence_db,
         audit_sinks: &audit_sinks,
         detached: &state.detached,
         request: &request_ctx,

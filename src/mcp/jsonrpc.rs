@@ -1,9 +1,12 @@
 //! JSON-RPC 2.0 framing for the MCP transport — the request/response envelope
 //! every MCP message rides in. Pure data + (de)serialization, no I/O.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
+
+use super::answer::{AnswerText, Frame};
+use super::protocol::{CallToolResult, TextContent};
 
 /// The only JSON-RPC version we accept or emit.
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -123,15 +126,77 @@ impl Request {
 pub struct Response {
     pub jsonrpc: &'static str,
     pub id: Value,
-    /// Already-serialised JSON: a tool result is rendered once, here, not
-    /// first into a `Value` tree and then again into the body.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Box<RawValue>>,
+    pub result: Option<Payload>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorObject>,
 }
 
+/// The `result` member of a [`Response`].
+#[derive(Debug)]
+pub enum Payload {
+    /// Already-serialised JSON, rendered once.
+    Json(Box<RawValue>),
+    /// A tool's successful result, which can be large: the transport renders
+    /// it as it is sent ([`Response::into_frames`]).
+    Tool(AnswerText),
+}
+
+impl Serialize for Payload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Json(json) => json.serialize(serializer),
+            Self::Tool(text) => CallToolResult {
+                content: vec![TextContent::new(text.text())],
+                is_error: false,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+/// A tool result without its text, up to the text's closing quote.
+const EMPTY_TEXT: &str = "\"text\":\"\"";
+
 impl Response {
+    /// A tool's successful result.
+    pub fn tool(id: Value, text: AnswerText) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result: Some(Payload::Tool(text)),
+            error: None,
+        }
+    }
+
+    /// The bytes [`Serialize`] makes of this, their number first. A tool's
+    /// result is rendered frame by frame, and given back frame by frame.
+    pub fn into_frames(
+        mut self,
+    ) -> Result<(usize, impl Iterator<Item = Frame>), serde_json::Error> {
+        let text = match &mut self.result {
+            Some(Payload::Tool(text)) => std::mem::take(text),
+            _ => AnswerText::default(),
+        };
+        let envelope = serde_json::to_string(&self)?;
+        let held = text.held_bytes();
+        let (bytes, frames) = text.into_frames();
+        // Where the text goes: behind the opening quote. The sequence cannot
+        // be the caller's, whose id has its quotes escaped. An envelope without
+        // it is the whole answer.
+        let at = envelope
+            .rfind(EMPTY_TEXT)
+            .map_or(envelope.len(), |at| at + EMPTY_TEXT.len() - 1);
+        let (head, tail) = envelope.split_at(at);
+        let end = |end: &str, left| {
+            let bytes = end.as_bytes().to_vec();
+            Some(Frame { bytes, left }).filter(|frame| !frame.bytes.is_empty())
+        };
+        let (head, tail) = (end(head, held), end(tail, 0));
+        let whole = envelope.len() + bytes;
+        Ok((whole, head.into_iter().chain(frames).chain(tail)))
+    }
+
     /// Build a success response, serializing `value`. Serialization of our static
     /// payloads can't realistically fail; if it ever did we degrade to an internal
     /// error rather than `unwrap`-ing and panicking the worker.
@@ -140,7 +205,7 @@ impl Response {
             Ok(value) => Self {
                 jsonrpc: JSONRPC_VERSION,
                 id,
-                result: Some(value),
+                result: Some(Payload::Json(value)),
                 error: None,
             },
             Err(error) => Self::error(id, ErrorObject::internal(error.to_string())),

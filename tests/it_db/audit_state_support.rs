@@ -23,7 +23,7 @@ pub struct StallProxy {
     stalled: Arc<AtomicBool>,
     refusing: Arc<AtomicBool>,
     conns: Arc<Mutex<Vec<Arc<Conn>>>>,
-    armed: Arc<Mutex<Option<(&'static str, Fault)>>>,
+    armed: Arc<Mutex<Option<(String, Fault)>>>,
 }
 
 /// What becomes of the connection that sends a chosen text.
@@ -56,7 +56,7 @@ impl Fault {
 pub struct Conn {
     flowing: watch::Sender<bool>,
     cut: watch::Sender<bool>,
-    armed: Arc<Mutex<Option<(&'static str, Fault)>>>,
+    armed: Arc<Mutex<Option<(String, Fault)>>>,
     losing: AtomicBool,
     sent: Mutex<Vec<u8>>,
     heard: Mutex<Vec<u8>>,
@@ -74,6 +74,11 @@ impl Conn {
     /// The server's answers contained `needle`.
     pub fn has_heard(&self, needle: &str) -> bool {
         contains(&self.heard.lock().unwrap(), needle)
+    }
+
+    /// It carries nothing, though neither side has closed it.
+    pub fn is_silent(&self) -> bool {
+        !*self.flowing.borrow()
     }
 
     /// The client closed its side.
@@ -167,6 +172,13 @@ impl StallProxy {
         }
     }
 
+    /// Every connection that has sent `needle` breaks.
+    pub fn cut_who_sent(&self, needle: &str) {
+        for conn in self.conns().iter().filter(|conn| conn.has_sent(needle)) {
+            conn.cut.send_replace(true);
+        }
+    }
+
     /// Every open connection breaks, as in a restart of the server; new
     /// connections work.
     pub fn cut(&self) {
@@ -185,8 +197,8 @@ impl StallProxy {
     }
 
     /// `fault` befalls the next connection that sends `needle`, once.
-    pub fn when_sent(&self, needle: &'static str, fault: Fault) {
-        *self.armed.lock().unwrap() = Some((needle, fault));
+    pub fn when_sent(&self, needle: &str, fault: Fault) {
+        *self.armed.lock().unwrap() = Some((needle.to_owned(), fault));
     }
 
     /// The fault [`Self::when_sent`] ordered has befallen a connection.
@@ -196,6 +208,19 @@ impl StallProxy {
 
     pub fn conns(&self) -> Vec<Arc<Conn>> {
         self.conns.lock().unwrap().clone()
+    }
+
+    /// Wait until a fenced call has asked for its turn and rolled back, since
+    /// another one holds the key.
+    pub async fn until_a_fenced_call_is_turned_away(&self) {
+        eventually("the call asks for its turn in vain", || async {
+            let conns = self.conns();
+            let mut asked = conns
+                .iter()
+                .filter(|conn| conn.has_sent("WITH free AS MATERIALIZED"));
+            asked.any(|conn| conn.has_sent("ROLLBACK"))
+        })
+        .await;
     }
 
     pub fn round_trips(&self) -> usize {

@@ -43,11 +43,13 @@ fn row() -> AuditRow {
 fn unarmed_guard() -> CancelledAuditGuard {
     CancelledAuditGuard {
         row: row(),
+        read: LateRead::default(),
         completed: false,
         state_db: None,
         labels: CallLabels::untargeted("run_query"),
         sinks: StreamSinks::default(),
         tasks: DetachedTasks::new(),
+        in_flight: None,
     }
 }
 
@@ -61,6 +63,24 @@ fn outcome(code: OutcomeCode, error_message: Option<&str>) -> Outcome {
         error_message: error_message.map(str::to_string),
         write: None,
     }
+}
+
+/// What the work named replaces the scope known before it ran, and an unnamed
+/// read changes nothing.
+#[test]
+fn a_read_named_by_the_work_is_what_the_row_stores() {
+    let mut guard = unarmed_guard();
+    let success = outcome(OutcomeCode::Success, None);
+    assert_eq!(
+        guard.record_outcome(&success).sql.as_deref(),
+        Some("SELECT 1")
+    );
+    let read = guard.read.clone();
+    assert_eq!(read.name("db [sampled]".into()), "db [sampled]");
+    assert_eq!(read.name("another".into()), "db [sampled]");
+    let row = guard.record_outcome(&success);
+    assert_eq!(row.sql.as_deref(), Some("db [sampled]"));
+    assert_eq!(guard.row.sql, row.sql, "the fallback row agrees");
 }
 
 /// Every audit field mirrors the outcome — on the guard's fallback row AND
@@ -175,6 +195,7 @@ async fn armed_row_reads_cancelled_until_an_outcome_is_recorded() {
     let pool = PgPool::connect_lazy("postgres://unused@localhost/unused").expect("lazy pool");
     let guard = CancelledAuditGuard::arm(
         row(),
+        LateRead::default(),
         CallLabels::untargeted("run_query"),
         pool,
         StreamSinks::default(),

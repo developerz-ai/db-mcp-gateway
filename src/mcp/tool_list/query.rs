@@ -99,6 +99,7 @@ pub(super) fn sample_table() -> Tool {
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),
+        meta: None,
     }
 }
 
@@ -120,7 +121,8 @@ pub(super) fn explain() -> Tool {
             "properties": {
                 "server":   { "type": "string" },
                 "database": { "type": "string" },
-                "sql":      { "type": "string" },
+                "sql":      { "type": "string",
+                              "description": "The bare statement; an EXPLAIN in front is accepted, not needed." },
                 "analyze":  { "type": "boolean", "default": false },
                 "params":   params_schema(),
                 "reason":   { "type": "string", "description": REASON_DESCRIPTION }
@@ -128,7 +130,8 @@ pub(super) fn explain() -> Tool {
             "required": ["server", "database", "sql"],
             "additionalProperties": false
         }),
-        annotations: ToolAnnotations::mutating(false),
+        annotations: ToolAnnotations::mutating(false).idempotent(),
+        meta: None,
     }
 }
 
@@ -138,10 +141,11 @@ pub(super) fn run_query() -> Tool {
         title: "Run query",
         description: format!(
             "Run one statement under your grants. `sql` depends on the server \
-             kind (see its description). Returns columns, rows, truncated, row_limit, \
+             kind (see its description). Take table and column names from \
+             describe_schema, never from memory. Returns columns, rows, truncated, row_limit, \
              elapsed_ms and, for a write, rows_affected. Rows: default {}, `limit` \
              up to {}, a grant may lower both; a result stops at {}. When `truncated`, \
-             `truncated_by` says which cap hit and `hint` how to page for the rest. \
+             `truncated_by` says which cap hit and `hint` what to do next. \
              Statement timeout {} (a grant may lower it). \
              Read-only unless a query_write grant allows one INSERT/UPDATE/DELETE \
              on Postgres; `dry_run: true` runs that write and rolls it back (triggers \
@@ -172,6 +176,7 @@ pub(super) fn run_query() -> Tool {
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::mutating(true),
+        meta: None,
     }
 }
 
@@ -196,7 +201,8 @@ pub(super) fn advance_fence() -> Tool {
             "required": ["server", "database", "fence"],
             "additionalProperties": false
         }),
-        annotations: ToolAnnotations::mutating(false),
+        annotations: ToolAnnotations::mutating(false).idempotent(),
+        meta: None,
     }
 }
 
@@ -222,6 +228,7 @@ pub(super) fn cancel_query() -> Tool {
             "required": ["server", "database", "request_id"],
             "additionalProperties": false
         }),
-        annotations: ToolAnnotations::mutating(false),
+        annotations: ToolAnnotations::mutating(false).idempotent(),
+        meta: None,
     }
 }

@@ -6,10 +6,13 @@
 //! ([`crate::tools::target::record_intent`]), so a crash between the target
 //! call and this row still leaves a trace the reaper turns into `abandoned`.
 
+mod answer;
 mod cancel_guard;
 mod error_body;
 pub mod failure_hold;
+mod late_read;
 mod metric_names;
+mod next_step;
 mod outcome;
 mod report;
 mod types;
@@ -22,17 +25,19 @@ pub use outcome::{ToolErrorMessages, outcome_from_exec_error, success_outcome, t
 // payload and the audit row's `error_message`. Scope it to the tools that own
 // their per-tool wording; callers outside `src/tools/` must go through the
 // sanitized `outcome_from_exec_error` boundary instead.
-use error_body::{ErrorDetail, ToolErrorBody, tool_error};
+pub(in crate::tools) use late_read::LateRead;
 pub(in crate::tools) use outcome::{
-    elapsed_ms_since, error_outcome, guard_rejected, invalid_arguments, note_timeout_limit,
-    write_state,
+    elapsed_ms_since, error_outcome, guard_rejected, invalid_arguments, no_memory,
+    note_timeout_limit, write_state, written_outcome,
 };
 pub use types::{
     AuditHeader, AuditStore, HitLimit, Outcome, Reply, RequestContext, Upstream, UpstreamClaim,
     WriteEffect, WriteState,
 };
 pub use with_grants::run_audited;
-pub(in crate::tools) use with_grants::{load_grants, run_audited_with_params, run_with_grants};
+pub(in crate::tools) use with_grants::{
+    load_grants, run_audited_naming_read, run_audited_with_params, run_with_grants,
+};
 
 use std::future::Future;
 use std::time::Instant;
@@ -47,7 +52,7 @@ use crate::auth::Identity;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 
-use cancel_guard::{CancelledAuditGuard, write_note};
+use cancel_guard::CancelledAuditGuard;
 use metric_names::{AUDIT_WRITE_DURATION, CallLabels};
 use report::Dispatched;
 use work::run_work;
@@ -59,7 +64,8 @@ pub async fn audit_outcome(
     header: AuditHeader<'_>,
     outcome: Outcome,
 ) -> Response {
-    dispatch_in(ctx, id, header, None, async move { outcome }).await
+    let work = async move { outcome };
+    dispatch_in(ctx, id, header, None, LateRead::default(), work).await
 }
 
 /// Audit a call whose arguments did not parse: `invalid_arguments`, no
@@ -79,6 +85,7 @@ async fn dispatch_in<Fut>(
     id: Value,
     header: AuditHeader<'_>,
     params: Option<&[Value]>,
+    read: LateRead,
     work: Fut,
 ) -> Response
 where
@@ -91,7 +98,7 @@ where
     };
     let labels = CallLabels::of(ctx.config, &header);
     let call = (ctx.identity, ctx.request, header, labels);
-    dispatch(id, call, params, store, work).await
+    dispatch(id, call, (params, read), store, work).await
 }
 
 /// Run `work` audited, for a caller holding no config: its call metrics name
@@ -111,7 +118,7 @@ where
     dispatch(
         id,
         (identity, request_ctx, header, labels),
-        None,
+        (None, LateRead::default()),
         store,
         work,
     )
@@ -129,7 +136,7 @@ type Call<'a> = (
 async fn dispatch<Fut>(
     id: Value,
     call: Call<'_>,
-    params: Option<&[Value]>,
+    (params, read): (Option<&[Value]>, LateRead),
     store: AuditStore<'_>,
     work: Fut,
 ) -> Response
@@ -144,6 +151,7 @@ where
     // write is retried with whatever the guard last recorded.
     let mut guard = CancelledAuditGuard::arm(
         pending_row(identity, request_ctx, &header, params),
+        read,
         labels.clone(),
         state_db.clone(),
         store.sinks.clone(),
@@ -187,16 +195,7 @@ where
             labels: &labels,
         };
         dispatched.record(&outcome, OutcomeCode::AuditUnavailable);
-        let said = outcome.error_message.as_deref().unwrap_or_default();
-        let message = audit_failure_message(write_note(write, said));
-        let body = ToolErrorBody {
-            code: OutcomeCode::AuditUnavailable,
-            message: &message,
-            write,
-            elapsed_ms: outcome.elapsed_ms,
-            detail: ErrorDetail::None,
-        };
-        return tool_error(id, request_ctx.request_id, body);
+        return answer::unaudited(id, request_ctx.request_id, &outcome);
     }
 
     let dispatched = Dispatched {
@@ -210,18 +209,7 @@ where
     // not be streamed as if it were.
     store.sinks.send(&row, store.tasks);
     guard.disarm();
-    let reply = match outcome.reply {
-        Reply::Response(response) => return *response,
-        reply => reply,
-    };
-    let body = ToolErrorBody {
-        code: outcome.code,
-        message: outcome.error_message.as_deref().unwrap_or_default(),
-        write: outcome.write.map(|w| w.state),
-        elapsed_ms: outcome.elapsed_ms,
-        detail: ErrorDetail::of(&reply),
-    };
-    tool_error(id, request_ctx.request_id, body)
+    answer::audited(id, request_ctx.request_id, outcome)
 }
 
 /// What the client is told when the completion row failed. "Rejected" is

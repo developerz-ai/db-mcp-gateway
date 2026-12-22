@@ -68,7 +68,7 @@ On a target the gateway itself relies on no session state across calls — no se
 
 ## The state DB behind a pooler
 
-Everything above is about target databases. `STATE_DB_URL` may point at a pooler too, in **session mode only**: the gateway sets its timeouts per session and holds one connection for `LISTEN`.
+Everything above is about target databases. `STATE_DB_URL` may point at a pooler too, in **session mode only**: the gateway sets its timeouts per session and holds one connection for `LISTEN`. It takes no advisory lock that belongs to a session: every one ends with its transaction, so a pooler that keeps the server's session when a client goes, as pgcat does, keeps no lock of the gateway's with it.
 
 | Pooler, session mode | Permission changes from another replica | Checked with |
 |---|---|---|
@@ -77,7 +77,7 @@ Everything above is about target databases. `STATE_DB_URL` may point at a pooler
 
 That warning, repeating, means notifications do not reach this replica: the pooler is in transaction or statement mode, or drops them. The replica then works as it does on a lost connection — the whole grant cache is flushed when the 15 s deadline passes and every 5 s until it resubscribes, so a revoke can take 20 s but never the cache TTL (14 s measured through PgBouncer in transaction mode). Fix the pooler mode, or point `STATE_DB_URL` at Postgres directly.
 
-Size the pooler for `STATE_DB_POOL_SIZE` + 5 server connections per replica: session mode pins one per open client connection. One of the five is for `/readyz`, which opens it, at most once a second, while the whole request pool is busy. Without room for it the probe waits in the pooler's queue, and a pod that is only busy goes unready after 15 s.
+Size the pooler for `STATE_DB_POOL_SIZE` + 9 server connections per replica: session mode pins one per open client connection. Four of the nine serve [write fences](../initial-idea/03-mcp-tools.md#write-fences) and are opened only when a caller uses them. One is for `/readyz`, which opens it, at most once a second, while the whole request pool is busy. Without room for it the probe waits in the pooler's queue, and a pod that is only busy goes unready after 15 s.
 
 ## Sequences declared with `CACHE`
 

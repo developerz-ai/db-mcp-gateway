@@ -108,3 +108,23 @@ fn success_response_has_no_error() {
     assert_eq!(value["result"]["ok"], true);
     assert!(value.get("error").is_none());
 }
+
+/// The frames are the serialised response, whatever the id tries to look like.
+#[test]
+fn frames_are_the_response_byte_for_byte() {
+    let large = "a \"q\" \u{1} \u{e9}".repeat(20_000);
+    for id in [json!(7), json!("\"text\":\"\"")] {
+        let mut text = AnswerText::default();
+        text.push_value(json!({ "rows": [[large, 1]] }));
+        let tool = Response::tool(id.clone(), text);
+        let list = Response::result(id.clone(), &json!({ "tools": [{ "text": "" }] }));
+        let error = Response::error(id, ErrorObject::invalid_request());
+        for response in [tool, list, error] {
+            let whole = serde_json::to_string(&response).unwrap();
+            let (bytes, frames) = response.into_frames().unwrap();
+            let frames: Vec<u8> = frames.flat_map(|frame| frame.bytes).collect();
+            assert_eq!(String::from_utf8(frames).unwrap(), whole);
+            assert_eq!(bytes, whole.len());
+        }
+    }
+}

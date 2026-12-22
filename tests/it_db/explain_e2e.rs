@@ -197,7 +197,11 @@ async fn explain_analyze_runs_reads_only() {
     )
     .await;
     assert_eq!(resp["result"]["isError"], true, "{resp}");
-    assert_eq!(payload(&resp)["code"], "forbidden_sql");
+    let body = payload(&resp);
+    assert_eq!(body["code"], "forbidden_sql");
+    // The grant covers a DELETE: what is wrong is only that it would run.
+    let hint = body["hint"].as_str().unwrap();
+    assert!(hint.contains("without `analyze: true`"), "{hint}");
     assert_audit_outcome(
         pool,
         sub,
@@ -291,6 +295,7 @@ async fn the_callers_own_explain_is_taken_off() {
         let timed = body["plan"][0]["Plan"]["Actual Total Time"].is_number();
         assert_eq!(timed, analyzed, "{sql}: {body}");
         assert!(body["note"].as_str().is_some_and(|n| n.contains("EXPLAIN")));
+        assert!(body["data_notice"].is_string(), "{sql}: {body}");
         assert_audit_outcome(pool, sub, "explain", "success", sql).await;
     }
 
@@ -428,4 +433,28 @@ async fn an_explain_is_read_as_postgres_reads_it() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A placeholder nobody bound is the other way an agent's `explain` fails:
+/// the hint names `params`, not a table to look up.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_unbound_placeholder_points_at_params() {
+    let booted = boot_gateway().await;
+    let (url, bearer) = (booted.url.as_str(), booted.bearer.as_str());
+    let sql = "SELECT * FROM pg_class WHERE oid = $1::int";
+    let body = payload(&call_explain(url, bearer, sql).await);
+    assert_eq!(body["code"], "syntax_error", "{body}");
+    assert!(
+        body["hint"].as_str().unwrap().contains("`params`"),
+        "{body}"
+    );
+    assert_audit_outcome(
+        &booted.state_db,
+        &booted.user_sub,
+        "explain",
+        "syntax_error",
+        sql,
+    )
+    .await;
 }

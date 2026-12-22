@@ -5,6 +5,7 @@
 use db_mcp_gateway::config::{Config, ConfigFile, Database, Server, ServerKind, shown};
 use db_mcp_gateway::exec::PoolSizing;
 use db_mcp_gateway::exec::pg::init_cancel_pool_size_from_env;
+use db_mcp_gateway::state::FENCE_POOL_SIZE;
 
 /// The state DB's background (pruner/GC) pool
 /// (`state::BACKGROUND_POOL_SIZE`, crate-private there), and the listener's
@@ -84,8 +85,9 @@ fn print_state_db() {
     let (pool, source) = state_pool(full, raw.as_deref(), default);
     let total = state_total(pool);
     println!(
-        "  state DB: request {pool} ({source}) + background {STATE_BACKGROUND_POOL} \
-         + listener {STATE_LISTENER_POOL} + readiness {STATE_READINESS} = {total}"
+        "  state DB: request {pool} ({source}) + write fences {FENCE_POOL_SIZE} \
+         + background {STATE_BACKGROUND_POOL} + listener {STATE_LISTENER_POOL} \
+         + readiness {STATE_READINESS} = {total}"
     );
 }
 
@@ -96,9 +98,14 @@ const STATE_READINESS: u32 = 1;
 /// Every state-DB connection: in `u64`, so an operator's `u32::MAX` request
 /// pool cannot wrap to a tiny total.
 fn state_total(pool: u32) -> u64 {
-    [STATE_BACKGROUND_POOL, STATE_LISTENER_POOL, STATE_READINESS]
-        .into_iter()
-        .fold(u64::from(pool), |total, fixed| total + u64::from(fixed))
+    [
+        FENCE_POOL_SIZE,
+        STATE_BACKGROUND_POOL,
+        STATE_LISTENER_POOL,
+        STATE_READINESS,
+    ]
+    .into_iter()
+    .fold(u64::from(pool), |total, fixed| total + u64::from(fixed))
 }
 
 /// The request pool size and where it came from. `full` is `None` without the
@@ -139,6 +146,6 @@ mod tests {
     #[test]
     fn the_largest_pool_size_does_not_wrap_the_total() {
         let (pool, _) = state_pool(None, Some("4294967295"), DEFAULT);
-        assert_eq!(state_total(pool), 4_294_967_300);
+        assert_eq!(state_total(pool), 4_294_967_304);
     }
 }

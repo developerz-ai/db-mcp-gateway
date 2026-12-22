@@ -72,6 +72,7 @@ impl Fixture {
             registry: &self.registry,
             permissions_cache: &self.cache,
             state_db: &self.pool,
+            fence_db: &self.pool,
             audit_sinks: &self.sinks,
             detached: &self.tasks,
             request: &self.request,

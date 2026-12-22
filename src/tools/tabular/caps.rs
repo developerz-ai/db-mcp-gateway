@@ -17,6 +17,9 @@ use crate::audit::prefix_at_char_boundary;
 use crate::config::ServerKind;
 use crate::exec::MAX_RESULT_BYTES;
 
+mod hint;
+pub(in crate::tools) use hint::Effect;
+
 /// The key of the object that stands in for a cell past `max_cell_bytes`:
 /// `{"$dbmcp_truncated": {"bytes": <JSON size of the cell>, "preview": "…"}}`.
 pub(in crate::tools) const CELL_MARKER: &str = "$dbmcp_truncated";
@@ -42,6 +45,12 @@ impl TryFrom<u32> for MaxBytes {
             return Err(MaxBytesTooSmall);
         }
         Ok(Self(bytes))
+    }
+}
+
+impl MaxBytes {
+    pub(in crate::tools) fn get(self) -> usize {
+        usize::try_from(self.0).unwrap_or(usize::MAX)
     }
 }
 
@@ -80,12 +89,15 @@ pub(in crate::tools) struct Sizing {
     row_limit: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated_by: Option<TruncatedBy>,
-    /// How to get the rows past the cut; present only when truncated.
+    /// The next step when something is missing ([`hint`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
     /// Cells replaced by the [`CELL_MARKER`] object.
     #[serde(skip_serializing_if = "is_zero")]
     cells_truncated: usize,
+    /// The compact JSON of the rows kept.
+    #[serde(skip)]
+    pub json_bytes: usize,
 }
 
 impl Sizing {
@@ -140,13 +152,11 @@ pub(in crate::tools) fn shape(
     // The ceiling holds even with no caller cap: shaping can grow a result.
     let byte_cap = caps
         .max_bytes
-        .map_or(MAX_RESULT_BYTES, |cap| {
-            usize::try_from(cap.0).unwrap_or(usize::MAX)
-        })
+        .map_or(MAX_RESULT_BYTES, MaxBytes::get)
         .min(MAX_RESULT_BYTES);
     // A cursor that was cut leads nowhere, or to where the page began.
     let whole = usize::from(is_scan_page(kind, columns));
-    let (keep, cells_truncated) = fit_rows(
+    let (keep, cells_truncated, json_bytes) = fit_rows(
         &mut rows,
         exec_truncated,
         caps.max_cell_bytes,
@@ -168,53 +178,32 @@ pub(in crate::tools) fn shape(
         truncated: truncated_by.is_some(),
         row_limit: limit.effective,
         truncated_by,
-        hint: truncated_by.map(|by| hint(by, kind)),
+        hint: truncated_by.map(|by| hint::of_a_read(by, kind)),
         cells_truncated,
+        json_bytes,
     };
     (rows, sizing)
 }
 
-fn hint(by: TruncatedBy, kind: ServerKind) -> String {
-    let cause = match by {
-        TruncatedBy::Limit => "more rows match: raise `limit`, or page",
-        TruncatedBy::GrantRowLimit => "your grant caps the rows per call: page",
-        TruncatedBy::ByteCap => {
-            "the result hit the byte cap: select fewer or narrower columns, set \
-             `max_cell_bytes`, or page"
-        }
-    };
-    let paging = match kind {
-        ServerKind::Mongo => {
-            "with run_query: sort on `_id` and filter `{\"_id\": {\"$gt\": <last _id>}}`"
-        }
-        ServerKind::Redis => "with the reply's SCAN cursor, or a narrower range",
-        ServerKind::Postgres | ServerKind::Mysql | ServerKind::Mssql | ServerKind::Kubernetes => {
-            "with run_query by key: ORDER BY a unique key, then WHERE key > the last row's key"
-        }
-    };
-    format!("{cause} {paging}")
-}
-
 /// Row by row: cap the row's cells at `cell_cap`, but for the `whole` first
-/// ones, then keep it while the
-/// JSON array still fits in `cap` bytes. Stops at the first row that does
-/// not fit, so no row past the cut is ever shaped — a wide result with a
-/// tiny `max_cell_bytes` builds markers for the rows it returns, not for all
-/// of them. How many leading rows fit, and the cells replaced in them. A
-/// result that is cut, here or before (`truncated`), has to fit with `null`
-/// for its `whole` cells, longer than `"0"`.
+/// ones, then keep it while the JSON array still fits in `cap` bytes. Stops at
+/// the first row that does not fit, so no row past the cut is ever shaped — a
+/// wide result with a tiny `max_cell_bytes` builds markers for the rows it
+/// returns, not for all of them. How many leading rows fit, the cells replaced
+/// in them, and the bytes of their JSON. A result that is cut, here or before
+/// (`truncated`), has to fit with `null` for its `whole` cells, longer than `"0"`.
 fn fit_rows(
     rows: &mut [Vec<Value>],
     truncated: bool,
     cell_cap: Option<NonZeroU32>,
     whole: usize,
     cap: usize,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     // `[` and `]`, then each row plus its separating comma.
     let mut used: usize = 2;
     let mut longer = 0;
     let mut replaced = 0;
-    let mut cut = (0, 0);
+    let mut cut = (0, 0, used);
     for (index, row) in rows.iter_mut().enumerate() {
         let cells = row.get_mut(whole..).unwrap_or_default();
         let row_replaced = cell_cap.map_or(0, |cell_cap| cap_cells(cells, cell_cap));
@@ -228,22 +217,22 @@ fn fit_rows(
             .map(|bytes| 4_usize.saturating_sub(bytes))
             .sum::<usize>();
         if used + longer <= cap + 1 {
-            cut = (index + 1, replaced);
+            cut = (index + 1, replaced, used + longer);
         }
     }
     if truncated {
         cut
     } else {
-        (rows.len(), replaced)
+        (rows.len(), replaced, used)
     }
 }
 
-/// Replace every cell of `row` whose JSON is longer than `cap` bytes with
+/// Replace every one of `cells` whose JSON is longer than `cap` bytes with
 /// the marker object; the count replaced.
-fn cap_cells(row: &mut [Value], cap: NonZeroU32) -> usize {
+fn cap_cells(cells: &mut [Value], cap: NonZeroU32) -> usize {
     let cap = usize::try_from(cap.get()).unwrap_or(usize::MAX);
     let mut replaced = 0;
-    for cell in row {
+    for cell in cells {
         let bytes = json_len(cell);
         if bytes > cap {
             *cell = marker(cell, bytes, cap);
@@ -270,7 +259,7 @@ fn marker(cell: &Value, bytes: usize, cap: usize) -> Value {
 
 /// The length of `value`'s compact JSON, counted without building it. A
 /// value that cannot be serialised weighs `usize::MAX`, past every cap.
-fn json_len(value: &impl Serialize) -> usize {
+pub(in crate::tools) fn json_len(value: &impl Serialize) -> usize {
     let mut counter = ByteCounter(0);
     match serde_json::to_writer(&mut counter, value) {
         Ok(()) => counter.0,

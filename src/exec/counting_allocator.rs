@@ -85,6 +85,11 @@ pub(super) fn most_held() -> isize {
     MOST_HELD.load(Relaxed)
 }
 
+/// What this thread has taken and not given back; meaningful as a difference.
+pub(crate) fn held_here() -> isize {
+    OWN.get().0
+}
+
 /// What `work` made, the bytes this thread holds more for it, and the most it
 /// held on the way.
 pub(crate) fn measure<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {

@@ -86,7 +86,8 @@ fn parse_errors_name_the_field() {
     assert!(err.contains("-1") && err.contains("u32"), "{err}");
     let err = parse_arguments::<Sample>(Some(json!({}))).unwrap_err();
     assert!(err.contains("`sql`"), "{err}");
-    assert!(parse_arguments::<Sample>(None).is_err());
+    let err = parse_arguments::<Sample>(None).unwrap_err();
+    assert!(err.contains("missing field `sql`"), "{err}");
 }
 
 #[test]

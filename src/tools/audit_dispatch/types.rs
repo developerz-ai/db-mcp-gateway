@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::audit::OutcomeCode;
 use crate::audit::drain::DetachedTasks;
 use crate::audit::stream::StreamSinks;
+use crate::exec::answer_memory::Full;
 use crate::exec::sql_guard::SqlLocation;
 use crate::mcp::jsonrpc::Response;
 
@@ -34,15 +35,22 @@ pub enum Reply {
     /// A spec 03 tool error whose next step is not the one its code usually
     /// has: rendered like [`Self::ToolError`], with this `hint`.
     Hinted(&'static str),
+    /// [`Self::Hinted`], with a step worked out for this caller.
+    Directed(String),
+    /// The read is done, but there is no memory for its answer: the JSON-RPC
+    /// error of a shed request, which the transport answers `429` or `503`.
+    Overloaded(Full),
 }
 
 /// What a target DB's refusal adds to the error body (spec 03 §Errors):
-/// `position`, `db_hint`, `near_misses`, each omitted when absent or empty.
+/// `position`, `db_hint`, `near_misses`, each omitted when absent or empty,
+/// and `next_step` in place of the code's usual `hint`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RejectionDetail {
     pub position: Option<usize>,
     pub db_hint: Option<String>,
     pub near_misses: Vec<String>,
+    pub next_step: Option<&'static str>,
 }
 
 /// The gateway cap a call ran into, as the error body's `limit` names it:

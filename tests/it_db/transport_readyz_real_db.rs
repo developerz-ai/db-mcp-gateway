@@ -110,11 +110,10 @@ async fn a_refused_probe_connection_does_not_unready_a_busy_pod() {
     // In the message a connection opens with.
     proxy.when_sent("user", Fault::PoolerError("FATAL", "58000"));
     eventually("the probe is refused", || async {
-        readyz().await;
+        assert_eq!(readyz().await, StatusCode::OK, "while the pool is busy");
         proxy.fault_met()
     })
     .await;
-    assert_eq!(readyz().await, StatusCode::OK, "while the pool is busy");
     drop(busy);
     eventually("the pod is still ready", || async {
         readyz().await == StatusCode::OK

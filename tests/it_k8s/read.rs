@@ -165,3 +165,94 @@ async fn a_rollout_past_its_deadline_has_failed() {
     let failed = until(&agent, "rollout_status", status, |b| b["failed"] == true).await;
     assert_eq!(failed["complete"], false, "{failed}");
 }
+
+/// The API server answers each of these 400 with words the gateway does not
+/// pass on, so its own have to name the argument.
+#[tokio::test]
+#[ignore = "needs a cluster: bin/test-k8s"]
+async fn a_request_the_api_refuses_is_answered_with_what_to_check() {
+    let agent = gateway("{ namespaces: [web] }").await;
+    settled(&agent).await;
+    let pod = web_pods(&agent).await.remove(0);
+    for (tool, args, named) in [
+        (
+            "k8s_get",
+            json!({ "resource": "pods", "label_selector": "app in (" }),
+            "`label_selector`",
+        ),
+        (
+            "k8s_get",
+            json!({ "resource": "pods", "field_selector": "spec.nope=1" }),
+            "`field_selector`",
+        ),
+        (
+            "k8s_get",
+            json!({ "resource": "pods", "continue": "not-a-token" }),
+            "`continue`",
+        ),
+        (
+            "k8s_logs",
+            json!({ "pod": pod, "previous": true }),
+            "`previous`",
+        ),
+        (
+            "k8s_logs",
+            json!({ "pod": pod, "container": "nope" }),
+            "`container`",
+        ),
+    ] {
+        let (code, body) = agent.call(RUN, tool, web(args.clone())).await;
+        assert_eq!(code, "invalid_arguments", "{tool} {args}: {body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains(named), "{tool} {args}: {message}");
+    }
+}
+
+/// The kind in the caller's words, and the notice that what it reads is data.
+#[tokio::test]
+#[ignore = "needs a cluster: bin/test-k8s"]
+async fn a_kind_is_read_by_its_own_name_and_marked_as_data() {
+    let agent = gateway("cluster_wide").await;
+    let every = json!({ "server": "k", "resource": "Pod", "namespace": "*" });
+    let body = ok(&agent, "k8s_get", every).await;
+    let namespaces: std::collections::BTreeSet<_> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pod| pod["metadata"]["namespace"].to_string())
+        .collect();
+    assert!(namespaces.len() > 1, "{namespaces:?}");
+    assert!(body["data_notice"].is_string(), "{body}");
+}
+
+/// The kubelet stops at its byte limit from the old end of a tail, and counts
+/// 16 KiB of a long line as a line (`common::cluster_stub::container_log` does
+/// as it does here). The last line written is in the answer all the same, and
+/// what is left out is said.
+#[tokio::test]
+#[ignore = "needs a cluster: bin/test-k8s"]
+async fn a_log_ends_with_its_last_line_and_says_what_it_leaves_out() {
+    let agent = gateway("{ namespaces: [web] }").await;
+    for (container, tail_lines, last, cut_by) in [
+        ("long", None, " line-300 xxx", Some("byte_cap")),
+        ("long", Some(5), " line-300 xxx", Some("limit")),
+        ("short", None, " line-300", Some("limit")),
+        ("short", Some(300), " line-300", None),
+        ("huge", None, "x TAIL", Some("byte_cap")),
+        ("huge", Some(5), "x TAIL", Some("limit")),
+    ] {
+        let args = web(json!({
+            "pod": "chatty", "container": container, "tail_lines": tail_lines,
+        }));
+        // It writes this line last, and then nothing more.
+        let body = until(&agent, "k8s_logs", args.clone(), |body| {
+            let newest = body["log"].as_str().unwrap().lines().last();
+            newest.is_some_and(|line| line.contains(last))
+        })
+        .await;
+        let log = body["log"].as_str().unwrap();
+        assert!(log.len() <= 256 * 1024, "{args}: {}", log.len());
+        assert_eq!(body["truncated"], cut_by.is_some(), "{args}");
+        assert_eq!(body["truncated_by"].as_str(), cut_by, "{args}");
+    }
+}

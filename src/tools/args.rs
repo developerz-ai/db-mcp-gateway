@@ -119,9 +119,10 @@ fn has_forbidden_char(s: &str, text: Text) -> bool {
 }
 
 /// Deserialise a tool's arguments, or the client-facing reason they do not:
-/// serde names the missing, mistyped or unknown field.
+/// serde names the missing, mistyped or unknown field. A call without any is
+/// read as an empty object, so it too is told which one is missing.
 pub(super) fn parse_arguments<A: DeserializeOwned>(arguments: Option<Value>) -> Result<A, String> {
-    let arguments = arguments.ok_or("`arguments` are required")?;
+    let arguments = arguments.unwrap_or_else(|| Value::Object(Map::new()));
     serde_json::from_value(arguments).map_err(|err| {
         let message = format!("invalid arguments: {err}");
         prefix_at_char_boundary(&message, PARSE_ERROR_MAX_BYTES).to_owned()

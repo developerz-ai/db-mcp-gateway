@@ -108,6 +108,18 @@ pub struct Tool {
     #[serde(rename = "inputSchema")]
     pub input_schema: Value,
     pub annotations: ToolAnnotations,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ToolMeta>,
+}
+
+/// Vendor keys on a tool entry; a client that does not know one ignores it.
+#[derive(Debug, Serialize)]
+pub struct ToolMeta {
+    /// Claude Code hands the model a file reference in place of a result over
+    /// 50,000 characters, unless the tool declares a higher bound (at most
+    /// 500,000).
+    #[serde(rename = "anthropic/maxResultSizeChars")]
+    pub max_result_size_chars: u32,
 }
 
 /// MCP tool hints. Untrusted by clients, so they only describe what the
@@ -120,6 +132,10 @@ pub struct ToolAnnotations {
     /// Meaningful only when `read_only_hint` is false (MCP 2025-06-18).
     #[serde(skip_serializing_if = "Option::is_none")]
     destructive_hint: Option<bool>,
+    /// Set where a repeat of the very same call changes nothing further, so a
+    /// client may resend it after a dropped connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotent_hint: Option<bool>,
     open_world_hint: bool,
 }
 
@@ -129,6 +145,7 @@ impl ToolAnnotations {
         Self {
             read_only_hint: true,
             destructive_hint: None,
+            idempotent_hint: None,
             open_world_hint: false,
         }
     }
@@ -139,7 +156,15 @@ impl ToolAnnotations {
         Self {
             read_only_hint: false,
             destructive_hint: Some(destructive),
+            idempotent_hint: None,
             open_world_hint: false,
+        }
+    }
+
+    pub const fn idempotent(self) -> Self {
+        Self {
+            idempotent_hint: Some(true),
+            ..self
         }
     }
 }
@@ -150,11 +175,11 @@ pub struct ToolsListResult {
 }
 
 /// The `tools/list` payload (built in `super::tool_list`) of every caller but
-/// a service account that cannot write. Static, so its JSON schemas are built
+/// one that certainly cannot write. Static, so its JSON schemas are built
 /// once per process rather than on every call.
 pub static TOOLS_LIST: LazyLock<ToolsListResult> = LazyLock::new(ToolsListResult::build);
 
-/// [`TOOLS_LIST`] for a service account that cannot write to any configured
+/// [`TOOLS_LIST`] for a caller that certainly cannot write to any configured
 /// database: the same tools, the query ones annotated read-only.
 /// `crate::tools::advertised` picks between the two.
 pub static READ_ONLY_TOOLS_LIST: LazyLock<ToolsListResult> =

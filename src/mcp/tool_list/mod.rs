@@ -51,8 +51,8 @@ impl ToolsListResult {
         Self { tools }
     }
 
-    /// [`Self::build`] for a service account that cannot write. Derived from the same
-    /// entries, so only the hints can ever differ between callers.
+    /// [`Self::build`] for a caller that certainly cannot write. Derived from
+    /// the same entries, so only the hints can ever differ between callers.
     pub(super) fn build_read_only() -> Self {
         let mut list = Self::build();
         for tool in &mut list.tools {

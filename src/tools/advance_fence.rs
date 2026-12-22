@@ -4,8 +4,9 @@
 //! `stale_fence` even before the new holder writes anything.
 //!
 //! Action: `QueryWrite` on the database — only a caller who may write there
-//! can move its fences. Never reaches the target database. An epoch below the
-//! recorded one is refused `stale_fence`; an equal one succeeds unchanged.
+//! can move its fences; checked again once its turn on the key has come. Never
+//! reaches the target database. An epoch below the recorded one is refused
+//! `stale_fence`; an equal one succeeds unchanged.
 
 use std::time::Instant;
 
@@ -14,7 +15,7 @@ use serde_json::Value;
 
 use crate::config::{Action, Grant};
 use crate::mcp::jsonrpc::Response;
-use crate::state::fences::{self, Fence};
+use crate::state::fences::Fence;
 
 use super::ToolCtx;
 use super::args::parse_arguments;
@@ -22,8 +23,8 @@ use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, audit_outcome, elapsed_ms_since, error_outcome,
     invalid_arguments, reject_arguments, run_audited, success_outcome,
 };
-use super::fence::{FenceArg, scope, stale_outcome, state_failed};
-use super::target::{ensure_reason, forbidden, resolve_target};
+use super::fence::{self, FenceArg};
+use super::target::{ensure_reason, refuse_target, resolve_target};
 
 const TOOL_NAME: &str = super::ADVANCE_FENCE;
 
@@ -91,24 +92,21 @@ async fn compute_outcome(
         &args.server,
         &args.database,
     ) else {
-        return forbidden();
+        return refuse_target(ctx, db_grants, TOOL_NAME, &args.server, &args.database);
     };
     if let Err(rejected) = ensure_reason(&target.constraints, args.reason.as_deref()) {
         return *rejected;
     }
     let started = Instant::now();
-    match fences::advance(ctx.state_db, scope(&target), fence).await {
-        Ok(Ok(())) => {
-            let payload = SuccessPayload {
-                key: fence.key.as_str(),
-                epoch: fence.epoch.get(),
-            };
-            let Ok(text) = serde_json::to_string(&payload) else {
-                return error_outcome(OutcomeCode::Internal, "failed to serialize result");
-            };
-            success_outcome(id, text, Some(elapsed_ms_since(started)), None, None)
-        }
-        Ok(Err(stale)) => stale_outcome(fence, stale.recorded),
-        Err(err) => state_failed(ctx, &err),
+    if let Err(refused) = fence::advance(ctx, &target, fence).await {
+        return fence::timed(*refused, started);
     }
+    let payload = SuccessPayload {
+        key: fence.key.as_str(),
+        epoch: fence.epoch.get(),
+    };
+    let Ok(text) = serde_json::to_string(&payload) else {
+        return error_outcome(OutcomeCode::Internal, "failed to serialize result");
+    };
+    success_outcome(id, text, Some(elapsed_ms_since(started)), None, None)
 }

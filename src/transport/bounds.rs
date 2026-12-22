@@ -15,7 +15,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::StatusCode;
-use axum::middleware::Next;
+use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tower_http::timeout::{RequestBodyDeadlineLayer, TimeoutLayer};
@@ -24,6 +24,7 @@ use crate::audit::AUDIT_WRITE_TIMEOUT;
 use crate::auth::REDEMPTION_BUDGET;
 use crate::auth::oidc::LOGIN_IDP_BUDGET;
 use crate::exec::DEFAULT_STATEMENT_TIMEOUT_MS;
+use crate::mcp::request_clock;
 
 /// Time for a client to deliver a whole request body.
 const BODY_READ_DEADLINE: Duration = Duration::from_secs(10);
@@ -111,11 +112,17 @@ impl Bounds {
         router
             .layer(DefaultBodyLimit::max(self.body_limit()))
             .layer(RequestBodyDeadlineLayer::new(BODY_READ_DEADLINE))
+            .layer(from_fn(on_the_clock))
             .layer(TimeoutLayer::with_status_code(
                 StatusCode::GATEWAY_TIMEOUT,
                 self.timeout(),
             ))
     }
+}
+
+/// Tell the handler when its timeout began: at the outermost layer but one.
+async fn on_the_clock(req: Request, next: Next) -> Response {
+    request_clock::since(tokio::time::Instant::now(), next.run(req)).await
 }
 
 /// Read the whole body (≤ [`OAUTH_BODY_LIMIT`], within
@@ -151,6 +158,23 @@ fn body_refused(status: StatusCode, description: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::routing::post;
+    use tower::ServiceExt;
+
+    /// A handler counts from where its timeout does, not from its own start.
+    #[tokio::test]
+    async fn a_request_knows_when_its_timeout_began() {
+        let waited = || async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            request_clock::began().elapsed().as_millis().to_string()
+        };
+        let app = Bounds::Mcp.apply(Router::new().route("/", post(waited)));
+        let request = Request::post("/").body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let elapsed: u64 = std::str::from_utf8(&body).unwrap().parse().unwrap();
+        assert!(elapsed >= 30, "{elapsed} ms");
+    }
 
     #[test]
     fn mcp_timeout_outlasts_every_wait_a_call_stacks() {
