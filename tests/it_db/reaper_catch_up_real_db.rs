@@ -135,7 +135,7 @@ async fn a_clock_that_goes_back_hides_no_intent_from_the_reaper() {
     assert_eq!(again.unwrap(), Some(0), "no call is recorded twice");
 
     // The clock was right again before a sweep could see that it was not.
-    orphan(&pool, "unseen", 3600.0).await;
+    orphan(&pool, "unseen", 3.0 * 86_400.0).await;
     let passed_over = reaper::run_once(&pool, grace, &mut cursor).await;
     assert_eq!(passed_over.unwrap(), Some(0), "it is behind the position");
     cursor.start_over();

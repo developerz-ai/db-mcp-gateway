@@ -93,9 +93,8 @@ async fn a_refused_probe_connection_does_not_unready_a_busy_pod() {
         .connect(&proxy.url(&state_db_url()))
         .await
         .expect("state DB");
-    let busy = pool.acquire().await.expect("the only connection");
     let mut state = authless_state();
-    state.mcp.state_db = pool;
+    state.mcp.state_db = pool.clone();
     let app = transport::router(&Config::default(), state).expect("router");
     let (logs, _guard) = capture_logs();
     let readyz = || async {
@@ -103,6 +102,11 @@ async fn a_refused_probe_connection_does_not_unready_a_busy_pod() {
         app.clone().oneshot(request).await.unwrap().status()
     };
 
+    eventually("the pod is ready", || async {
+        readyz().await == StatusCode::OK
+    })
+    .await;
+    let busy = pool.acquire().await.expect("the only connection");
     // In the message a connection opens with.
     proxy.when_sent("user", Fault::PoolerError("FATAL", "58000"));
     eventually("the probe is refused", || async {
@@ -110,8 +114,9 @@ async fn a_refused_probe_connection_does_not_unready_a_busy_pod() {
         proxy.fault_met()
     })
     .await;
+    assert_eq!(readyz().await, StatusCode::OK, "while the pool is busy");
     drop(busy);
-    eventually("the pod is ready", || async {
+    eventually("the pod is still ready", || async {
         readyz().await == StatusCode::OK
     })
     .await;
