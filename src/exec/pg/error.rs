@@ -8,13 +8,14 @@
 //! everything else.
 
 use sqlx::error::DatabaseError;
-use sqlx::postgres::{PgDatabaseError, PgErrorPosition, PgSeverity};
+use sqlx::postgres::{PgDatabaseError, PgErrorPosition};
 use uuid::Uuid;
 
 use super::super::adapter::ExecError;
 use super::super::rejection::DbRejection;
 use super::super::sql_guard::Access;
 use super::redact::{rejection_message, safe_hint};
+use crate::pg_error::{has_source_location, is_fatal, judges_a_statement, not_the_statements};
 
 /// Where a target error came from. The names go on its log line as event
 /// fields — the operator's log shows no span, so a line without them cannot
@@ -57,7 +58,7 @@ pub(super) fn classify(err: sqlx::Error, origin: &Origin<'_>, sql: &str) -> Exec
             // role and can name the client address. Never passed on, however
             // it got here.
             c if c.starts_with("28") => ExecError::Connection,
-            c if not_the_statements(c, db.as_ref()) => ExecError::Unavailable,
+            _ if not_the_statements(db.as_ref()) => ExecError::Unavailable,
             c => ExecError::Rejected(rejection(c, db.as_ref(), origin.role, sql)),
         };
     }
@@ -79,34 +80,6 @@ fn rejection(sqlstate: &str, db: &dyn DatabaseError, role: &str, sql: &str) -> D
         .with_position(position)
         .with_raised_by(raised_by)
         .with_hint(safe_hint(sqlstate, position, sql, hint), role)
-}
-
-/// Whether an error the SQLSTATE alone would blame on the statement is a
-/// pooler's, or the end of the session: any `FATAL` (pgcat's answer for every
-/// failure of its own is a `FATAL` `58000`; PgBouncer passes on the server's
-/// refusal of *its* login as one), and class `58`, system error, unless the
-/// server raised it for the statement.
-fn not_the_statements(sqlstate: &str, db: &dyn DatabaseError) -> bool {
-    is_fatal(db) || (sqlstate.starts_with("58") && !judges_a_statement(db))
-}
-
-/// Whether the server raised this error for a statement and the session goes
-/// on.
-fn judges_a_statement(db: &dyn DatabaseError) -> bool {
-    !is_fatal(db) && has_source_location(db)
-}
-
-/// Postgres names the source location in every error; a pooler answering for
-/// a server it cannot reach has none.
-fn has_source_location(db: &dyn DatabaseError) -> bool {
-    db.try_downcast_ref::<PgDatabaseError>()
-        .is_some_and(|db| db.file().is_some() || db.routine().is_some())
-}
-
-/// `FATAL` and `PANIC` end the session. No statement's own error does.
-fn is_fatal(db: &dyn DatabaseError) -> bool {
-    db.try_downcast_ref::<PgDatabaseError>()
-        .is_some_and(|db| matches!(db.severity(), PgSeverity::Fatal | PgSeverity::Panic))
 }
 
 /// SQLSTATEs with which the target itself rolled the transaction back, for

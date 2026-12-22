@@ -4,9 +4,10 @@
 //! before it is given, and a name that is not there is refused with the
 //! names close to it.
 //!
-//! Only names the role can already list are offered (`authorizedCollections`)
-//! and the check is best-effort: a slow or failed one leaves the empty
-//! answer as the server gave it.
+//! Only names the role can already list are offered (`authorizedCollections`).
+//! A check that is slow or fails leaves the empty answer as the server gave
+//! it; once the name is known to be missing, the read is refused whether or
+//! not the names close to it could be found.
 
 use std::time::{Duration, Instant};
 
@@ -50,15 +51,25 @@ impl MongoAdapter {
         let statement =
             Duration::from_millis(effective_timeout_ms(query.statement_timeout_ms).into());
         let left = LOOKUP_BUDGET.min(statement.saturating_sub(started.elapsed()));
-        let lookup = self.near_misses(&collection, query, left);
-        let near = match tokio::time::timeout(left, lookup).await {
-            Ok(Ok(Some(near))) => near,
-            Ok(Ok(None)) => return result,
-            Ok(Err(_)) | Err(_) => {
-                tracing::debug!(request_id = %query.request_id, "collection lookup gave up");
-                return result;
-            }
-        };
+        let deadline = Instant::now() + left;
+        // Two steps, so that the empty read of a collection that does exist —
+        // by far the common one — costs one lookup by name.
+        let named = json!({ "name": &collection });
+        match self.names(named, query, deadline).await {
+            Some(found) if found.is_empty() => {}
+            Some(_) | None => return result,
+        }
+        // From here on it is known to be missing; what it may have meant is
+        // only a help.
+        let names = self.names(json!({}), query, deadline).await;
+        let near = closest(
+            &collection,
+            names
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|name| !is_system_collection(name)),
+        );
         Err(ExecError::Rejected(match result {
             Err(ExecError::Rejected(refused))
                 if refused.kind() == RejectionKind::PermissionDenied =>
@@ -69,47 +80,30 @@ impl MongoAdapter {
         }))
     }
 
-    /// `None` when `collection` exists; the names close to it when not. Two
-    /// steps, so that the empty read of a collection that does exist — by
-    /// far the common one — costs one lookup by name.
-    async fn near_misses(
-        &self,
-        collection: &str,
-        query: &ExecQuery<'_>,
-        budget: Duration,
-    ) -> Result<Option<Vec<String>>, ExecError> {
-        let named = json!({ "name": collection });
-        if !self.names(named, query, budget).await?.is_empty() {
-            return Ok(None);
-        }
-        let names = self.names(json!({}), query, budget).await?;
-        let listed = names
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !is_system_collection(name));
-        Ok(Some(closest(collection, listed)))
-    }
-
+    /// The names of the collections `filter` matches; `None` when `deadline`
+    /// passes first or the server refuses to say.
     async fn names(
         &self,
         filter: Value,
         query: &ExecQuery<'_>,
-        budget: Duration,
-    ) -> Result<Vec<String>, ExecError> {
+        deadline: Instant,
+    ) -> Option<Vec<String>> {
+        let left = deadline.saturating_duration_since(Instant::now());
         let sql = list_command(filter).to_string();
         let listing = ExecQuery {
             sql: &sql,
-            statement_timeout_ms: Some(u32::try_from(budget.as_millis()).unwrap_or(u32::MAX)),
+            statement_timeout_ms: Some(u32::try_from(left.as_millis()).unwrap_or(u32::MAX)),
             row_limit: MAX_NAMES,
             ..*query
         };
-        let listed = self.run(&listing, raw_to_json).await?;
-        Ok(listed
-            .rows
-            .iter()
-            .filter_map(|row| row.first()?.get("name")?.as_str())
-            .map(str::to_owned)
-            .collect())
+        let Ok(Ok(listed)) = tokio::time::timeout(left, self.run(&listing, raw_to_json)).await
+        else {
+            tracing::debug!(request_id = %query.request_id, "collection lookup gave up");
+            return None;
+        };
+        let names = listed.rows.iter();
+        let names = names.filter_map(|row| row.first()?.get("name")?.as_str());
+        Some(names.map(str::to_owned).collect())
     }
 }
 

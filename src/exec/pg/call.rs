@@ -11,6 +11,13 @@
 //! starts over on another. One a middlebox forgot without a word never
 //! answers, so the idle ones get [`IDLE_ANSWER`] between them, and then the
 //! call goes to a new one. Only a connection opened for this call may fail it.
+//!
+//! The call's time runs from the opening on the connection that carries it.
+//! Finding that connection comes before, the trial of dead idle ones
+//! included, and has bounds of its own. An opening that takes up all of the
+//! call's time is `unavailable`, not `timeout`: nothing of the caller's was
+//! sent, so a write is known not to have run. It is how a transaction-mode
+//! pooler with no server connection to give looks from here.
 
 use std::time::{Duration, Instant};
 
@@ -40,6 +47,8 @@ impl PgAdapter {
     /// the write tier in a read-only transaction.
     pub(super) async fn run(&self, tier: &Tier, call: Call<'_>) -> Result<ExecResult, ExecError> {
         let query = call.query;
+        let budget = time_budget(query);
+        let idle_answer = IDLE_ANSWER.min(budget);
         // The caller's share of the pool first, so a caller at its share
         // waits on itself rather than taking the connection others need.
         let _slot = tier.callers.take(POOL_ACQUIRE_TIMEOUT).await?;
@@ -47,19 +56,20 @@ impl PgAdapter {
         // timeout has room for one POOL_ACQUIRE_TIMEOUT of them, not more.
         let mut spent = Duration::ZERO;
         loop {
-            let (mut conn, sat_idle) = if spent < IDLE_ANSWER {
+            let (mut conn, sat_idle) = if spent < idle_answer {
                 self.checkout(tier, query.request_id).await?
             } else {
                 (self.checkout_new(tier, query.request_id).await?, false)
             };
-            let bound = if sat_idle {
-                IDLE_ANSWER
+            let share = if sat_idle {
+                idle_answer
             } else {
                 POOL_ACQUIRE_TIMEOUT
             };
+            let bound = share.saturating_sub(spent).min(budget);
             let tag = BackendTag::for_request(query.request_id);
             let started = Instant::now();
-            let ran = match open(&mut conn, query, &tag, bound.saturating_sub(spent)).await {
+            let ran = match open(&mut conn, query, &tag, bound).await {
                 Ok(tx) => Ok(self.run_in(tx, tier, call, tag, started).await),
                 Err(err) => Err(err),
             };
@@ -128,8 +138,8 @@ impl PgAdapter {
         self.acquire(tier, &tier.pool, request_id).await
     }
 
-    /// Run `call` in `tx`, a transaction of `tier`, under the Tokio-side
-    /// deadline.
+    /// Run `call` in `tx`, a transaction of `tier` whose opening began at
+    /// `started`, under the Tokio-side deadline.
     async fn run_in(
         &self,
         tx: Transaction<'_, Postgres>,
@@ -138,11 +148,7 @@ impl PgAdapter {
         tag: BackendTag,
         started: Instant,
     ) -> Result<ExecResult, ExecError> {
-        // Belt-and-suspenders: a Tokio-side deadline so even a misapplied
-        // SET LOCAL (or a DB that ignores it) still bounds the call. Same
-        // effective value as the DB-side cap the transaction was opened with.
-        let effective_ms = effective_timeout_ms(call.query.statement_timeout_ms);
-        let budget = Duration::from_millis(u64::from(effective_ms) + TOKIO_TIMEOUT_SLACK_MS);
+        let left = time_budget(call.query).saturating_sub(started.elapsed());
         let ctx = RunCtx {
             cancel_pool: &tier.cancel_pool,
             origin: self.origin(tier, call.query.request_id),
@@ -151,11 +157,20 @@ impl PgAdapter {
             tag,
             started,
         };
-        match tokio::time::timeout(budget, run_query(tx, &ctx, call)).await {
+        match tokio::time::timeout(left, run_query(tx, &ctx, call)).await {
             Ok(result) => result,
             Err(_elapsed) => Err(ExecError::Timeout),
         }
     }
+}
+
+/// What a call may take, from the opening of its transaction to its end.
+/// Belt-and-suspenders: a Tokio-side deadline so even a misapplied SET LOCAL
+/// (or a DB that ignores it) still bounds the call. Same effective value as
+/// the DB-side cap the transaction is opened with.
+fn time_budget(query: &ExecQuery<'_>) -> Duration {
+    let effective_ms = effective_timeout_ms(query.statement_timeout_ms);
+    Duration::from_millis(u64::from(effective_ms) + TOKIO_TIMEOUT_SLACK_MS)
 }
 
 /// [`open_transaction`], given up after `bound`: over a link that died

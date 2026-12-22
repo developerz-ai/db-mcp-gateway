@@ -1,91 +1,125 @@
-//! A refused statement, read just far enough to advise on it: its tokens, the
-//! relations it reads from (`sources`), and which names stand around the
-//! place the server pointed at.
+//! A refused statement, read just far enough to advise on it: its tokens, what
+//! the query the server pointed into reads from (`sources`), and which names
+//! stand around that place.
 
-use super::scan::{Kind, Token};
-use super::sources::is_keyword;
+use super::keywords::{is_alias, is_keyword};
+use super::scan::{Kind, Name, Token, tokens};
+use super::sources::Reader;
 
 /// Names taken from one comparison or argument list. Each is compared with
 /// all before it, and then with every column the catalog answers.
 const MAX_NAMES: usize = 32;
 
-/// A relation in the statement's `FROM`, `JOIN`, `UPDATE` or `INTO`.
+/// Words an operator starts with, behind a `NOT` or not.
+const OPERATORS: &[&str] = &["between", "ilike", "in", "like", "similar"];
+
+/// Words an expression ends at, those of [`is_keyword`] aside.
+const ENDS_EXPRESSION: &[&str] = &["and", "as", "by", "case", "else", "end", "or", "then"];
+
+/// A dotted name, part by part.
+pub(super) type Chain = Vec<Name>;
+
+/// One entry of a query's `FROM`, `JOIN`, `UPDATE` or `INTO`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Source {
-    /// Its name as written, resolved: `[schema, table]` or `[table]`.
-    pub(super) parts: Vec<String>,
-    pub(super) alias: Option<String>,
+    /// What the rest of the query calls it.
+    pub(super) called: Name,
+    /// Its name, `[schema, table]` or `[table]`. `None` for a CTE, a subquery
+    /// or a function: their columns are in no catalog.
+    pub(super) relation: Option<Chain>,
+    /// Of a query around the one pointed into, which can name it too.
+    pub(super) outer: bool,
 }
 
 impl Source {
-    /// What the rest of the statement calls it.
-    pub(super) fn called(&self) -> &str {
-        match (&self.alias, self.parts.last()) {
-            (Some(alias), _) => alias,
-            (None, Some(table)) => table,
-            (None, None) => "",
-        }
+    /// Whether a column written behind `of` is one of its. A bare one can be
+    /// of any table of its own query; of a query around it, it is only when
+    /// nothing nearer has the name, which is not known of a CTE.
+    pub(super) fn is_meant(&self, of: Option<&str>) -> bool {
+        of.map_or(!self.outer, |of| self.called.text == of)
     }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Statement {
     pub(super) tokens: Vec<Token>,
+    /// The token the server pointed at.
+    pub(super) refused: Option<usize>,
+    /// What can be named there, the nearest query's first.
     pub(super) sources: Vec<Source>,
-    /// What it calls its CTEs, and the subqueries and functions in `FROM`:
-    /// their columns are in no catalog.
-    pub(super) derived: Vec<String>,
+    /// The token the query around it starts at.
+    query: usize,
 }
 
 impl Statement {
-    /// The dotted name at `at`, and the token after it.
-    pub(super) fn chain(&self, at: usize) -> (Vec<String>, usize) {
-        let (mut parts, mut next) = (Vec::new(), at);
-        while let Some(name) = self.tokens.get(next).and_then(Token::name) {
-            parts.push(name.to_owned());
-            next += 1;
-            let more = self
-                .tokens
-                .get(next + 1)
-                .is_some_and(|t| t.name().is_some());
-            if !(self.symbol(next, '.') && more) {
-                break;
-            }
-            next += 1;
+    /// `sql`, refused at its 1-based character `position`.
+    pub(super) fn read(sql: &str, position: usize) -> Self {
+        let mut read = Self {
+            tokens: tokens(sql),
+            ..Self::default()
+        };
+        read.refused = read.token_at(sql, position);
+        if let Some(refused) = read.refused {
+            (read.query, read.sources) = Reader::new(&read).sources_at(refused);
         }
-        (parts, next)
+        read
     }
 
-    /// Index of the token that starts at the 1-based character `position` of
-    /// `sql`, the text this was read from.
-    pub(super) fn token_at(&self, sql: &str, position: usize) -> Option<usize> {
+    fn token_at(&self, sql: &str, position: usize) -> Option<usize> {
         let (byte, _) = sql.char_indices().nth(position.checked_sub(1)?)?;
         self.tokens
             .binary_search_by_key(&byte, |token| token.at)
             .ok()
     }
 
-    pub(super) fn is_quoted(&self, at: usize) -> bool {
-        matches!(
-            self.tokens.get(at).map(|token| &token.kind),
-            Some(Kind::Name { quoted: true, .. })
-        )
+    /// The dotted name at `at`, and the token after it. No parts when one of
+    /// them is not known here.
+    pub(super) fn chain(&self, at: usize) -> (Chain, usize) {
+        let (last, after) = self.chain_ends(at);
+        let tokens = last.and_then(|last| self.tokens.get(at..=last));
+        let parts = tokens.unwrap_or_default().iter().filter_map(Token::name);
+        (parts.cloned().collect(), after)
     }
 
-    /// Whether the statement names one of its own results `name`: `… AS name`.
+    /// The last part of the dotted name at `at`, and the token after it.
+    pub(super) fn chain_ends(&self, at: usize) -> (Option<usize>, usize) {
+        let (mut last, mut next) = (None, at);
+        while self.tokens.get(next).and_then(Token::name).is_some() {
+            last = Some(next);
+            next += 1;
+            if !self.is_symbol_at(next, '.') {
+                break;
+            }
+            match self.tokens.get(next + 1).map(|token| &token.kind) {
+                Some(Kind::Name(_)) => next += 1,
+                Some(Kind::Literal) => return (None, next + 2),
+                _ => break,
+            }
+        }
+        (last, next)
+    }
+
+    /// Whether the query pointed into names one of its results `name` before
+    /// that place: `… AS name`.
     pub(super) fn names_output(&self, name: &str) -> bool {
-        let named = self
-            .tokens
-            .windows(2)
-            .any(|pair| pair[0].is("as") && pair[1].name() == Some(name));
-        named && !self.sources.iter().any(|source| source.called() == name)
+        let mut depth = 0usize;
+        let named = (self.query..self.refused.unwrap_or(0)).any(|at| {
+            if self.is_symbol_at(at, '(') {
+                depth += 1;
+            } else if self.is_symbol_at(at, ')') {
+                depth = depth.saturating_sub(1);
+            }
+            let next = self.tokens.get(at + 1).and_then(Token::name);
+            depth == 0 && self.is_keyword_at(at, "as") && next.is_some_and(|next| next.text == name)
+        });
+        named && !self.sources.iter().any(|source| source.called.text == name)
     }
 
     /// The names in the comparison or argument list the token at `at` stands
     /// in — `o.user_id` for the `=` of `o.user_id = $1` — and whether a `$n`
     /// stands there too. What a parenthesis follows is left out: a function's
     /// name, or `IN`.
-    pub(super) fn operands(&self, at: usize) -> (Vec<Vec<String>>, bool) {
+    pub(super) fn operands(&self, at: usize) -> (Vec<Chain>, bool) {
         let from = self
             .boundary((0..at).rev(), ('(', ')'))
             .map_or(0, |i| i + 1);
@@ -97,12 +131,12 @@ impl Statement {
 
     /// The names between the parenthesis at `open` and its counterpart, as
     /// [`Self::operands`] gives them.
-    pub(super) fn arguments(&self, open: usize) -> (Vec<Vec<String>>, bool) {
+    pub(super) fn arguments(&self, open: usize) -> (Vec<Chain>, bool) {
         let mut depth = 0usize;
         let close = (open..self.tokens.len()).find(|at| {
-            if self.symbol(*at, '(') {
+            if self.is_symbol_at(*at, '(') {
                 depth += 1;
-            } else if self.symbol(*at, ')') {
+            } else if self.is_symbol_at(*at, ')') {
                 depth = depth.saturating_sub(1);
             }
             depth == 0
@@ -110,7 +144,7 @@ impl Statement {
         self.names_in(open + 1, close.unwrap_or(self.tokens.len()))
     }
 
-    fn names_in(&self, from: usize, to: usize) -> (Vec<Vec<String>>, bool) {
+    fn names_in(&self, from: usize, to: usize) -> (Vec<Chain>, bool) {
         let (mut names, mut param, mut i) = (Vec::new(), false, from);
         while i < to {
             param |= self.tokens[i].kind == Kind::Param;
@@ -119,7 +153,10 @@ impl Statement {
                 continue;
             }
             let (chain, after) = self.chain(i);
-            if names.len() < MAX_NAMES && !self.symbol(after, '(') && !names.contains(&chain) {
+            // No column is a type (`x::date`), a function or a word of an operator.
+            let of_type = i > 0 && self.is_symbol_at(i - 1, ':');
+            let column = !of_type && !self.is_symbol_at(after, '(') && !self.is_operator(i);
+            if names.len() < MAX_NAMES && column && !names.contains(&chain) {
                 names.push(chain);
             }
             i = after;
@@ -137,12 +174,12 @@ impl Statement {
     ) -> Option<usize> {
         let mut depth = 0usize;
         for at in tokens {
-            if self.symbol(at, back) {
+            if self.is_symbol_at(at, back) {
                 depth += 1;
-            } else if self.symbol(at, out) {
+            } else if self.is_symbol_at(at, out) {
                 match depth.checked_sub(1) {
                     Some(less) => depth = less,
-                    None if at > 0 && self.keyword(at - 1, "in") => {}
+                    None if self.follows(at, "in") => {}
                     None => return Some(at),
                 }
             } else if depth == 0 && self.ends_expression(at) {
@@ -152,18 +189,63 @@ impl Statement {
         None
     }
 
-    fn ends_expression(&self, at: usize) -> bool {
-        self.tokens.get(at).is_some_and(|token| {
-            matches!(&token.kind, Kind::Name { text, quoted: false }
-                if is_keyword(text) || matches!(text.as_str(), "and" | "or" | "not" | "as" | "by"))
-        })
+    /// Whether an operator that is a word, or the `NOT` before it, is at `at`.
+    fn is_operator(&self, at: usize) -> bool {
+        OPERATORS.iter().any(|word| self.is_keyword_at(at, word)) || self.is_keyword_at(at, "not")
     }
 
-    pub(super) fn keyword(&self, at: usize, keyword: &str) -> bool {
+    fn ends_expression(&self, at: usize) -> bool {
+        match self.word(at) {
+            // `x NOT IN (…)` is one operator between its operands.
+            Some("not") => !self.is_operator(at + 1),
+            Some(word) => is_keyword(word) || ENDS_EXPRESSION.contains(&word),
+            None => false,
+        }
+    }
+
+    /// The bare word at `at`, which can be a keyword: behind a `.` or an `AS`
+    /// any word is a name.
+    pub(super) fn word(&self, at: usize) -> Option<&str> {
+        let name = self.tokens.get(at)?.name()?;
+        let named = at > 0 && (self.is_symbol_at(at - 1, '.') || self.is_keyword_at(at - 1, "as"));
+        (!name.quoted && !named).then_some(&name.text)
+    }
+
+    /// The token of the alias at `at`, behind an optional `AS`, and the one
+    /// after it.
+    pub(super) fn alias(&self, at: usize) -> (Option<usize>, usize) {
+        let name_at = at + usize::from(self.is_keyword_at(at, "as"));
+        let name = self.tokens.get(name_at).and_then(Token::name);
+        match name.filter(|name| is_alias(name)) {
+            Some(_) => (Some(name_at), name_at + 1),
+            None => (None, at),
+        }
+    }
+
+    /// `AS (`, `AS MATERIALIZED (`, `AS NOT MATERIALIZED (`.
+    pub(super) fn opens_cte(&self, at: usize) -> bool {
+        let mut body = at + 1;
+        body += usize::from(self.is_keyword_at(body, "not"));
+        body += usize::from(self.is_keyword_at(body, "materialized"));
+        self.is_keyword_at(at, "as") && self.is_symbol_at(body, '(')
+    }
+
+    /// The name, not a keyword, right before `at`.
+    pub(super) fn name_before(&self, at: usize) -> Option<&Name> {
+        let at = at.checked_sub(1)?;
+        let name = self.tokens.get(at)?.name()?;
+        (!self.word(at).is_some_and(is_keyword)).then_some(name)
+    }
+
+    pub(super) fn follows(&self, at: usize, keyword: &str) -> bool {
+        at > 0 && self.is_keyword_at(at - 1, keyword)
+    }
+
+    pub(super) fn is_keyword_at(&self, at: usize, keyword: &str) -> bool {
         self.tokens.get(at).is_some_and(|token| token.is(keyword))
     }
 
-    pub(super) fn symbol(&self, at: usize, symbol: char) -> bool {
+    pub(super) fn is_symbol_at(&self, at: usize, symbol: char) -> bool {
         self.tokens
             .get(at)
             .is_some_and(|token| token.is_symbol(symbol))
@@ -171,100 +253,5 @@ impl Statement {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use std::time::{Duration, Instant};
-
-    use super::*;
-
-    /// For one statement at the length cap in a debug build on a loaded
-    /// machine.
-    pub(in super::super) const SOON: Duration = Duration::from_secs(1);
-
-    /// `head`, then as many different names as fit the guard's 64 KiB with
-    /// `tail`; none is a keyword, which would end the list.
-    pub(in super::super) fn at_the_cap(head: &str, tail: &str) -> String {
-        let letters = || 'a'..='z';
-        let names = letters().flat_map(|a| {
-            letters().flat_map(move |b| letters().map(move |c| format!("{a}{b}{c}")))
-        });
-        let names = names
-            .filter(|name| !is_keyword(name) && !matches!(name.as_str(), "and" | "not"))
-            .map(|name| format!(",{name}"));
-        let room = 64 * 1024 - head.len() - tail.len();
-        let names: String = names.take(room / 4).collect();
-        format!("{head}{names}{tail}")
-    }
-
-    fn around(sql: &str, marker: &str) -> (Vec<String>, bool) {
-        let statement = Statement::read(sql);
-        let position = sql.find(marker).expect("marker") + 1;
-        let at = statement.token_at(sql, position).expect("a token");
-        let (names, param) = statement.operands(at);
-        (names.iter().map(|name| name.join(".")).collect(), param)
-    }
-
-    #[test]
-    fn operands_are_those_of_the_comparison_pointed_at() {
-        for (sql, marker, names, param) in [
-            (
-                "SELECT a FROM t WHERE x = 1 AND o.user_id = $1 OR y = 2",
-                "= $1",
-                vec!["o.user_id"],
-                true,
-            ),
-            (
-                "SELECT a FROM t WHERE (lower(status) IN ('new', 'zzz')) ORDER BY b",
-                "'zzz'",
-                vec!["status"],
-                false,
-            ),
-            (
-                "SELECT round(avg(o.total), 2), b FROM o",
-                "avg",
-                vec!["o.total"],
-                false,
-            ),
-            (
-                "SELECT 1 FROM a JOIN b ON a.x = b.y WHERE c",
-                "= b",
-                vec!["a.x", "b.y"],
-                false,
-            ),
-        ] {
-            let want = (names.into_iter().map(str::to_owned).collect(), param);
-            assert_eq!(around(sql, marker), want, "{sql}");
-        }
-    }
-
-    /// As many names as a statement at the guard's length cap has room for,
-    /// compared pair by pair, took a worker seconds in any build.
-    #[test]
-    fn the_longest_list_of_operands_is_read_soon() {
-        let sql = at_the_cap("SELECT coalesce('x'::int", "");
-        let statement = Statement::read(&sql);
-        let started = Instant::now();
-        let (names, param) = statement.operands(3);
-        assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
-        assert_eq!((names.len(), param), (MAX_NAMES, false));
-        // A placeholder past the last name taken still counts.
-        let sql = at_the_cap("SELECT coalesce('x'::int", ", $1)");
-        assert!(Statement::read(&sql).operands(3).1);
-    }
-
-    #[test]
-    fn a_position_is_counted_in_characters() {
-        let sql = "SELECT 'é', bad FROM t";
-        let statement = Statement::read(sql);
-        let at = statement.token_at(sql, 13).expect("a token");
-        assert_eq!(statement.chain(at).0, ["bad"]);
-        assert_eq!(statement.token_at(sql, 14), None);
-        assert_eq!(statement.token_at(sql, 0), None);
-    }
-
-    #[test]
-    fn an_output_name_is_not_a_table_alias() {
-        let statement = Statement::read("SELECT count(*) AS n FROM t AS x WHERE n > 1");
-        assert!(statement.names_output("n"));
-        assert!(!statement.names_output("x") && !statement.names_output("t"));
-    }
-}
+#[path = "statement_tests.rs"]
+pub(super) mod tests;

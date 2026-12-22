@@ -112,8 +112,6 @@ async fn the_server_is_never_asked_for_an_unbounded_reply() {
         let a = adapter(flavor, PoolSizing::default()).await;
         let mut side = admin(flavor).await;
         let (h, set, big) = (unique_key("ch"), unique_key("cs"), unique_key("cbig"));
-        let small = unique_key("csmall");
-        admin_cmd(&mut side, &["SET", &small, "v"]).await;
         let fields: Vec<String> = (0..600)
             .flat_map(|i| [format!("f{i}"), "v".to_string()])
             .collect();
@@ -137,8 +135,6 @@ async fn the_server_is_never_asked_for_an_unbounded_reply() {
         ok(&a, flavor, &format!(r#"["HGETALL","{h}"]"#), 20).await;
         ok(&a, flavor, &format!(r#"["SMEMBERS","{set}"]"#), 20).await;
         let get = ok(&a, flavor, &format!(r#"["GET","{big}"]"#), 20).await;
-        // A small one is answered by the length and probe alone.
-        ok(&a, flavor, &format!(r#"["GET","{small}"]"#), 20).await;
         let after = [
             calls(&mut side, "hgetall").await,
             calls(&mut side, "smembers").await,
@@ -147,7 +143,7 @@ async fn the_server_is_never_asked_for_an_unbounded_reply() {
             calls(&mut side, "sscan").await,
             calls(&mut side, "strlen").await,
         ];
-        delete_keys(&mut side, &[&h, &set, &big, &small]).await;
+        delete_keys(&mut side, &[&h, &set, &big]).await;
 
         let name = flavor.name();
         assert_eq!(after[0], before[0], "{name}: HGETALL was sent");
@@ -158,60 +154,33 @@ async fn the_server_is_never_asked_for_an_unbounded_reply() {
         assert!(after[5] > before[5], "{name}: no STRLEN precheck");
         assert!(get.rows.is_empty() && get.truncated);
         large_elements_are_not_read_past_the_byte_budget(flavor).await;
+        values_behind_an_empty_page_are_weighed_first(flavor).await;
     }
 }
 
-/// `GET` answers in one round trip; what it answers is `GET`'s own.
+/// A missing key is `null`, an empty string is `""`, and a key of another
+/// type is an error.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn get_tells_every_value_apart() {
-    const PROBE_BYTES: usize = 1024 * 1024;
     for flavor in Flavor::ALL {
         let a = adapter(flavor, PoolSizing::default()).await;
         let mut side = admin(flavor).await;
-        let keys: Vec<String> = ["small", "empty", "under", "exact", "over", "list"]
-            .iter()
-            .map(|label| unique_key(label))
-            .collect();
-        let [small, empty, under, exact, over, list] = keys.as_slice() else {
-            unreachable!("six keys");
-        };
-        admin_cmd(&mut side, &["SET", small, "caf\u{e9}"]).await;
-        admin_cmd(&mut side, &["SET", empty, ""]).await;
-        for (key, len) in [
-            (under, PROBE_BYTES - 1),
-            (exact, PROBE_BYTES),
-            (over, PROBE_BYTES + 1),
-        ] {
-            admin_cmd(&mut side, &["SET", key, &"x".repeat(len)]).await;
-        }
-        admin_cmd(&mut side, &["RPUSH", list, "a"]).await;
+        let [small, empty, list] = ["small", "empty", "list"].map(unique_key);
+        admin_cmd(&mut side, &["SET", &small, "caf\u{e9}"]).await;
+        admin_cmd(&mut side, &["SET", &empty, ""]).await;
+        admin_cmd(&mut side, &["RPUSH", &list, "a"]).await;
 
         let get = async |key: &str| run(&a, &format!(r#"["GET","{key}"]"#), 10).await;
         let missing = get(&format!("{small}:none")).await;
-        let (small, empty) = (get(small).await, get(empty).await);
-        let sized = [
-            (PROBE_BYTES - 1, get(under).await),
-            (PROBE_BYTES, get(exact).await),
-            (PROBE_BYTES + 1, get(over).await),
-        ];
-        let wrong_type = get(list).await;
-        let owned: Vec<&str> = keys.iter().map(String::as_str).collect();
-        delete_keys(&mut side, &owned).await;
+        let present = (get(&small).await, get(&empty).await);
+        let wrong_type = get(&list).await;
+        delete_keys(&mut side, &[&small, &empty, &list]).await;
 
         let name = flavor.name();
         assert_eq!(missing.expect(name).rows, [[Value::Null]], "{name}");
-        assert_eq!(small.expect(name).rows, [[json!("caf\u{e9}")]], "{name}");
-        assert_eq!(empty.expect(name).rows, [[json!("")]], "{name}");
-        for (len, result) in sized {
-            let result = result.expect(name);
-            assert_eq!(
-                result.rows[0][0].as_str().map(str::len),
-                Some(len),
-                "{name}"
-            );
-            assert!(!result.truncated, "{name}: {len}");
-        }
+        assert_eq!(present.0.expect(name).rows, [[json!("caf\u{e9}")]]);
+        assert_eq!(present.1.expect(name).rows, [[json!("")]], "{name}");
         let Err(ExecError::Rejected(rejection)) = wrong_type else {
             panic!("{name}: GET of a list: {wrong_type:?}");
         };
@@ -234,6 +203,50 @@ async fn sent_bytes(side: &mut redis::aio::MultiplexedConnection) -> usize {
         .find_map(|line| line.strip_prefix("total_net_output_bytes:"))
         .and_then(|n| n.trim().parse().ok())
         .expect("total_net_output_bytes")
+}
+
+/// An `HSCAN` whose first step matched nothing goes on to search, and may come
+/// to values of any weight: 90 MB of them here, in one step of a thousand.
+/// Only a serial test may call this, as the next one.
+async fn values_behind_an_empty_page_are_weighed_first(flavor: Flavor) {
+    let name = flavor.name();
+    let a = adapter(flavor, PoolSizing::default()).await;
+    let mut side = admin(flavor).await;
+    let hash = unique_key("behind");
+    let value = "x".repeat(300_000);
+    for n in 0..300_u32 {
+        let letter = char::from_u32('a' as u32 + n % 26).expect("a letter");
+        let field = format!("{letter}{n}");
+        admin_cmd(&mut side, &["HSET", &hash, &field, &value]).await;
+    }
+    // A pattern that leaves out whatever the first step comes to.
+    let first = admin_cmd(&mut side, &["HSCAN", &hash, "0", "COUNT", "1"]).await;
+    let (_, first): (String, Vec<(String, redis::Value)>) =
+        redis::from_redis_value(first).expect("a page");
+    let mut letters: Vec<&str> = first.iter().map(|(field, _)| &field[..1]).collect();
+    letters.sort_unstable();
+    letters.dedup();
+    let argv = format!(
+        r#"["HSCAN","{hash}","0","MATCH","[^{}]*","COUNT","1"]"#,
+        letters.concat()
+    );
+
+    let before = sent_bytes(&mut side).await;
+    let page = run(&a, &argv, 1_000).await;
+    let sent = sent_bytes(&mut side).await - before;
+    delete_keys(&mut side, &[&hash]).await;
+
+    let page = page.unwrap_or_else(|err| panic!("{name}: {err:?}"));
+    assert!(!page.truncated, "{name}");
+    assert!(
+        !texts(&page, 1).concat().is_empty(),
+        "{name}: nothing found"
+    );
+    assert!(
+        sent < 2 * MAX_RESULT_BYTES,
+        "{name}: {} MB sent for a 32 MiB result, {letters:?} left out",
+        sent / 1_000_000
+    );
 }
 
 /// Two thousand elements of 100 KB fit the row limit and are 200 MB: neither

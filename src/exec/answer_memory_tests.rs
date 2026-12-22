@@ -66,6 +66,55 @@ fn a_refused_call_holds_nothing_any_more() {
         .expect("room that the refused call gave back");
 }
 
+/// However closely the two meet: the one that is refused has given back what it
+/// held by the time the other can see that there is no room.
+#[test]
+fn two_calls_never_refuse_each_other() {
+    let budget = AnswerBudget::new(5 * CHARGED);
+    let share = budget.share();
+    for round in 0..20_000 {
+        let (one, two) = (budget.call(&share), budget.call(&share));
+        one.hold(LARGE).expect("room");
+        two.hold(LARGE).expect("room");
+        let asking = AtomicUsize::new(0);
+        let ask = |call: &AnswerMemory| {
+            asking.fetch_add(1, Ordering::AcqRel);
+            while asking.load(Ordering::Acquire) < 2 {
+                std::hint::spin_loop();
+            }
+            call.grow(LARGE)
+        };
+        let (first, second) = std::thread::scope(|threads| {
+            let first = threads.spawn(|| ask(&one));
+            let second = ask(&two);
+            (first.join().expect("asks"), second)
+        });
+        assert!(first.is_ok() || second.is_ok(), "both, in round {round}");
+    }
+    assert_eq!((taken(&budget.0), taken(&share.0)), (0, 0));
+}
+
+#[test]
+fn asking_for_more_than_there_is_room_for_can_be_no_refusal() {
+    let budget = AnswerBudget::new(3 * CHARGED);
+    let (greedy, other) = (budget.share(), budget.share());
+    let (one, two) = (budget.call(&greedy), budget.call(&other));
+    one.hold(LARGE).expect("room");
+    assert!(!one.grow_if_room(LARGE), "past its half");
+    two.hold(LARGE).expect("room");
+    let three = budget.call(&budget.share());
+    three.hold(LARGE).expect("room");
+    assert!(!three.grow_if_room(LARGE / 4), "past the whole");
+    for call in [&one, &two, &three] {
+        assert_eq!((call.refused(), call.held()), (None, LARGE));
+    }
+    assert_eq!(taken(&budget.0), 3 * CHARGED);
+    assert_eq!(taken(&three.0.caller), CHARGED);
+    drop(two);
+    assert!(three.grow_if_room(LARGE / 4));
+    assert_eq!(three.held(), LARGE + LARGE / 4);
+}
+
 /// Whatever one call comes to hold: alone, its caller is never refused.
 #[test]
 fn a_caller_with_nothing_else_in_flight_is_never_refused() {

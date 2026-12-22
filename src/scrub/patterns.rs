@@ -2,7 +2,9 @@
 //! secret (key, scheme, URL scheme) in its groups and leaves the secret out.
 //!
 //! A pattern that must choose errs towards redacting: a lost word in an error
-//! report costs a look at the logs, a leaked one costs a rotation.
+//! report costs a look at the logs, a leaked one costs a rotation. So nothing
+//! is let through because it could also be harmless: `user:x@example.com` may
+//! be a mail address or a login, and the text does not say which.
 
 /// Bare service bearer tokens (spec 14). Matched on their prefix alone so a
 /// truncated token is redacted too.
@@ -18,36 +20,71 @@ pub(super) const PEM_KEY: &str =
 /// `Bearer <credential>` with or without an `Authorization:` key before it.
 pub(super) const BEARER: &str = r"(?i)\b(bearer(?:\s+|%20))[\w.~+/=%-]+";
 
-/// `Basic <base64>` with no `Authorization:` key before it, unless
-/// [`super::benign::basic_word`].
+/// `Basic <base64>` with no `Authorization:` key before it. "basic
+/// authentication" has the same shape, so [`super::Scrubber`] decodes group 2
+/// and redacts only a `user:password`.
 pub(super) const BASIC: &str = r"(?i)\b(basic(?:\s+|%20))([\w+/-]{4,}={0,2})";
 
 /// `scheme://userinfo@`: keeps the scheme, drops the userinfo. Two shapes:
 /// `user:password@` / `:password@`, where an unencoded password may hold `/`,
 /// `?`, `#` or `@` (the **last** `@` before whitespace delimits the host), and
-/// a username-only `token@`. JSON may escape the slashes (`:\/\/`). Not a
-/// [`super::benign::port_and_query`].
-pub(super) const URL_CREDS: &str = r"(\w[\w.+-]*:(?:\\*/){2})([^\s/?#@:]*:\S*|[^\s/?#@:]+)@";
+/// a username-only `token@`. JSON may escape the slashes (`:\/\/`).
+pub(super) const URL_CREDS: &str = r"(\w[\w.+-]*:(?:\\*/){2})(?:[^\s/?#@:]*:\S*|[^\s/?#@:]+)@";
 
 /// The same URL percent-encoded, once or more, as in a query parameter.
 pub(super) const ENCODED_URL_CREDS: &str =
     r#"(?i)(\w[\w.+-]*%(?:25)*3a%(?:25)*2f%(?:25)*2f)[^\s&"]*%(?:25)*40"#;
 
 /// `user:password@host` with no scheme, as MySQL drivers and proxies write it,
-/// up to the last `@`: the password may hold one. Not a
-/// [`super::benign::name_at_domain`], and not the `//` of a URL, `\/\/` in JSON.
+/// up to the last `@`: the password may hold one. Not the `//` of a URL, `\/\/`
+/// in JSON.
 pub(super) const BARE_CREDS: &str =
-    r"(\b[\w.-]+:)((?:[^\s/\\]|/[^\s/]|\\(?:[^\s/]|/[^\s\\]|/\\[^\s/]))\S*)@(\S+)";
+    r"(\b[\w.-]+:)(?:[^\s/\\]|/[^\s/]|\\(?:[^\s/]|/[^\s\\]|/\\[^\s/]))\S*@";
+
+/// A string inside a string whose quote takes `$quote` backslashes, a quote or
+/// a backslash of its own `$inner` before their last character, and any other
+/// escape `1` to `$other`; an unclosed one to the end of the text.
+macro_rules! escaped_at {
+    ($quote:literal, $inner:literal, $other:literal) => {
+        concat!(
+            r"\\{",
+            $quote,
+            r#"}"(?:[^"\\]|\\{"#,
+            $inner,
+            r#"}["\\]|\\{1,"#,
+            $other,
+            r#"}[^"\\])*(?:\\{"#,
+            $quote,
+            r#"}"|\z)"#,
+        )
+    };
+}
+
+/// JSON inside a JSON string (`\"…\"`), and that inside another. Escaped any
+/// deeper, or not as JSON does it (`\'…\'`), a string goes on to the end of the
+/// text: where it closes is anybody's guess.
+macro_rules! escaped {
+    () => {
+        concat!(
+            escaped_at!(1, 3, 2),
+            "|",
+            escaped_at!(3, 7, 6),
+            r#"|\\+["'](?s:.*)"#,
+        )
+    };
+}
 
 /// A string literal of either SQL dialect, an unclosed one to the end of the
 /// text: `'x'` with an optional prefix (`E'…'`), `"x"`, and `$tag$x$tag$` to
-/// the last such mark, since another may stand inside.
+/// the last such mark, since another may stand inside. Whether `\'` ends one
+/// depends on the dialect, so what follows it without a space goes with it.
 macro_rules! sql_literal {
     () => {
         concat!(
             r"(?:(?:u&|[a-z])?'(?:[^'\\]|\\(?s:.)|'')*(?:'|\z)",
-            r#"|"(?:[^"\\]|\\(?s:.)|"")*(?:"|\z)"#,
-            r"|\$\w*\$(?:(?s:.*)\$\w*\$|(?s:.*)))",
+            r#"|"(?:[^"\\]|\\(?s:.)|"")*(?:"|\z)|"#,
+            escaped!(),
+            r"|\$\w*\$(?:(?s:.*)\$\w*\$|(?s:.*)))\S*",
         )
     };
 }
@@ -55,15 +92,15 @@ macro_rules! sql_literal {
 /// `PASSWORD 'x'`, `PASSWORD('x')`, `SET PASSWORD FOR u = 'x'`,
 /// `IDENTIFIED … BY 'x' [REPLACE 'old']`, `… AS 'hash'` and MariaDB's
 /// `… VIA plugin USING 'x' [OR plugin USING 'y']`: DDL that names its secret
-/// with no `password=` before it. Whether `\'` ends a literal depends on the
-/// dialect, so what follows one without a space goes with it.
+/// with no `password=` before it. Literals that follow each other are one
+/// value, which Postgres lets go on over several lines.
 pub(super) const SQL_PASSWORD: &str = concat!(
     r"(?i)\b(password(?:\s+for\b[^=;]*=\s*|\s*\(\s*|\s+)",
     r#"|identified\b[^';"$]*\b(?:by|as|using)\s+)"#,
     sql_literal!(),
-    r#"\S*(?:\s+(?:replace|or\b[^';"$]*\busing)\s+"#,
+    r#"(?:\s+(?:(?:replace|or\b[^';"$]*\busing)\s+)?"#,
     sql_literal!(),
-    r"\S*)*",
+    ")*",
 );
 
 /// What separates a key from its value: `=`, `:`, either percent-encoded, and
@@ -74,14 +111,15 @@ macro_rules! separator {
     };
 }
 
-/// A quoted value, spaces included: JSON inside a JSON string (`\"…\"`), then
-/// double and single quotes (SQL's doubled `''` too), an unclosed one to the
-/// end of the text. A literal may carry a prefix (`N'…'`, `E'…'`, `b"…"`), and
-/// Rust's `Debug` wraps one: `Some("…")`.
+/// A quoted value, spaces included: [`escaped!`], then double and single quotes
+/// (SQL's doubled `''` too), an unclosed one to the end of the text. A literal
+/// may carry a prefix (`N'…'`, `E'…'`, `b"…"`), and Rust's `Debug` wraps one:
+/// `Some("…")`.
 macro_rules! quoted {
     () => {
         concat!(
-            r#"(?:[0-9a-z_.:]+\(\s*)*(?:\\"(?:[^"\\]|\\\\\\["\\]|\\\\?[^"\\])*(?:\\"|\z)"#,
+            r"(?:[0-9a-z_.:]+\(\s*)*(?:",
+            escaped!(),
             r#"|[benqrux]?"(?:[^"\\]|\\(?s:.))*(?:"|\z)"#,
             r"|(?:u&|[benqrux])?'(?:[^'\\]|\\(?s:.)|'')*(?:'|\z))",
         )
@@ -104,7 +142,7 @@ macro_rules! nested {
 }
 
 /// A list or an object, balanced, else to the first closing bracket, and a
-/// YAML block scalar.
+/// YAML block scalar with its empty lines.
 macro_rules! enclosed {
     () => {
         concat!(
@@ -112,7 +150,7 @@ macro_rules! enclosed {
             "|",
             nested!(r"\{", r"[^{}]", r"\}", + + + +),
             r"|\[[^\]]*(?:\]|\z)|\{[^}]*(?:\}|\z)",
-            r"|[|>][-+0-9]*[ \t]*(?:\r?\n[ \t]+[^\r\n]*)+",
+            r"|[|>][-+0-9]*[ \t]*(?:#[^\r\n]*)?(?:(?:\r?\n)+[ \t]+[^\r\n]*)+",
         )
     };
 }
@@ -157,13 +195,11 @@ pub(super) const SECRET: &str = concat!(
     value!(r"(?:(?:basic|bearer|digest|negotiate)\s+)?\S+"),
 );
 
-/// A header's `name=value`, the value quoted or not.
+/// A header's `name=value`, the value quoted or not, with the spaces HTTP
+/// allows around the `=`.
 macro_rules! parameter {
     () => {
-        concat!(
-            r#"[0-9a-z_-]+=(?:"(?:[^"\\]|\\(?s:.))*(?:"|\z)"#,
-            r#"|\\+"[^"]*(?:"|\z)|[^\s,]+)"#,
-        )
+        concat!(r"[\w.*-]+[ \t]*=[ \t]*(?:", quoted!(), r"|[^\s,]+)")
     };
 }
 
@@ -175,29 +211,34 @@ pub(super) const AUTHORIZATION: &str = concat!(
     value!(concat!(
         r"(?:(?:basic|bearer|digest|negotiate)\s+|[\w-]+[ \t]+)?(?:",
         parameter!(),
-        r"(?:\s*,\s*",
+        r"(?:\s*,[\s,]*",
         parameter!(),
         r")*\S*|\S+)",
     )),
 );
 
-/// `--password x` on a command line, and the same as a list of arguments,
-/// unless [`super::benign::prose`]. With `=` it is a [`SECRET`].
+/// `--password x` on a command line, and the same as a list of arguments. With
+/// `=` it is a [`SECRET`].
 pub(super) const FLAG: &str = concat!(
     r#"(?i)((?:^|[\s"'`(\[=])--?(?:[0-9a-z_-]*-)?(?:password|passwd|pwd|pass(?:phrase)?|secret|token|api-?key)"#,
-    r#"(?:\s+|\\*["']\s*,\s*))((?:"#,
+    r#"(?:\s+|\\*["']\s*,\s*))(?:(?:"#,
     quoted!(),
     r")\S*|[^\s-]\S*|-[^\s-]\S*)",
 );
 
-/// Redis' `AUTH [user] password`, typed or as a list of arguments, unless
-/// [`super::benign::prose`]. Upper case only: the word is common in lower.
+/// Redis' `AUTH [user] password`, typed or as a list of arguments. Upper case
+/// only: the word is common in lower.
 pub(super) const REDIS_AUTH: &str = concat!(
-    r#"\b(AUTH(?:[ \t]+|\\*["']\s*,\s*))((?:"#,
+    r"\b(?:(AUTH[ \t]+)(?:(?:",
     quoted!(),
     r")\S*|\S+)(?:[ \t]+(?:(?:",
     quoted!(),
     r")\S*|\S+))?",
+    r#"|(AUTH\\*["']\s*,\s*)(?:"#,
+    quoted!(),
+    r")(?:\s*,\s*(?:",
+    quoted!(),
+    "))?)",
 );
 
 /// A `Cookie` / `Set-Cookie` header: every `name=value` pair of it.

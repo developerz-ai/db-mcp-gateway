@@ -66,9 +66,24 @@ impl ResultBudget {
     /// Whether the row being decoded still fits, now that it weighs `size` and
     /// takes about `held` bytes of memory.
     pub(crate) fn fits_decoded(&self, size: usize, held: usize) -> bool {
-        // An eighth ahead: not every value of a row has to ask.
-        let room = || held <= self.reserved.get() || self.reserve_exactly(held + held / 8);
+        let room = || {
+            held <= self.reserved.get() || self.reserve_ahead(held) || self.reserve_exactly(held)
+        };
         size <= self.bytes_left && room()
+    }
+
+    /// Hold an eighth more than `held`, so that not every value of a row has to
+    /// ask. The row can do without: no room for that much is no refusal.
+    fn reserve_ahead(&self, held: usize) -> bool {
+        let Some(memory) = &self.memory else {
+            return true;
+        };
+        let ahead = held + held / 8;
+        let fits = memory.grow_if_room(ahead.saturating_sub(self.reserved.get()));
+        if fits {
+            self.reserved.set(ahead);
+        }
+        fits
     }
 
     fn reserve_exactly(&self, bytes: usize) -> bool {

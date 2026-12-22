@@ -36,7 +36,7 @@
 //! the JSON layer avoids pulling extended-JSON's `{$date: ...}` ambiguity
 //! into the deny check; only an accepted text is then read as BSON.
 
-use mongodb::bson::Document;
+use mongodb::bson::{Bson, Document};
 use serde_json::Value;
 
 mod namespace;
@@ -144,18 +144,22 @@ pub(super) fn parse_command(json: &str) -> Result<Document, RejectReason> {
         line: err.line(),
         column: err.column(),
     })?;
-    check_command(&value)?;
-    serde_json::from_str(json).map_err(|err| RejectReason::NotExtendedJson {
-        line: err.line(),
-        column: err.column(),
-    })
+    let command = check_command(&value)?;
+    let document: Document =
+        serde_json::from_str(json).map_err(|err| RejectReason::NotExtendedJson {
+            line: err.line(),
+            column: err.column(),
+        })?;
+    check_target(command, document.get(command))?;
+    Ok(document)
 }
 
-fn check_command(value: &Value) -> Result<(), RejectReason> {
+/// The name of the command in `value`, when nothing it holds is refused.
+fn check_command(value: &Value) -> Result<&'static str, RejectReason> {
     let object = value.as_object().ok_or(RejectReason::EmptyCommand)?;
 
     // Mongo wire convention: the first field is the command name.
-    let (requested, target) = object.iter().next().ok_or(RejectReason::EmptyCommand)?;
+    let requested = object.keys().next().ok_or(RejectReason::EmptyCommand)?;
     let Some(command) = ALLOWED_COMMANDS.iter().copied().find(|c| c == requested) else {
         return Err(RejectReason::DisallowedCommand(requested.clone()));
     };
@@ -170,22 +174,24 @@ fn check_command(value: &Value) -> Result<(), RejectReason> {
             field: field.clone(),
         });
     }
-    check_target(command, target)?;
     namespace::check_namespaces(command, value)?;
-    operators::check_operators(value)
+    operators::check_operators(value)?;
+    Ok(command)
 }
 
 /// The collection `command` reads: a plain name, so that neither a UUID
 /// (which names any collection, a `system.*` one included) nor another BSON
-/// type reaches the server in its place. `aggregate: 1` reads none.
-fn check_target(command: &'static str, target: &Value) -> Result<(), RejectReason> {
+/// type reaches the server in its place. `aggregate: 1` reads none, however
+/// Extended JSON spells the number: judged is the value that is sent.
+fn check_target(command: &'static str, target: Option<&Bson>) -> Result<(), RejectReason> {
     match target {
         _ if command == "listCollections" => Ok(()),
-        Value::String(name) if command != "listIndexes" && is_system_collection(name) => {
+        Some(Bson::String(name)) if command != "listIndexes" && is_system_collection(name) => {
             Err(RejectReason::SystemCollection(command.to_owned()))
         }
-        Value::String(_) => Ok(()),
-        Value::Number(n) if command == "aggregate" && n.as_i64() == Some(1) => Ok(()),
+        Some(Bson::String(_)) => Ok(()),
+        Some(Bson::Int32(1) | Bson::Int64(1)) if command == "aggregate" => Ok(()),
+        Some(Bson::Double(n)) if command == "aggregate" && *n == 1.0 => Ok(()),
         _ => Err(RejectReason::CollectionName(command)),
     }
 }

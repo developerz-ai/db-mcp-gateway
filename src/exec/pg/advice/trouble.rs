@@ -4,14 +4,14 @@
 use super::super::super::rejection::{DbRejection, RaisedBy};
 use super::super::redact::name_at;
 use super::lookup;
-use super::nearness::max_distance;
-use super::statement::Statement;
+use super::scan::Name;
+use super::statement::{Chain, Statement};
 
 /// The names around the place the server pointed at, and whether a `$n`
 /// stands among them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Operands {
-    pub(super) names: Vec<Vec<String>>,
+    pub(super) names: Vec<Chain>,
     pub(super) param: bool,
 }
 
@@ -25,11 +25,7 @@ pub(super) enum Trouble {
     /// A name qualified by something `FROM` does not list.
     NotInFrom { called: String },
     /// No column of this name — in `of`, when it was qualified.
-    NoColumn {
-        of: Option<String>,
-        name: String,
-        quoted: bool,
-    },
+    NoColumn { of: Option<String>, name: Name },
     /// Several relations have a column of this name.
     Ambiguous { name: String },
     /// No function of this name takes these arguments.
@@ -46,8 +42,7 @@ impl Trouble {
     /// it: an error over row data points at no name the caller chose, and
     /// neither it nor the catalog's answer may tell what the row held.
     pub(super) fn of(rejection: &DbRejection, statement: &Statement, sql: &str) -> Option<Self> {
-        let position = rejection.position()?;
-        let at = statement.token_at(sql, position)?;
+        let (position, at) = (rejection.position()?, statement.refused?);
         let (sqlstate, raised_by) = (rejection.sqlstate(), rejection.raised_by());
         let operands = |(names, param)| Operands { names, param };
         match sqlstate {
@@ -62,23 +57,20 @@ impl Trouble {
         name_at(sqlstate, sql, position)?;
         let (mut parts, after) = statement.chain(at);
         let name = parts.pop()?;
+        let of = parts.pop().map(|name| name.text);
         match sqlstate {
             // `x.*` has no last part to take off.
             "42P01" if raised_by == RaisedBy::MissingFromEntry => Some(Self::NotInFrom {
-                called: parts.pop().unwrap_or(name),
+                called: of.unwrap_or(name.text),
             }),
             "42P01" => Some(Self::NoRelation {
-                schema: parts.pop(),
-                name,
+                schema: of,
+                name: name.text,
             }),
-            "42703" => Some(Self::NoColumn {
-                of: parts.pop(),
-                name,
-                quoted: statement.is_quoted(after - 1),
-            }),
-            "42702" => Some(Self::Ambiguous { name }),
+            "42703" => Some(Self::NoColumn { of, name }),
+            "42702" => Some(Self::Ambiguous { name: name.text }),
             "42883" => Some(Self::NoFunction {
-                name,
+                name: name.text,
                 arguments: operands(statement.arguments(after)),
             }),
             _ => None,
@@ -89,19 +81,22 @@ impl Trouble {
     /// says enough, or names nothing that can be asked for.
     pub(super) fn questions(&self, statement: &Statement) -> Vec<String> {
         let columns = || lookup::columns(&statement.sources);
-        let asked = match self {
-            Self::NoRelation { .. } => [Some(lookup::relations()), None],
-            Self::NotInFrom { .. } => [None, None],
-            Self::NoColumn { .. } | Self::Ambiguous { .. } => [columns(), None],
-            Self::NoFunction { name, arguments } => [
-                lookup::functions(name, max_distance(name)),
-                (!arguments.names.is_empty()).then(columns).flatten(),
-            ],
-            Self::Mismatch(operands) | Self::BadLiteral(operands) => {
-                [(!operands.names.is_empty()).then(columns).flatten(), None]
+        match self {
+            Self::NoRelation { schema, name } => lookup::relations(schema.as_deref(), name),
+            Self::NotInFrom { .. } => Vec::new(),
+            Self::NoColumn { .. } | Self::Ambiguous { .. } => columns().into_iter().collect(),
+            Self::NoFunction { name, arguments } => {
+                let mut asked = lookup::functions(name);
+                if !arguments.names.is_empty() {
+                    asked.extend(columns());
+                }
+                asked
             }
-        };
-        asked.into_iter().flatten().collect()
+            Self::Mismatch(operands) | Self::BadLiteral(operands) => {
+                let asked = columns().filter(|_| !operands.names.is_empty());
+                asked.into_iter().collect()
+            }
+        }
     }
 }
 
@@ -114,7 +109,11 @@ mod tests {
         let rejection = DbRejection::new(sqlstate, "m", "app")
             .with_position(position)
             .with_raised_by(Some(raised_by));
-        Trouble::of(&rejection, &Statement::read(sql), sql)
+        Trouble::of(
+            &rejection,
+            &Statement::read(sql, position.unwrap_or(0)),
+            sql,
+        )
     }
 
     #[test]
@@ -150,8 +149,29 @@ mod tests {
             panic!("a function");
         };
         assert_eq!(name, "round");
-        assert!(arguments.names.contains(&vec!["o".into(), "total".into()]));
-        assert!(!arguments.names.contains(&vec!["other".into()]));
+        let names = arguments.names.iter();
+        let names: Vec<String> = names
+            .map(|chain| {
+                chain
+                    .iter()
+                    .map(Name::spelled)
+                    .collect::<Vec<_>>()
+                    .join(".")
+            })
+            .collect();
+        assert!(names.contains(&"o.total".to_owned()), "{names:?}");
+        assert!(!names.contains(&"other".to_owned()), "{names:?}");
+    }
+
+    /// What it spells is not decoded: nothing is said about another name.
+    #[test]
+    fn a_name_in_unicode_escapes_is_no_trouble() {
+        for (sql, marker) in [
+            (r#"SELECT U&"emi\0061l" FROM users"#, "U&"),
+            (r#"SELECT o.U&"emi\0061l" FROM users o"#, "o.U"),
+        ] {
+            assert_eq!(trouble("42703", "errorMissingColumn", sql, marker), None);
+        }
     }
 
     /// Without a position, or on a cast's operand, the error came from row

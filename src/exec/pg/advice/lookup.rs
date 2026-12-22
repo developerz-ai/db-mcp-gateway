@@ -15,6 +15,9 @@ use std::time::Duration;
 use sqlx::{Executor, PgConnection, Row};
 
 use super::super::cancel::BackendTag;
+use super::names::MAX_LISTED;
+use super::nearby::Object;
+use super::scan::Name;
 use super::statement::Source;
 
 /// Each query's budget on the target.
@@ -23,37 +26,54 @@ const LOOKUP_TIMEOUT_MS: u32 = 400;
 /// already, to spare the caller the next failure.
 pub(super) const LOOKUP_BUDGET: Duration = Duration::from_millis(500);
 
-/// Relations the read role may see, as the caller would spell them:
-/// qualified unless the search path already finds them. A partition is
-/// reached through its table.
-const RELATIONS_SQL: &str = "SELECT 'relation', n.nspname::text, \
-       CASE WHEN pg_table_is_visible(c.oid) THEN quote_ident(c.relname) \
-         ELSE quote_ident(n.nspname) || '.' || quote_ident(c.relname) END, \
-       c.relname::text, '', NULL::text \
-     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+/// Columns read of all tables together, a hundred of each before more of any:
+/// a wide table leaves the others theirs.
+pub(super) const MAX_COLUMNS: usize = 2_000;
+
+/// A partition is reached through its table.
+const RELATION: Object = Object {
+    kind: "relation",
+    from: "pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
      WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition \
        AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' \
-       AND has_schema_privilege(n.oid, 'USAGE') \
-       AND has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES') \
-     ORDER BY 3 LIMIT 5000";
+       AND has_schema_privilege(n.oid, 'USAGE')",
+    name: "c.relname",
+    visible: "pg_table_is_visible(oid)",
+    privilege: "has_any_column_privilege(oid, 'SELECT, INSERT, UPDATE, REFERENCES')",
+};
+
+/// Those a statement would call, not the ones behind an operator or a type.
+const FUNCTION: Object = Object {
+    kind: "function",
+    from: "pg_proc c JOIN pg_namespace n ON n.oid = c.pronamespace \
+     WHERE c.prokind <> 'p' AND NOT (c.proargtypes::oid[] \
+         && ARRAY['internal'::regtype, 'cstring'::regtype]::oid[]) \
+       AND c.oid NOT IN (SELECT o.oprcode::oid FROM pg_operator o) \
+       AND has_schema_privilege(n.oid, 'USAGE')",
+    name: "c.proname",
+    visible: "pg_function_is_visible(oid)",
+    privilege: "has_function_privilege(oid, 'EXECUTE')",
+};
 
 /// One entry of the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Entry {
-    Relation(Relation),
+    /// A relation or a function named like the typed one.
+    Near(Named),
+    /// One of all the relations there are, or of the schema asked for: how it
+    /// is spelled.
+    Listed(String),
+    /// A function of the very name, with its argument types:
+    /// `round(numeric,integer)`.
+    Signature(String),
     Column(Column),
-    /// `signature` is its name and argument types: `round(numeric,integer)`.
-    Function {
-        signature: String,
-        name: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Relation {
+pub(super) struct Named {
     pub(super) schema: String,
     pub(super) name: String,
-    /// As SQL would name it.
+    /// As SQL would name it: qualified unless the search path finds it.
     pub(super) spelled: String,
 }
 
@@ -68,9 +88,41 @@ pub(super) struct Column {
     pub(super) labels: Option<String>,
 }
 
-/// The relations the read role sees.
-pub(super) fn relations() -> String {
-    RELATIONS_SQL.to_owned()
+/// The relations named like `typed`, and those `schema` — or without one the
+/// database — holds, one more than a list has room for.
+pub(super) fn relations(schema: Option<&str>, typed: &str) -> Vec<String> {
+    let Some(near) = RELATION.named_like(schema, typed) else {
+        return Vec::new();
+    };
+    let within = schema.and_then(literal);
+    let within = within.map(|schema| format!(" AND n.nspname = {schema}"));
+    let candidates = format!(
+        "SELECT c.oid, n.nspname::text AS schema, c.relname::text AS name FROM {}{} OFFSET 0",
+        RELATION.from,
+        within.unwrap_or_default()
+    );
+    let listed = Object {
+        kind: "listed",
+        ..RELATION
+    };
+    vec![near, listed.usable(&candidates, MAX_LISTED + 1)]
+}
+
+/// Every signature of the functions named `typed`, and the functions named
+/// like it, for when the role may call none of the former.
+pub(super) fn functions(typed: &str) -> Vec<String> {
+    let Some(name) = literal(typed) else {
+        return Vec::new();
+    };
+    let signatures = format!(
+        "SELECT 'signature', '', oid::regprocedure::text, '', '', NULL::text \
+         FROM pg_proc WHERE proname = {name} AND prokind <> 'p' \
+           AND has_schema_privilege(pronamespace, 'USAGE') \
+           AND has_function_privilege(oid, 'EXECUTE') \
+         ORDER BY 3 LIMIT 100"
+    );
+    let near = FUNCTION.named_like(None, typed);
+    [signatures].into_iter().chain(near).collect()
 }
 
 /// The columns of `sources`, each resolved by the search path as the
@@ -79,7 +131,10 @@ pub(super) fn columns(sources: &[Source]) -> Option<String> {
     let listed: Vec<String> = sources
         .iter()
         .enumerate()
-        .filter_map(|(at, source)| Some(format!("({at}, to_regclass({}))", regclass(source)?)))
+        .filter_map(|(at, source)| {
+            let relation = regclass(source.relation.as_ref()?)?;
+            Some(format!("({at}, to_regclass({relation}))"))
+        })
         .collect();
     (!listed.is_empty()).then(|| {
         format!(
@@ -92,30 +147,10 @@ pub(super) fn columns(sources: &[Source]) -> Option<String> {
                JOIN pg_attribute a ON a.attrelid = s.relation JOIN pg_type t ON t.oid = a.atttypid \
              WHERE a.attnum > 0 AND NOT a.attisdropped \
                AND has_column_privilege(a.attrelid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES') \
-             ORDER BY s.at, a.attnum LIMIT 2000",
+             ORDER BY (a.attnum - 1) / 100, s.at, a.attnum LIMIT {MAX_COLUMNS}",
             listed.join(", ")
         )
     })
-}
-
-/// Every signature of the functions named `name`; when there is none, the
-/// functions whose name is `spread` characters longer or shorter at most:
-/// those a statement would call, not the ones behind an operator or a type.
-pub(super) fn functions(name: &str, spread: usize) -> Option<String> {
-    let typed = literal(name)?;
-    Some(format!(
-        "SELECT 'function', '', p.oid::regprocedure::text, p.proname::text, '', NULL::text \
-         FROM pg_proc p WHERE p.prokind <> 'p' AND (p.proname = {typed} \
-           OR (NOT EXISTS (SELECT FROM pg_proc e WHERE e.proname = {typed}) \
-             AND length(p.proname) BETWEEN length({typed}) - {spread} \
-               AND length({typed}) + {spread} \
-             AND NOT (p.proargtypes::oid[] \
-               && ARRAY['internal'::regtype, 'cstring'::regtype]::oid[]) \
-             AND p.oid NOT IN (SELECT o.oprcode::oid FROM pg_operator o))) \
-           AND has_schema_privilege(p.pronamespace, 'USAGE') \
-           AND has_function_privilege(p.oid, 'EXECUTE') \
-         ORDER BY 3 LIMIT 5000"
-    ))
 }
 
 /// Ask `queries` in one message. Several statements in one simple query run
@@ -136,40 +171,37 @@ pub(super) async fn ask(
         .map(|row| {
             let text = |at: usize| row.try_get::<String, _>(at);
             Ok(match text(0)?.as_str() {
-                "relation" => Entry::Relation(Relation {
-                    schema: text(1)?,
-                    spelled: text(2)?,
-                    name: text(3)?,
-                }),
-                "function" => Entry::Function {
-                    signature: text(2)?,
-                    name: text(3)?,
-                },
-                _ => Entry::Column(Column {
+                "listed" => Entry::Listed(text(2)?),
+                "signature" => Entry::Signature(text(2)?),
+                "column" => Entry::Column(Column {
                     source: text(1)?.parse().unwrap_or(usize::MAX),
                     spelled: text(2)?,
                     name: text(3)?,
                     data_type: text(4)?,
                     labels: row.try_get(5)?,
                 }),
+                _ => Entry::Near(Named {
+                    schema: text(1)?,
+                    spelled: text(2)?,
+                    name: text(3)?,
+                }),
             })
         })
         .collect()
 }
 
-/// `source`'s name as the literal `to_regclass` reads it from.
-fn regclass(source: &Source) -> Option<String> {
-    let quoted: Vec<String> = source
-        .parts
+/// `relation` as the literal `to_regclass` reads it from.
+fn regclass(relation: &[Name]) -> Option<String> {
+    let quoted: Vec<String> = relation
         .iter()
-        .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
+        .map(|part| format!("\"{}\"", part.text.replace('"', "\"\"")))
         .collect();
     literal(&quoted.join("."))
 }
 
 /// `text` as an SQL string, unless it holds a character a string could end
 /// or change its meaning by.
-fn literal(text: &str) -> Option<String> {
+pub(super) fn literal(text: &str) -> Option<String> {
     let plain = !text
         .chars()
         .any(|c| matches!(c, '\'' | '\\') || c.is_control());
@@ -180,26 +212,46 @@ fn literal(text: &str) -> Option<String> {
 mod tests {
     use proptest::prelude::*;
 
+    use super::super::scan::tokens;
     use super::*;
 
-    fn source(parts: &[&str]) -> Source {
+    /// The table `name`, as a statement writes it.
+    fn source(name: &str) -> Source {
+        let names: Vec<Name> = tokens(name)
+            .iter()
+            .filter_map(|token| token.name().cloned())
+            .collect();
         Source {
-            parts: parts.iter().map(|part| (*part).to_owned()).collect(),
-            alias: None,
+            called: names[0].clone(),
+            relation: Some(names),
+            outer: false,
         }
     }
 
     #[test]
     fn a_name_that_could_end_its_string_is_not_asked() {
         for hostile in ["x'; SELECT 1 --", "x\\", "x\n", "\0"] {
-            assert_eq!(columns(&[source(&[hostile])]), None, "{hostile:?}");
-            assert_eq!(functions(hostile, 1), None, "{hostile:?}");
+            assert_eq!(columns(&[source(&format!("\"{hostile}\""))]), None);
+            assert!(functions(hostile).is_empty(), "{hostile:?}");
+            assert!(relations(None, hostile).is_empty(), "{hostile:?}");
+            assert!(relations(Some(hostile), "x").is_empty(), "{hostile:?}");
         }
-        let sql = columns(&[source(&["a'b"]), source(&["app", "My \"T\""])]).expect("one of them");
+        let sources = [source(r#""a'b""#), source(r#"app."My ""T""""#)];
+        let sql = columns(&sources).expect("one of them");
         assert!(
             sql.contains(r#"FROM (VALUES (1, to_regclass('"app"."My ""T"""')))"#),
             "{sql}"
         );
+    }
+
+    /// Its columns are in no catalog, and a table can have its name.
+    #[test]
+    fn a_source_that_is_no_table_is_not_asked() {
+        let derived = Source {
+            relation: None,
+            ..source("orders")
+        };
+        assert_eq!(columns(&[derived]), None);
     }
 
     proptest! {
