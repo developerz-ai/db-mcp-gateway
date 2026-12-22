@@ -26,7 +26,8 @@ use crate::common::env::state_db_url;
 use crate::common::log_capture::BufWriter;
 use crate::common::pg_target::{TARGET_HOST, TARGET_PASSWORD, database, server, target_port};
 use crate::db_tls_support::{
-    Ca, Front, HOST, KEY_KINDS, Leaf, REFUSED, Trusted, postgres_front, refusal, rendered,
+    Ca, Front, HOST, KEY_KINDS, Leaf, REFUSED, Trusted, holds_password_of, postgres_front, refusal,
+    rendered,
 };
 
 const TOKEN: &str = "dbmcp_svc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -126,11 +127,6 @@ fn state_upstream() -> (String, u16) {
     (host, url.port().unwrap_or(5432))
 }
 
-fn state_password() -> String {
-    let url = url::Url::parse(&state_db_url()).expect("state DB url");
-    url.password().expect("the dev state DB has one").to_owned()
-}
-
 /// The state DB's URL through the front on `port`, as an operator writes it
 /// for `sslmode=verify-full`.
 fn verified_state_url(port: u16, ca: &Path) -> url::Url {
@@ -169,7 +165,7 @@ async fn the_state_db_url_verifies_the_server() {
             .expect_err("the certificate must be refused");
         let text = rendered(&err);
         assert!(
-            !text.contains(&state_password()),
+            !holds_password_of(&text, &state_db_url()),
             "{reason:?}: the error holds the password"
         );
         let StateDbError::Connect(source) = err else {
@@ -279,7 +275,7 @@ async fn the_gateway_boots_on_a_verified_state_db_and_on_no_other() {
     let status = gateway.wait_exit(Duration::from_secs(45)).await;
     let lines = gateway.lines().join("\n");
     assert!(
-        !lines.contains(&state_password()),
+        !holds_password_of(&lines, &state_db_url()),
         "a log line holds the password"
     );
     assert!(!status.success(), "{lines}");

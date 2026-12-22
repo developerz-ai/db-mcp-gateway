@@ -2,6 +2,10 @@ use serde_json::json;
 
 use super::*;
 use crate::exec::adapter::MAX_RESULT_BYTES;
+use crate::exec::answer_memory::{AnswerBudget, Full};
+use crate::exec::budget::ResultBudget;
+use crate::exec::counting_allocator::measure;
+use crate::exec::weight::{BUFFER_OVERHEAD, heap_bytes};
 
 #[test]
 fn a_cell_that_fits_parses_like_serde_json() {
@@ -15,7 +19,7 @@ fn a_cell_that_fits_parses_like_serde_json() {
     // Compared as text: key order is the document's, and `Value`
     // equality would not see a reordering.
     assert_eq!(parsed.to_string(), want.to_string());
-    // Charged exactly what `admit` will weigh.
+    // Charged exactly what `push` will weigh.
     let nodes = 10 * size_of::<Value>();
     let keys = 3 * (size_of::<String>() + 1);
     assert_eq!(weight.used, nodes + keys + "x\ny".len());
@@ -35,6 +39,59 @@ fn the_parse_stops_at_the_node_that_does_not_fit() {
         "parsed on past the budget: {} bytes",
         weight.used
     );
+}
+
+/// What a cell of small values takes in memory for each byte it weighs against
+/// the cap: the figures in the table of `answer_memory`. It is charged exactly
+/// that once it is parsed, and never less on the way.
+#[test]
+fn a_cell_takes_up_to_twice_its_weight_and_is_charged_for_it() {
+    let nested = format!("{}1{}", r#"{"a":"#.repeat(100), "}".repeat(100));
+    let record = r#"{"id":7,"name":"a name","price":12.5,"tags":["x","y"]}"#;
+    for (item, most) in [
+        ("1", 1.1),
+        ("[1]", 1.1),
+        ("\"a text of some length, as most are\"", 1.2),
+        ("\"a\"", 1.5),
+        (record, 1.6),
+        (r#"{"a":1}"#, 1.7),
+        (r#"{"a":"a"}"#, 1.9),
+        (nested.as_str(), 2.2),
+    ] {
+        let items = vec![item; 200_000 / item.len()];
+        let text = format!("[{}]", items.join(","));
+        let budget = ResultBudget::new(10);
+        let mut weight = RowWeight::new(&budget);
+        let (cell, held, _) = measure(|| parse(text.as_bytes(), &mut weight));
+        let JsonCell::Value(value) = cell else {
+            panic!("{item} fits");
+        };
+        assert_eq!(heap_bytes(&value), held, "{item}");
+        let times = held as f64 / weight.used as f64;
+        assert!(times <= most, "{item}: {times:.2} times its weight");
+        let reserved = weight.used + weight.claims * BUFFER_OVERHEAD;
+        assert!(held <= reserved, "{item}: {held}, reserved {reserved}");
+    }
+}
+
+/// Of a cell there is no memory for, no more is built than there is memory:
+/// 1 MiB of text would be 40 of small objects.
+#[tokio::test]
+async fn the_parse_stops_when_the_memory_runs_out() {
+    let shared = AnswerBudget::new(8 * 1024 * 1024);
+    let call = shared.call(&shared.share());
+    let memory = call.clone();
+    let text = format!("[{}0]", r#"{"a":1},"#.repeat(128 * 1024));
+    let parsing = async {
+        let budget = ResultBudget::new(10);
+        let mut weight = RowWeight::new(&budget);
+        let (cell, _, most) = measure(|| parse(text.as_bytes(), &mut weight));
+        assert_eq!(cell, JsonCell::OverBudget);
+        assert_eq!(memory.refused(), Some(Full::Caller));
+        // The caller's half, and the copy of the array that was growing.
+        assert!(most < 10 * 1024 * 1024, "{most} bytes on the way");
+    };
+    call.scope(parsing).await;
 }
 
 /// `json` (not `jsonb`) stores duplicate keys as written. 4 MB of one

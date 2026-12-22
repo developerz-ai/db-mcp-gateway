@@ -5,19 +5,20 @@
 use std::time::{Duration, Instant};
 
 use mongodb::bson::{Bson, Document, RawDocument, doc};
+use mongodb::error::{Error as MongoError, ErrorKind};
 use serde_json::Value;
 
 use super::super::adapter::{
     ExecError, ExecResult, MAX_RESULT_BYTES, TOKIO_TIMEOUT_SLACK_MS, effective_timeout_ms,
 };
-use super::super::budget::ResultBudget;
+use super::super::budget::{ResultBudget, RowWeight};
 use super::super::query::ExecQuery;
-use super::bson_json::bson_to_json;
+use super::bson_json::{Unrendered, decoded_to_json};
 use super::cancel::{self, Reservation};
 use super::{CONNECT_TIMEOUT, MongoAdapter, rejector};
 
-/// What one document of a cursor becomes in the result.
-pub(super) type Render = fn(&RawDocument) -> Result<Value, ExecError>;
+/// What one document of a cursor becomes in the result, claimed as it is made.
+pub(super) type Render = fn(&RawDocument, &mut RowWeight<'_>) -> Result<Value, Unrendered>;
 
 impl MongoAdapter {
     /// `DbAdapter::execute` (see its doc for the guards), each cursor
@@ -27,7 +28,7 @@ impl MongoAdapter {
         query: &ExecQuery<'_>,
         render: Render,
     ) -> Result<ExecResult, ExecError> {
-        rejector::validate_command(query.sql)
+        let command = rejector::parse_command(query.sql)
             .map_err(|err| ExecError::Forbidden(err.to_string()))?;
 
         // The caller's share of the pool, then a connection of it, both
@@ -39,24 +40,24 @@ impl MongoAdapter {
         };
         let effective_ms = effective_timeout_ms(query.statement_timeout_ms);
         let budget = Duration::from_millis(u64::from(effective_ms) + TOKIO_TIMEOUT_SLACK_MS);
-        let dispatch = self.dispatch(query, effective_ms, render, reservation);
+        let dispatch = self.dispatch(command, query, effective_ms, render, reservation);
         match tokio::time::timeout(budget, dispatch).await {
             Ok(result) => result,
             Err(_elapsed) => Err(ExecError::Timeout),
         }
     }
 
-    /// Parse, stamp the DB-side budget, and run one already-accepted command.
+    /// Stamp the DB-side budget on one already-accepted command and run it.
     /// `reservation` is held until the command is done, its cancel included.
     /// Split out of [`Self::run`] so the `tokio::time::timeout` there covers the cursor drain as well as the initial dispatch.
     async fn dispatch(
         &self,
+        mut cmd: Document,
         query: &ExecQuery<'_>,
         effective_ms: u32,
         render: Render,
         reservation: Reservation,
     ) -> Result<ExecResult, ExecError> {
-        let mut cmd: Document = serde_json::from_str(query.sql).map_err(|_| ExecError::Sql)?;
         let command_name = first_command_name(&cmd).ok_or(ExecError::Sql)?;
 
         // Unconditional: `insert` overwrites, so a caller-supplied
@@ -120,54 +121,53 @@ impl MongoAdapter {
         render: Render,
     ) -> Result<Rows, ExecError> {
         let db = self.client.database(&self.database_name);
-        let mut cursor = db
-            .run_cursor_command(cmd)
-            .await
-            .map_err(|e| self.classify(e, query.sql))?;
+        let mut sent = db.run_cursor_command(cmd.clone()).await;
+        if sent.as_ref().is_err_and(connection_lost) {
+            sent = db.run_cursor_command(cmd).await;
+        }
+        let mut cursor = sent.map_err(|e| self.classify(e, query.sql))?;
         let mut budget = ResultBudget::new(query.row_limit);
         // The documents are held to the byte cap too: a rendered row may
         // weigh far less than the document it was read from.
         let mut wire_left = MAX_RESULT_BYTES;
-        let mut rows = Vec::new();
+        let mut truncated = false;
         while cursor
             .advance()
             .await
             .map_err(|e| self.classify(e, query.sql))?
         {
             let document = cursor.current();
-            let cut = match wire_left.checked_sub(document.as_bytes().len()) {
+            truncated = match wire_left.checked_sub(document.as_bytes().len()) {
                 Some(left) if budget.has_row_left() => {
                     wire_left = left;
-                    let row = vec![render(document)?];
-                    let admitted = budget.admit(&row);
-                    if admitted {
-                        rows.push(row);
-                    }
-                    !admitted
+                    !keep(&mut budget, |weight| render(document, weight))?
                 }
                 _ => true,
             };
-            if cut {
-                return Ok(Rows {
-                    rows,
-                    truncated: true,
-                });
+            if truncated {
+                break;
             }
         }
         Ok(Rows {
-            rows,
-            truncated: false,
+            rows: budget.into_rows(),
+            truncated,
         })
+    }
+
+    /// The reply of a command that answers in one document.
+    async fn reply(&self, cmd: Document, query: &ExecQuery<'_>) -> Result<Document, ExecError> {
+        let db = self.client.database(&self.database_name);
+        let mut sent = db.run_command(cmd.clone()).await;
+        if sent.as_ref().is_err_and(connection_lost) {
+            sent = db.run_command(cmd).await;
+        }
+        sent.map_err(|e| self.classify(e, query.sql))
     }
 
     /// `count` answers in one field, `n`. A reply without it is a decode
     /// error, never a `null` count.
     async fn count(&self, cmd: Document, query: &ExecQuery<'_>) -> Result<Rows, ExecError> {
-        let db = self.client.database(&self.database_name);
-        let response = db
-            .run_command(cmd)
-            .await
-            .map_err(|e| self.classify(e, query.sql))?;
+        let response = self.reply(cmd, query).await?;
         let n = response
             .get_i64("n")
             .or_else(|_| response.get_i32("n").map(i64::from))
@@ -175,47 +175,64 @@ impl MongoAdapter {
         // The result shape is fixed at one row, so the row cap (which may be
         // 0 for an internal caller) has to be applied explicitly.
         let mut budget = ResultBudget::new(query.row_limit);
-        let row = vec![Value::from(n)];
-        Ok(if budget.admit(&row) {
-            Rows {
-                rows: vec![row],
-                truncated: false,
-            }
-        } else {
-            Rows {
-                rows: Vec::new(),
-                truncated: true,
-            }
+        let truncated = !budget.push(vec![Value::from(n)]);
+        Ok(Rows {
+            rows: budget.into_rows(),
+            truncated,
         })
     }
 
-    /// `distinct` answers with every value in one array; the budget applies
-    /// to it value by value.
     async fn distinct(&self, cmd: Document, query: &ExecQuery<'_>) -> Result<Rows, ExecError> {
-        let db = self.client.database(&self.database_name);
-        let mut response = db
-            .run_command(cmd)
-            .await
-            .map_err(|e| self.classify(e, query.sql))?;
-        let Some(Bson::Array(values)) = response.remove("values") else {
-            return Err(ExecError::Decode);
-        };
-        let mut budget = ResultBudget::new(query.row_limit);
-        let mut rows = Vec::new();
-        for value in values {
-            let row = vec![bson_to_json(value)?];
-            if !budget.admit(&row) {
-                return Ok(Rows {
-                    rows,
-                    truncated: true,
-                });
-            }
-            rows.push(row);
+        distinct_rows(self.reply(cmd, query).await?, query.row_limit)
+    }
+}
+
+/// `distinct` answers with every value in one array; the budget applies to it
+/// value by value. The driver has decoded the reply (it gives the bytes of one
+/// to a cursor only), so it is used up here and no value written out again.
+fn distinct_rows(mut reply: Document, row_limit: u32) -> Result<Rows, ExecError> {
+    let Some(Bson::Array(values)) = reply.remove("values") else {
+        return Err(ExecError::Decode);
+    };
+    let mut budget = ResultBudget::new(row_limit);
+    let mut truncated = false;
+    for value in values {
+        truncated =
+            !budget.has_row_left() || !keep(&mut budget, |weight| decoded_to_json(value, weight))?;
+        if truncated {
+            break;
         }
-        Ok(Rows {
-            rows,
-            truncated: false,
-        })
+    }
+    Ok(Rows {
+        rows: budget.into_rows(),
+        truncated,
+    })
+}
+
+/// Whether the pooled connection was gone — closed by the server or something
+/// between while it sat idle, which only using it finds out. The driver does
+/// not run a raw command again; every one the rejector admits is a read, so
+/// the gateway does, once, on a fresh connection and the same budget.
+fn connection_lost(err: &MongoError) -> bool {
+    matches!(
+        err.kind.as_ref(),
+        ErrorKind::Io(_) | ErrorKind::ConnectionPoolCleared { .. }
+    )
+}
+
+/// Keep what `render` makes as a row; `false` when `budget` has no room for it.
+fn keep(
+    budget: &mut ResultBudget,
+    render: impl FnOnce(&mut RowWeight<'_>) -> Result<Value, Unrendered>,
+) -> Result<bool, ExecError> {
+    let rendered = render(&mut RowWeight::new(budget));
+    match rendered {
+        Ok(cell) => Ok(budget.push(vec![cell])),
+        Err(Unrendered::TooLarge) => {
+            budget.stop();
+            Ok(false)
+        }
+        Err(Unrendered::Failed(err)) => Err(err),
     }
 }
 
@@ -240,6 +257,8 @@ fn cap_server_side(cmd: &mut Document, command: &str, row_limit: u32) {
             let limit = match cmd.get("limit") {
                 Some(Bson::Int32(n)) if *n > 0 => i64::from(*n).min(cap),
                 Some(Bson::Int64(n)) if *n > 0 => (*n).min(cap),
+                // `5.0`: the server reads a whole double as that integer.
+                Some(Bson::Double(n)) if *n >= 1.0 => (*n as i64).min(cap),
                 _ => cap,
             };
             cmd.insert("limit", limit);

@@ -2,6 +2,7 @@
 //! adapters: the driver error is never rendered; only its kind and the
 //! server's error code are logged.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use redis::{ErrorKind, RedisError, ServerErrorKind};
@@ -13,6 +14,11 @@ use super::RedisAdapter;
 /// Stand-in for the ACL username inside a server message. Redis names the
 /// user unquoted (`User gateway_ro has no permissions …`).
 const ROLE_PLACEHOLDER: &str = "<role>";
+
+/// The server's own text says the type is wrong, not how to learn the right
+/// one.
+const WRONGTYPE_HINT: &str = "TYPE answers what the key holds: HGETALL reads a hash, LRANGE a \
+                              list, SMEMBERS a set, ZRANGE a zset, XRANGE a stream, GET a string";
 
 /// Whether the connection is still in step after `err`: a server error is a
 /// complete reply, so the connection can serve the next caller. Anything
@@ -52,7 +58,10 @@ impl RedisAdapter {
             let code = err.code().unwrap_or("ERR");
             tracing::warn!(error_kind = "server", code, "target command failed");
             let message = redact_role(err.detail().unwrap_or_default(), &self.role);
-            return ExecError::Rejected(DbRejection::new(code, &message, &self.role));
+            let hint = (code == "WRONGTYPE").then_some(WRONGTYPE_HINT);
+            return ExecError::Rejected(
+                DbRejection::new(code, &message, &self.role).with_hint(hint, &self.role),
+            );
         }
         self.classify_transport(err)
     }
@@ -71,11 +80,13 @@ impl RedisAdapter {
             tracing::warn!(error_kind = "server", code, "target connect failed");
             return ExecError::Connection;
         }
-        // Unreachable or timed out: the target is down. Anything else — a
-        // TLS certificate the client refused, a bad client config — is the
-        // connection's setup failing, never the agent's command.
-        let (kind, mapped) = if err.kind() == ErrorKind::Io || err.is_io_error() || err.is_timeout()
-        {
+        // The CA file was read when the adapter opened, so a certificate that
+        // no longer verifies may only need the rotated file: open it again.
+        // A target that is down gains nothing from that.
+        let (kind, mapped) = if refused_certificate(&err) {
+            self.stale.store(true, Ordering::Relaxed);
+            ("certificate", ExecError::Connection)
+        } else if err.kind() == ErrorKind::Io || err.is_io_error() || err.is_timeout() {
             ("io", ExecError::Unavailable)
         } else {
             ("setup", ExecError::Connection)
@@ -101,6 +112,19 @@ impl RedisAdapter {
         tracing::warn!(error_kind = kind, "target command failed");
         mapped
     }
+}
+
+/// Whether the TLS client refused the server's certificate. The driver
+/// reports that as an I/O error, like a refused TCP connection or a hang-up;
+/// only this one carries the verifier's own error inside.
+fn refused_certificate(err: &RedisError) -> bool {
+    // `source` is the driver's `Arc` around the I/O error, not the error.
+    std::error::Error::source(err)
+        .and_then(|source| source.downcast_ref::<Arc<dyn std::error::Error + Send + Sync>>())
+        .and_then(|shared| shared.downcast_ref::<std::io::Error>())
+        .and_then(std::io::Error::get_ref)
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|tls| matches!(tls, rustls::Error::InvalidCertificate(_)))
 }
 
 /// The server answered about its own state — where the data lives, whether

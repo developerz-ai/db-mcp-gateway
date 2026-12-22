@@ -15,7 +15,11 @@ const SCHEMAS_SQL: &str = "SELECT n.nspname::text AS schema FROM pg_namespace n 
      WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' \
      AND has_schema_privilege(n.oid, 'USAGE') ORDER BY 1";
 
-const COLUMNS_SELECT: &str = "SELECT c.table_schema, c.table_name, c.column_name, c.data_type, c.is_nullable \
+/// Cast to text because these columns are domains (`sql_identifier`, …): the
+/// driver would look each one up, by a query, on every new connection.
+const COLUMNS_SELECT: &str = "SELECT c.table_schema::text AS table_schema, \
+       c.table_name::text AS table_name, c.column_name::text AS column_name, \
+       c.data_type::text AS data_type, c.is_nullable::text AS is_nullable \
      FROM information_schema.columns c WHERE true";
 
 const NAMES_SELECT: &str = "SELECT n.nspname::text AS schema, c.relname::text AS table, \

@@ -71,6 +71,14 @@ impl ColumnDecoder {
         }
     }
 
+    /// Whether decoding depends on the session's `money_digits`.
+    pub(super) fn reads_money(&self) -> bool {
+        matches!(
+            self,
+            Self::Scalar(Scalar::Money(_)) | Self::Array(Scalar::Money(_))
+        )
+    }
+
     fn decode(
         &self,
         row: &PgRow,

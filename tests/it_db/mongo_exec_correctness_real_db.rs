@@ -144,6 +144,7 @@ impl NarrowUser {
 async fn unauthorized_is_a_permission_refusal_not_a_syntax_error() {
     let allowed = unique_collection("mongoauthz");
     let denied = unique_collection("mongoauthz");
+    insert(&allowed, vec![doc! { "n": 1 }]).await;
     let narrow = NarrowUser::create(&allowed).await;
     let mut db = database();
     db.role = narrow.user.clone();
@@ -166,6 +167,7 @@ async fn unauthorized_is_a_permission_refusal_not_a_syntax_error() {
     )
     .await;
     narrow.drop().await;
+    drop_collection(&side_client(), &allowed).await;
 
     assert!(ok.is_ok(), "{ok:?}");
     let Err(ExecError::Rejected(rejection)) = refused else {
@@ -254,6 +256,81 @@ async fn forward(mut client: TcpStream, markers: Arc<Vec<String>>, swallowed: Si
     }
 }
 
+/// A TCP forwarder to the target that closes, on `sever`, every connection
+/// that has carried `marker` — a firewall forgetting an idle connection,
+/// while the driver's own monitoring goes on. `closed` gets one message each.
+async fn severable_proxy(marker: String) -> (u16, Arc<tokio::sync::Notify>, Swallowed) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let port = listener.local_addr().expect("proxy addr").port();
+    let sever = Arc::new(tokio::sync::Notify::new());
+    let (closed_tx, closed) = tokio::sync::mpsc::unbounded_channel();
+    let on_sever = sever.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (sever, closed, marker) = (on_sever.clone(), closed_tx.clone(), marker.clone());
+            tokio::spawn(async move {
+                let Ok(mut server) = TcpStream::connect((TARGET_HOST, target_port())).await else {
+                    return;
+                };
+                let (mut up, mut down) = ([0u8; 16 * 1024], [0u8; 16 * 1024]);
+                let mut scan = MarkerScan::new(marker.as_bytes());
+                let mut carried = false;
+                loop {
+                    tokio::select! {
+                        read = client.read(&mut up) => {
+                            let Ok(n @ 1..) = read else { return };
+                            carried |= scan.feed(&up[..n]);
+                            if server.write_all(&up[..n]).await.is_err() { return }
+                        }
+                        read = server.read(&mut down) => {
+                            let Ok(n @ 1..) = read else { return };
+                            if client.write_all(&down[..n]).await.is_err() { return }
+                        }
+                        () = sever.notified(), if carried => {
+                            drop((client, server));
+                            let _ = closed.send(marker);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, sever, closed)
+}
+
+/// A pooled connection closed while it sat idle is not the target being
+/// down: the read is run again on a fresh one, whichever way it answers.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_connection_closed_while_idle_costs_the_caller_nothing() {
+    let coll = unique_collection("mongoidle");
+    insert(&coll, vec![doc! { "n": 1 }]).await;
+    let (port, sever, mut closed) = severable_proxy(coll.clone()).await;
+    let a = pool_of_one(port, DetachedTasks::new()).await;
+    let find = format!(r#"{{"find":"{coll}"}}"#);
+    let count = format!(r#"{{"count":"{coll}"}}"#);
+
+    let mut results = vec![run(&a, &find, None).await];
+    for sql in [&find, &count] {
+        // Only a call that went through leaves a connection to close.
+        if results.iter().any(Result::is_err) {
+            break;
+        }
+        sever.notify_waiters();
+        next_swallowed(&mut closed).await;
+        results.push(run(&a, sql, None).await);
+    }
+    drop_collection(&side_client(), &coll).await;
+
+    for (nth, result) in results.iter().enumerate() {
+        let result = result
+            .as_ref()
+            .unwrap_or_else(|err| panic!("call {nth}: {err:?}"));
+        assert_eq!(result.rows.len(), 1, "call {nth}");
+    }
+}
+
 /// Finds the marker in a byte stream even when TCP splits it across reads.
 struct MarkerScan<'a> {
     marker: &'a [u8],
@@ -305,7 +382,8 @@ async fn a_saturated_pool_is_unavailable_not_timeout() {
         unique_collection("mongosatwait")
     );
 
-    let held_call = run(&a, &held, Some(10_000));
+    // Held past the 5 s acquire wait, and no longer: it is waited out.
+    let held_call = run(&a, &held, Some(8_000));
     let waiting_call = async {
         // The command is written only once its call holds the connection.
         next_swallowed(&mut swallowed).await;
@@ -379,13 +457,13 @@ async fn a_stuck_cancel_never_costs_the_next_call_its_budget() {
     assert_eq!(next_swallowed(&mut swallowed).await, stalled);
     assert_eq!(next_swallowed(&mut swallowed).await, "currentOp");
 
-    let next = format!(
-        r#"{{"count":"{}","query":{{}}}}"#,
-        unique_collection("mongostucknext")
-    );
+    let coll = unique_collection("mongostucknext");
+    insert(&coll, vec![doc! { "n": 1 }]).await;
+    let next = format!(r#"{{"count":"{coll}","query":{{}}}}"#);
     let started = Instant::now();
     let next = run(&a, &next, Some(1_000)).await;
     let elapsed = started.elapsed();
+    drop_collection(&side_client(), &coll).await;
     assert!(next.is_ok(), "{next:?} after {elapsed:?}");
     assert!(elapsed < Duration::from_secs(5), "waited {elapsed:?}");
     detached

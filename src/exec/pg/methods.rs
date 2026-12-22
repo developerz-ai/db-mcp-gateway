@@ -1,5 +1,7 @@
 //! The [`DbAdapter`] methods: each picks a tier and the SQL to run on it.
 
+use std::time::Instant;
+
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -9,8 +11,11 @@ use super::super::query::{
 };
 use super::super::rejection::DbRejection;
 use super::super::sql_guard::Access;
-use super::tier::{Tier, TierKind};
-use super::{PgAdapter, catalog, explain, introspect, sample};
+use super::cancel::ask_idle;
+use super::describe::Shape;
+use super::run::Call;
+use super::tier::Tier;
+use super::{PgAdapter, catalog, explain, introspect, pool_metrics, sample};
 
 #[async_trait]
 impl DbAdapter for PgAdapter {
@@ -24,9 +29,12 @@ impl DbAdapter for PgAdapter {
         params: &[QueryParam],
     ) -> Result<ExecResult, ExecError> {
         let tier = self.tier(query.access).await?;
-        let result = self.run(&tier, &query, params).await;
-        self.with_near_misses(result, query.sql, query.request_id)
-            .await
+        let call = Call {
+            query: &query,
+            params,
+            shape: Shape::Asked,
+        };
+        self.run(&tier, call).await
     }
 
     async fn describe_schema(&self, query: SchemaQuery<'_>) -> Result<ExecResult, ExecError> {
@@ -43,18 +51,18 @@ impl DbAdapter for PgAdapter {
 
     async fn sample(&self, query: SampleQuery<'_>) -> Result<ExecResult, ExecError> {
         let sql = sample::sample_sql(query.schema, query.table, query.row_limit);
-        let result = self
-            .run_read(
-                &sql,
-                &[],
-                query.statement_timeout_ms,
-                query.row_limit,
-                query.request_id,
-            )
-            .await;
+        let exec = ExecQuery {
+            sql: &sql,
+            binds: &[],
+            statement_timeout_ms: query.statement_timeout_ms,
+            row_limit: query.row_limit,
+            access: Access::ReadOnly,
+            dry_run: false,
+            request_id: query.request_id,
+        };
         // The statement is the gateway's: a position into it means nothing
         // to the caller, the near misses do.
-        self.with_near_misses(result, &sql, query.request_id)
+        self.execute_with_params(exec, &[])
             .await
             .map_err(|err| map_rejection(err, |r| r.with_position(None)))
     }
@@ -81,13 +89,17 @@ impl DbAdapter for PgAdapter {
             dry_run: false,
             request_id: query.request_id,
         };
-        let result = self.run(&tier, &exec, params).await;
+        let call = Call {
+            query: &exec,
+            params,
+            shape: Shape::Known,
+        };
         // Positions count from the caller's statement, not the wrapper.
         let prefix = sql
             .chars()
             .count()
             .saturating_sub(query.sql.as_str().chars().count());
-        self.with_near_misses(result, &sql, query.request_id)
+        self.run(&tier, call)
             .await
             .map_err(|err| map_rejection(err, |r| r.behind_prefix(prefix)))
     }
@@ -105,15 +117,12 @@ impl DbAdapter for PgAdapter {
     }
 
     async fn db_activity(&self, query: ActivityQuery) -> Result<ExecResult, ExecError> {
-        let sql = introspect::activity_sql(TierKind::Read);
-        let read = self
-            .run(&self.read, &Self::activity_query(&sql, &query), &[])
-            .await?;
+        let read = self.activity(&self.read, &query).await?;
         if self.write.is_none() {
             return Ok(read);
         }
         let write = match self.write_tier().await {
-            Ok(tier) => self.write_activity(&tier, &query).await,
+            Ok(tier) => self.activity(&tier, &query).await,
             Err(err) => Err(err),
         };
         match write {
@@ -167,42 +176,46 @@ fn map_rejection(err: ExecError, change: impl FnOnce(DbRejection) -> DbRejection
 }
 
 impl PgAdapter {
-    /// The `db_activity` statement for one tier: each role sees its own
-    /// backends.
-    fn activity_query<'a>(sql: &'a str, query: &ActivityQuery) -> ExecQuery<'a> {
-        ExecQuery {
-            sql,
+    /// What `tier`'s role is running, asked of the target: each role sees its
+    /// own backends, and every replica's are there, whether or not this
+    /// process ever ran one. It runs on the query pool, under the caller's
+    /// share, like any statement: the cancel pool stays reserved for
+    /// cancels, so a burst of listings can never hold back the cancel of a
+    /// write. While writes hold every query connection the listing of the
+    /// write tier waits, and the read listing answers alone.
+    async fn activity(&self, tier: &Tier, query: &ActivityQuery) -> Result<ExecResult, ExecError> {
+        let exec = ExecQuery {
+            sql: &introspect::activity_sql(tier.kind),
             binds: &[],
             statement_timeout_ms: query.statement_timeout_ms,
             row_limit: query.row_limit,
             access: Access::ReadOnly,
             dry_run: false,
             request_id: query.request_id,
-        }
-    }
-
-    /// What the write role is running, asked of the target over the write
-    /// tier: the writes of every replica are there, whether or not this
-    /// process ever wrote. It runs on the query pool, under the caller's
-    /// share, like any statement: the cancel pool stays reserved for
-    /// cancels, so a burst of listings can never hold back the cancel of a
-    /// write. While writes hold every query connection the listing waits,
-    /// and the read listing answers alone.
-    async fn write_activity(
-        &self,
-        write: &Tier,
-        query: &ActivityQuery,
-    ) -> Result<ExecResult, ExecError> {
-        let sql = introspect::activity_sql(write.kind);
-        self.run(write, &Self::activity_query(&sql, query), &[])
-            .await
+        };
+        let call = Call {
+            query: &exec,
+            params: &[],
+            shape: Shape::Known,
+        };
+        self.run(tier, call).await
     }
 
     /// Signal `request_id`'s backends of `tier`'s role.
     async fn cancel_on(&self, tier: &Tier, request_id: Uuid) -> Result<bool, ExecError> {
+        // Tested first, not signalled over like a dropped call's: the answer
+        // says whether anything ran, and a second signal would find nothing.
         // Acquired here, not by the statement: a login the target refuses
         // must take the connect-phase path.
-        let mut conn = self.acquire(tier, &tier.cancel_pool, request_id).await?;
+        let asked = Instant::now();
+        let mut conn = match ask_idle(&tier.cancel_pool, "SELECT 1").await {
+            Some(answered) => {
+                let kind = tier.pool_kind(&tier.cancel_pool);
+                pool_metrics::record_acquire_wait(&self.db_label, kind, asked.elapsed());
+                answered
+            }
+            None => self.acquire(tier, &tier.cancel_pool, request_id).await?,
+        };
         introspect::cancel_request(&mut conn, &self.origin(tier, request_id), request_id).await
     }
 }

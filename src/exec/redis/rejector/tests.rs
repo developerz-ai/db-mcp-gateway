@@ -53,7 +53,86 @@ fn the_refusal_names_the_command_as_sent_but_never_an_argument() {
 fn an_oversized_command_name_is_cut_in_the_echo() {
     let name = "X".repeat(500);
     let err = validate_command(&format!(r#"["{name}"]"#)).expect_err("unknown");
-    assert!(err.to_string().len() < 120, "{err}");
+    assert!(!err.to_string().contains(&"X".repeat(33)), "{err}");
+}
+
+/// A refusal says what to send instead, so the next call can be the right
+/// one rather than another guess.
+#[test]
+fn a_refused_command_comes_with_its_replacement() {
+    for (argv, instead) in [
+        (r#"["KEYS","*"]"#, "SCAN and MATCH"),
+        (r#"["select","1"]"#, "`database` argument"),
+        (r#"["SORT","k"]"#, "LRANGE"),
+        (r#"["GETDEL","k"]"#, "GET reads"),
+        (r#"["OBJECT","ENCODING","k"]"#, "TYPE"),
+        (r#"["EVAL_RO","return 1","0"]"#, "scripts are never run"),
+        // The whole command in one string.
+        (r#"["GET user:1"]"#, r#"["GET","key"]"#),
+        // Anything else: what there is to choose from.
+        (r#"["SET","k","v"]"#, "HGETALL"),
+    ] {
+        let message = validate_command(argv).expect_err(argv).to_string();
+        assert!(message.contains(instead), "{argv}: {message}");
+    }
+}
+
+/// Case and padding do not make another command: only the exact name, in any
+/// case, is on the list.
+#[test]
+fn padded_command_names_are_refused() {
+    for argv in [
+        r#"[" GET","k"]"#,
+        r#"["GET ","k"]"#,
+        r#"["GET\u0000","k"]"#,
+        r#"["GET\r\nSET","k"]"#,
+        r#"["\u0262ET","k"]"#,
+        r#"["","k"]"#,
+    ] {
+        let err = validate_command(argv).expect_err(argv);
+        assert!(matches!(err, RejectReason::DisallowedCommand(_)), "{argv}");
+    }
+}
+
+/// Dragonfly reads `" 400000"` as a number where Redis refuses it. Sent on
+/// unread, such a stop or `LIMIT` is a range past every bound.
+#[test]
+fn a_bound_that_is_not_a_plain_integer_is_refused() {
+    for argv in [
+        r#"["LRANGE","l","0"," 400000"]"#,
+        r#"["LRANGE","l","0","400000\t"]"#,
+        r#"["LRANGE","l"," 0","-1"]"#,
+        r#"["LRANGE","l",0,1e3]"#,
+        r#"["ZRANGE","z","0"," -1"]"#,
+        r#"["ZREVRANGE","z","0","99999999999999999999"]"#,
+        r#"["GETRANGE","s","0"," -1"]"#,
+        r#"["ZRANGEBYSCORE","z","-inf","+inf","LIMIT","0"," -1"]"#,
+        r#"["ZRANGEBYSCORE","z","-inf","+inf","limit"," 0","5"]"#,
+        r#"["ZRANGE","z","-inf","+inf","BYSCORE","LIMIT","0"," -1"]"#,
+        r#"["ZREVRANGEBYLEX","z","+","-","LIMIT","0","-1 "]"#,
+        r#"["XRANGE","s","-","+","COUNT"," 400000"]"#,
+        r#"["LPOS","l","x","COUNT"," 0"]"#,
+        r#"["LPOS","l","x","COUNT","1","MAXLEN"," 0"]"#,
+    ] {
+        let err = validate_command(argv).expect_err(argv);
+        assert!(
+            matches!(err, RejectReason::NonInteger { .. }),
+            "{argv}: {err:?}"
+        );
+        assert!(err.is_malformed(), "{argv}");
+    }
+    for argv in [
+        r#"["LRANGE","l",0,-1]"#,
+        r#"["ZRANGE","z","(1","+inf","BYSCORE","LIMIT",0,-1]"#,
+        r#"["ZRANGE","z","[a","[z","BYLEX"]"#,
+        r#"["XRANGE","s","1-0","+","COUNT","5"]"#,
+        // An element spelled like an option is an element.
+        r#"["LPOS","l","COUNT"]"#,
+        // Missing arguments are the server's to name.
+        r#"["LRANGE","l"]"#,
+    ] {
+        assert!(validate_command(argv).is_ok(), "{argv}");
+    }
 }
 
 #[test]

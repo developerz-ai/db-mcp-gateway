@@ -3,63 +3,19 @@
 //! the binary). Built once per process by [`shared`]; the boot calls it first
 //! and refuses to start when it cannot be built.
 
+mod names;
+mod patterns;
+#[cfg(test)]
+mod tests;
+
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// Sentinel substituted for every detected secret.
 pub const REDACTED: &str = "***REDACTED***";
-
-/// Bare service bearer tokens (spec 14). Matched on their prefix alone so a
-/// truncated token is redacted too.
-const SERVICE_TOKEN_PATTERN: &str = r"dbmcp_svc_[0-9A-Za-z]+";
-
-/// Compact JWS/JWT: base64url `{"…` header, payload, optional signature.
-const JWT_PATTERN: &str = r"eyJ[\w-]{4,}\.[\w-]{4,}\.[\w-]*";
-
-/// `Bearer <credential>` with or without an `Authorization:` key before it.
-const BEARER_PATTERN: &str = r"(?i)\b(bearer\s+)[\w.~+/=-]+";
-
-/// `scheme://userinfo@` — keeps the scheme, drops the userinfo. Two shapes:
-/// `user:password@` / `:password@`, where the password may itself contain `/`
-/// or `@` (the **last** `@` before whitespace, `?` or `#` delimits the host),
-/// and a username-only `token@`.
-const URL_CREDS_PATTERN: &str = r"(\w[\w.+-]*://)(?:[^\s/?#@:]*:[^\s?#]*|[^\s/?#@:]+)@";
-
-/// `key=value`, `key: value`, `"key": "value"` for credential-bearing keys.
-/// Case-insensitive; a plural key (`credentials:`) counts. The value is a double- or single-quoted string (spaces
-/// included), an auth-scheme-prefixed credential, or one whitespace-free run.
-const SECRET_PATTERN: &str = r#"(?i)((?:password|passwd|pwd|secret|token|dsn|api[_-]?key|authorization|cookie|credential|private[_-]?key)s?)(["']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*'|(?:(?:basic|bearer|digest|negotiate)\s+)?\S+)"#;
-
-/// Explicit allowlist of env names whose **values** must never reach GlitchTip
-/// (the file-header list). These keys carry hostnames or signing secrets that
-/// the other regexes miss: a userinfo-less `STATE_DB_URL=…` leaks the
-/// internal hostname, and `SESSION_SIGNING_KEY=…` matches no secret keyword.
-/// Leading `\b` is zero-width, so `MY_STATE_DB_URL` (`_`→`S` is not a word
-/// boundary) is left alone.
-const SENSITIVE_KEY_PATTERN: &str = r"(?i)\b(STATE_DB_URL|TARGET_DB_URL|PERMISSIONS_DB_DSN|OIDC_CLIENT_SECRET|SESSION_SIGNING_KEY)\s*[:=]\s*\S+";
-
-/// JSON object keys whose whole value is redacted regardless of its shape.
-/// Compared against the key lowercased with every non-alphanumeric dropped, so
-/// `api_key`, `Api-Key` and `apikey` are one entry; substring match, so
-/// `access_token`, `x-api-key` and `set-cookie` are covered.
-const SENSITIVE_JSON_KEYS: &[&str] = &[
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "token",
-    "dsn",
-    "apikey",
-    "authorization",
-    "cookie",
-    "credential",
-    "privatekey",
-    "statedburl",
-    "targetdburl",
-    "sessionsigningkey",
-];
 
 /// The scrubber could not be built. One failure mode only: a pattern that does
 /// not compile under this build's `regex` features. Names the constant so the
@@ -80,63 +36,82 @@ pub struct ScrubberError {
 /// branch on at send time.
 #[derive(Debug)]
 pub struct Scrubber {
-    service_token: Regex,
-    jwt: Regex,
-    bearer: Regex,
-    url_creds: Regex,
-    sensitive_key: Regex,
-    secret: Regex,
+    marker: Regex,
+    /// Each with the secret between its first group and its group `end`.
+    logins: [Regex; 4],
+    token: Regex,
 }
 
 impl Scrubber {
     /// Compile every pattern. The literals are static, so the only way this
     /// fails is a build whose `regex` features do not cover what they use
     /// (`unicode-case` for `(?i)`, `unicode-perl` for `\w`/`\s`/`\b`) — a
-    /// dependency defect, surfaced at boot by [`super::init`].
+    /// dependency defect, surfaced at boot, which calls [`shared`] first.
     pub fn new() -> Result<Self, ScrubberError> {
         Ok(Self {
-            service_token: compile("SERVICE_TOKEN_PATTERN", SERVICE_TOKEN_PATTERN)?,
-            jwt: compile("JWT_PATTERN", JWT_PATTERN)?,
-            bearer: compile("BEARER_PATTERN", BEARER_PATTERN)?,
-            url_creds: compile("URL_CREDS_PATTERN", URL_CREDS_PATTERN)?,
-            sensitive_key: compile("SENSITIVE_KEY_PATTERN", SENSITIVE_KEY_PATTERN)?,
-            secret: compile("SECRET_PATTERN", SECRET_PATTERN)?,
+            marker: compile("marker", &patterns::marker())?,
+            logins: [
+                compile("URL", patterns::URL)?,
+                compile("CUT_URL", patterns::CUT_URL)?,
+                compile("LOGIN", patterns::LOGIN)?,
+                compile("MYSQL_LOGIN", patterns::MYSQL_LOGIN)?,
+            ],
+            token: compile("TOKEN", patterns::TOKEN)?,
         })
     }
 
-    /// Redact credentials in `s`.
-    ///
-    /// Self-identifying tokens go first (service tokens, JWTs, bearer values)
-    /// so they are caught wherever they sit; then URL userinfo (so
-    /// `dsn: postgres://u:p@h` loses `u:p` even though `dsn:` also matches a
-    /// later pass); then the env-name allowlist (whole value); then `key=value`
-    /// secrets by keyword. Each pass replaces only the secret *portion* — text
-    /// that matches nothing comes back byte-identical.
+    /// Redact credentials in `s`: all of it behind the first marker of one, and
+    /// logins and tokens before that. Text without any comes back
+    /// byte-identical.
     pub fn scrub_str(&self, s: &str) -> String {
-        let s = self.service_token.replace_all(s, REDACTED);
-        let s = self.jwt.replace_all(&s, REDACTED);
-        let s = self.bearer.replace_all(&s, format!("${{1}}{REDACTED}"));
-        let s = self.url_creds.replace_all(&s, format!("${{1}}{REDACTED}@"));
-        let s = self
-            .sensitive_key
-            .replace_all(&s, format!("${{1}}={REDACTED}"));
-        self.secret
-            .replace_all(&s, format!("${{1}}${{2}}{REDACTED}"))
-            .into_owned()
+        let logins = self.logins.iter().flat_map(|login| login.captures_iter(s));
+        let logins =
+            logins.filter_map(|found| Some(found.get(1)?.end()..found.name("end")?.start()));
+        // One sign right behind the name stays; a second one is the value.
+        let marked = self.first_marker(s).map(|marker| {
+            let sign = s[marker.start..].starts_with(['=', ':']);
+            marker.start + usize::from(sign)..s.len()
+        });
+        let marked = marked.filter(|value| !s[value.clone()].trim().is_empty());
+        let tokens = self.token.find_iter(s).map(|token| token.range());
+        mask(s, logins.chain(marked).chain(tokens).collect())
     }
 
     /// Redact a JSON tree: the whole value under a sensitive key, every other
-    /// string leaf (and object key) by pattern.
+    /// string (and object key) as text. A list is one text, not many: behind
+    /// `"--password"` or `"AUTH"` all of it goes. So does the `value` of an
+    /// object that names it (`{"name": "DB_PASSWORD", "value": …}`).
     pub fn scrub_json(&self, value: &mut Value) {
         match value {
             Value::String(s) => *s = self.scrub_str(s),
-            Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_json(v)),
+            Value::Array(items) => {
+                let mut marked = false;
+                for item in items {
+                    if marked {
+                        redact(item);
+                        continue;
+                    }
+                    marked = self.marks_the_next(item);
+                    self.scrub_json(item);
+                }
+            }
             Value::Object(map) => {
+                let is_value = |key: &str| key.eq_ignore_ascii_case("value");
+                // Whatever the label's own field is called; the `type` of an
+                // exception is none.
+                let is_label = |key: &str| !is_value(key) && !key.eq_ignore_ascii_case("type");
+                let named = map.keys().any(|key| is_value(key))
+                    && map.iter().any(|(key, name)| {
+                        is_label(key)
+                            && name
+                                .as_str()
+                                .is_some_and(|name| self.is_sensitive_key(name))
+                    });
                 let scrubbed: Map<String, Value> = std::mem::take(map)
                     .into_iter()
                     .map(|(key, mut v)| {
-                        if is_sensitive_key(&key) {
-                            redact_all(&mut v);
+                        if self.is_sensitive_key(&key) || (named && is_value(&key)) {
+                            redact(&mut v);
                         } else {
                             self.scrub_json(&mut v);
                         }
@@ -148,29 +123,60 @@ impl Scrubber {
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
     }
+
+    /// The first marker in `text`, from behind the name in it.
+    fn first_marker(&self, text: &str) -> Option<Range<usize>> {
+        let mut at = 0;
+        while let Some(found) = self.marker.captures_at(text, at) {
+            let end = found.get(0)?.end();
+            if let Some(name) = found.iter().skip(1).flatten().next() {
+                return Some(name.end()..end);
+            }
+            at = end;
+        }
+        None
+    }
+
+    /// Whether a JSON object key names a credential: it holds one of the names,
+    /// or an assignment to it is a marker.
+    fn is_sensitive_key(&self, key: &str) -> bool {
+        names::are_in(key) || self.first_marker(&format!("{key}=x")).is_some()
+    }
+
+    /// Whether `item` makes a credential of what follows it in a list. It is
+    /// judged as the same list in a text would be: the marker has to reach the
+    /// end of the item.
+    fn marks_the_next(&self, item: &Value) -> bool {
+        let Value::String(_) = item else {
+            return false;
+        };
+        let itself = item.to_string().len();
+        self.first_marker(&json!([item, "X1"]).to_string())
+            .is_some_and(|marker| marker.end >= itself)
+    }
 }
 
-/// Whether a JSON object key names a credential (see [`SENSITIVE_JSON_KEYS`]).
-fn is_sensitive_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    SENSITIVE_JSON_KEYS
-        .iter()
-        .any(|needle| normalized.contains(needle))
+/// `text` with one sentinel for each stretch of it that `secrets` cover.
+fn mask(text: &str, mut secrets: Vec<Range<usize>>) -> String {
+    secrets.retain(|secret| !secret.is_empty());
+    secrets.sort_unstable_by_key(|secret| secret.start);
+    let mut masked = String::with_capacity(text.len());
+    let mut done = 0;
+    for secret in secrets {
+        if secret.start > done || masked.is_empty() {
+            masked.push_str(&text[done..secret.start]);
+            masked.push_str(REDACTED);
+        }
+        done = done.max(secret.end);
+    }
+    masked.push_str(&text[done..]);
+    masked
 }
 
-/// Replace every string and number beneath `value` with the sentinel. The
-/// shape (objects, arrays, null, bool) survives so typed protocol fields still
-/// deserialise.
-fn redact_all(value: &mut Value) {
-    match value {
-        Value::String(_) | Value::Number(_) => *value = Value::String(REDACTED.to_owned()),
-        Value::Array(items) => items.iter_mut().for_each(redact_all),
-        Value::Object(map) => map.values_mut().for_each(redact_all),
-        Value::Null | Value::Bool(_) => {}
+/// Replace `value` whole, its keys included: they may be the secret too.
+fn redact(value: &mut Value) {
+    if !matches!(value, Value::Null | Value::Bool(_)) {
+        *value = Value::String(REDACTED.to_owned());
     }
 }
 

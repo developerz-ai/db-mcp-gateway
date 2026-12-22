@@ -26,7 +26,7 @@ Every target call writes an intent — reads and writes alike (owner decision, p
 
 **Reaper.** An intent with no `audit_calls` row of the same `request_id` means the gateway stopped between the two writes (crash, OOM kill, a shutdown drain that ran out of time). Every replica runs a sweep each minute under a transaction-scoped advisory lock (one sweep at a time across replicas); it writes an `audit_calls` row with `outcome = abandoned`, `occurred_at` from the intent, and `error_message` naming the access (`access: write` means the statement may have committed). A sweep only considers intents older than the grace — target open allowance (60 s) + statement ceiling (30 s) + two audit-write deadlines (2 × 15 s) + shutdown drain (20 s) = 140 s — so a call still running is never reaped. A sweep walks aged intents oldest first, `(occurred_at, request_id)` order, in batches of 10,000 from a per-process cursor, so each statement stays bounded however much retention holds and an intent already settled is never re-examined. The cursor advances only past committed batches — a failed sweep resumes where the last good one stopped, so no intent is skipped — and lives in process memory: a restarted replica catches up from the oldest intent, batch by batch.
 
-**Indeterminate writes.** A write-access call that ends `timeout` or `cancelled` may have been cut off mid-commit, so its `rows_affected` is `NULL` but the change may be durable. Its `error_message` (and, for `timeout` / `cancel_query`, the client's message) ends with `(access: write; the statement may have committed)` — unless the call ran under `dry_run`, which rolls the transaction back and cannot commit, so its outcome is never indeterminate. A write whose `COMMIT` fails without a definitive answer from the server (connection lost, unreadable reply) is answered `unavailable` with the message `connection lost during commit; the write may or may not have been applied`, carrying the same note; a commit the server refused rolled back and keeps its ordinary code. A client disconnect drops the tool before it can say so; the drop guard reads the intent's `access` and adds the same note to the `cancelled` row.
+**Indeterminate writes.** A write-access call that ends `cancelled` may have been cut off mid-commit, so its `rows_affected` is `NULL` but the change may be durable. One that ends `timeout` ran out of time before its `COMMIT` was sent and changed nothing; it is told with the same caution. The `error_message` of both (and, for `timeout` / `cancel_query`, the client's message) ends with `(access: write; the statement may have committed)` — unless the call ran under `dry_run`, which rolls the transaction back and cannot commit, so its outcome is never indeterminate. A write whose `COMMIT` was sent and gets no definitive answer from the server (the call's time ran out, connection lost, unreadable reply, a pooler's or an internal error) is answered `unavailable` with the message `the commit was not confirmed; the write may or may not have been applied`, carrying the same note; a commit the server refused rolled back and keeps its ordinary code. A client disconnect drops the tool before it can say so; the drop guard reads the intent's `access` and adds the same note to the `cancelled` row.
 
 **Shutdown drain.** The drop guard's retry, stream-sink deliveries and the exec layer's cancels run on a tracked task set, not bare `tokio::spawn`. After the server stops accepting work, `main` waits for that set for up to 20 s; anything still running past it is left to the reaper.
 
@@ -237,12 +237,30 @@ Sentry inits **first** in `fn main`, *before* the tokio runtime is built. The in
 
 ### `before_send` scrubber (mandatory)
 
-Every outbound event passes through a `before_send` hook that redacts secrets. This is defense-in-depth on top of the typed-error discipline in the stdout contract — GlitchTip payloads cross the process boundary and must never carry a credential. The hook scrubs, replacing the secret portion with `***REDACTED***`:
+Every outbound event passes through a `before_send` hook that redacts secrets. This is defense-in-depth on top of the typed-error discipline in the stdout contract — GlitchTip payloads cross the process boundary and must never carry a credential. Redacted text becomes `***REDACTED***`.
 
-- URL userinfo — `scheme://user:pass@host`, password-only `scheme://:pass@host`, passwords containing `/` or `@` (the last `@` before whitespace, `?` or `#` delimits the host), and username-only `scheme://token@host`;
-- bare service tokens (`dbmcp_svc_…`, truncated ones included), JWTs (`eyJ…`), and `Bearer …` / `Basic …` credentials;
-- `key=value`, `key: value` and JSON `"key":"value"` assignments for the keywords `password`, `passwd`, `pwd`, `secret`, `token`, `dsn`, `api_key`/`apikey`, `authorization`, `cookie`, `credential`, `private_key` (plurals included, case-insensitive), with quoted values containing spaces;
-- by **key**: every value under a JSON object key that names a credential (same keyword list, matched on the key lowercased with `-`/`_` dropped, so `X-Api-Key`, `access_token`, `Set-Cookie` count), whatever its shape.
+**In a text, the first marker of a credential gives up everything behind it, to the end of the text.** Where a value ends is not asked: quotes, brackets, comments and line breaks end it in one language and belong to it in the next. What stands before the marker stays, and says what happened. Markers are:
+
+- a **name** and what gives it a value: `=`, `:`, `=>`, a quote, a bracket or a brace, an XML tag, also escaped (`%3D`, `\"`, `\u003d`), or an item on the next line. One list of names serves every place: `password`, `passwd`, `passphrase`, `pwd`, `pass`, `secret`, `token`, `dsn`, `credential`, `authorization`, `cookie`, and `api` / `private` / `signing` / `encryption` / `account` / `access` / `shared` with `_key`. Case, what parts the words (`_`, `-`, `.`, a space, nothing) and whatever is written on to a name in front or behind do not matter (`X-Api-Key`, `SecretString`, `password_prod`, `userpass`, `password[0]`); only behind `pass` the rest has to be set off (`passHash`, not `passed`). `STATE_DB_URL` and `TARGET_DB_URL` count too, as whole words;
+- an argument: `--password x`, typed or in a list;
+- SQL: `PASSWORD 'x'`, `SET PASSWORD FOR … =`, `IDENTIFIED … 'x'`, in every quoting, with comments anywhere;
+- Redis' `AUTH x`, in lower case only as `"auth", "x"` or `auth("x")`; `Bearer x`, `Basic x`; the first line of a PEM private key.
+
+Three things show their own end, and the text behind them stays:
+
+- URL userinfo — from the first `://` to the last `@` of the text, percent-encoded or with JSON's `\/` too. In a URL cut short before its `@` the rest goes once what follows `host:` is no port;
+- a login without a scheme — `user:pass@host` to the last `@` before a space, `user:pass@tcp(host:3306)` with spaces too;
+- bare service tokens (`dbmcp_svc_…`, truncated ones included) and JWTs (`eyJ…`).
+
+**In a JSON tree** a key that holds one of the names, or that a text would mask an assignment to, loses its whole value, whatever its type (`null` and booleans stay). A list is one text: behind `"--password"`, `"AUTH"` or a name every item goes. So does the `value` of an object that names a credential (`{"name":"DB_PASSWORD","value":…}`).
+
+A name with more prose behind it is no marker: `password authentication failed for user "app"`, `session token is invalid or expired` stay whole. So a secret that only prose introduces (`the password is x`, `.netrc`'s `password x`) is not found. `AUTH`, `Basic`, `Bearer`, `PASSWORD FOR` and a quote behind `PASSWORD` are markers whatever follows: `basic authentication is …` loses its end. These have a sign behind them and stay as well, since the text itself decides:
+
+- names that end in `file`, `path`, `endpoint`, `method` or `type` (`token_file: /run/token`): they say where or how. As a key of a JSON tree they are masked;
+- the gateway's own report of a secret reference that does not resolve (`….password (read tier): env var …`), and its module paths (`db_mcp_gateway::auth::token::…`);
+- `bypass`, `compass`, `surpass`, `trespass`.
+
+What only reads like a credential is redacted too: the text does not say whether `user:x@example.com` is a mail address or a login. So `sub:alice@example.com` loses the name, `app:2.9.1@sha256:…` the tag, `https://idp:8443/login?hint=alice@example.com` its host and path, `invalid token: …` its reason, `using password: YES` the answer.
 
 The hook serialises the whole event to JSON, walks it once, and deserialises it, so every protocol field is covered — `message`, `logentry.message/params`, `culprit`, `transaction`, `fingerprint`, exception `type`/`value`/`module`/`mechanism.data`, stack-frame `vars`, breadcrumbs, `tags`, `user`, `request` (headers, cookies, env), `extra`, `contexts` — including fields a future SDK adds. An event that cannot round-trip is **dropped**, never shipped unscrubbed.
 
@@ -256,7 +274,7 @@ Scrubber contract:
 
 | Rule | Detail |
 |---|---|
-| Replace only the secret portion | The match is rewritten; the rest of the string is untouched. |
+| Keep what stands before a credential | The value is replaced and the rest of that text given up; behind a login or a token the text goes on. |
 | Non-matching text is preserved byte-for-byte | An event that carries no secret ships exactly as the SDK built it. |
 | A whole field collapsing to `***REDACTED***` is a failure, not a scrub | It destroys the event and fingerprints every distinct error into one issue. |
 | Patterns compile once, at boot | A pattern that does not compile **aborts the process** — a scrubber that cannot scrub is a build defect, and the gateway must not open an event stream it cannot clean. |

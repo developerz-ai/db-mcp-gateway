@@ -88,6 +88,40 @@ pub(in crate::tools) struct Sizing {
     cells_truncated: usize,
 }
 
+impl Sizing {
+    /// The cursor of a Redis `SCAN` page is past every row the page held. When
+    /// the byte cap left some out, following it would lose them, so it is not
+    /// given: the caller still has the one it sent.
+    pub fn withhold_cursor(
+        &mut self,
+        kind: ServerKind,
+        columns: &[String],
+        rows: &mut [Vec<Value>],
+    ) {
+        if !is_scan_page(kind, columns) || self.truncated_by != Some(TruncatedBy::ByteCap) {
+            return;
+        }
+        let fits = rows.len();
+        for cursor in rows.iter_mut().filter_map(|row| row.first_mut()) {
+            *cursor = Value::Null;
+        }
+        let smaller = match fits {
+            0 => String::new(),
+            _ => format!("`limit` {fits} or "),
+        };
+        self.hint = Some(format!(
+            "the page hit the byte cap, and its `next_cursor` is past the rows left out, so it is \
+             null here: send the cursor you sent again, with {smaller}a larger `max_bytes`"
+        ));
+    }
+}
+
+/// Whether the first cell of every row is the cursor of a Redis `SCAN` page.
+/// By the backend too: any query may call a column of its own `next_cursor`.
+fn is_scan_page(kind: ServerKind, columns: &[String]) -> bool {
+    kind == ServerKind::Redis && columns.first().is_some_and(|c| c == "next_cursor")
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -100,6 +134,7 @@ pub(in crate::tools) fn shape(
     limit: RowLimit,
     caps: ByteCaps,
     kind: ServerKind,
+    columns: &[String],
 ) -> (Vec<Vec<Value>>, Sizing) {
     let at_row_limit = rows.len() >= usize::try_from(limit.effective).unwrap_or(usize::MAX);
     // The ceiling holds even with no caller cap: shaping can grow a result.
@@ -109,7 +144,15 @@ pub(in crate::tools) fn shape(
             usize::try_from(cap.0).unwrap_or(usize::MAX)
         })
         .min(MAX_RESULT_BYTES);
-    let (keep, cells_truncated) = fit_rows(&mut rows, caps.max_cell_bytes, byte_cap);
+    // A cursor that was cut leads nowhere, or to where the page began.
+    let whole = usize::from(is_scan_page(kind, columns));
+    let (keep, cells_truncated) = fit_rows(
+        &mut rows,
+        exec_truncated,
+        caps.max_cell_bytes,
+        whole,
+        byte_cap,
+    );
     let byte_capped = keep < rows.len();
     rows.truncate(keep);
     // Rows run out at the row limit only when every row was kept; otherwise
@@ -152,26 +195,47 @@ fn hint(by: TruncatedBy, kind: ServerKind) -> String {
     format!("{cause} {paging}")
 }
 
-/// Row by row: cap the row's cells at `cell_cap`, then keep it while the
+/// Row by row: cap the row's cells at `cell_cap`, but for the `whole` first
+/// ones, then keep it while the
 /// JSON array still fits in `cap` bytes. Stops at the first row that does
 /// not fit, so no row past the cut is ever shaped — a wide result with a
 /// tiny `max_cell_bytes` builds markers for the rows it returns, not for all
-/// of them. How many leading rows fit, and the cells replaced in them.
-fn fit_rows(rows: &mut [Vec<Value>], cell_cap: Option<NonZeroU32>, cap: usize) -> (usize, usize) {
+/// of them. How many leading rows fit, and the cells replaced in them. A
+/// result that is cut, here or before (`truncated`), has to fit with `null`
+/// for its `whole` cells, longer than `"0"`.
+fn fit_rows(
+    rows: &mut [Vec<Value>],
+    truncated: bool,
+    cell_cap: Option<NonZeroU32>,
+    whole: usize,
+    cap: usize,
+) -> (usize, usize) {
     // `[` and `]`, then each row plus its separating comma.
     let mut used: usize = 2;
+    let mut longer = 0;
     let mut replaced = 0;
-    let mut keep = rows.len();
+    let mut cut = (0, 0);
     for (index, row) in rows.iter_mut().enumerate() {
-        let row_replaced = cell_cap.map_or(0, |cell_cap| cap_cells(row, cell_cap));
+        let cells = row.get_mut(whole..).unwrap_or_default();
+        let row_replaced = cell_cap.map_or(0, |cell_cap| cap_cells(cells, cell_cap));
         used = used.saturating_add(json_len(row)).saturating_add(1);
         if used > cap + 1 {
-            keep = index;
-            break;
+            return cut;
         }
         replaced += row_replaced;
+        let cursor = row.iter().take(whole).map(json_len);
+        longer += cursor
+            .map(|bytes| 4_usize.saturating_sub(bytes))
+            .sum::<usize>();
+        if used + longer <= cap + 1 {
+            cut = (index + 1, replaced);
+        }
     }
-    (keep, replaced)
+    if truncated {
+        cut
+    } else {
+        (rows.len(), replaced)
+    }
 }
 
 /// Replace every cell of `row` whose JSON is longer than `cap` bytes with

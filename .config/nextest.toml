@@ -51,7 +51,6 @@ filter = """
 binary(it_global) | (binary(it_db) & (
     test(=cli_doctor::doctor_reports_a_column_only_write_grant)
   | test(=exec_run_query::read_access_cannot_write_on_a_write_capable_role)
-  | test(=pg_error_hints_real_db::near_misses_are_only_names_the_read_role_can_see)
   | test(=pg_error_redaction_real_db::a_cancel_refused_at_login_carries_no_server_text)
   | test(=write_fence_e2e::a_lost_hold_fails_its_confirm)
   | test(=write_fence_e2e::a_newer_advance_waits_for_an_older_write_in_flight)
@@ -106,11 +105,12 @@ path = "junit.xml"
 # one test at a time short, because what they prove is the gateway's own side
 # of the wire, the same for both:
 # - pools and reconnects: adapter_registry_*, caller_share_e2e, metrics_pool,
-#   pool_sizing;
-# - what it sends: pg_unnamed_statements;
-# - the wording and size of its answers: agent_walk_e2e,
+#   pg_lost_connections, pool_sizing;
+# - what it sends: pg_round_trips, pg_unnamed_statements;
+# - the wording and size of its answers: agent_walk_e2e, describe_schema_size,
 #   get_query_history_sha256, list_tools_elapsed, run_query_sizing,
-#   sample_table_columns, tool_error_codes, tool_errors_body, tools_list_hints;
+#   sample_table_columns, tool_error_codes, tool_errors_body, tools_list_hints,
+#   transport_refused_argument;
 # - write_fence_e2e (the state DB) and boot_shutdown_metrics.
 #
 # Exclusions (a filterset cannot hold comments):
@@ -126,7 +126,7 @@ path = "junit.xml"
 # "Catalog Version Mismatch"), and every module here creates fixtures with DDL.
 test-threads = 1
 default-filter = """
-binary(it_db) & test(/^(exec_run_query|cancellation_real_db|sql_guard_side_effects|sql_guard_unicode_escape|explain_real_db|explain_e2e|sample_table_real_db|sample_table_authz_e2e|describe_schema_real_db|run_query_e2e|write_tier_e2e|tool_args_edge_e2e|introspection_tools_real_db|get_query_history_real_db|audit_integrity_describe_schema_e2e|audit_integrity_intent_e2e|secret_refs|sql_guard_differential|sql_guard_refusals_e2e|exec_isolation_real_db|pg_error_redaction_real_db|pg_result_budget_real_db|pg_type_rendering_real_db|pg_write_tier_real_db|audit_integrity_write_commit_e2e|cli_doctor|describe_schema_column_privileges_real_db|describe_schema_v2_real_db|explain_summary_e2e|limit_zero_e2e|params_e2e|pg_column_types_e2e|pg_error_hints_real_db|pg_pooler_errors_e2e|run_scoped_activity_e2e|sample_table_kind_probe_e2e|sql_guard_bounds_e2e|sql_guard_location_e2e)::/)
+binary(it_db) & test(/^(exec_run_query|cancellation_real_db|sql_guard_side_effects|sql_guard_unicode_escape|explain_real_db|explain_e2e|sample_table_real_db|sample_table_authz_e2e|describe_schema_real_db|run_query_e2e|write_tier_e2e|tool_args_edge_e2e|introspection_tools_real_db|get_query_history_real_db|audit_integrity_describe_schema_e2e|audit_integrity_intent_e2e|secret_refs|sql_guard_differential|sql_guard_refusals_e2e|exec_isolation_real_db|pg_error_redaction_real_db|pg_result_budget_real_db|pg_type_rendering_real_db|pg_write_tier_real_db|audit_integrity_write_commit_e2e|cli_doctor|describe_schema_column_privileges_real_db|describe_schema_v2_real_db|explain_summary_e2e|limit_zero_e2e|params_e2e|pg_advice_real_db|pg_column_types_e2e|pg_error_hints_real_db|pg_pooler_errors_e2e|run_scoped_activity_e2e|sample_table_kind_probe_e2e|sql_guard_bounds_e2e|sql_guard_location_e2e)::/)
   - test(=sql_guard_side_effects::pg_notify_escapes_a_read_only_transaction_so_the_guard_denies_it)
   - test(=sql_guard_side_effects::sql_text_in_ts_stat_hides_a_denied_call_so_the_guard_denies_it)
   - test(=sql_guard_side_effects::sql_text_runs_after_a_dot_too_so_the_guard_denies_it)
