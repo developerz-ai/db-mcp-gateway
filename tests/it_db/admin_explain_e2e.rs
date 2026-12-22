@@ -123,7 +123,7 @@ async fn expired_db_grant_is_denied_listed_expired_and_explained() {
 #[serial_test::parallel(world)]
 async fn an_unreadable_grant_denies_what_reads_the_store_until_it_expires() {
     // The cluster is never called: any file stands in for its token.
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let file = "tests/data/test_ca.pem";
     let yaml = format!(
         "servers:
   - {{ name: prod, kind: postgres, host: db.invalid, databases: [{{ name: app, role: ro, password: x }}] }}
