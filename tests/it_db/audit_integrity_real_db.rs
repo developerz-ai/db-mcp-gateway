@@ -206,11 +206,11 @@ async fn reaper_records_abandons_across_batch_boundaries() {
     // One statement: SEED write intents two hours old — past the grace, one
     // more than a single batch examines. Deterministic request_ids let the
     // assertions spot-check the batch boundaries below.
-    let seeded_request_id = |g: i64| format!("reap-boundary-{token}-{g}");
+    let seeded_request_id = |g: i64| format!("reap-boundary-{token}-{g:05}");
     sqlx::query(
         "INSERT INTO audit_call_intents \
          (request_id, occurred_at, user_sub, user_email, tool, server_name, database_name, access) \
-         SELECT 'reap-boundary-' || $2 || '-' || g, now() - interval '2 hours', $1, \
+         SELECT 'reap-boundary-' || $2 || '-' || lpad(g::text, 5, '0'), now() - interval '2 hours', $1, \
                 'i@example.com', 'run_query', 'prod', 'app', 'write' \
          FROM generate_series(1, $3) AS g",
     )

@@ -88,7 +88,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 **Means.** No reaper sweep completed in 10 minutes (`audit_reaper_last_success_timestamp`, 60 s interval), or none since boot, in one gateway deployment (`job`, `namespace`, `service`; a healthy deployment on the same Prometheus, even another release under the same `job`, never hides it). Crashed calls stay open intents.
 
-**First checks.** Gateway logs for `audit_reaper` errors or `background task panicked; restarting`; the background state-DB pool (fixed size 2) blocked by a long lock on `audit_call_intents`. `audit_reaper_last_progress_timestamp` moves with each batch. Without `audit_reaper` errors in the logs it is the first sweep after a start, which walks every retained intent and is only long: it ends, and the alert with it. With them a batch fails, and those before it moved the gauge all the same.
+**First checks.** Gateway logs for `audit_reaper` errors or `background task panicked; restarting`; the background state-DB pool (fixed size 2) blocked by a long lock on `audit_call_intents`. `audit_reaper_last_progress_timestamp` moves with each batch. Without `audit_reaper` errors in the logs it is the first sweep after a start, or the one a day later, which walk every retained intent and are only long: it ends, and the alert with it. With them a batch fails, and those before it moved the gauge all the same.
 
 **Fixes.** Clear the lock or the state DB fault; the supervisor restarts a panicked reaper after 5 s. A reaper that keeps failing is a bug: file it with the log line.
 

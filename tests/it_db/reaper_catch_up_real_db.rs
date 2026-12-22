@@ -138,9 +138,13 @@ async fn a_clock_that_goes_back_hides_no_intent_from_the_reaper() {
     orphan(&pool, "unseen", 3600.0).await;
     let passed_over = reaper::run_once(&pool, grace, &mut cursor).await;
     assert_eq!(passed_over.unwrap(), Some(0), "it is behind the position");
-    cursor.look_back();
+    cursor.start_over();
     let reaped = reaper::run_once(&pool, grace, &mut cursor).await;
-    assert_eq!(reaped.unwrap(), Some(1), "found when the reaper looks back");
+    assert_eq!(
+        reaped.unwrap(),
+        Some(1),
+        "found when the reaper starts over"
+    );
     pool.close().await;
     scratch.drop_database().await;
 }
