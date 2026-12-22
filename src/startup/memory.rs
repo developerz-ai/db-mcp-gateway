@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use db_mcp_gateway::exec::DEFAULT_POOL_MAX_CONNECTIONS;
+use db_mcp_gateway::exec::adapter::MAX_RESULT_BYTES;
 use db_mcp_gateway::exec::answer_memory::BESIDE_ANSWERS_BYTES;
 
 const MIB: usize = 1024 * 1024;
@@ -21,6 +23,11 @@ const ARENA_MAX: &str = "MALLOC_ARENA_MAX";
 const MAX_ARENAS: usize = 2;
 /// Under this limit what glibc keeps can be what is missing.
 const ROOMY: usize = 1024 * MIB;
+/// Rows on their way in, as in the table at `DEFAULT_ANSWER_MEMORY_BYTES`: one
+/// database with the default pool, each connection receiving a row of 32 MiB.
+/// Which rows a role can read is not known here, so more databases are the
+/// operator's to add, and the warning says what it counted.
+const INCOMING_ROWS_BYTES: usize = DEFAULT_POOL_MAX_CONNECTIONS as usize * MAX_RESULT_BYTES;
 
 /// Warn when `answer_memory` and what the gateway needs beside answers pass
 /// the memory limit of its cgroup, or when a small one has to hold what glibc
@@ -37,16 +44,24 @@ pub(crate) fn warn_if_tight(answer_memory: usize) {
              take. Set {MMAP_THRESHOLD}=1048576 and {ARENA_MAX}=2"
         );
     }
-    let needed = answer_memory.saturating_add(BESIDE_ANSWERS_BYTES);
+    let needed = needed(answer_memory);
     if needed > limit {
         tracing::warn!(
             limit_mib = limit / MIB,
             needed_mib = needed / MIB,
             answer_memory_mib = answer_memory / MIB,
-            "the memory limit leaves no room for ANSWER_MEMORY_MIB, the SQL guard and the rows \
-             databases send: raise the limit, or the kernel may kill the gateway under load"
+            "the memory limit leaves no room for ANSWER_MEMORY_MIB, the SQL guard, the gateway \
+             itself and the rows of one database with {DEFAULT_POOL_MAX_CONNECTIONS} connections: \
+             raise the limit, or the kernel may kill the gateway under load"
         );
     }
+}
+
+/// The least that holds all of it at once.
+fn needed(answer_memory: usize) -> usize {
+    answer_memory
+        .saturating_add(BESIDE_ANSWERS_BYTES)
+        .saturating_add(INCOMING_ROWS_BYTES)
 }
 
 /// Whether the environment makes glibc return large buffers, and keep few
@@ -89,7 +104,32 @@ fn limit_of(memory_max: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use db_mcp_gateway::exec::answer_memory::DEFAULT_ANSWER_MEMORY_BYTES;
+
     use super::*;
+
+    /// The quickstart calls 512 MiB the least for the default and says that
+    /// boot warns below what is needed, so both numbers have to be these.
+    #[test]
+    fn the_quickstart_names_what_the_warning_counts() {
+        let least = needed(DEFAULT_ANSWER_MEMORY_BYTES) / MIB;
+        assert!((400..=512).contains(&least), "{least} MiB");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/website/docs/deployment/quickstart.md"
+        );
+        let doc = std::fs::read_to_string(path).expect("the quickstart");
+        let row = doc
+            .lines()
+            .find(|line| line.starts_with("| `ANSWER_MEMORY_MIB` |"))
+            .expect("its row");
+        assert!(
+            row.contains(&format!("{least} MiB with the default")),
+            "{row}"
+        );
+        assert!(row.contains("512 MiB is the least"), "{row}");
+        assert_eq!(needed(usize::MAX), usize::MAX);
+    }
 
     #[test]
     fn only_a_low_threshold_and_few_arenas_give_buffers_back() {

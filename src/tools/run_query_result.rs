@@ -44,7 +44,8 @@ pub(super) fn result_outcome(
         rows_affected: result.rows_affected,
         dry_run,
     };
-    let mut outcome = rows_outcome(id, result, shaping, fields);
+    let committed = result.rows_affected.is_some() && !dry_run;
+    let mut outcome = rows_outcome(id, result, shaping, committed, fields);
     if dry_run && outcome.code == OutcomeCode::Success {
         outcome.code = OutcomeCode::DryRun;
     }

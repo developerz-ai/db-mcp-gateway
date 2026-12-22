@@ -8,7 +8,6 @@ use axum::response::IntoResponse;
 use uuid::Uuid;
 
 use crate::audit::permissions::{PermissionsAuditAction as Action, PermissionsAuditTargetType};
-use crate::config::Constraints;
 use crate::state::permissions::PermissionsChange;
 use crate::state::permissions::pg::{grants, users};
 
@@ -22,7 +21,7 @@ use super::super::validation::{
 };
 use super::validation::{
     constraints_to_json, future_expiry, map_create_grant_error, parse_action, parse_grant_target,
-    positive_bounds, positive_patch_bounds, unmoved,
+    positive_bounds, positive_patch_bounds, readable_constraints, unmoved,
 };
 use super::{CreateGrantRequest, GrantResponse, GrantsState, ListGrantsQuery, UpdateGrantRequest};
 
@@ -118,7 +117,6 @@ pub async fn patch(
         )
         .with_request_id(rid));
     }
-    future_expiry(body.expires_at.flatten(), rid)?;
     let action = body
         .action
         .as_deref()
@@ -133,12 +131,13 @@ pub async fn patch(
         .ok_or_else(|| not_found(rid))?;
     unmoved(&body, &before, rid)?;
     check_unchanged(body.expected_updated_at, before.updated_at, rid)?;
-    // A stored object the schema can't read is refused, not overwritten:
-    // the merge must start from what the resolver enforces today.
-    let current: Constraints = serde_json::from_value(before.constraints.clone())
-        .map_err(|err| internal("decode constraints", err, rid))?;
-    let merged = constraints_to_json(&patch.apply(&current));
+    let merged = constraints_to_json(&patch.apply(&readable_constraints(&before, rid)?));
     let expires_at = body.expires_at.unwrap_or(before.expires_at);
+    // The stored value is what `GET` answers, so it comes back with any edit
+    // of an expired grant; it re-arms nothing.
+    if expires_at != before.expires_at {
+        future_expiry(expires_at, rid)?;
+    }
     let after = grants::tx_update_grant(atx.tx(), id, action, &merged, expires_at)
         .await
         .map_err(|err| store_error("update_grant", err, rid))?

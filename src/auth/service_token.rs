@@ -86,8 +86,9 @@ impl std::fmt::Debug for ResolvedServiceToken {
 }
 
 /// What can go wrong turning `service_accounts:` config into a store. Every
-/// variant names the account and the rule violated; none carries a byte of
-/// token material (same discipline as `config::secret::SecretError`).
+/// variant has the account's [`ServiceAccount::label`] and the rule violated;
+/// none carries a byte of token material (same discipline as
+/// `config::secret::SecretError`), also not of a token pasted under `name:`.
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceTokenError {
     #[error("service account `{0}`: token reference does not resolve")]
@@ -96,7 +97,7 @@ pub enum ServiceTokenError {
     #[error(
         "service account `{0}`: token must be `{TOKEN_PREFIX}` followed by exactly \
          {TOKEN_BODY_CHARS} lowercase hexadecimal characters — generate one with \
-         `bin/mint-service-token {0}`"
+         `bin/mint-service-token <name>`"
     )]
     WeakToken(String),
 
@@ -126,8 +127,9 @@ impl ServiceTokenStore {
         let mut tokens: Vec<ResolvedServiceToken> = Vec::with_capacity(accounts.len());
         // Digest → owning account, for the duplicate check: keyed by digest
         // so no map holds token material, and linear in the token count.
-        let mut seen: HashMap<[u8; 32], &str> = HashMap::new();
-        for account in accounts {
+        let mut seen: HashMap<[u8; 32], String> = HashMap::new();
+        for (index, account) in accounts.iter().enumerate() {
+            let label = account.label(index);
             let policy = ServicePolicy {
                 require_upstream: account.require_upstream,
                 max_concurrent_requests: account
@@ -139,8 +141,8 @@ impl ServiceTokenStore {
             for reference in &account.tokens {
                 let token = reference
                     .resolve()
-                    .map_err(|source| ServiceTokenError::Resolve(account.name.clone(), source))?;
-                reject_unusable(&mut seen, &account.name, token.expose_secret())?;
+                    .map_err(|source| ServiceTokenError::Resolve(label.clone(), source))?;
+                reject_unusable(&mut seen, &label, token.expose_secret())?;
                 tokens.push(ResolvedServiceToken {
                     name: account.name.clone(),
                     group: account.group.clone(),
@@ -174,19 +176,19 @@ impl ServiceTokenStore {
 
 /// Refuse a malformed token, or one already resolved — for another account or
 /// this one — so `authenticate` never has to pick between two entries.
-fn reject_unusable<'a>(
-    seen: &mut HashMap<[u8; 32], &'a str>,
-    name: &'a str,
+fn reject_unusable(
+    seen: &mut HashMap<[u8; 32], String>,
+    label: &str,
     token: &str,
 ) -> Result<(), ServiceTokenError> {
     if !is_well_formed_token(token) {
-        return Err(ServiceTokenError::WeakToken(name.to_string()));
+        return Err(ServiceTokenError::WeakToken(label.to_string()));
     }
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    match seen.insert(digest, name) {
+    match seen.insert(digest, label.to_string()) {
         Some(existing) => Err(ServiceTokenError::DuplicateToken(
-            existing.to_string(),
-            name.to_string(),
+            existing,
+            label.to_string(),
         )),
         None => Ok(()),
     }

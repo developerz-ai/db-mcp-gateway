@@ -33,14 +33,32 @@ const DRAIN_MARGIN: Duration = Duration::from_secs(5);
 pub(crate) const DRAIN_WINDOW: Duration =
     Duration::from_secs(transport::MCP_TIMEOUT.as_secs() + DRAIN_MARGIN.as_secs());
 
-/// How long a new connection has to send its first request, and one already
-/// used to send the headers of its next. Without a bound a client that never
-/// finishes them holds its connection for ever, before any login. The second
-/// also ends idle keep-alive connections, so it outlasts what proxies keep
-/// theirs for (nginx 1 min, Traefik 90 s, Cloudflare 15 min, Envoy an hour):
-/// closing first would fail the request they are just sending on one.
-const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const NEXT_REQUEST_TIMEOUT: Duration = Duration::from_secs(61 * 60);
+/// How long a client may hold a connection it does nothing with. Without a
+/// bound it could for ever, before any login.
+#[derive(Debug, Clone, Copy)]
+struct IdleBounds {
+    /// For a new connection to send its first request.
+    first_request: Duration,
+    /// HTTP/1.1: for one already used to send the headers of its next. Also
+    /// ends idle connections, so it outlasts what proxies keep theirs for
+    /// (nginx 1 min, Traefik 90 s, Cloudflare 15 min, Envoy an hour): closing
+    /// first would fail the request they are just sending on one.
+    next_request: Duration,
+    /// HTTP/2: a client not heard from for this long is sent a ping. Its
+    /// library answers that, also while the client waits for a long call.
+    ping_after: Duration,
+    /// HTTP/2: for the answer. The ping comes after all that is already on its
+    /// way to the client, so this leaves the slowest reader an answer allows
+    /// (64 KiB/s, `transport::write_out`) time to get through 7 MiB.
+    pong_within: Duration,
+}
+
+const IDLE_BOUNDS: IdleBounds = IdleBounds {
+    first_request: Duration::from_secs(30),
+    next_request: Duration::from_secs(61 * 60),
+    ping_after: Duration::from_secs(60),
+    pong_within: Duration::from_secs(120),
+};
 
 /// A server for plain HTTP. Every write goes out at once: an answer takes
 /// several, and Nagle's algorithm would keep the last short one until the
@@ -58,14 +76,18 @@ fn https(
     Ok(server.map(|tls| tls.acceptor(NoDelayAcceptor::new())))
 }
 
-/// `server`, closing connections whose client does not get on with it.
-fn bound_header_reads<A: axum_server::Address, Acc>(
+/// `server`, closing connections whose client does not get on with it, or is
+/// no longer there. axum-server installs the timer both protocols need.
+fn bound_idle<A: axum_server::Address, Acc>(
     server: Server<A, Acc>,
-    first: Duration,
-    next: Duration,
+    bounds: IdleBounds,
 ) -> Server<A, Acc> {
-    let mut server = server.first_request_timeout(first);
-    server.http_builder().http1().header_read_timeout(next);
+    let mut server = server.first_request_timeout(bounds.first_request);
+    let http = server.http_builder();
+    http.http1().header_read_timeout(bounds.next_request);
+    http.http2()
+        .keep_alive_interval(bounds.ping_after)
+        .keep_alive_timeout(bounds.pong_within);
     server
 }
 
@@ -124,7 +146,7 @@ pub(crate) async fn serve(
             );
             spawn_reload_on_sighup(config.tls.clone(), Some(rustls.clone()), reload, stop)?;
             let server = https(listener, rustls)?.handle(handle);
-            bound_header_reads(server, FIRST_REQUEST_TIMEOUT, NEXT_REQUEST_TIMEOUT)
+            bound_idle(server, IDLE_BOUNDS)
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                 .await?;
         }
@@ -141,7 +163,7 @@ pub(crate) async fn serve(
             );
             spawn_reload_on_sighup(TlsConfig::Disabled, None, reload, stop)?;
             let server = http(listener)?.handle(handle);
-            bound_header_reads(server, FIRST_REQUEST_TIMEOUT, NEXT_REQUEST_TIMEOUT)
+            bound_idle(server, IDLE_BOUNDS)
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                 .await?;
         }
@@ -151,112 +173,5 @@ pub(crate) async fn serve(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use axum_server::accept::Accept;
-    use db_mcp_gateway::transport::{MCP_TIMEOUT, tls::install_crypto_provider};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio_rustls::TlsConnector;
-    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
-
-    use super::*;
-
-    const REQUEST: &str = "GET / HTTP/1.1\r\nHost: gateway\r\n\r\n";
-
-    /// A listener for a server, and a connection of a client to it: both ends.
-    async fn connection() -> (std::net::TcpListener, TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-        let addr = listener.local_addr().expect("has an address");
-        let client = TcpStream::connect(addr).await.expect("connects");
-        let (accepted, _) = listener.accept().await.expect("accepts");
-        assert!(!accepted.nodelay().expect("reads"), "set by the system");
-        (listener.into_std().expect("std"), client, accepted)
-    }
-
-    #[tokio::test]
-    async fn plain_connections_send_every_write_at_once() {
-        let (listener, _client, accepted) = connection().await;
-        let server = http(listener).expect("server");
-        let (stream, ()) = server.get_ref().accept(accepted, ()).await.expect("taken");
-        assert!(stream.nodelay().expect("reads"));
-    }
-
-    #[tokio::test]
-    async fn tls_connections_send_every_write_at_once() {
-        install_crypto_provider();
-        let key = rcgen::KeyPair::generate().expect("a key");
-        let names = vec!["localhost".to_owned()];
-        let cert = rcgen::CertificateParams::new(names).expect("parameters");
-        let cert = cert.self_signed(&key).expect("a certificate");
-        let pem = (cert.pem().into_bytes(), key.serialize_pem().into_bytes());
-        let rustls = RustlsConfig::from_pem(pem.0, pem.1).await.expect("loads");
-        let mut roots = RootCertStore::empty();
-        roots.add(cert.der().clone()).expect("a root");
-        let config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-
-        let (listener, client, accepted) = connection().await;
-        let server = https(listener, rustls).expect("server");
-        let name = "localhost".try_into().expect("a name");
-        let (client, taken) = tokio::join!(
-            TlsConnector::from(Arc::new(config)).connect(name, client),
-            server.get_ref().accept(accepted, ()),
-        );
-        client.expect("a handshake");
-        let (stream, _) = taken.expect("taken");
-        assert!(stream.get_ref().0.nodelay().expect("reads"));
-    }
-
-    /// Send `text` and read until the server closes; `None` if it does not.
-    async fn reply(addr: SocketAddr, text: &str) -> Option<String> {
-        let mut stream = TcpStream::connect(addr).await.expect("connects");
-        stream.write_all(text.as_bytes()).await.expect("sends");
-        let mut answer = String::new();
-        let read = stream.read_to_string(&mut answer);
-        match tokio::time::timeout(Duration::from_secs(5), read).await {
-            Ok(read) => read.map(|_| answer).ok(),
-            Err(_elapsed) => None,
-        }
-    }
-
-    #[tokio::test]
-    async fn a_client_that_never_finishes_its_headers_is_dropped() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-        let addr = listener.local_addr().expect("has an address");
-        let server = http(listener.into_std().expect("std")).expect("server");
-        let app = axum::Router::new().route("/", axum::routing::get(|| async { "hi" }));
-        let limit = Duration::from_millis(200);
-        let served = bound_header_reads(server, limit, limit).serve(app.into_make_service());
-        let served = tokio::spawn(served);
-
-        for (sent, answers) in [
-            (String::new(), 0),
-            ("GET / HTTP/1.1\r\nHost: ga".to_owned(), 0),
-            (REQUEST.to_owned(), 1),
-            (format!("{REQUEST}GET / HTTP/1.1\r\nHost: ga"), 1),
-        ] {
-            let answer = reply(addr, &sent).await;
-            let answer = answer.unwrap_or_else(|| panic!("still open after {sent:?}"));
-            assert_eq!(
-                answer.matches("200 OK").count(),
-                answers,
-                "{sent:?}: {answer}"
-            );
-        }
-        served.abort();
-    }
-
-    /// The drain must outlast the slowest `/mcp` request or SIGTERM loses its
-    /// outcome audit row.
-    #[test]
-    fn drain_window_outlasts_the_mcp_request_timeout() {
-        assert!(
-            DRAIN_WINDOW > MCP_TIMEOUT,
-            "{DRAIN_WINDOW:?} <= {MCP_TIMEOUT:?}"
-        );
-    }
-}
+#[path = "serve_tests.rs"]
+mod tests;

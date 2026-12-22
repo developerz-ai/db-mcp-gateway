@@ -20,6 +20,8 @@ use axum_server::ConnectionShutdown;
 use futures::{StreamExt, stream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
+use super::request_id::{GatewayRequestId, REQUEST_ID_HEADER};
+use crate::auth::Identity;
 use crate::exec::answer_memory::{AnswerMemory, SENT_AHEAD_BYTES};
 use crate::mcp::in_flight::InFlight;
 pub(super) use patience::Deadlines;
@@ -30,19 +32,28 @@ use patience::Patience;
 const FRAMES_AHEAD: u32 = 4;
 const FRAME_BYTES: usize = SENT_AHEAD_BYTES / FRAMES_AHEAD as usize;
 
-/// The connection a request came in on.
+/// The connection a request came in on and, for the log, which request it was
+/// and whose.
 #[derive(Debug, Clone)]
 pub(super) struct Connection {
     version: Version,
     /// `None` when the server gives no handle on its connections.
     shutdown: Option<ConnectionShutdown>,
+    request_id: Option<String>,
+    /// `None` before authentication, and for whoever needs none.
+    user_sub: Option<String>,
 }
 
 impl Connection {
     pub(super) fn of(req: &Request) -> Self {
+        let extensions = req.extensions();
+        let id = extensions.get::<GatewayRequestId>();
+        let caller = extensions.get::<Identity>();
         Self {
             version: req.version(),
-            shutdown: req.extensions().get().cloned(),
+            shutdown: extensions.get().cloned(),
+            request_id: id.map(GatewayRequestId::to_string),
+            user_sub: caller.map(|caller| caller.user_sub.clone()),
         }
     }
 
@@ -104,7 +115,7 @@ pub(super) async fn cut_off_unread(
 pub(super) fn hold(
     response: Response,
     held: Held,
-    connection: Connection,
+    mut connection: Connection,
     deadlines: Deadlines,
 ) -> Response {
     let (mut parts, body) = response.into_parts();
@@ -112,6 +123,13 @@ pub(super) fn hold(
         return Response::from_parts(parts, body);
     }
     parts.extensions.insert(Timed);
+    // The outermost layer sees a request before it has an id, which its answer
+    // then carries.
+    if connection.request_id.is_none() {
+        let id = parts.headers.get(REQUEST_ID_HEADER);
+        let id = id.and_then(|id| id.to_str().ok());
+        connection.request_id = id.map(str::to_owned);
+    }
     // The stream below does not know its length.
     if let Some(length) = body.size_hint().exact() {
         parts
@@ -163,6 +181,8 @@ async fn write_out(
     drop(frames);
     if fed == Fed::Stalled || !read_to_the_end(&room, &mut patience).await {
         tracing::warn!(
+            request_id = connection.request_id,
+            user_sub = connection.user_sub,
             stall_s = deadlines.stall.as_secs(),
             http = ?connection.version,
             "client stopped reading its answer; closing its connection"

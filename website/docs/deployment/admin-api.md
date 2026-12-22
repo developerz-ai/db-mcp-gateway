@@ -131,7 +131,7 @@ SELECT ts, actor_email, action, before, after
 
 ## Endpoints
 
-All paths are under `/admin/v1`. Request and response bodies are JSON (except the NDJSON audit stream). `Content-Type: application/json` is required on POST/PATCH. The machine-readable contract is `GET /admin/v1/openapi.json` (OpenAPI 3.1, admin-gated like every other route); tests hold it equal to the mounted routes, the fields each body and query reads, the rows answered and the error codes. Every request body is closed: an unknown field is `400 invalid_request`, so a misspelt `groups` or `expected_updated_at` never turns into a write without it. The fields `GET` answers are known, so its answer can be edited and sent back with `PATCH`; those nobody may set (`id`, `created_at`, `updated_at`, `expired`, a user's `user_sub`) are ignored. `updated_at` is not a precondition: `expected_updated_at` is.
+All paths are under `/admin/v1`. Request and response bodies are JSON (except the NDJSON audit stream). `Content-Type: application/json` is required on POST/PATCH. The machine-readable contract is `GET /admin/v1/openapi.json` (OpenAPI 3.1, admin-gated like every other route); tests hold it equal to the mounted routes, the fields each body and query reads, the rows answered and the error codes. Every request body is closed: an unknown field is `400 invalid_request`, so a misspelt `groups` or `expected_updated_at` never turns into a write without it. The fields `GET` answers are known, so its answer can be edited and sent back with `PATCH`; those nobody may set (`id`, `created_at`, `updated_at`, `expired`) are ignored. What says whose row it is, a user's `user_sub` or a grant's `user_id` and target, must be the row's own: anything else is `400 invalid_request` and changes nothing, since the id in the path is then not the row you mean. `updated_at` is not a precondition: `expected_updated_at` is.
 
 ### Users
 
@@ -157,7 +157,7 @@ Response: the user row (`id`, `user_sub`, `user_email`, `groups`, `created_at`, 
 { "user_email": "alice.new@example.com", "groups": ["engineers", "oncall"], "expected_updated_at": "2026-11-23T10:15:02.123456Z" }
 ```
 
-At least one of `user_email` / `groups` must be set.
+At least one of `user_email` / `groups` must be set. `user_sub` may be repeated as it is; a user keeps it.
 
 Bounds on `POST` and `PATCH` (trimmed; violations are `400 invalid_request`): `user_sub` at most 255 bytes (the OIDC `sub` limit), `user_email` at most 254 bytes, `groups` at most 256 entries of at most 255 bytes each. A `user_sub` starting with `service:` — in any letter case — is refused: that namespace belongs to YAML service accounts.
 
@@ -226,7 +226,7 @@ Foreign-key violations (`user_id` or `database_id` not in the tables) and CHECK 
 
 `PATCH /admin/v1/grants/:id` — partial update of `action` / `constraints` / `expires_at`. **The target is the grant's identity and is NOT mutable** — re-target via DELETE + POST. A body may repeat `user_id`, `database_id`, `server` and `db_name_wildcard` as `GET` answers them; one that names another value is `400 invalid_request` and changes nothing.
 
-**Expiry.** `POST` (and `PATCH`) take an optional `"expires_at": "2026-12-31T00:00:00Z"`, which must be in the future; `PATCH` with `"expires_at": null` removes it. From that instant on the grant no longer authorizes anything, but it stays a live row: `GET` responses keep showing it with `"expired": true` (and `expires_at`) until you `DELETE` it. YAML grants never expire.
+**Expiry.** `POST` (and `PATCH`) take an optional `"expires_at": "2026-12-31T00:00:00Z"`, which must be in the future; `PATCH` with `"expires_at": null` removes it, and one that repeats the stored value keeps it, also when that is past. From that instant on the grant no longer authorizes anything, but it stays a live row: `GET` responses keep showing it with `"expired": true` (and `expires_at`) until you `DELETE` it. A YAML grant takes the same key ([config reference](config-reference.md)).
 
 `DELETE /admin/v1/grants/:id` — revoke. Sets `revoked_at`; the cache invalidates for the affected user post-commit (`tests/it_db/admin_grants_e2e.rs::live_grant_change_invalidates_cache_for_user`).
 
@@ -254,7 +254,7 @@ Exactly one of `user` (SSO subject) or `group`. With `user`, `groups` (optional)
 
 ### Export and diff
 
-`GET /admin/v1/permissions/export` — every grant evaluation can use, YAML ∪ DB, as `{"generated_at", "grants": [{source, subject, server, database, action, constraints, except?, profile?, scope?, expires_at?, expired?, grant_id?}], "unusable": [{grant_id, subject, server, database, action, problem}]}`. `unusable` lists the stored grants evaluation cannot read, such as one on a database row named `*` that other tooling wrote: until it is mended or deleted, every call of its user is refused. DB grants appear with `subject: {"user": "<sub>"}`. The read writes its `audit_calls` row (`admin.permissions_export`) before answering.
+`GET /admin/v1/permissions/export` — every grant evaluation can use, YAML ∪ DB, as `{"generated_at", "grants": [{source, subject, server, database, action, constraints, except?, profile?, scope?, expires_at?, expired?, grant_id?}], "unusable": [{grant_id, subject, server, database, action, problem}]}`. `unusable` lists the stored grants evaluation cannot read, such as one on a database row named `*` that other tooling wrote: until it is mended or deleted, every call of its user is refused. A grant whose stored constraints cannot be read is one too: `PATCH` has nothing to merge into and answers `400 invalid_request`, so `DELETE` it and create it again. DB grants appear with `subject: {"user": "<sub>"}`. The read writes its `audit_calls` row (`admin.permissions_export`) before answering.
 
 `POST /admin/v1/permissions/diff` — post a desired document in the same shape (an edited export works; export-only keys are ignored) and get `{add, remove, change, unchanged, unusable}` against the effective permissions, keyed by `(subject, server, database, action)`; constraints, `except`, `scope` and `expires_at` are compared, and `unusable` grants are left out. Read-only: no grant changes — its one write is its own `audit_calls` row (`admin.permissions_diff`), committed before the answer. Export and diff share one size contract: diff takes a body of up to 16 MiB, whatever its grant count, so an export — unedited or edited — posts back while it fits 16 MiB. A store whose export passes 16 MiB has no scoped comparison yet.
 

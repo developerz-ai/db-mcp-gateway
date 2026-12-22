@@ -4,15 +4,17 @@
 //! cross-replica staleness bound.
 //!
 //! The `*_in` methods run against a caller's transaction (OAuth rotation, the
-//! admin revoke-sessions endpoint); the caller reports the outcome with
-//! [`SessionStore::committed`] once the transaction commits, never before — a
-//! rolled-back revoke must not tombstone a still-valid session.
+//! admin revoke-sessions endpoint). A caller that revoked something tells the
+//! cache twice: [`SessionStore::committing`] before it sends the COMMIT, whose
+//! answer may never come, and [`SessionStore::committed`] once the transaction
+//! commits, never before — a rolled-back revoke must not tombstone a
+//! still-valid session.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -21,6 +23,7 @@ use super::oauth::delete_logins_in_progress;
 use super::session::{Identity, Session, SessionId, is_service_subject};
 use super::session_cache::{Cached, Inactive, SessionCache, SessionCacheConfig};
 use super::state_deadline::{bounded, bounded_sweep};
+use crate::state::oauth::{begin, connection};
 use crate::state::sessions::{self, NewSession};
 
 /// How long an expired row outlives its `expires_at` before GC deletes it.
@@ -68,11 +71,6 @@ impl SessionStore {
         }
     }
 
-    /// The state-DB pool, for callers that open a transaction around `*_in`.
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
     /// Persist a new session row.
     ///
     /// `original_issued_at`: when `Some`, overrides the row's `issued_at` with
@@ -90,7 +88,7 @@ impl SessionStore {
     ) -> Result<Session, AuthError> {
         let session = Self::prepare(user_sub, user_email, groups, ttl, original_issued_at);
         bounded(async {
-            let mut conn = self.pool.acquire().await?;
+            let mut conn = connection(&self.pool).await?;
             Self::insert_in(&mut conn, &session).await
         })
         .await?;
@@ -193,8 +191,9 @@ impl SessionStore {
 
     /// Mark a session revoked in the DB and tombstone it in cache. Idempotent.
     pub async fn revoke(&self, id: SessionId) -> Result<(), AuthError> {
+        self.committing(&[id]).await;
         let revoked = bounded(async {
-            let mut conn = self.pool.acquire().await?;
+            let mut conn = connection(&self.pool).await?;
             Self::revoke_in(&mut conn, id).await
         })
         .await?;
@@ -214,13 +213,13 @@ impl SessionStore {
     /// Revoke every live session of `user_sub` (logout everywhere). Returns how
     /// many were revoked.
     pub async fn revoke_all_for_sub(&self, user_sub: &str) -> Result<usize, AuthError> {
-        let ids = bounded(async {
-            let mut conn = self.pool.acquire().await?;
-            Self::revoke_all_for_sub_in(&mut conn, user_sub).await
+        bounded(async {
+            let mut tx = begin(&self.pool).await?;
+            let ids = Self::revoke_all_for_sub_in(&mut tx, user_sub).await?;
+            self.commit_revoke(tx, &ids).await?;
+            Ok(ids.len())
         })
-        .await?;
-        self.committed(None, &ids).await;
-        Ok(ids.len())
+        .await
     }
 
     /// Revoke every live session of `user_sub` inside the caller's
@@ -234,6 +233,26 @@ impl SessionStore {
         delete_logins_in_progress(&mut *conn, user_sub).await?;
         let ids = sessions::revoke_all_for_sub(conn, user_sub).await?;
         Ok(ids.into_iter().map(SessionId::from).collect())
+    }
+
+    /// Commit `tx`, which revokes `revoked`.
+    pub async fn commit_revoke(
+        &self,
+        tx: Transaction<'_, Postgres>,
+        revoked: &[SessionId],
+    ) -> Result<(), sqlx::Error> {
+        self.committing(revoked).await;
+        tx.commit().await?;
+        self.committed(None, revoked).await;
+        Ok(())
+    }
+
+    /// The COMMIT that revokes `revoked` is about to be sent. It may land
+    /// without an answer, or with nobody left to hear one: until
+    /// [`Self::committed`] settles it, the state DB decides on every call
+    /// whether these sessions are live, never this replica's cache.
+    pub async fn committing(&self, revoked: &[SessionId]) {
+        self.cache.doubt(revoked).await;
     }
 
     /// Apply a committed transaction's outcome: tombstone `revoked`, count

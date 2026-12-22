@@ -73,6 +73,27 @@ async fn a_refused_result_goes_at_once_with_its_share() {
     call.scope(collect).await;
 }
 
+/// A row that fits its caller's half does so without the eighth that is
+/// reserved ahead, and one that does not is refused as before.
+#[tokio::test]
+async fn a_row_is_not_refused_for_what_is_reserved_ahead() {
+    let budget = AnswerBudget::new(6 * MIB);
+    let call = budget.call(&budget.share());
+    let memory = call.clone();
+    let collect = async {
+        let mut b = ResultBudget::new(10);
+        assert!(b.push(row()));
+        assert!(b.fits_decoded(1, 13 * MIB / 8), "2.6 of 3 MiB");
+        assert_eq!(memory.refused(), None);
+        assert!(memory.held() < 11 * MIB / 4, "only what it takes");
+        assert!(!b.fits_decoded(1, 2 * MIB));
+        assert_eq!(memory.refused(), Some(Full::Caller));
+        b.stop();
+        assert_eq!(memory.held(), 0);
+    };
+    call.scope(collect).await;
+}
+
 /// The same without a row being decoded first, as Mongo and Redis collect.
 #[tokio::test]
 async fn a_row_without_memory_takes_the_rows_before_it_along() {

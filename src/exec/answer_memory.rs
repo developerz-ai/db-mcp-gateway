@@ -18,13 +18,16 @@ const MIB: usize = 1024 * 1024;
 ///
 /// | MiB | |
 /// |---|---|
-/// | 229 | the SQL guard, two threads each parsing the costliest statement |
+/// | 229 | the SQL guard, both of its threads together |
 /// | 40 | the gateway at rest |
 /// | 128 | rows on their way in: one database, 4 connections, 32 MiB a row |
 /// | 96 | answers, and what clusters send for them |
 ///
-/// That is 493. The third line is the driver's: it buffers a row whole before
-/// anything here sees it, so it grows with every further database whose rows
+/// That is 493. The first line is a sum, with each thread at the costliest
+/// statement: `sql_guard/tests/memory.rs` has twelve callers send it at once,
+/// counts 205 for both, and fails past 240, with which all of this still fits.
+/// The third line is the driver's: it buffers a row whole before anything
+/// here sees it, so it grows with every further database whose rows
 /// are that large, and with larger rows (Postgres allows 1 GiB). Not in the
 /// table: request bodies, 1 MiB each at most, and what a call holds past
 /// [`LARGEST_ANSWER_BYTES`]. A result at the cap made of one-key objects takes
@@ -38,7 +41,8 @@ const MIB: usize = 1024 * 1024;
 /// `MALLOC_ARENA_MAX` against that.
 pub const DEFAULT_ANSWER_MEMORY_BYTES: usize = 96 * MIB;
 
-/// The first two lines of that table: what a pod needs beside answers and rows.
+/// The first two lines of that table, the guard's two threads being one of
+/// them: what a pod needs beside answers and rows.
 pub const BESIDE_ANSWERS_BYTES: usize = (229 + 40) * MIB;
 
 /// The most one call is charged: the rows, or the text made of them, and the
@@ -74,18 +78,23 @@ impl Pool {
         })
     }
 
-    fn take(&self, bytes: usize) -> bool {
+    /// Have `after` bytes instead of `before` or, where there is no room for
+    /// that, `refused`; whether there was. All in one step: of two calls that
+    /// each hold what the other is short of, the second finds it free.
+    fn swap(&self, before: usize, after: usize, refused: usize) -> bool {
         let mut taken = self.taken.load(Ordering::Acquire);
-        while let Some(sum) = taken.checked_add(bytes).filter(|sum| *sum <= self.cap) {
+        loop {
+            let others = taken - before;
+            let fits = others.saturating_add(after) <= self.cap;
+            let now = others + if fits { after } else { refused };
             match self
                 .taken
-                .compare_exchange_weak(taken, sum, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange_weak(taken, now, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return true,
-                Err(now) => taken = now,
+                Ok(_) => return fits,
+                Err(seen) => taken = seen,
             }
         }
-        false
     }
 
     fn give_back(&self, bytes: usize) {
@@ -176,20 +185,16 @@ impl AnswerMemory {
     /// that calls refusing each other do not all fail: whoever asked drops
     /// what it has. The refusal is remembered.
     pub fn hold(&self, bytes: usize) -> Result<(), Full> {
-        let before = counted(self.held());
-        let after = counted(bytes);
-        if let Some(more) = after.checked_sub(before) {
-            if let Err(full) = self.take(more) {
-                self.0.held.store(0, Ordering::Release);
-                self.give_back(before);
-                let _ = self.0.full.set(full);
-                return Err(full);
-            }
-        } else {
-            self.give_back(before - after);
-        }
-        self.0.held.store(bytes, Ordering::Release);
-        Ok(())
+        self.swap(bytes, 0).inspect_err(|full| {
+            let _ = self.0.full.set(*full);
+        })
+    }
+
+    /// Hold `bytes` more if there is room for them. If not nothing changes, and
+    /// it is no refusal: for what a call can do without.
+    pub(super) fn grow_if_room(&self, bytes: usize) -> bool {
+        let held = self.held();
+        self.swap(held.saturating_add(bytes), held).is_ok()
     }
 
     /// Hold `bytes` in all, or what is held already if that is more.
@@ -215,20 +220,27 @@ impl AnswerMemory {
         self.0.held.load(Ordering::Acquire)
     }
 
-    fn take(&self, bytes: usize) -> Result<(), Full> {
-        if !self.0.caller.take(bytes) {
-            return Err(Full::Caller);
-        }
-        if !self.0.process.take(bytes) {
-            self.0.caller.give_back(bytes);
-            return Err(Full::Process);
-        }
-        Ok(())
-    }
-
-    fn give_back(&self, bytes: usize) {
-        self.0.process.give_back(bytes);
-        self.0.caller.give_back(bytes);
+    /// Hold `bytes` in all, or `refused` where there is no room for them. The
+    /// caller's share is asked first: one that has used it up takes nothing
+    /// from the others, not even for a moment.
+    fn swap(&self, bytes: usize, refused: usize) -> Result<(), Full> {
+        let Account {
+            process, caller, ..
+        } = &*self.0;
+        let (before, after) = (counted(self.held()), counted(bytes));
+        let left = counted(refused);
+        let swapped = if !caller.swap(before, after, left) {
+            process.swap(before, left, left);
+            Err(Full::Caller)
+        } else if !process.swap(before, after, left) {
+            caller.swap(after, left, left);
+            Err(Full::Process)
+        } else {
+            Ok(())
+        };
+        let held = if swapped.is_ok() { bytes } else { refused };
+        self.0.held.store(held, Ordering::Release);
+        swapped
     }
 }
 

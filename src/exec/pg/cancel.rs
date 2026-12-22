@@ -26,14 +26,19 @@
 use std::fmt;
 use std::time::Duration;
 
-use sqlx::{Executor, PgPool};
+use sqlx::pool::PoolConnection;
+use sqlx::{Executor, PgPool, Postgres};
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::audit::drain::DetachedTasks;
 
-/// Bound on one cancel over a connection already open: a link that died
-/// silently must not keep a cancel from the next one.
-const CANCEL_ATTEMPT: Duration = Duration::from_secs(2);
+use super::POOL_ACQUIRE_TIMEOUT;
+
+/// How long the idle connections of a cancel pool have to answer, all of them
+/// together: the statement runs on meanwhile. One round trip on the longest
+/// healthy link is 300 ms, and one given up on too early costs a login.
+const IDLE_ANSWER: Duration = Duration::from_millis(500);
 
 /// Every tag of one request starts with this. It is a UUID, so it renders as
 /// `dbmcp-<32 lowercase hex digits>-` and nothing else: no quote, no `LIKE`
@@ -95,7 +100,9 @@ impl fmt::Display for BackendTag {
 ///
 /// An idle connection is not pinged first, the cancel itself finds out
 /// whether it still works: signalling twice is harmless, a round trip more
-/// on a statement that should have stopped is not.
+/// on a statement that should have stopped is not. A new connection has as
+/// long as a call waits for one: it works, so what holds its answer back is a
+/// busy target or a pooler's queue.
 pub(super) async fn cancel_backend(
     cancel_pool: &PgPool,
     tag: &BackendTag,
@@ -103,22 +110,34 @@ pub(super) async fn cancel_backend(
     let sql = format!(
         "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = '{tag}'"
     );
-    while let Some(mut idle) = cancel_pool.try_acquire() {
-        let cancel = idle.execute(sqlx::AssertSqlSafe(sql.clone()));
-        if let Ok(Ok(_)) = tokio::time::timeout(CANCEL_ATTEMPT, cancel).await {
-            return Ok(());
-        }
-        drop(idle.detach());
+    if ask_idle(cancel_pool, &sql).await.is_some() {
+        return Ok(());
     }
     let mut conn = cancel_pool.acquire().await?;
     let cancel = conn.execute(sqlx::AssertSqlSafe(sql));
-    match tokio::time::timeout(CANCEL_ATTEMPT, cancel).await {
+    match timeout(POOL_ACQUIRE_TIMEOUT, cancel).await {
         Ok(cancelled) => cancelled.map(|_| ()),
         Err(_elapsed) => {
             drop(conn.detach());
             Err(sqlx::Error::PoolTimedOut)
         }
     }
+}
+
+/// Send `sql` over the idle connections of `cancel_pool` until one answers,
+/// and return that one. The others are closed, those nobody has the time to
+/// wait for any more included: left in the pool, it would offer them next,
+/// behind a ping of its own that has no bound.
+pub(super) async fn ask_idle(cancel_pool: &PgPool, sql: &str) -> Option<PoolConnection<Postgres>> {
+    let by = Instant::now() + IDLE_ANSWER;
+    while let Some(mut idle) = cancel_pool.try_acquire() {
+        let answer = idle.execute(sqlx::AssertSqlSafe(sql));
+        if let Ok(Ok(_)) = timeout_at(by, answer).await {
+            return Some(idle);
+        }
+        drop(idle.detach());
+    }
+    None
 }
 
 pub(super) struct CancelOnDrop {

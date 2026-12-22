@@ -6,8 +6,7 @@ use std::error::Error;
 use std::io::{ErrorKind, IsTerminal as _};
 use std::path::Path;
 
-use sqlx::migrate::MigrateError;
-
+use db_mcp_gateway::audit::stream::SyslogTlsError;
 use db_mcp_gateway::auth::config::AuthConfigError;
 use db_mcp_gateway::auth::{LoginOptionsError, ServiceTokenError};
 use db_mcp_gateway::config::{
@@ -19,8 +18,12 @@ use db_mcp_gateway::transport::client_ip::TrustedProxiesError;
 use db_mcp_gateway::transport::origin::AllowedOriginsError;
 use db_mcp_gateway::transport::tls::TlsError;
 
-use super::boot::{BootDbError, PermissionsDsnMissing};
+use super::boot::PermissionsDsnMissing;
 use super::state_db::ConnectBudgetError;
+
+mod own_db;
+
+pub(crate) use own_db::{OwnDb, boot_db_error};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -74,7 +77,7 @@ fn diagnose(err: &anyhow::Error) -> Diagnosis {
         .find_map(|source| {
             of_config(source)
                 .or_else(|| of_environment(source))
-                .or_else(|| of_state_db(source))
+                .or_else(|| own_db::diagnose(source))
                 .or_else(|| of_listener(source))
         })
         .unwrap_or_else(|| Diagnosis {
@@ -98,6 +101,9 @@ fn of_config(source: &(dyn Error + 'static)) -> Option<Diagnosis> {
                     .to_owned(),
             },
         });
+    }
+    if let Some(err) = source.downcast_ref::<SyslogTlsError>() {
+        return syslog_ca(err);
     }
     // Boot reads the file and resolves its secrets in two steps, so of the
     // load error's variants only this one reaches it.
@@ -125,6 +131,17 @@ fn config_file(err: &ConfigFileError) -> Diagnosis {
              before a rollout, run the image you deploy with `--config <file> --check --no-secrets`."
         ),
     }
+}
+
+/// Of the file alone; a TLS client that cannot be set up is the gateway's bug.
+fn syslog_ca(err: &SyslogTlsError) -> Option<Diagnosis> {
+    let of_the_file = !matches!(err, SyslogTlsError::Config(_));
+    of_the_file.then(|| Diagnosis {
+        code: "syslog_ca_invalid",
+        remedy: "Mount the CA that signed the syslog receiver's certificate, as PEM and readable \
+                 by the gateway's user, at the `ca_file` of that `logging.stream` sink."
+            .to_owned(),
+    })
 }
 
 /// The reason a file is unreadable decides the fix, and the config error does
@@ -191,78 +208,6 @@ fn of_environment(source: &(dyn Error + 'static)) -> Option<Diagnosis> {
                  invalid one at once."
             .to_owned(),
     })
-}
-
-fn of_state_db(source: &(dyn Error + 'static)) -> Option<Diagnosis> {
-    if let Some(err) = source.downcast_ref::<MigrateError>() {
-        if let Some(remedy) = waited_for_a_lock(err) {
-            return Some(Diagnosis {
-                code: "migration_blocked",
-                remedy: remedy.to_owned(),
-            });
-        }
-        return Some(Diagnosis {
-            code: "migration_failed",
-            remedy: "If STATE_DB_URL's role does not own the schema, run the migrations as the \
-                     owner before the rollout. A migration that was modified means the schema came \
-                     from another build: run a released image."
-                .to_owned(),
-        });
-    }
-    let err = source.downcast_ref::<BootDbError>()?;
-    // `database/28P01`, `io/TimedOut`: the kind, then its detail.
-    let (code, remedy) = match err.class.split('/').next().unwrap_or_default() {
-        _ if err.class == "io/ReadOnlyFilesystem" => (
-            "database_read_only",
-            "The database answered and takes no writes: the connection URL leads to a standby, or \
-             writes are turned off. After a failover, check where its host name points.",
-        ),
-        "configuration" => (
-            "database_url_invalid",
-            "The connection URL does not parse: percent-encode reserved characters in its password.",
-        ),
-        "database" => (
-            "database_refused",
-            "The database answered and refused the login: check the user, password and database \
-             name (SQLSTATE 28P01 password, 3D000 no such database, 53300 no free connection).",
-        ),
-        "tls" => (
-            "database_tls_failed",
-            "The TLS handshake failed: check `sslmode` and `sslrootcert` in the connection URL \
-             against the certificate the database presents.",
-        ),
-        _ => (
-            "database_unreachable",
-            "Nothing answered: check the host, port, DNS, network policy and that the database is \
-             up. STATE_DB_CONNECT_TIMEOUT_SECONDS sets how long boot waits for the state DB.",
-        ),
-    };
-    Some(Diagnosis {
-        code,
-        remedy: remedy.to_owned(),
-    })
-}
-
-/// What to do when the migration's `lock_timeout` ran out (SQLSTATE 55P03).
-/// Before the first migration, the lock is the migrator's own.
-fn waited_for_a_lock(err: &MigrateError) -> Option<&'static str> {
-    let (source, remedy) = match err {
-        MigrateError::Execute(source) => (
-            source,
-            "Another replica was still migrating after the minute boot waited. Let it finish, then \
-             start again: ending its session undoes the migration it is in.",
-        ),
-        MigrateError::ExecuteMigration(source, _) => (
-            source,
-            "Another session kept a lock on a table the migration changes for the whole minute boot \
-             waited. That migration changed nothing. Find it in `pg_locks` joined with `pg_stat_activity`: a \
-             VACUUM, a CREATE INDEX CONCURRENTLY, an autovacuum to prevent wraparound, or a \
-             transaction left open. Let it finish or end it, then start again.",
-        ),
-        _ => return None,
-    };
-    let code = source.as_database_error()?.code()?;
-    (code == "55P03").then_some(remedy)
 }
 
 fn of_listener(source: &(dyn Error + 'static)) -> Option<Diagnosis> {

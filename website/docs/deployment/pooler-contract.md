@@ -16,7 +16,7 @@ SET LOCAL application_name = 'dbmcp-<request-id>-<nonce>';
 SET LOCAL standard_conforming_strings = on;
 
 <the statement>                       -- the protocol's unnamed statement; a read of the caller's is described first, then parsed again and run once
-COMMIT;                               -- ROLLBACK for dry_run / errors / a read still running at its cap
+COMMIT;                               -- ROLLBACK for dry_run / errors / a read cut at its cap
 ```
 
 Each step is a round trip the caller waits for, so the distance to the target counts that many times over:
@@ -32,13 +32,13 @@ The first read of a table on a connection adds 1 (the driver looks its columns u
 
 **Idle connections are not pinged.** The opening message is the test: when it fails on a connection that sat idle — closed by the server, by the pooler's client idle timeout, by a middlebox — nothing of the call has been sent, so the call starts over on another connection. Only a connection opened for the call fails it.
 
-A connection a NAT, firewall or load balancer dropped without telling either end gives no error, only silence. So the idle connections get 2 s to answer the opening, all of them together: then the call closes the one it waited on, sends the rest through the reset below (which keeps those that answer), and opens a new one. That call takes about 2 s longer and succeeds. All openings of one call share 5 s; when the new connection does not answer within what is left of them, the call is `unavailable`.
+A connection a NAT, firewall or load balancer dropped without telling either end gives no error, only silence. So the idle connections get 2 s to answer the opening, all of them together: then the call closes the one it waited on, sends the rest through the reset below (which keeps those that answer), and opens a new one. That call takes about 2 s longer and succeeds. All openings of one call share 5 s; when the new connection does not answer within what is left of them, the call is `unavailable`. The opening counts against the call's statement timeout, so under a short one neither wait is longer than that timeout plus 0.5 s.
 
-Healthy is one round trip, so 2 s leaves room for two packets lost in a row on a 300 ms link. A transaction-mode pooler that is out of server connections is the exception: it is alive and holds the opening back. A call that waits there for more than 2 s gives up its place in the pooler's queue once and joins it again over a new connection. If that shows (`an idle target connection was lost` with `error_kind=pool_timed_out` in the log), give the pooler more server connections.
+Healthy is one round trip, so 2 s leaves room for two packets lost in a row on a 300 ms link. A transaction-mode pooler that is out of server connections is the exception: it is alive and holds the opening back. A call that waits there for more than 2 s gives up its place in the pooler's queue once and joins it again over a new connection; when that gets no server connection in time either, the call is `unavailable` and nothing of it ran. If that shows (`an idle target connection was lost` with `error_kind=pool_timed_out` in the log), give the pooler more server connections.
 
 **A refused statement is followed by one catalog lookup** when a near name, a signature or a type would help the caller: a single simple-query message (`SET TRANSACTION READ ONLY; SET LOCAL …; SELECT …`), which the server runs as one transaction that ends with the message. It goes over the connection the statement failed on and is given up after 500 ms.
 
-When the connection goes back to the gateway's pool it runs one simple-query batch outside an explicit transaction: `RESET ALL; RESET SESSION AUTHORIZATION; RESET ROLE; DEALLOCATE ALL; DISCARD SEQUENCES; DISCARD TEMP; SET standard_conforming_strings = on; SELECT pg_advisory_unlock_all()`. The caller does not wait for it; a connection not reset within 5 s is closed, so one whose link died gives its place in the pool up. On an agent disconnect, a read still running past its row or byte cap, or a `cancel_query`, a **separate** connection (same role) runs `SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = '…'` as a simple query (`cancel_query` matches the request's tag prefix). A read that ends within 20 ms of its cap is let finish instead. Nothing is parsed or bound outside a transaction, so a pooler never splits a `Parse` from its `Bind`.
+When the connection goes back to the gateway's pool it runs one simple-query batch outside an explicit transaction: `RESET ALL; RESET SESSION AUTHORIZATION; RESET ROLE; DEALLOCATE ALL; DISCARD SEQUENCES; DISCARD TEMP; SET standard_conforming_strings = on; SELECT pg_advisory_unlock_all()`. The caller does not wait for it; a connection not reset within 5 s is closed, so one whose link died gives its place in the pool up. On an agent disconnect, a read still running past its row or byte cap, or a `cancel_query`, a **separate** connection (same role) runs `SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = '…'` as a simple query (`cancel_query` matches the request's tag prefix). The idle ones among these connections get 0.5 s to answer, all together, then a new one is opened. A read that ends within 20 ms of its cap is let finish instead. Nothing is parsed or bound outside a transaction, so a pooler never splits a `Parse` from its `Bind`.
 
 ## The contract
 
@@ -77,7 +77,7 @@ Everything above is about target databases. `STATE_DB_URL` may point at a pooler
 
 That warning, repeating, means notifications do not reach this replica: the pooler is in transaction or statement mode, or drops them. The replica then works as it does on a lost connection — the whole grant cache is flushed when the 15 s deadline passes and every 5 s until it resubscribes, so a revoke can take 20 s but never the cache TTL (14 s measured through PgBouncer in transaction mode). Fix the pooler mode, or point `STATE_DB_URL` at Postgres directly.
 
-Size the pooler for `STATE_DB_POOL_SIZE` + 8 server connections per replica: session mode pins one per open client connection. Four of the eight serve [write fences](../initial-idea/03-mcp-tools.md#write-fences) and are opened only when a caller uses them. `/readyz` opens one more, at most once a second, while the whole request pool is busy.
+Size the pooler for `STATE_DB_POOL_SIZE` + 9 server connections per replica: session mode pins one per open client connection. Four of the nine serve [write fences](../initial-idea/03-mcp-tools.md#write-fences) and are opened only when a caller uses them. One is for `/readyz`, which opens it, at most once a second, while the whole request pool is busy. Without room for it the probe waits in the pooler's queue, and a pod that is only busy goes unready after 15 s.
 
 ## Sequences declared with `CACHE`
 

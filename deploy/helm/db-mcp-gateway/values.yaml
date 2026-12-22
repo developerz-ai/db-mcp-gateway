@@ -31,8 +31,11 @@ config: |
 # Check `config` before it is rolled out: a hook Job runs the release's own
 # image with `--check`, the same environment and the same `secretMounts`. A key
 # this image does not know, a reference that does not resolve or a missing
-# secret then fails `helm upgrade` instead of the new pods. Off by default: it
-# adds a pod to every install and upgrade. (Argo CD runs it as a PreSync hook.)
+# secret then fails `helm upgrade` instead of the new pods. So does a mistake
+# that a pod still boots with, and logs as a `WARN`, until 3.0 refuses it: a
+# release that runs can fail its next upgrade once this is on. Run `--check` on
+# its config first. Off by default: it adds a pod to every install and upgrade.
+# (Argo CD runs it as a PreSync hook.)
 configCheck:
   enabled: false
   timeoutSeconds: 120
@@ -171,8 +174,9 @@ affinity: {}
 topologySpreadConstraints: []
 priorityClassName: ""
 
-# With a single replica the budget allows one eviction instead (`minAvailable`
-# would block every node drain).
+# A `minAvailable` (a number or a percentage) that needs every replica would
+# block every node drain, as 1 does with a single replica: the budget then
+# allows one eviction at a time instead.
 podDisruptionBudget:
   enabled: true
   minAvailable: 1

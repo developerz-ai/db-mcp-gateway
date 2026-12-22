@@ -24,7 +24,7 @@ use super::super::validation::{
     check_unchanged, internal, invalid_body, invalid_id, not_found, store_error,
 };
 use super::{CreateUserRequest, UpdateUserRequest, UserResponse, UsersState};
-use super::{sso_subject, valid_email, validate_groups};
+use super::{same_subject, sso_subject, valid_email, validate_groups};
 
 const USER: PermissionsAuditTargetType = PermissionsAuditTargetType::User;
 
@@ -142,6 +142,7 @@ pub async fn patch(
         .await
         .map_err(|err| store_error("lock_user", err, rid))?
         .ok_or_else(|| not_found(rid))?;
+    same_subject(&body, &before, rid)?;
     check_unchanged(body.expected_updated_at, before.updated_at, rid)?;
     let after = users::tx_update_user(atx.tx(), id, user_email.as_deref(), groups.as_deref())
         .await

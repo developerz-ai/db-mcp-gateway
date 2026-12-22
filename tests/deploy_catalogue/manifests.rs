@@ -139,22 +139,36 @@ fn the_rendered_chart_keeps_the_probe_contract() {
     }
 }
 
-/// A budget one replica can never meet blocks every node drain.
+/// A budget that needs every replica there is blocks every node drain.
 #[test]
-fn one_replica_can_still_be_evicted() {
+fn one_replica_can_always_be_evicted() {
     let budget = yaml("deploy/kustomize/base/pdb.yaml");
     assert_eq!(budget["spec"]["maxUnavailable"], 1);
     assert!(budget["spec"]["minAvailable"].is_null());
-    for (set, floor) in [
-        ("replicaCount=1", Value::Null),
-        ("replicaCount=2", 1.into()),
+    const FLOOR: &str = "podDisruptionBudget.minAvailable";
+    for (replicas, floor, kept) in [
+        ("replicaCount=1", "1", false),
+        ("replicaCount=2", "1", true),
+        ("replicaCount=2", "2", false),
+        ("replicaCount=3", "2", true),
+        ("replicaCount=2", "50%", true),
+        // Two pods, as Kubernetes rounds up.
+        ("replicaCount=2", "75%", false),
+        ("replicaCount=4", "75%", true),
+        ("autoscaling.enabled=true,replicaCount=9", "2", false),
     ] {
-        let Some(manifests) = rendered("plain-http-values.yaml", &[set]) else {
+        let set = format!("{replicas},{FLOOR}={floor}");
+        let Some(manifests) = rendered("plain-http-values.yaml", &[set.as_str()]) else {
             return;
         };
         let spec = &of_kind(&manifests, "PodDisruptionBudget")["spec"];
-        assert_eq!(spec["minAvailable"], floor, "{set}");
-        assert_eq!(spec["maxUnavailable"].is_null(), !floor.is_null(), "{set}");
+        let (min, max) = (&spec["minAvailable"], &spec["maxUnavailable"]);
+        if kept {
+            let floor = floor.parse::<u64>().map_or(floor.into(), Value::from);
+            assert_eq!((min, max), (&floor, &Value::Null), "{set}");
+        } else {
+            assert_eq!((min, max), (&Value::Null, &1.into()), "{set}");
+        }
     }
 }
 

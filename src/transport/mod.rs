@@ -68,20 +68,22 @@ pub fn router(config: &Config, state: AppState) -> Result<Router, TransportError
         .with_answer_memory(config.answer_memory_bytes)
         .with_mcp_path(&path),
     );
-    let gated = Router::new()
-        .route(&path, post(mcp_handler::post_handler))
-        .route("/auth/logout", post(auth_routes::logout))
-        .route_layer(middleware::from_fn_with_state(
-            gated_limiter.clone(),
-            limit::enforce,
-        ))
-        .route_layer(middleware::from_fn_with_state(
-            state.oauth.clone(),
-            auth_middleware::bearer_auth,
-        ))
-        // Applied last, so it runs first: a disallowed `Origin` is refused
-        // before auth, a budget permit or any audit row.
-        .route_layer(middleware::from_fn(origin::check));
+    let gated = |routes: Router<AppState>| {
+        routes
+            .route_layer(middleware::from_fn_with_state(
+                gated_limiter.clone(),
+                limit::enforce,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                state.oauth.clone(),
+                auth_middleware::bearer_auth,
+            ))
+            // Applied last, so it runs first: a disallowed `Origin` is refused
+            // before auth, a budget permit or any audit row.
+            .route_layer(middleware::from_fn(origin::check))
+    };
+    let mcp = gated(Router::new().route(&path, post(mcp_handler::post_handler)));
+    let logout = gated(Router::new().route("/auth/logout", post(auth_routes::logout)));
 
     // RFC 9728 §3.1: clients may key the protected-resource metadata by the
     // resource's path, so serve it at both the bare well-known and the
@@ -136,7 +138,8 @@ pub fn router(config: &Config, state: AppState) -> Result<Router, TransportError
     let mut router = Bounds::Open
         .apply(open)
         .merge(Bounds::OAuth.apply(oauth_flow))
-        .merge(Bounds::Mcp.apply(gated))
+        .merge(Bounds::Mcp.apply(mcp))
+        .merge(Bounds::Logout.apply(logout))
         .with_state(state.clone());
 
     // Spec 12: with `admin.enabled` false or absent, `/admin/*` stays

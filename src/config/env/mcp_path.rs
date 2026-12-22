@@ -34,9 +34,11 @@ pub(super) fn validate_mcp_path(path: String) -> Result<String, ConfigError> {
         || !trimmed.starts_with('/')
         || trimmed == "/"
         || trimmed.contains(char::is_whitespace)
-        || !is_routable(trimmed)
     {
         return Err(ConfigError::McpPath(path));
+    }
+    if !is_routable(trimmed) {
+        return Err(ConfigError::McpPathUnroutable(path));
     }
     let collides = RESERVED_MCP_PATHS.contains(&trimmed)
         || RESERVED_MCP_PATH_PREFIXES
@@ -48,10 +50,11 @@ pub(super) fn validate_mcp_path(path: String) -> Result<String, ConfigError> {
     Ok(trimmed.to_string())
 }
 
-/// The router panics on a segment that starts with `:` or `*`; `?` and `#` end
-/// a path, so no request reaches a route that holds one.
+/// The router panics on a segment that starts with `:` or `*` and on a brace
+/// without its pair; a pair is a capture, which would take every path of its
+/// shape. `?` and `#` end a path, so no request reaches a route that holds one.
 fn is_routable(path: &str) -> bool {
-    !path.contains(['?', '#'])
+    !path.contains(['?', '#', '{', '}'])
         && !path
             .split('/')
             .any(|segment| segment.starts_with([':', '*']))

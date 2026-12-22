@@ -41,6 +41,15 @@ fn hello_without_a_window() -> Vec<u8> {
     hello
 }
 
+/// [`deadlines`] for a test that has something to do before the stall is over,
+/// which a loaded machine must not turn into it.
+fn patient(wind_down: Duration) -> Deadlines {
+    Deadlines {
+        stall: 6 * STALL,
+        ..deadlines(wind_down)
+    }
+}
+
 /// The next frame's kind, stream and payload; `None` once closed.
 async fn next_frame(stream: &mut (impl AsyncRead + Unpin)) -> Option<(u8, u32, Vec<u8>)> {
     let mut head = [0; 9];
@@ -57,7 +66,8 @@ async fn next_frame(stream: &mut (impl AsyncRead + Unpin)) -> Option<(u8, u32, V
 /// (a proxy shares them) still gets its answer, and then the connection ends.
 #[tokio::test]
 async fn a_stalled_http2_stream_gives_back_its_answer_and_harms_no_other() {
-    let server = serve(Duration::from_secs(1)).await;
+    let limiter = ConcurrencyLimiter::with_caps(16, 2);
+    let server = serve_to(limiter, patient(6 * STALL), Some(caller())).await;
     let mut stream = TcpStream::connect(server.addr).await.unwrap();
     let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
     hello.extend(frame(SETTINGS, 0, 0, &[]));
@@ -100,7 +110,7 @@ async fn a_stalled_http2_stream_gives_back_its_answer_and_harms_no_other() {
 #[tokio::test]
 async fn an_unread_answer_keeps_nobody_from_logging_in() {
     let limiter = ConcurrencyLimiter::unauthenticated(8);
-    let server = serve_to(limiter, deadlines(Duration::ZERO), None).await;
+    let server = serve_to(limiter, patient(Duration::ZERO), None).await;
     let mut stream = unread_over_h2(&server, "/small").await;
     let (_, head, _) = within("another client", ask(server.addr, "/small")).await;
     assert_eq!(status(&head), StatusCode::OK, "{head}");
@@ -136,7 +146,9 @@ async fn unread_over_h2(server: &Server, path: &str) -> TcpStream {
 /// after 32 s, at the real deadlines after hours.
 #[tokio::test]
 async fn a_reader_that_takes_a_frame_now_and_then_is_cut_off() {
-    let server = serve(Duration::from_millis(100)).await;
+    let deadlines = patient(Duration::from_millis(100));
+    let limiter = ConcurrencyLimiter::with_caps(16, 2);
+    let server = serve_to(limiter, deadlines, Some(caller())).await;
     let stream = TcpStream::connect(server.addr).await.unwrap();
     let (mut from_server, mut to_server) = stream.into_split();
     let mut hello = hello_without_a_window();
@@ -161,7 +173,7 @@ async fn a_reader_that_takes_a_frame_now_and_then_is_cut_off() {
         }
     }
     assert!(sent >= 2 * FRAME_BYTES, "{sent} bytes: cut off too early");
-    assert!(started.elapsed() > STALL, "not for its average");
+    assert!(started.elapsed() > deadlines.stall, "not for its average");
     within("the place back", until_admitted(server.addr)).await;
     assert_eq!(server.freed.load(Ordering::Acquire), 1);
     grants.abort();

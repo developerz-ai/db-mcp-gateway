@@ -1,4 +1,5 @@
-//! Unit tests for the statement budget a `describe_schema` call shares.
+//! Unit tests for the statement budget a `describe_schema` call shares, and
+//! for a second read that fails.
 
 use super::*;
 
@@ -17,4 +18,21 @@ fn the_schema_list_gets_what_the_catalog_read_left() {
         remaining_budget(Some(1_000), u64::MAX),
         Err(ExecError::Timeout)
     ));
+}
+
+/// The tables are read by then, and stay an answer without the schemas. Who
+/// cancels means the call.
+#[test]
+fn only_a_cancellation_of_the_schema_list_ends_the_call() {
+    for failed in [
+        ExecError::Timeout,
+        ExecError::Connection,
+        ExecError::Unavailable,
+        ExecError::Sql,
+    ] {
+        let without = names_in(Err(failed), Uuid::nil());
+        assert!(matches!(without, Ok(None)), "{without:?}");
+    }
+    let cancelled = names_in(Err(ExecError::Cancelled), Uuid::nil());
+    assert!(matches!(cancelled, Err(ExecError::Cancelled)));
 }

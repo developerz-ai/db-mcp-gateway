@@ -10,9 +10,13 @@ use super::{Arguments, DEFAULT_SCHEMA, Detail};
 const ALSO_MATERIALIZED: &str = "materialized views included, whose columns come with `detail`: \
                                  \"full\"";
 
+/// Beside tables, when the schemas that belong there could not be read.
+pub(super) const SCHEMAS_UNREAD: &str = "the other schemas could not be listed this time: a \
+                                         `search` looks in every one";
+
 /// The next call after an empty Postgres listing. `schemas`: those the read
-/// role may use.
-pub(super) fn postgres(args: &Arguments, schemas: &[String]) -> String {
+/// role may use, `None` when that could not be read.
+pub(super) fn postgres(args: &Arguments, schemas: Option<&[String]>) -> String {
     let default_detail = args.detail == Detail::Columns;
     if let Some(term) = &args.search {
         let named = args.schema.is_some() || args.table.is_some();
@@ -25,18 +29,20 @@ pub(super) fn postgres(args: &Arguments, schemas: &[String]) -> String {
                 json!({ "search": term, "detail": "names" }),
             );
         }
+        let listed = if schemas.is_some() {
+            "one of `schemas` as `schema`"
+        } else {
+            "a `schema`"
+        };
         return format!(
             "no table, view or column name in any schema contains {}: call again with a shorter \
-             or another `search`, or without it and with one of `schemas` as `schema`",
+             or another `search`, or without it and with {listed}",
             json!(term)
         );
     }
     if let Some(table) = &args.table {
-        if let Some((schema, bare)) = qualified(table) {
-            return format!(
-                "`table` is the bare name: call again with {} added",
-                json!({ "schema": schema, "table": bare })
-            );
+        if let Some(bare) = out_of_sql(table) {
+            return format!("`table` is the bare name: call again with {bare} added");
         }
         return format!(
             "nothing in schema {} is named {}: call again with {} instead, which looks for it in \
@@ -47,8 +53,8 @@ pub(super) fn postgres(args: &Arguments, schemas: &[String]) -> String {
         );
     }
     let schema = args.schema.as_deref().unwrap_or(DEFAULT_SCHEMA);
-    let there = schemas.iter().any(|name| name == schema);
-    if there && default_detail {
+    let there = |names: &[String]| names.iter().any(|name| name == schema);
+    if schemas.is_none_or(there) && default_detail {
         return format!(
             "no table in schema {}: call again with {} instead, which lists everything it holds, \
              {ALSO_MATERIALIZED}",
@@ -56,14 +62,21 @@ pub(super) fn postgres(args: &Arguments, schemas: &[String]) -> String {
             json!({ "schema": schema, "detail": "names" }),
         );
     }
-    if schemas.iter().any(|name| name != schema) {
-        return format!(
+    match schemas {
+        None => format!(
+            "the read role sees nothing in schema {}, and the others could not be listed this \
+             time: call again with a `search`, which looks in every one",
+            json!(schema)
+        ),
+        Some(names) if names.iter().any(|name| name != schema) => format!(
             "the read role sees nothing in schema {}: call again with another of `schemas` as \
              `schema`",
             json!(schema)
-        );
+        ),
+        Some(_) => "the read role sees no table in this database; the gateway operator grants it \
+                    access"
+            .to_owned(),
     }
-    "the read role sees no table in this database; the gateway operator grants it access".to_owned()
 }
 
 /// The next call after an empty Mongo listing.
@@ -86,11 +99,48 @@ fn nothing_like(relation: &str, name: &str, next: &Value) -> String {
     )
 }
 
-/// `schema.table`, as SQL writes it and `table` does not take it.
-fn qualified(table: &str) -> Option<(&str, &str)> {
-    table
-        .split_once('.')
-        .filter(|(schema, bare)| !schema.is_empty() && !bare.is_empty())
+/// The arguments for `table` written as in SQL, which it does not take: out of
+/// its double quotes, the schema in front of it apart. `None` for a bare name.
+fn out_of_sql(table: &str) -> Option<Value> {
+    let mut parts = Vec::new();
+    let mut rest = Some(table);
+    while let Some(text) = rest {
+        let (name, after) = first_name(text)?;
+        parts.push(name);
+        rest = match after {
+            "" => None,
+            after => Some(after.strip_prefix('.')?),
+        };
+    }
+    if parts == [table] || parts.iter().any(String::is_empty) {
+        return None;
+    }
+    let bare = parts.pop()?;
+    Some(match parts.pop() {
+        Some(schema) => json!({ "schema": schema, "table": bare }),
+        None => json!({ "table": bare }),
+    })
+}
+
+/// The name at the start of `text`, out of its quotes, and what follows it.
+fn first_name(text: &str) -> Option<(String, &str)> {
+    let Some(mut quoted) = text.strip_prefix('"') else {
+        let (name, after) = text.split_at(text.find('.').unwrap_or(text.len()));
+        return Some((name.to_owned(), after));
+    };
+    let mut name = String::new();
+    loop {
+        let (part, after) = quoted.split_once('"')?;
+        name.push_str(part);
+        // Two of them are one, inside the name.
+        match after.strip_prefix('"') {
+            Some(more) => {
+                name.push('"');
+                quoted = more;
+            }
+            None => return Some((name, after)),
+        }
+    }
 }
 
 #[cfg(test)]

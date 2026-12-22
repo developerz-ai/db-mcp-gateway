@@ -46,8 +46,6 @@ fn show_of_anything_else_is_refused() {
         "SHOW lo_creat(1)",
         "SHOW TIME ZONE x",
         "SHOW \"TIME\" ZONE",
-        "EXPLAIN SHOW x y",
-        "EXPLAIN SHOW server_version",
     ] {
         for access in [Access::ReadOnly, Access::ReadWrite] {
             let got = check_sql(sql, access);
@@ -55,6 +53,29 @@ fn show_of_anything_else_is_refused() {
                 matches!(got, Err(Refusal::NotAllowed("SHOW") | Refusal::Parse(_))),
                 "`{sql}`: {got:?}"
             );
+        }
+    }
+}
+
+/// A setting has no plan, so Postgres takes no `EXPLAIN SHOW`: not the
+/// caller's, and not the one the explain tool puts in front.
+#[tokio::test]
+async fn show_is_not_explained() {
+    for access in [Access::ReadOnly, Access::ReadWrite] {
+        for sql in [
+            "EXPLAIN SHOW server_version",
+            "EXPLAIN (ANALYZE) SHOW server_version",
+            "EXPLAIN SHOW x y",
+        ] {
+            assert_eq!(check_sql(sql, access), Err(Refusal::ExplainShow), "{sql}");
+        }
+        for sql in ["SHOW server_version", "EXPLAIN SHOW server_version"] {
+            let explained = GuardedSql::parse_explained_for("alice", sql, access).await;
+            assert_eq!(explained, Err(GuardError::ExplainShow), "{sql}");
+        }
+        for sql in ["SELECT 1", "EXPLAIN SELECT 1"] {
+            let explained = GuardedSql::parse_explained_for("alice", sql, access).await;
+            assert!(explained.is_ok(), "{sql}: {explained:?}");
         }
     }
 }

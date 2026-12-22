@@ -34,7 +34,7 @@ pub enum StateDbError {
     /// — and therefore the password — in its `Display` on a malformed-URL or
     /// auth failure. NEVER render this variant's source into a log, response, or
     /// process-exit message; log its *type* and emit a generic error instead
-    /// (see `boot_db_error` in `startup/boot.rs`). CLAUDE.md non-negotiable #1.
+    /// (see `boot_db_error` in `startup/boot_error/own_db.rs`). CLAUDE.md non-negotiable #1.
     #[error("failed to connect to state DB")]
     Connect(#[source] sqlx::Error),
     #[error("failed to run state DB migrations")]

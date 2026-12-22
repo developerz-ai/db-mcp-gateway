@@ -42,8 +42,8 @@ async fn timeout_body_names_the_budget_and_points_at_explain() {
 }
 
 /// An unknown server, an unknown database and a denied one answer the same
-/// message and hint, so a caller cannot probe for names; the hint names the
-/// discovery tools.
+/// message and hint, so a caller cannot probe for names; the hint names what
+/// the caller has.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn forbidden_reads_the_same_for_unknown_and_denied() {
@@ -60,13 +60,38 @@ async fn forbidden_reads_the_same_for_unknown_and_denied() {
     }
     let hint = bodies[0]["hint"].as_str().unwrap();
     assert!(
-        hint.contains("list_servers") && hint.contains("list_databases"),
+        hint.contains("target (postgres: app)") && hint.contains("whoami"),
         "{hint}"
     );
     for body in &bodies[1..] {
         assert_eq!(body["message"], bodies[0]["message"]);
         assert_eq!(body["hint"], bodies[0]["hint"]);
     }
+}
+
+/// Postgres refuses a function it does not have and one called with other
+/// types by one code. A cast mends only the second.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_misspelled_function_is_sent_to_its_name_not_to_a_cast() {
+    let agent = Agent::boot().await;
+    let run = async |sql: &str| {
+        let args = json!({"server": "target", "database": "app", "sql": sql});
+        agent.call("run_query", args).await
+    };
+    let called = run("SELECT ruond(1)").await;
+    agent.assert_audited(&called, "syntax_error").await;
+    let body = &called.payload;
+    let near = body["near_misses"].as_array().expect("near misses");
+    assert!(near.contains(&json!("round")), "{body}");
+    let hint = body["hint"].as_str().unwrap();
+    assert!(hint.contains("`near_misses`"), "{hint}");
+    assert!(!hint.contains("cast"), "{hint}");
+
+    let called = run("SELECT round('1'::text)").await;
+    agent.assert_audited(&called, "syntax_error").await;
+    let hint = called.payload["hint"].as_str().unwrap();
+    assert!(hint.contains("cast"), "{hint}");
 }
 
 #[tokio::test]

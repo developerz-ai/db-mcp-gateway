@@ -126,11 +126,27 @@ pub(super) fn future_expiry(
 ) -> Result<(), AdminError> {
     match expires_at {
         Some(at) if at <= Utc::now() => Err(AdminError::invalid(
-            "expires_at must be in the future (omit it, or PATCH it to null, to never expire)",
+            "expires_at must be in the future; null is for a grant that never expires",
         )
         .with_request_id(request_id)),
         _ => Ok(()),
     }
+}
+
+/// What a PATCH merges onto: the merge must start from what the resolver
+/// enforces today. A stored object the schema can't read is refused, not
+/// overwritten, or a cap nobody can read would be lifted without a word.
+pub(super) fn readable_constraints(
+    grant: &PermissionsGrant,
+    request_id: &str,
+) -> Result<Constraints, AdminError> {
+    serde_json::from_value(grant.constraints.clone()).map_err(|_| {
+        AdminError::invalid(
+            "the constraints stored with this grant cannot be read, so there is nothing to \
+             merge into; delete the grant and create it again",
+        )
+        .with_request_id(request_id)
+    })
 }
 
 /// The JSONB layout the resolver reads back — identical whether the grant

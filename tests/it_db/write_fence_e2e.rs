@@ -7,20 +7,24 @@
 //!
 //! Needs the state and target Postgres (`bin/dev up`).
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
+use crate::audit_state_support::StallProxy;
 use crate::common::audit::latest_audit;
-use crate::common::env::state_pool;
+use crate::common::env::state_db_url;
 use crate::common::gateway::{GatewayBuilder, LoggedInGateway, login, spawn_logged_in};
 use crate::common::idp::{MockUser, spawn_mock_idp};
 use crate::common::pg_target::ensure_read_role;
+use crate::permissions_listener_liveness_real_db::eventually;
 use db_mcp_gateway::authz::PermissionsCache;
+use db_mcp_gateway::state;
 use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
 use db_mcp_gateway::state::permissions::{
     GrantAction, GrantTarget, PermissionsChange, PermissionsSeed,
 };
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 
 const FENCE_YAML: &str = r#"
 servers:
@@ -64,12 +68,27 @@ impl Fixture {
     /// [`Self::new`] on a gateway booted from `yaml` (ports already filled).
     async fn with_yaml(group: &str, yaml: &str) -> Self {
         ensure_read_role().await;
-        let user = MockUser {
-            sub: format!("fence-{}", uuid::Uuid::new_v4().simple()),
-            email: "fence-e2e@example.com".into(),
-            groups: vec![group.into()],
-        };
-        Self::on(spawn_logged_in(yaml, user).await).await
+        Self::on(spawn_logged_in(yaml, fence_user(group)).await).await
+    }
+
+    /// A writer on a gateway whose state DB is behind `proxy`.
+    async fn behind(proxy: &StallProxy) -> Self {
+        ensure_read_role().await;
+        let user = fence_user("writers");
+        let user_sub = user.sub.clone();
+        let idp = spawn_mock_idp("test-client", "test-secret", user).await;
+        let gw = GatewayBuilder::new(&crate::common::pg_target::config_yaml(FENCE_YAML))
+            .idp(&idp)
+            .spawn(state_pool_behind(proxy).await)
+            .await;
+        let bearer = login(&gw.url).await;
+        Self::on(LoggedInGateway {
+            url: gw.url,
+            bearer,
+            state_db: gw.state_db,
+            user_sub,
+        })
+        .await
     }
 
     async fn on(gw: LoggedInGateway) -> Self {
@@ -214,6 +233,34 @@ impl Fixture {
     }
 }
 
+fn fence_user(group: &str) -> MockUser {
+    MockUser {
+        sub: format!("fence-{}", uuid::Uuid::new_v4().simple()),
+        email: "fence-e2e@example.com".into(),
+        groups: vec![group.into()],
+    }
+}
+
+async fn state_pool_behind(proxy: &StallProxy) -> PgPool {
+    let size = NonZeroU32::new(5).expect("5 is non-zero");
+    state::connect(&proxy.url(&state_db_url()), size)
+        .await
+        .expect("connects through the proxy")
+}
+
+/// Wait until a fenced call of the gateway behind `proxy` has asked for its
+/// turn and rolled back, because another one holds the key.
+async fn until_turned_away(proxy: &StallProxy) {
+    eventually("the call asks for its turn in vain", || async {
+        let conns = proxy.conns();
+        let asked = conns
+            .iter()
+            .filter(|c| c.has_sent("WITH free AS MATERIALIZED"));
+        asked.into_iter().any(|conn| conn.has_sent("ROLLBACK"))
+    })
+    .await;
+}
+
 /// Only a stuck run waits this long: the waits below end in milliseconds.
 const LOCK_WAIT_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -324,25 +371,14 @@ async fn an_advance_refuses_the_old_holders_late_write() {
     fx.finish().await;
 }
 
-/// Transactions this state database has rolled back. A server reports a
-/// session's count within a second.
-async fn rollbacks(state_db: &PgPool) -> i64 {
-    sqlx::query_scalar(
-        "SELECT xact_rollback FROM pg_stat_database WHERE datname = current_database()",
-    )
-    .fetch_one(state_db)
-    .await
-    .unwrap()
-}
-
 /// The fenced write holds the key's row lock while its statement is in the
 /// target, so an advance to a newer epoch waits for it to land. Synchronised
-/// on what the databases report, never on elapsed time: serial, because the
-/// state-side wait is seen as rollbacks, which another test could cause.
+/// on what the target reports and the gateway sends, never on elapsed time.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::parallel(world)]
 async fn a_newer_advance_waits_for_an_older_write_in_flight() {
-    let fx = Fixture::new("writers").await;
+    let proxy = StallProxy::start().await;
+    let fx = Fixture::behind(&proxy).await;
     // Hold the target table, so the epoch-1 write blocks inside the target.
     let mut blocker = fx.target.begin().await.unwrap();
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -359,15 +395,11 @@ async fn a_newer_advance_waits_for_an_older_write_in_flight() {
     // The write holds the fence and is blocked inside the target.
     Fixture::until_lock_wait(&fx.target, &sql).await;
 
-    let rolled_back = rollbacks(&fx.gw.state_db).await;
     let fence = json!({ "key": fx.key, "epoch": 2 });
     let new = fx.spawn_call("advance_fence", json!({ "fence": fence }));
     // The advance asks for the row the write holds, and rolls back each time.
-    let deadline = tokio::time::Instant::now() + LOCK_WAIT_DEADLINE;
-    while rollbacks(&fx.gw.state_db).await == rolled_back {
-        assert!(tokio::time::Instant::now() < deadline, "never turned away");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // The write got both of its turns at once: it has rolled nothing back.
+    until_turned_away(&proxy).await;
     assert!(!old.is_finished() && !new.is_finished());
     assert_eq!(fx.recorded().await, Some(1), "epoch 2 recorded mid-write");
 
@@ -507,10 +539,13 @@ async fn advance_needs_query_write() {
 }
 
 /// A caller whose YAML grant reads and whose store grant writes, with that
-/// grant's id and the gateway's own cache to revoke it through.
-async fn writer_by_store_grant() -> (Fixture, PgPermissionsRepo, uuid::Uuid, PermissionsCache) {
+/// grant's id and the gateway's own cache to revoke it through. The gateway's
+/// state DB is behind `proxy`.
+async fn writer_by_store_grant(
+    proxy: &StallProxy,
+) -> (Fixture, PgPermissionsRepo, uuid::Uuid, PermissionsCache) {
     ensure_read_role().await;
-    let pool = state_pool().await;
+    let pool = state_pool_behind(proxy).await;
     let user = MockUser {
         sub: format!("fence-revoked-{}", uuid::Uuid::new_v4().simple()),
         email: "fence-e2e@example.com".into(),
@@ -546,45 +581,53 @@ async fn writer_by_store_grant() -> (Fixture, PgPermissionsRepo, uuid::Uuid, Per
     (fx, repo, grant.id, cache)
 }
 
-/// Call `tool` while the test holds the key's row, revoke the caller's grant
-/// once the state DB finds `let_in` true (the call is past its own check of
-/// the grant and waits for its turn), and only then let the turn come.
-async fn answer_after_a_revocation(
-    fx: &Fixture,
-    revoke: impl Future<Output = ()>,
-    (tool, args): (&str, Value),
-    let_in: String,
-) -> Value {
+/// The row of the fixture's key, at epoch 0 and locked until the connection
+/// is closed. Not a gateway's session, which would end it when idle for 30 s.
+async fn hold_the_key(fx: &Fixture) -> PgConnection {
+    let mut holder = PgConnection::connect(&state_db_url()).await.unwrap();
     sqlx::query(
         "INSERT INTO write_fences (server_name, database_name, fence_key, epoch) \
          VALUES ('target', 'app', $1, 0)",
     )
     .bind(&fx.key)
-    .execute(&fx.gw.state_db)
+    .execute(&mut holder)
     .await
     .unwrap();
-    let mut turn = fx.gw.state_db.begin().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut holder).await.unwrap();
     sqlx::query("SELECT 1 FROM write_fences WHERE fence_key = $1 FOR UPDATE")
         .bind(&fx.key)
-        .execute(&mut *turn)
+        .execute(&mut holder)
         .await
         .unwrap();
+    holder
+}
 
+/// Call `tool` while the test holds the key's row, revoke the caller's grant
+/// once the call has asked for its turn in vain (it is past its own check of
+/// the grant), and only then let the turn come.
+async fn answer_after_a_revocation(
+    fx: &Fixture,
+    proxy: &StallProxy,
+    revoke: impl Future<Output = ()>,
+    (tool, args): (&str, Value),
+) -> Value {
+    let holder = hold_the_key(fx).await;
     let call = fx.spawn_call(tool, args);
-    let let_in = format!("SELECT EXISTS ({let_in})");
-    let deadline = tokio::time::Instant::now() + LOCK_WAIT_DEADLINE;
-    while !sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(let_in.clone()))
-        .fetch_one(&fx.gw.state_db)
-        .await
-        .unwrap()
-    {
-        assert!(tokio::time::Instant::now() < deadline, "never admitted");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_turned_away(proxy).await;
     revoke.await;
     assert!(!call.is_finished(), "it waits for the row the test holds");
-    turn.rollback().await.unwrap();
+    holder.close().await.unwrap();
     call.await.unwrap()
+}
+
+/// The refusal is of the second look at the grant, not of the first one that
+/// every call takes.
+fn assert_ended_while_waiting(refused: &Value) {
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let body = payload(refused);
+    assert_eq!(body["code"], "forbidden", "{refused}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("ended while the call waited"), "{message}");
 }
 
 async fn revoke_grant(
@@ -616,20 +659,15 @@ async fn forget_store_user(fx: &Fixture, id: uuid::Uuid) {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_grant_revoked_while_the_write_waits_stops_it() {
-    let (fx, repo, grant, cache) = writer_by_store_grant().await;
+    let proxy = StallProxy::start().await;
+    let (fx, repo, grant, cache) = writer_by_store_grant(&proxy).await;
     let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
     let fence = json!({ "key": fx.key, "epoch": 1 });
-    let intent = format!(
-        "SELECT 1 FROM audit_call_intents WHERE user_sub = '{}' AND access = 'write'",
-        fx.gw.user_sub
-    );
     let write = ("run_query", json!({ "sql": sql, "fence": fence }));
     let revoke = revoke_grant(&fx, &repo, grant, &cache);
-    let resp = answer_after_a_revocation(&fx, revoke, write, intent).await;
-    assert_eq!(resp["result"]["isError"], true, "{resp}");
-    let body = payload(&resp);
-    assert_eq!(body["code"], "forbidden", "{resp}");
-    assert_eq!(body["write"], "not_applied", "{resp}");
+    let resp = answer_after_a_revocation(&fx, &proxy, revoke, write).await;
+    assert_ended_while_waiting(&resp);
+    assert_eq!(payload(&resp)["write"], "not_applied", "{resp}");
     assert!(!fx.sequence_touched().await, "the write reached the target");
     assert_eq!(fx.recorded().await, Some(0), "the epoch moved");
     let outcomes: Vec<String> =
@@ -664,21 +702,48 @@ async fn a_grant_revoked_while_the_write_waits_stops_it() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_grant_revoked_while_advance_fence_waits_leaves_the_epoch() {
-    let (fx, repo, grant, cache) = writer_by_store_grant().await;
-    // It has no intent row. Each time it finds the key taken it rolls back.
-    let turned_away = "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
-                       AND query = 'ROLLBACK'";
+    let proxy = StallProxy::start().await;
+    let (fx, repo, grant, cache) = writer_by_store_grant(&proxy).await;
     let fence = json!({ "key": fx.key, "epoch": 7 });
     let advance = ("advance_fence", json!({ "fence": fence }));
     let revoke = revoke_grant(&fx, &repo, grant, &cache);
-    let resp = answer_after_a_revocation(&fx, revoke, advance, turned_away.into()).await;
+    let resp = answer_after_a_revocation(&fx, &proxy, revoke, advance).await;
     assert_eq!(fx.recorded().await, Some(0), "the epoch moved: {resp}");
-    assert_eq!(resp["result"]["isError"], true, "{resp}");
-    assert_eq!(payload(&resp)["code"], "forbidden", "{resp}");
+    assert_ended_while_waiting(&resp);
     let row = fx.latest("advance_fence", "revoked").await;
     assert_eq!(row.outcome, "forbidden");
     let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
     forget_store_user(&fx, user.unwrap().id).await;
+    fx.finish().await;
+}
+
+/// Another holder keeps the key for longer than a call can wait and still
+/// send its write in time. Both tools say so themselves, long before the
+/// request is cut off, and nothing was sent.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_call_that_never_gets_its_turn_is_refused_while_a_send_would_still_fit() {
+    let fx = Fixture::new("writers").await;
+    let holder = hold_the_key(&fx).await;
+    let asked = tokio::time::Instant::now();
+    let (write, advance) = tokio::join!(fx.write(1), fx.advance(1));
+    let waited = asked.elapsed();
+    // 45 s of the request's 75 s are for the longest send.
+    assert!(waited < Duration::from_secs(40), "{waited:?}");
+    for (tool, resp) in [("run_query", &write), ("advance_fence", &advance)] {
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        let body = payload(resp);
+        assert_eq!(body["code"], "unavailable", "{resp}");
+        assert_eq!(body["retryable"], true, "{resp}");
+        let message = body["message"].as_str().unwrap();
+        let says = message.contains("waited 30 s for a turn on the fence key");
+        assert!(says && message.contains("nothing was sent"), "{message}");
+        assert_eq!(fx.latest(tool, "no turn").await.outcome, "unavailable");
+    }
+    assert_eq!(payload(&write)["write"], "not_applied", "{write}");
+    assert!(!fx.sequence_touched().await, "the write reached the target");
+    assert_eq!(fx.recorded().await, Some(0), "the epoch moved");
+    holder.close().await.unwrap();
     fx.finish().await;
 }
 
@@ -798,7 +863,7 @@ async fn an_advance_with_a_bad_fence_is_invalid_arguments() {
 #[tokio::test]
 #[serial_test::serial(world)]
 async fn a_lost_hold_fails_its_confirm() {
-    use db_mcp_gateway::state::fences::{self, Fence, FenceEpoch, FenceKey, FenceScope};
+    use db_mcp_gateway::state::fences::{self, Fence, FenceEpoch, FenceKey, FenceScope, Patience};
     let pool = crate::common::env::state_pool().await;
     let key = format!("lost:{}", uuid::Uuid::new_v4().simple());
     let fence = Fence {
@@ -810,12 +875,13 @@ async fn a_lost_hold_fails_its_confirm() {
         database: "db",
     };
 
-    let live = fences::take_turn(&pool, None, scope, &fence).await;
+    let mut patience = Patience::until(tokio::time::Instant::now() + Duration::from_secs(30));
+    let live = fences::take_turn(&pool, None, scope, &fence, &mut patience).await;
     let mut live = live.unwrap().unwrap();
     live.confirm().await.expect("a live hold confirms");
     live.release().await.unwrap();
 
-    let lost = fences::take_turn(&pool, None, scope, &fence).await;
+    let lost = fences::take_turn(&pool, None, scope, &fence, &mut patience).await;
     let mut lost = lost.unwrap().unwrap();
     let killed: bool = sqlx::query_scalar(
         "SELECT bool_or(pg_terminate_backend(pid)) FROM pg_stat_activity \

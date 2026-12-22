@@ -63,6 +63,9 @@ pub(crate) fn register_static() {
     ] {
         counter!("requests_shed_total", "scope" => scope).increment(0);
     }
+    for pool in ["request", "background", "permissions_mysql"] {
+        counter!("state_db_pool_acquire_failures_total", "pool" => pool).increment(0);
+    }
     counter!("audit_stream_dropped_total", "sink" => "syslog").increment(0);
     for layer in ["http", "tool_work"] {
         counter!("handler_panics_total", "layer" => layer).increment(0);

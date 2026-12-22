@@ -83,10 +83,16 @@ impl Faults {
 impl Fault {
     fn at(self, file: Option<&Path>, outline: &Outline) -> ConfigFileError {
         match file {
-            Some(path) => ConfigFileError::At {
-                position: outline.locate(path, self.place, self.key.as_deref()),
-                error: Box::new(self.error),
-            },
+            Some(path) => {
+                let mut position = outline.locate(path, self.place, self.key.as_deref());
+                if let Some(entry) = self.place.entry() {
+                    position.push_str(&format!(": {entry}"));
+                }
+                ConfigFileError::At {
+                    position,
+                    error: Box::new(self.error),
+                }
+            }
             None => self.error,
         }
     }

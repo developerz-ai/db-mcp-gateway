@@ -42,6 +42,15 @@ fn a_parse_error_says_what_was_expected_in_its_own_words() {
             server("    kind: postgres\n    password: ${hunter2}\n"),
             "malformed secret reference".to_string(),
         ),
+        // A value read through an alias is judged like one written there.
+        (
+            "servers:\n  - { name: &n hunter2, kind: *n, host: h }\n".to_string(),
+            not_known("value"),
+        ),
+        (
+            "servers:\n  - { name: &n hunter2, kind: postgres, host: h, port: *n }\n".to_string(),
+            "not a valid".to_string(),
+        ),
     ] {
         let err = ConfigFile::from_yaml_str(&yaml).expect_err("must reject");
         let ConfigFileError::Parse { location, .. } = &err else {

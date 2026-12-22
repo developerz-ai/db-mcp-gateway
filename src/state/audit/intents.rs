@@ -3,7 +3,7 @@
 
 use sqlx::PgPool;
 
-use super::super::stall::{execute_or_drop, read};
+use super::super::stall::{execute_or_drop, fetch_or_drop, read};
 use crate::audit::CallIntent;
 use crate::exec::sql_guard::Access;
 
@@ -80,11 +80,9 @@ pub async fn select_intent_access(
     pool: &PgPool,
     request_id: &str,
 ) -> Result<Option<Access>, sqlx::Error> {
-    let label: Option<String> =
-        sqlx::query_scalar("SELECT access FROM audit_call_intents WHERE request_id = $1")
-            .bind(request_id)
-            .fetch_optional(pool)
-            .await?;
+    let access = sqlx::query_scalar("SELECT access FROM audit_call_intents WHERE request_id = $1")
+        .bind(request_id);
+    let label: Option<String> = fetch_or_drop(pool, access).await?;
     label
         .map(|label| match label.as_str() {
             "read" => Ok(Access::ReadOnly),

@@ -233,7 +233,21 @@ async fn unread_answers_use_up_a_callers_share_and_nothing_it_did_is_misreported
     );
     assert_eq!(answer["truncated"], false);
 
+    let table = format!("answer_memory_{}", uuid::Uuid::new_v4().simple());
+    let target = PgPool::connect(&target_db_url()).await.expect("target");
+    let run = async |sql: String| {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&target)
+            .await
+            .expect("fixture statement");
+    };
+    run(format!("CREATE TABLE {table} (id int)")).await;
+
+    // The gateway gives up on an answer nobody reads after 30 s. Until these
+    // are read again there are only the four calls that need them unread;
+    // what they left behind is looked at later.
     let large = format!("SELECT repeat('x', {LARGE})");
+    let insert = format!("INSERT INTO {table} VALUES (1) RETURNING repeat('x', {LARGE})");
     let unread = [
         ask(&gw, WRITER, &large).await,
         ask(&gw, WRITER, &large).await,
@@ -242,9 +256,35 @@ async fn unread_answers_use_up_a_callers_share_and_nothing_it_did_is_misreported
         assert_eq!(answer.status(), 200);
     }
 
-    // A read: refused, and its row says that it ran.
     let refused = ask(&gw, WRITER, &large).await;
+    let written = ask(&gw, WRITER, &insert).await;
+    // Small answers of the same caller, and large ones of others, go on.
+    let small = ask(&gw, WRITER, "SELECT 1").await;
+    let theirs = ask(&gw, OTHER, &large).await;
     assert_eq!(refused.status(), 429);
+    for answer in [&written, &small, &theirs] {
+        assert_eq!(answer.status(), 200);
+    }
+
+    // Read, one answer is whole, and its room is there for the next.
+    let [first, second] = unread;
+    let (_, first) = payload(first).await;
+    assert_eq!(first["rows"][0][0].as_str().map(str::len), Some(LARGE));
+    drop(second);
+    let (_, theirs) = payload(theirs).await;
+    assert_eq!(theirs["rows"][0][0].as_str().map(str::len), Some(LARGE));
+    let (_, small) = payload(small).await;
+    assert_eq!(small["rows"], json!([[1]]));
+    let retried = async {
+        while ask(&gw, WRITER, &large).await.status() != 200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), retried)
+        .await
+        .expect("room again once the answers are read or hung up on");
+
+    // A read: refused, and its row says that it ran.
     assert_eq!(refused.headers()["retry-after"], "1");
     let body: Value = refused.json().await.unwrap();
     assert_eq!(body["id"], 7, "{body}");
@@ -260,18 +300,6 @@ async fn unread_answers_use_up_a_callers_share_and_nothing_it_did_is_misreported
     assert!(message.starts_with("read, then dropped"), "{message}");
 
     // A write: made, answered as made, and only its rows are missing.
-    let table = format!("answer_memory_{}", uuid::Uuid::new_v4().simple());
-    let target = PgPool::connect(&target_db_url()).await.expect("target");
-    let run = async |sql: String| {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .execute(&target)
-            .await
-            .expect("fixture statement");
-    };
-    run(format!("CREATE TABLE {table} (id int)")).await;
-    let insert = format!("INSERT INTO {table} VALUES (1) RETURNING repeat('x', {LARGE})");
-    let written = ask(&gw, WRITER, &insert).await;
-    assert_eq!(written.status(), 200);
     let (id, answer) = payload(written).await;
     let kept: i64 =
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
@@ -287,24 +315,4 @@ async fn unread_answers_use_up_a_callers_share_and_nothing_it_did_is_misreported
     assert!(hint.starts_with("the statement ran, once"), "{hint}");
     let rows = calls_for_request(&state_db, &id).await;
     assert_eq!(rows, [("success".to_owned(), None)]);
-
-    // Small answers of the same caller, and large ones of others, go on.
-    let (_, small) = payload(ask(&gw, WRITER, "SELECT 1").await).await;
-    assert_eq!(small["rows"], json!([[1]]));
-    let (_, theirs) = payload(ask(&gw, OTHER, &large).await).await;
-    assert_eq!(theirs["rows"][0][0].as_str().map(str::len), Some(LARGE));
-
-    // Read, one answer is whole, and its room is there for the next.
-    let [first, second] = unread;
-    let (_, first) = payload(first).await;
-    assert_eq!(first["rows"][0][0].as_str().map(str::len), Some(LARGE));
-    drop(second);
-    let retried = async {
-        while ask(&gw, WRITER, &large).await.status() != 200 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(30), retried)
-        .await
-        .expect("room again once the answers are read or hung up on");
 }

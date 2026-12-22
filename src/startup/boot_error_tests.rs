@@ -3,10 +3,9 @@
 
 use std::path::PathBuf;
 
+use db_mcp_gateway::audit::stream::SyslogTls;
 use db_mcp_gateway::config::ConfigFile;
-use db_mcp_gateway::state::StateDbError;
 
-use super::super::boot::boot_db_error;
 use super::*;
 
 fn diagnosed(err: impl Into<anyhow::Error>) -> Diagnosis {
@@ -49,102 +48,18 @@ fn a_missing_secret_file_and_an_unreadable_one_get_different_advice() {
     assert!(both.remedy.contains("environment variable"));
 }
 
+/// A CA file that was not mounted, or is empty, is no bug to report.
 #[test]
-fn a_database_failure_is_classed_by_what_answered() {
-    for (err, code) in [
-        (sqlx::Error::PoolTimedOut, "database_unreachable"),
-        (
-            sqlx::Error::Io(ErrorKind::HostUnreachable.into()),
-            "database_unreachable",
-        ),
-        (
-            sqlx::Error::Io(ErrorKind::ReadOnlyFilesystem.into()),
-            "database_read_only",
-        ),
-        (
-            sqlx::Error::Configuration("bad url".into()),
-            "database_url_invalid",
-        ),
-    ] {
-        assert_eq!(
-            diagnosed(boot_db_error("state DB", StateDbError::Connect(err))).code,
-            code
-        );
+fn a_syslog_sink_without_its_ca_says_where_to_mount_it() {
+    let ca = tempfile::NamedTempFile::new().unwrap();
+    for path in [ca.path(), &ca.path().join("missing")] {
+        let err = SyslogTls::from_ca_file(path).unwrap_err();
+        let err = anyhow::Error::new(err).context("logging.stream: syslog sink");
+        let Diagnosis { code, remedy } = diagnose(&err);
+        assert_eq!(code, "syslog_ca_invalid", "{err:#}");
+        assert!(remedy.contains("`ca_file`"), "{remedy}");
+        assert!(!remedy.contains("bug"), "{remedy}");
     }
-    let migrate = StateDbError::Migrate(MigrateError::VersionMismatch(7));
-    assert_eq!(
-        diagnosed(boot_db_error("state DB", migrate)).code,
-        "migration_failed"
-    );
-}
-
-/// What a server answers with this SQLSTATE.
-#[derive(Debug)]
-struct Refused(&'static str);
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("refused")
-    }
-}
-
-impl Error for Refused {}
-
-impl sqlx::error::DatabaseError for Refused {
-    fn message(&self) -> &str {
-        "refused"
-    }
-    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
-        Some(self.0.into())
-    }
-    fn as_error(&self) -> &(dyn Error + Send + Sync + 'static) {
-        self
-    }
-    fn as_error_mut(&mut self) -> &mut (dyn Error + Send + Sync + 'static) {
-        self
-    }
-    fn into_error(self: Box<Self>) -> Box<dyn Error + Send + Sync + 'static> {
-        self
-    }
-    fn kind(&self) -> sqlx::error::ErrorKind {
-        sqlx::error::ErrorKind::Other
-    }
-}
-
-/// A vacuum that holds the table is no reason to look at who owns the schema.
-#[test]
-fn a_migration_that_never_got_its_lock_says_who_to_look_for() {
-    let refused = |sqlstate| sqlx::Error::Database(Box::new(Refused(sqlstate)));
-    let said = |err| diagnosed(boot_db_error("state DB", StateDbError::Migrate(err)));
-    let blocked = said(MigrateError::ExecuteMigration(refused("55P03"), 30));
-    assert_eq!(blocked.code, "migration_blocked");
-    assert!(
-        blocked.remedy.contains("pg_stat_activity"),
-        "{}",
-        blocked.remedy
-    );
-    assert!(!blocked.remedy.contains("own"), "{}", blocked.remedy);
-    // The migrator's own lock: whoever holds it must not be ended.
-    let migrating = said(MigrateError::Execute(refused("55P03")));
-    assert_eq!(migrating.code, "migration_blocked");
-    assert!(
-        migrating.remedy.contains("Another replica"),
-        "{}",
-        migrating.remedy
-    );
-    let denied = said(MigrateError::ExecuteMigration(refused("42501"), 30));
-    assert_eq!(denied.code, "migration_failed");
-}
-
-/// `Configuration` renders the URL it could not parse.
-#[test]
-fn a_database_failure_never_shows_the_dsn() {
-    let dsn = format!("postgres://app:{}@db.internal/app", "hunter".repeat(2));
-    let source = sqlx::Error::Configuration(dsn.into());
-    let err = boot_db_error("state DB", StateDbError::Connect(source));
-    let shown = format!("{err:#} {}", diagnose(&err).remedy);
-    assert!(!shown.contains("hunter"), "{shown}");
-    assert!(!shown.contains("db.internal"), "{shown}");
 }
 
 #[test]

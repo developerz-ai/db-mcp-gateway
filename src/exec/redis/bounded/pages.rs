@@ -18,9 +18,8 @@ use std::time::{Duration, Instant};
 use redis::Value as Reply;
 use redis::aio::MultiplexedConnection;
 
-use super::ranges::UNWEIGHED;
 use super::resume::{Resume, cut};
-use super::{BoundError, affordable, byte_budget};
+use super::{BoundError, affordable, byte_budget, heaviest_count};
 use crate::exec::redis::rejector::{Command, MAX_SCAN_COUNT};
 
 /// Bytes a row takes in the answer on top of its text, at most: its cells
@@ -97,10 +96,11 @@ pub(super) async fn page(
     let aim = room.rows - (room.rows / 32).max(4).min(room.rows / 4);
     let target = if filtered { asked } else { asked.min(aim) };
     // Only a hash carries values, which can weigh anything.
-    let mut count = match command.name {
-        "HSCAN" => target.min(UNWEIGHED),
-        _ => target,
+    let ceiling = |seen: i64| match command.name {
+        "HSCAN" => heaviest_count(seen),
+        _ => MAX_SCAN_COUNT.into(),
     };
+    let mut count = target.min(ceiling(0));
     let mut resumed = Resume::parse(&args[cursor_at]);
     if let Some(resume) = &resumed {
         // The step it was cut from, and nothing after it.
@@ -153,12 +153,14 @@ pub(super) async fn page(
         if found.is_empty() {
             // Too many rows are known to follow where a page had to shrink.
             count = match overflowed.take() {
-                Some(_) => (count * 2).min(MAX_SCAN_COUNT.into()),
-                None => MAX_SCAN_COUNT.into(),
+                Some(_) => (count * 2).min(ceiling(0)),
+                None => ceiling(0),
             };
             continue;
         }
-        count = (target - scanned).min(affordable(size.bytes, size.rows, size.bytes));
+        count = (target - scanned)
+            .min(affordable(size.bytes, size.rows, size.bytes))
+            .min(ceiling(size.rows));
         if count < 1 || overflowed.is_some() {
             break;
         }
@@ -166,16 +168,17 @@ pub(super) async fn page(
     Ok(reply(std::mem::take(&mut args[cursor_at]), found))
 }
 
-/// At most what `bytes` take in the answer: as JSON text, or in base64 when
-/// they are not UTF-8.
+/// What `bytes` take in the answer: as JSON text, or in base64 when they are
+/// not UTF-8. The text counts, not the bytes read: the answer as a whole is
+/// held to the same 32 MiB of JSON, and rows cut there would be lost.
 fn json_length(bytes: &[u8]) -> usize {
     if std::str::from_utf8(bytes).is_err() {
         return bytes.len().div_ceil(3).saturating_mul(4);
     }
     bytes.iter().fold(0_usize, |length, byte| {
         length.saturating_add(match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => "\\n".len(),
             0x00..0x20 => "\\u0000".len(),
-            b'"' | b'\\' => 2,
             _ => 1,
         })
     })
@@ -233,6 +236,18 @@ mod tests {
         let mut args = options(&["0", "MATCH", "COUNT", "COUNT", "1000"]);
         set_count(&mut args, 1, 30);
         assert_eq!(args, options(&["0", "MATCH", "COUNT", "COUNT", "30"]));
+    }
+
+    /// A value is refused for the text it takes, so every byte counts as what
+    /// it is written as.
+    #[test]
+    fn the_length_of_a_text_is_that_of_its_json() {
+        for byte in 0..0x80_u8 {
+            let text = String::from(char::from(byte)).repeat(3);
+            let json = serde_json::to_string(&text).unwrap();
+            assert_eq!(json_length(text.as_bytes()), json.len() - 2, "{byte:#x}");
+        }
+        assert_eq!(json_length("caf\u{e9}".as_bytes()), 5);
     }
 
     /// Whatever a value holds, its row is not underestimated.

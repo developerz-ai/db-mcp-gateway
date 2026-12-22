@@ -109,8 +109,13 @@ fn after_cut<T: Serialize + Listed>(
         Some(_) if alone => String::new(),
         Some(bytes) => format!(", or with `max_bytes`: {bytes} for everything"),
     };
+    let named = if count > MAX_OMITTED_NAMES {
+        format!("the first {MAX_OMITTED_NAMES} of them in `omitted`")
+    } else {
+        "see `omitted`".to_owned()
+    };
     Some(format!(
-        "{count} left out for size, see `omitted`: call again with {next} added{which}{rest}"
+        "{count} left out for size, {named}: call again with {next} added{which}{rest}"
     ))
 }
 

@@ -24,8 +24,9 @@
 //! callers pass the pool made for it ([`super::fence_pool`]), never the one
 //! every caller's audit writes go through. One caller may hold all of its
 //! connections but one (`share`). When none is left, or none of the
-//! caller's share, the next call fails with `PoolTimedOut`. A call waiting its
-//! turn on a key holds none: it asks, and gives the connection back.
+//! caller's share, the next call fails with [`TurnError::NoSlot`]. A call
+//! waiting its turn on a key holds none: it asks, and gives the connection
+//! back. Both waits, over both turns, come out of the call's [`Patience`].
 //!
 //! A dropped call (client disconnect) rolls the held turn back while its
 //! target statement is being cancelled; one already committing can then land
@@ -45,14 +46,18 @@
 use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Transaction};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
-use super::stall::{READ_DEADLINE, is_lock_not_available, ride_out, within};
+use super::ACQUIRE_TIMEOUT;
+use super::stall::{close_idle, is_connection_lost, is_lock_not_available, ride_out, within};
 
 mod share;
 mod types;
 
-pub use types::{FENCE_EPOCH_MAX, FENCE_KEY_MAX_BYTES, Fence, FenceEpoch, FenceError, FenceKey};
+pub use types::{
+    FENCE_EPOCH_MAX, FENCE_KEY_MAX_BYTES, Fence, FenceEpoch, FenceError, FenceKey, FenceScope,
+    Stale, TurnError,
+};
 
 /// How every fence transaction opens, in one round trip. The request pool's
 /// 30 s idle-in-transaction timeout would end a hold mid-send — releasing the
@@ -64,10 +69,13 @@ pub use types::{FENCE_EPOCH_MAX, FENCE_KEY_MAX_BYTES, Fence, FenceEpoch, FenceEr
 const BEGIN_SQL: &str = "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '120s'; \
      SET LOCAL lock_timeout = '100ms'";
 
-/// How long a fenced call waits its turn on a key, and how often it asks.
-/// The request timeout is shorter and ends the wait of a caller that is gone.
-const TURN_PATIENCE: Duration = Duration::from_secs(120);
+/// How often a waiting call asks for its turn on a key.
 const TURN_POLL: Duration = Duration::from_millis(50);
+
+/// One try at a turn: the wait for a connection to the state DB (5 s), and
+/// three round trips, milliseconds each. On one that went silent the call
+/// would otherwise hang until its request is cut off, its place still taken.
+const TRY_DEADLINE: Duration = Duration::from_secs(7);
 
 /// How long a turn's session has to answer. The write waits on its proof,
 /// and the write's own audit row waits on its release.
@@ -90,26 +98,45 @@ const TAKE_SQL: &str = "INSERT INTO write_fences (server_name, database_name, fe
        SET epoch = GREATEST(write_fences.epoch, EXCLUDED.epoch), touched_at = now() \
      RETURNING epoch";
 
-/// The `(server, database)` a fence key lives on.
-#[derive(Debug, Clone, Copy)]
-pub struct FenceScope<'a> {
-    pub server: &'a str,
-    pub database: &'a str,
+/// How long one fenced call may still wait, whichever of its turns it is at.
+#[derive(Debug)]
+pub struct Patience {
+    /// Past this, too little of the request is left for the longest send.
+    send_by: Instant,
+    /// For a free fence connection and a place in the caller's share.
+    for_slot: Duration,
 }
 
-/// The recorded epoch is above the caller's: another holder owns the work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stale {
-    pub recorded: FenceEpoch,
+impl Patience {
+    pub fn until(send_by: Instant) -> Self {
+        Self {
+            send_by,
+            for_slot: ACQUIRE_TIMEOUT,
+        }
+    }
+
+    async fn slot(&mut self, caller: Option<&str>) -> Result<share::Place, TurnError> {
+        let asked = Instant::now();
+        let place = timeout(self.for_slot, share::take(caller)).await;
+        self.for_slot = self.for_slot.saturating_sub(asked.elapsed());
+        place.map_err(|_| TurnError::NoSlot)
+    }
+
+    fn left(&self) -> Duration {
+        self.send_by.saturating_duration_since(Instant::now())
+    }
 }
 
 /// An open fence transaction: it holds the key's row lock and has moved the
-/// row's epoch. Dropping it rolls both back.
+/// row's epoch. Dropping it rolls both back: the pool sends the `ROLLBACK`
+/// with its check of the returning connection, and closes one that does not
+/// answer within 2 s.
 #[derive(Debug)]
 pub struct FenceTurn {
     tx: Transaction<'static, Postgres>,
     /// Given back after the connection it stands for.
-    _place: Option<share::Place>,
+    _place: share::Place,
+    send_by: Instant,
 }
 
 impl FenceTurn {
@@ -117,10 +144,15 @@ impl FenceTurn {
     /// held. Call immediately before the target send: a session lost since
     /// [`take_turn`] (a state-DB failover or restart, a killed backend)
     /// released the lock with it, and a newer epoch may already be recorded.
-    /// `Err` means the write MUST NOT be sent.
-    pub async fn confirm(&mut self) -> Result<(), sqlx::Error> {
+    /// Refused too once the call's [`Patience`] is over: opening the target
+    /// can take long as well. `Err` means the write MUST NOT be sent.
+    pub async fn confirm(&mut self) -> Result<(), TurnError> {
         let proof = sqlx::query("SELECT 1").execute(&mut *self.tx);
-        within(HOLD_DEADLINE, proof).await.map(|_| ())
+        within(HOLD_DEADLINE, proof).await?;
+        if Instant::now() > self.send_by {
+            return Err(TurnError::TooLate);
+        }
+        Ok(())
     }
 
     /// Commit the epoch and release the row lock. A turn held for a write:
@@ -146,54 +178,58 @@ pub async fn take_turn(
     caller: Option<&str>,
     scope: FenceScope<'_>,
     fence: &Fence,
-) -> Result<Result<FenceTurn, Stale>, sqlx::Error> {
-    let give_up_at = Instant::now() + TURN_PATIENCE;
+    patience: &mut Patience,
+) -> Result<Result<FenceTurn, Stale>, TurnError> {
+    let mut lost_one = false;
     loop {
-        let place = match caller {
-            Some(caller) => Some(share::take(caller).await?),
-            None => None,
-        };
-        let mut tx = pool.begin_with(BEGIN_SQL).await?;
-        match within(READ_DEADLINE, take(&mut tx, scope, fence)).await {
-            Ok(Some(Ok(()))) => return Ok(Ok(FenceTurn { tx, _place: place })),
-            Ok(Some(Err(stale))) => {
-                tx.rollback().await?;
-                return Ok(Err(stale));
+        let place = patience.slot(caller).await?;
+        let limit = TRY_DEADLINE.min(patience.left());
+        // A transaction that is not kept is dropped, never waited for: what
+        // the call has learned stands, whatever becomes of its `ROLLBACK`.
+        match within(limit, ask(pool, scope, fence)).await {
+            Ok((tx, Some(recorded))) if recorded <= fence.epoch => {
+                return Ok(Ok(FenceTurn {
+                    tx,
+                    _place: place,
+                    send_by: patience.send_by,
+                }));
             }
-            Ok(None) => {}
+            Ok((_, Some(recorded))) => return Ok(Err(Stale { recorded })),
+            Ok((_, None)) => {}
             Err(err) if is_lock_not_available(&err) => {}
-            Err(err) => return Err(err),
+            // After a restart or a failover the pool may hold only broken
+            // connections. Nothing is committed yet, so asking again is safe.
+            Err(err) if is_connection_lost(&err) && !lost_one => {
+                close_idle(pool);
+                lost_one = true;
+                continue;
+            }
+            Err(err) => return Err(err.into()),
         }
-        tx.rollback().await?;
         drop(place);
-        if Instant::now() > give_up_at {
-            return Err(sqlx::Error::PoolTimedOut);
+        if patience.left() < TURN_POLL {
+            return Err(TurnError::KeyBusy);
         }
         tokio::time::sleep(TURN_POLL).await;
     }
 }
 
-/// `None` while another call holds the key.
-async fn take(
-    tx: &mut Transaction<'static, Postgres>,
+/// Ask for the key once: the epoch now recorded, or `None` while another call
+/// holds the key, and the transaction that knows.
+async fn ask(
+    pool: &PgPool,
     scope: FenceScope<'_>,
     fence: &Fence,
-) -> Result<Option<Result<(), Stale>>, sqlx::Error> {
+) -> Result<(Transaction<'static, Postgres>, Option<FenceEpoch>), sqlx::Error> {
+    let mut tx = pool.begin_with(BEGIN_SQL).await?;
     let recorded: Option<i64> = sqlx::query_scalar(TAKE_SQL)
         .bind(scope.server)
         .bind(scope.database)
         .bind(fence.key.as_str())
         .bind(fence.epoch.0)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?;
-    Ok(recorded.map(|recorded| {
-        if recorded > fence.epoch.0 {
-            return Err(Stale {
-                recorded: FenceEpoch(recorded),
-            });
-        }
-        Ok(())
-    }))
+    Ok((tx, recorded.map(FenceEpoch)))
 }
 
 /// Rows per retention batch: one batch commits in milliseconds.

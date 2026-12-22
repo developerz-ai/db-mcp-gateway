@@ -32,7 +32,7 @@ What the gateway does today, with a pointer to the page that specifies each part
 
 ## Audit
 
-- **The row is written first.** Identity, SQL, reason, row count, duration and outcome commit before the answer leaves. If the write fails, the call fails. A call the gateway refuses is recorded too; one shed for load (`429`, `503`) is a log line and a metric.
+- **The row is written first.** Identity, SQL, reason, row count, duration and outcome commit before the answer leaves. If the write fails, the call fails. A call the gateway refuses is recorded too. One shed for load (`429`, `503`) is a log line and a metric, unless it had already run and only the memory for its answer was missing: that one has its row.
 - **A call that was cut off still shows.** An intent row commits before a target is reached, so a crash in between is recorded as `abandoned` ([logging and retention](initial-idea/07-logging-retention.md)).
 - **People can read their own history** with `get_query_history`, never anybody else's. Operators query the table, or `GET /admin/v1/audit/calls`.
 - **90 days by default** (`AUDIT_RETENTION_DAYS`), pruned hourly. Each row can also go to `stdout` or to a syslog receiver over UDP, TCP or TLS ([logging](deployment/logging.md)). OTLP, Kafka and archiving to object storage are not built.

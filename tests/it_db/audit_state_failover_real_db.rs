@@ -104,9 +104,12 @@ async fn a_read_only_state_db_refuses_intents_only_while_it_lasts() {
     let (mut scratch, pool) = on_a_standby().await;
     let (logs, _guard) = capture_logs();
 
-    let refused = write_intent(&pool, Uuid::new_v4(), "failover").await;
-    assert_eq!(refused, Err("pool_timed_out".into()));
-    assert!(logs.contains("error_class=io/ReadOnlyFilesystem"));
+    for _ in 0..2 {
+        let refused = write_intent(&pool, Uuid::new_v4(), "failover").await;
+        assert_eq!(refused, Err("pool_timed_out".into()));
+    }
+    let named = logs.count("error_class=io/ReadOnlyFilesystem");
+    assert_eq!(named, 1, "one line for a failover, however many tries");
 
     scratch.set_read_only(false).await;
     let served = Uuid::new_v4();
@@ -147,6 +150,7 @@ async fn a_completion_outlasts_refusals_that_come_at_once() {
     let (proxy, direct) = (StallProxy::start().await, state_pool().await);
     let user = format!("failover-{}", Uuid::new_v4().simple());
     let (pool, request_id) = (just_used(&proxy).await, Uuid::new_v4());
+    let (logs, _guard) = capture_logs();
     proxy.refuse(true);
     let failover = async {
         tokio::time::sleep(FAILOVER).await;
@@ -154,8 +158,48 @@ async fn a_completion_outlasts_refusals_that_come_at_once() {
     };
     let (written, ()) = tokio::join!(write_completion(&pool, request_id, &user), failover);
     assert_eq!(written, Ok(()));
+    let said = logs.count("did not serve a call");
+    assert_eq!(said, 1, "one line for a call, however many tries");
     let rows = calls_for_request(&direct, &request_id.to_string()).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
+    delete_audit_calls(&direct, &user).await;
+}
+
+/// A pooler answers for a server it cannot reach with an error of its own,
+/// and passes on the server's refusal of its login. Neither is about the
+/// statement: the next try is served once the pooler has a server again.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_poolers_own_error_costs_no_call_its_answer() {
+    let (proxy, direct) = (StallProxy::start().await, state_pool().await);
+    let user = format!("failover-{}", Uuid::new_v4().simple());
+    for (severity, sqlstate) in [
+        ("FATAL", "58000"),
+        ("FATAL", "3D000"),
+        ("FATAL", "28P01"),
+        ("ERROR", "58000"),
+    ] {
+        let label = format!("{severity} {sqlstate}");
+        let fault = Fault::PoolerError(severity, sqlstate);
+        let (pool, request_id) = (just_used(&proxy).await, Uuid::new_v4());
+
+        proxy.when_sent("INSERT INTO audit_call_intents", fault);
+        let written = write_intent(&pool, request_id, &user).await;
+        assert_eq!(written, Ok(()), "{label}: intent");
+        assert!(proxy.fault_met(), "{label}: intent");
+
+        proxy.when_sent("INSERT INTO audit_calls", fault);
+        let written = write_completion(&pool, request_id, &user).await;
+        assert_eq!(written, Ok(()), "{label}: completion");
+        assert!(proxy.fault_met(), "{label}: completion");
+        let rows = calls_for_request(&direct, &request_id.to_string()).await;
+        assert_eq!(rows.len(), 1, "{label}: {rows:?}");
+
+        proxy.when_sent("FROM sessions WHERE", fault);
+        let session = state::sessions::fetch(&pool, Uuid::new_v4()).await;
+        assert!(matches!(session, Ok(None)), "{label}: {session:?}");
+        assert!(proxy.fault_met(), "{label}: read");
+    }
     delete_audit_calls(&direct, &user).await;
 }
 
@@ -203,7 +247,8 @@ async fn a_session_that_a_standby_has_not_heard_of_is_not_refused() {
 }
 
 /// A gateway that starts in the middle of a failover says what is wrong and
-/// waits for the primary.
+/// waits for the primary. It copes, so its default log holds no `ERROR`, and
+/// one line for each try at booting, not one for each connection turned away.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::parallel(world)]
 async fn boot_waits_for_a_read_only_state_db_and_names_it() {
@@ -214,6 +259,8 @@ async fn boot_waits_for_a_read_only_state_db_and_names_it() {
         &[
             ("STATE_DB_URL", &scratch.url),
             ("STATE_DB_CONNECT_TIMEOUT_SECONDS", "60"),
+            // Empty: the default filter.
+            ("RUST_LOG", ""),
         ],
     );
     let retry = gateway
@@ -230,6 +277,15 @@ async fn boot_waits_for_a_read_only_state_db_and_names_it() {
     );
     scratch.set_read_only(false).await;
     gateway.wait_listening().await;
+    let records = gateway.records();
+    let said = |what: &str| {
+        let holds = |record: &&serde_json::Value| record.to_string().contains(what);
+        records.iter().filter(holds).count()
+    };
+    assert_eq!(said("\"level\":\"ERROR\""), 0, "{records:#?}");
+    let turned_away = said("takes no writes");
+    assert!(turned_away >= 1, "{records:#?}");
+    assert!(turned_away <= said("not reachable yet") + 1, "{records:#?}");
     drop(gateway);
     scratch.drop_database().await;
 }

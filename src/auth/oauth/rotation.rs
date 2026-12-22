@@ -113,7 +113,7 @@ impl RefreshTokens {
             return Ok(Rotation::Rotated(minted));
         };
         let written = bounded(async {
-            let tx = pool.begin().await?;
+            let tx = db::begin(pool).await?;
             self.write_rotation(
                 sessions,
                 tx,
@@ -158,8 +158,7 @@ impl RefreshTokens {
         }
         let Some(row) = db::rotate_out_refresh_token(&mut *tx, &presented_hash).await? else {
             let revoked = revoke_reused_chain(&mut tx, &presented_hash).await?;
-            tx.commit().await?;
-            sessions.committed(None, &revoked).await;
+            sessions.commit_revoke(tx, &revoked).await?;
             return Ok(Written::Settled(Rotation::Refused));
         };
         let chain_id = row.chain_id;
@@ -176,8 +175,7 @@ impl RefreshTokens {
         let Some(ttl) = session_ttl_left(session_ttl, groups_max_age, old.issued_at) else {
             // The token is consumed and its session revoked: nothing of this
             // login outlives the bound.
-            tx.commit().await?;
-            sessions.committed(None, &revoked).await;
+            sessions.commit_revoke(tx, &revoked).await?;
             tracing::info!(%chain_id, "refresh refused: login older than GROUPS_MAX_AGE");
             return Ok(Written::Settled(Rotation::ReloginRequired));
         };

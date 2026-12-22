@@ -8,7 +8,7 @@ use super::{Access, GuardError};
 /// Whether `stmt` is a statement type the guard admits at all under `access`.
 /// The substructure — nested writes, locking clauses, `SELECT INTO`, denied
 /// functions — is enforced by `GuardVisitor` afterwards. Explains have been
-/// unwrapped by `inspect`; `opens_with` is the word the refusal reports.
+/// unwrapped ([`unwrap_explain`]); `opens_with` is the word the refusal reports.
 pub(super) fn check_statement_shape(
     stmt: &Statement,
     access: Access,
@@ -43,6 +43,43 @@ fn check_on_insert(on: Option<&OnInsert>) -> Result<(), GuardError> {
     }
 }
 
+/// `statement` without its `EXPLAIN` wrappers, so shape and visitor operate on
+/// the statement they are about. `explained`: the gateway will add one itself.
+///
+/// `ANALYZE`, in either spelling, executes the wrapped statement, so it is
+/// refused whatever that is; only what the caller is told differs.
+pub(super) fn unwrap_explain<'s>(
+    mut statement: &'s Statement,
+    mut explained: bool,
+    opens_with: &'static str,
+) -> Result<&'s Statement, GuardError> {
+    let mut analyzed = false;
+    while let Statement::Explain {
+        analyze,
+        options,
+        statement: wrapped,
+        ..
+    } = statement
+    {
+        explained = true;
+        analyzed |= explain_analyzes(*analyze, options.as_deref());
+        statement = wrapped;
+    }
+    // Postgres has no plan for one: a syntax error there.
+    if explained && matches!(statement, Statement::ShowVariable { .. }) {
+        return Err(GuardError::ExplainShow);
+    }
+    if !analyzed {
+        return Ok(statement);
+    }
+    // What no grant runs is told so; the rest, how to get its plan.
+    check_statement_shape(statement, Access::ReadWrite, opens_with)?;
+    Err(match required_access(statement) {
+        Access::ReadOnly => GuardError::ExplainAnalyze,
+        Access::ReadWrite => GuardError::ExplainAnalyzeWrite,
+    })
+}
+
 /// Whether an `EXPLAIN` carries `ANALYZE` — i.e. whether Postgres will actually
 /// *run* the statement instead of only planning it.
 ///
@@ -56,7 +93,7 @@ fn check_on_insert(on: Option<&OnInsert>) -> Result<(), GuardError> {
 ///
 /// An explicit `(ANALYZE false)` is rejected too: the guard does not interpret
 /// option arguments, and there is no reason to write that form.
-pub(super) fn explain_analyzes(analyze: bool, options: Option<&[UtilityOption]>) -> bool {
+fn explain_analyzes(analyze: bool, options: Option<&[UtilityOption]>) -> bool {
     analyze
         || options.is_some_and(|opts| {
             opts.iter().any(|opt| {

@@ -33,6 +33,22 @@ pub enum Fault {
     /// The server gets the text and acts on it; the client is cut off before
     /// the answer.
     LoseAnswer,
+    /// A pooler answers in the server's place, which never sees the text: an
+    /// error of this severity and SQLSTATE without a source location.
+    PoolerError(&'static str, &'static str),
+}
+
+impl Fault {
+    /// What the client hears instead of the server's answer: the error, and
+    /// that the connection is ready for the next statement.
+    fn answer(self) -> Option<Vec<u8>> {
+        let Self::PoolerError(severity, sqlstate) = self else {
+            return None;
+        };
+        let fields = format!("S{severity}\0V{severity}\0C{sqlstate}\0Mnot from the server\0\0");
+        let length = u32::try_from(fields.len() + 4).unwrap().to_be_bytes();
+        Some([b"E", &length[..], fields.as_bytes(), b"Z\0\0\0\x05I"].concat())
+    }
 }
 
 /// One client connection as the proxy saw it.
@@ -59,22 +75,28 @@ impl Conn {
         contains(&self.heard.lock().unwrap(), needle)
     }
 
+    /// It carries nothing, though neither side has closed it.
+    pub fn is_silent(&self) -> bool {
+        !*self.flowing.borrow()
+    }
+
     /// The client closed its side.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
-    fn meet_fault(&self, sent: &[u8]) {
+    /// The answer the client gets in the server's place, if any.
+    fn meet_fault(&self, sent: &[u8]) -> Option<Vec<u8>> {
         let mut armed = self.armed.lock().unwrap();
-        let Some((_, fault)) = armed.take_if(|(needle, _)| contains(sent, needle)) else {
-            return;
-        };
+        let (_, fault) = armed.take_if(|(needle, _)| contains(sent, needle))?;
         match fault {
             Fault::GoSilent => {
                 self.flowing.send_replace(false);
             }
             Fault::LoseAnswer => self.losing.store(true, Ordering::SeqCst),
+            Fault::PoolerError(..) => {}
         }
+        fault.answer()
     }
 }
 
@@ -175,6 +197,11 @@ impl StallProxy {
         *self.armed.lock().unwrap() = Some((needle, fault));
     }
 
+    /// The fault [`Self::when_sent`] ordered has befallen a connection.
+    pub fn fault_met(&self) -> bool {
+        self.armed.lock().unwrap().is_none()
+    }
+
     pub fn conns(&self) -> Vec<Arc<Conn>> {
         self.conns.lock().unwrap().clone()
     }
@@ -192,12 +219,13 @@ async fn forward(client: TcpStream, upstream: (String, u16), conn: Arc<Conn>) {
     let (from_client, to_client) = client.into_split();
     let (from_server, to_server) = server.into_split();
     let (held, deliver) = mpsc::unbounded_channel();
+    let (answer, answers) = mpsc::unbounded_channel();
     let mut cut = conn.cut.subscribe();
     let carry = async {
         tokio::join!(
-            listen_to_client(from_client, held, conn.clone()),
+            listen_to_client(from_client, held, answer, conn.clone()),
             deliver_to_server(deliver, to_server, conn.clone()),
-            deliver_to_client(from_server, to_client, conn.clone()),
+            deliver_to_client(from_server, answers, to_client, conn.clone()),
         )
     };
     tokio::select! {
@@ -209,16 +237,20 @@ async fn forward(client: TcpStream, upstream: (String, u16), conn: Arc<Conn>) {
 async fn listen_to_client(
     mut client: OwnedReadHalf,
     held: mpsc::UnboundedSender<Vec<u8>>,
+    answer: mpsc::UnboundedSender<Vec<u8>>,
     conn: Arc<Conn>,
 ) {
     let mut buf = [0u8; 8192];
     while let Ok(n @ 1..) = client.read(&mut buf).await {
         conn.sent.lock().unwrap().extend_from_slice(&buf[..n]);
-        conn.meet_fault(&buf[..n]);
+        let answered = conn.meet_fault(&buf[..n]);
         if conn.answered.swap(false, Ordering::SeqCst) {
             conn.round_trips.fetch_add(1, Ordering::SeqCst);
         }
-        let _ = held.send(buf[..n].to_vec());
+        let _ = match answered {
+            Some(bytes) => answer.send(bytes),
+            None => held.send(buf[..n].to_vec()),
+        };
     }
     conn.closed.store(true, Ordering::SeqCst);
 }
@@ -238,10 +270,25 @@ async fn deliver_to_server(
     }
 }
 
-async fn deliver_to_client(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, conn: Arc<Conn>) {
+async fn deliver_to_client(
+    mut server: OwnedReadHalf,
+    mut answers: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut client: OwnedWriteHalf,
+    conn: Arc<Conn>,
+) {
     let mut flowing = conn.flowing.subscribe();
     let mut buf = [0u8; 8192];
-    while let Ok(n @ 1..) = server.read(&mut buf).await {
+    loop {
+        let n = tokio::select! {
+            read = server.read(&mut buf) => match read {
+                Ok(n @ 1..) => n,
+                _ => return,
+            },
+            Some(answer) = answers.recv() => {
+                buf[..answer.len()].copy_from_slice(&answer);
+                answer.len()
+            }
+        };
         if flowing.wait_for(|flowing| *flowing).await.is_err() {
             return;
         }

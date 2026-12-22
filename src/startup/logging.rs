@@ -16,8 +16,11 @@ use tracing_subscriber::util::SubscriberInitExt;
 /// Used when `RUST_LOG` is unset or empty. Before this default the filter fell
 /// back to ERROR, so an unconfigured deploy shipped no operational logs at all.
 /// `sqlx::query` stays at WARN: at INFO it logs every statement, agent SQL
-/// included, into the operational stream.
-const DEFAULT_FILTER: &str = "info,sqlx::query=warn";
+/// included, into the operational stream. `sqlx_core::pool::inner` is off: its
+/// one line above DEBUG is an ERROR, with the server's own words, for each new
+/// connection the pool turned away and will replace, dozens in a failover. The
+/// state DB's pools say it once, by its class (`state::pool`).
+const DEFAULT_FILTER: &str = "info,sqlx::query=warn,sqlx_core::pool::inner=off";
 /// Spec 07 §Stream: the stdout audit sink is an export, not a log level choice.
 /// `boot` carries the one record of why the gateway did not start. Both are
 /// pinned on top of any `RUST_LOG`, so `RUST_LOG=warn` or `off` cannot

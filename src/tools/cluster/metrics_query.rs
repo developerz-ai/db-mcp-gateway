@@ -212,10 +212,21 @@ async fn compute(
     series.truncate(limit);
     let truncated = fit(&mut series) || truncated;
     let rows = series.len();
+    // A label value is any text a workload cares to export; a number is not.
+    let labels = |s: &Value| {
+        s["metric"]
+            .as_object()
+            .is_some_and(|labels| !labels.is_empty())
+    };
+    let labelled = series.iter().any(labels);
     let payload = json!({
         "query": query, "result_type": kind, "series": series, "truncated": truncated,
     });
-    Ok(call.ok(&payload, Some(rows), Some(truncated)))
+    Ok(if labelled {
+        call.content(payload, rows, truncated)
+    } else {
+        call.ok(&payload, Some(rows), Some(truncated))
+    })
 }
 
 /// The step of a range of `since` seconds: both its ends are points.

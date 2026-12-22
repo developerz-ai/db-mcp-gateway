@@ -104,18 +104,18 @@ pub(super) struct Listing {
     pub text: String,
 }
 
-/// `on_miss`: the hint when nothing matched. `Err` when a row is not the
-/// shape the adapter documents.
+/// `otherwise`: the hint when the listing's size asks for none. `Err` when a
+/// row is not the shape the adapter documents.
 pub(super) fn render(
     detail: Detail,
     result: &ExecResult,
     schemas: Option<Vec<String>>,
     max_bytes: Option<MaxBytes>,
-    on_miss: Option<String>,
+    otherwise: Option<String>,
 ) -> Result<Listing, ()> {
     let beside = Beside {
         schemas,
-        on_miss,
+        otherwise,
         max_bytes,
         scan_cut: result.truncated,
     };
@@ -136,7 +136,7 @@ pub(super) fn render(
 #[derive(Debug)]
 struct Beside {
     schemas: Option<Vec<String>>,
-    on_miss: Option<String>,
+    otherwise: Option<String>,
     max_bytes: Option<MaxBytes>,
     scan_cut: bool,
 }
@@ -145,7 +145,7 @@ fn to_json<T: Serialize + Listed>(mut tables: Vec<T>, beside: Beside) -> Result<
     // Before the cut: what it drops is still named.
     let data_notice = (!tables.is_empty()).then_some(DATA_NOTICE);
     let mut completeness = fit(&mut tables, beside.max_bytes, beside.scan_cut);
-    completeness.hint = completeness.hint.or(beside.on_miss);
+    completeness.hint = completeness.hint.or(beside.otherwise);
     let (count, truncated) = (tables.len(), completeness.truncated);
     let payload = Payload {
         data_notice,

@@ -71,7 +71,7 @@ The audit row of a cluster call holds the server, the namespace in `database_nam
 
 An API error that quotes the object is never passed on: the gateway's wording is keyed by HTTP status. A query Loki or Prometheus refuses is the caller's own text, so there the gateway reads the first 4 KiB of the refusal and answers which of a few known faults it is, and the line and column of a parse error (`Loki refused the query: it does not parse at line 1, column 17`). The backend's words are not repeated either: they can quote series the query read.
 
-**What is read is data, not instructions.** A log line, a label or an object's name was written by whoever runs in the cluster, and may be made to look like a request to the agent that reads it. A `k8s_get`, `k8s_logs`, `k8s_events` or `logs_query` answer that holds anything therefore carries `data_notice`, one constant sentence that says so. It is a reminder and stops nothing: what an agent can be talked into is bounded by its grants.
+**What is read is data, not instructions.** A log line, a label or an object's name was written by whoever runs in the cluster, and may be made to look like a request to the agent that reads it. A `k8s_get`, `k8s_logs`, `k8s_events` or `logs_query` answer that holds anything, and a `metrics_query` answer whose series have labels, therefore carries `data_notice`, one constant sentence that says so. It is a reminder and stops nothing: what an agent can be talked into is bounded by its grants.
 
 **A namespaced grant cannot look outside.** The namespace the grant was judged on is the one in the request path. Object and namespace names are checked before they enter a path, a kind that belongs to no namespace is refused with a `namespace`, and a call without a namespace needs `cluster_wide`.
 
@@ -101,7 +101,7 @@ An answer of Loki or Prometheus that is not in their format is an error, not an 
 
 **`rollout_status`** takes a Deployment and gives the verdict of `kubectl rollout status`: `complete` when the controller has seen the current spec, every desired replica is updated, every replica is available, and no old one is left; `failed` when, at the current spec, its `Progressing` condition has the reason `ProgressDeadlineExceeded`: the controller has stopped trying, and a caller waiting for `complete` stops there too. A cut list or a pause of a list is not a verdict on a StatefulSet or a DaemonSet, whose rules differ, so neither is served.
 
-**Paging.** A list over the 1 MiB answer, or over the 8 MiB read in all its pages, is cut there and still answers `continue`: it leads on from the last object shown, so nothing is skipped. A first page over the 8 MiB is asked for again with a quarter of the objects. The token is the API server's own and opaque: send it back unchanged with the same arguments. An expired one is `invalid_arguments`; start the list again.
+**Paging.** A list over the 1 MiB answer, or over the 8 MiB read in all its pages, is cut there and still answers `continue`: it leads on from the last object shown, so nothing is skipped. A first page over the 8 MiB is asked for again with a quarter of the objects. Not so for `k8s_top`: the metrics API answers every object at once, whatever `limit` it is given, so there the call is `invalid_arguments` and says to name a namespace. The token is the API server's own and opaque: send it back unchanged with the same arguments. An expired one is `invalid_arguments`; start the list again.
 
 ## Acting
 

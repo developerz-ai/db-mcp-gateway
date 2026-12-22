@@ -10,6 +10,7 @@ mod pool;
 pub mod reload;
 pub mod schema;
 pub mod secret;
+mod shown;
 pub mod yaml;
 
 pub use env::{
@@ -23,6 +24,7 @@ pub use schema::{
     LoggingBlock, Permission, Server, ServerKind, StreamSinkConfig, SyslogTransportKind, Tls,
 };
 pub use secret::{Password, SecretError};
+pub use shown::shown;
 pub use yaml::{
     AdminConfig, AdminGroup, ConfigFile, ConfigFileError, ConfigLoadError, Environment,
     GatewayBlock, PermissionsStoreBlock, PermissionsStoreDriver,

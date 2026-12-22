@@ -1661,7 +1661,7 @@
             "readOnly": true
           }
         },
-        "description": "Read-only fields are what GET answers: accepted and ignored."
+        "description": "Read-only fields are what GET answers: accepted and ignored. Only `user_sub` is compared: one that is not the row's answers 400."
       },
       "Database": {
         "type": "object",

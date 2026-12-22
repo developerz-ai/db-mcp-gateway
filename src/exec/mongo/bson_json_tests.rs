@@ -1,11 +1,11 @@
-use mongodb::bson::spec::BinarySubtype;
 use mongodb::bson::{
-    Binary, DateTime, Decimal128, Document, JavaScriptCodeWithScope, RawDocumentBuf, Regex,
+    Binary, Bson, DateTime, Decimal128, Document, JavaScriptCodeWithScope, RawDocumentBuf, Regex,
     Timestamp, doc, oid::ObjectId,
 };
 use serde_json::json;
 
 use super::*;
+use crate::exec::answer_memory::AnswerBudget;
 use crate::exec::budget::ResultBudget;
 use crate::exec::counting_allocator::measure;
 use crate::exec::weight::heap_bytes;
@@ -123,19 +123,65 @@ fn every_type_renders_as_the_driver_spells_it() {
         "ancient": DateTime::from_millis(-1),
         "decimal": "1.10".parse::<Decimal128>().expect("decimal"),
         "binary": Binary { subtype: BinarySubtype::Uuid, bytes: vec![7; 16] },
+        "generic": Binary { subtype: BinarySubtype::Generic, bytes: vec![0, 7, 255] },
+        "old": Binary { subtype: BinarySubtype::BinaryOld, bytes: vec![1; 5] },
+        "own": Binary { subtype: BinarySubtype::UserDefined(0x80), bytes: Vec::new() },
+        "nan": f64::NAN,
         "regex": Regex { pattern: "^a".try_into().expect("pattern"), options: "i".try_into().expect("options") },
         "timestamp": Timestamp { time: 1, increment: 2 },
         "code": Bson::JavaScriptCode("x".into()),
         "symbol": Bson::Symbol("y".into()),
         "undefined": Bson::Undefined, "min": Bson::MinKey, "max": Bson::MaxKey,
     };
-    let spelled = serde_json::to_value(&every).expect("serializes");
+    let mut spelled = serde_json::to_value(&every).expect("serializes");
+    // The one the driver's impl loses.
+    spelled["nan"] = json!({ "$numberDouble": "NaN" });
     let raw = RawDocumentBuf::try_from(&every).expect("encodes");
     let budget = ResultBudget::new(1);
     let mut weight = RowWeight::new(&budget);
     let render = || raw_to_json(&raw, &mut weight).expect("renders");
     let (rendered, held, _) = measure(render);
-    assert_eq!(rendered, spelled);
+    // As text: the order of keys counts.
+    assert_eq!(rendered.to_string(), spelled.to_string());
     assert_eq!(heap_bytes(&rendered), held, "weighed as it was allocated");
     assert_eq!(weight.used, value_size(&rendered));
+}
+
+/// One value that is most of its document, of each type that can be: refused
+/// from its length, before it is copied or encoded.
+#[tokio::test]
+async fn a_large_value_without_room_is_not_copied() {
+    const MIB: usize = 1024 * 1024;
+    let text = || "x".repeat(4 * MIB);
+    let binary = |subtype| {
+        let bytes = vec![7; 4 * MIB];
+        Bson::Binary(Binary { subtype, bytes })
+    };
+    let pattern = text().try_into().expect("pattern");
+    let options = "i".try_into().expect("options");
+    let scope = Document::new();
+    for value in [
+        binary(BinarySubtype::Generic),
+        binary(BinarySubtype::Uuid),
+        Bson::String(text()),
+        Bson::Symbol(text()),
+        Bson::JavaScriptCode(text()),
+        Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
+            code: text(),
+            scope,
+        }),
+        Bson::RegularExpression(Regex { pattern, options }),
+    ] {
+        let kind = value.element_type();
+        let raw = RawDocumentBuf::try_from(&doc! { "v": value }).expect("encodes");
+        let shared = AnswerBudget::new(4 * MIB);
+        let render = async {
+            let budget = ResultBudget::new(1);
+            let mut weight = RowWeight::new(&budget);
+            let (rendered, _, most) = measure(|| raw_to_json(&raw, &mut weight));
+            assert!(matches!(rendered, Err(Unrendered::TooLarge)), "{kind:?}");
+            assert!(most < 64 * 1024, "{kind:?}: {most} bytes on the way");
+        };
+        shared.call(&shared.share()).scope(render).await;
+    }
 }

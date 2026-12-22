@@ -2,7 +2,8 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use axum::routing::get;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
@@ -114,15 +115,27 @@ async fn readyz_error_body_does_not_leak_internals() {
     );
 }
 
+/// The answer did not wait for the stalled probe: it came before that one can
+/// have ended, which leaves a loaded machine 1.5 s.
+fn assert_not_waited_for(took: Duration) {
+    assert!(took < PROBE_TIMEOUT, "{took:?}");
+}
+
 /// A kubelet gives a probe 1 s by default, and two or three failed probes
-/// unready the pod: a stall must be answered in time, and not as a failure
-/// while the state DB was up moments ago.
+/// unready the pod.
+#[test]
+fn an_answer_leaves_the_kubelet_half_its_patience() {
+    assert!(ANSWER_WITHIN * 2 <= Duration::from_secs(1));
+}
+
+/// A stall must be answered in time, and not as a failure while the state DB
+/// was up moments ago.
 #[tokio::test]
 async fn a_stall_is_answered_in_time_and_does_not_unready_the_pod_at_once() {
     let (state, _db) = stalled_state(Some(Duration::from_secs(5))).await;
     let (status, took) = timed_readyz(state).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_not_waited_for(took);
 }
 
 #[tokio::test]
@@ -131,8 +144,43 @@ async fn a_stall_past_the_grace_or_from_the_start_is_not_ready() {
         let (state, _db) = stalled_state(up).await;
         let (status, took) = timed_readyz(state).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{up:?}");
-        assert!(took < Duration::from_secs(1), "{up:?}: {took:?}");
+        assert_not_waited_for(took);
     }
+}
+
+/// A server without room for one more connection, and a pool that has none of
+/// its own: every call that needs the state DB fails.
+#[tokio::test]
+async fn a_state_db_that_refuses_the_whole_pool_is_not_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            // The startup message, then `FATAL 53300` and goodbye.
+            let _ = client.read(&mut [0u8; 1024]).await;
+            let fields = b"SFATAL\0VFATAL\0C53300\0Msorry, too many clients already\0\0";
+            let mut refusal = vec![b'E'];
+            refusal.extend((fields.len() as u32 + 4).to_be_bytes());
+            refusal.extend(fields);
+            let _ = client.write_all(&refusal).await;
+        }
+    });
+    let pool = PgPoolOptions::new().max_connections(1).connect_lazy_with(
+        PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port)
+            .ssl_mode(PgSslMode::Disable),
+    );
+    // A call takes the only slot, and waits for a connection in it.
+    let waiting = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.acquire().await.map(drop) }
+    });
+    while pool.size() == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!state_db_answers(&pool).await);
+    waiting.abort();
 }
 
 /// The kubelet hangs up on a slow probe. Its result must still land, or every

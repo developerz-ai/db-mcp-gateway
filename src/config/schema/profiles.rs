@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use super::super::shown::Name;
 use super::{Constraints, Grant, Subject};
 
 /// `constraint_profiles:` as written: name → constraints.
@@ -22,9 +23,10 @@ pub fn apply_constraint_profile(
     };
     let profile = profiles.get(name).ok_or_else(|| {
         format!(
-            "permission {subject} grant on `{}`/`{}` names unknown constraint \
-             profile `{name}`; declare it under `constraint_profiles:`",
-            grant.server, grant.database
+            "permission {subject} grant on {} names unknown constraint profile {}; \
+             declare it under `constraint_profiles:`",
+            grant.target(),
+            Name(name)
         )
     })?;
     grant.constraints = crate::authz::merge(profile, &grant.constraints);

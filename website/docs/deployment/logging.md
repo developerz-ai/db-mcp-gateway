@@ -50,8 +50,9 @@ A gateway that cannot start logs one `ERROR` line and exits `1`. It is JSON like
 | `service_token_invalid` | A service account's token is not one `mint-service-token` makes, or two accounts share one |
 | `environment_invalid` | An environment variable is missing or refused |
 | `tls_unreadable` | The served certificate or key |
-| `database_unreachable`, `database_read_only`, `database_refused`, `database_tls_failed`, `database_url_invalid` | The state DB, or the MySQL permissions store; `cause` names which, and the failure's class |
-| `migration_failed` | A migration of either |
+| `syslog_ca_invalid` | The `ca_file` of a `logging.stream` syslog sink: not there, not readable, or no PEM certificate |
+| `database_unreachable`, `database_read_only`, `database_refused`, `database_tls_failed`, `database_url_invalid` | The state DB, or the MySQL permissions store, also where the connection was lost while migrating; `cause` names which, and the failure's class. `database_unreachable` with `pool_timed_out` is a server that does not answer, or one that is starting or has no connection left: Postgres is asked again until the time is up |
+| `migration_failed` | A migration of either that the database refused, that an earlier start left half done (MySQL), or that is not the one this image has; `remedy` says which |
 | `migration_blocked` | A migration of the state DB waited a minute for a table that another session keeps locked, or for another replica that is migrating; `remedy` says which. The migration that waited changed nothing |
 | `listener_failed` | `GATEWAY_BIND` or `METRICS_BIND` cannot be listened on |
 | `unknown` | Anything else; read `cause` |

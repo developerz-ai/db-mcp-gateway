@@ -151,7 +151,8 @@ async fn compute_outcome(
     let explained = strip_explain(&args.sql);
     let analyze = args.analyze || explained.analyze;
     let caller = &ctx.identity.user_sub;
-    let sql = match GuardedSql::parse_async_for(caller, &explained.statement, grant_access).await {
+    let parsed = GuardedSql::parse_explained_for(caller, &explained.statement, grant_access);
+    let sql = match parsed.await {
         Ok(sql) => sql,
         Err(err) => return guard_rejected(&err),
     };

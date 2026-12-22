@@ -19,8 +19,8 @@ mod state_db;
 pub(crate) use background::{
     AuthGcTargets, spawn_audit_pruner, spawn_audit_reaper, spawn_auth_state_gc, spawn_fence_sweeper,
 };
-pub(crate) use boot::{boot_db_error, build_app_state};
-pub(crate) use boot_error::report as report_boot_error;
+pub(crate) use boot::build_app_state;
+pub(crate) use boot_error::{OwnDb, boot_db_error, report as report_boot_error};
 pub(crate) use logging::{init_logging, spawn_dropped_lines_exporter};
 pub(crate) use memory::warn_if_tight as warn_if_memory_is_tight;
 pub(crate) use metrics::loaded::git_sha;

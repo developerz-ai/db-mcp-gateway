@@ -2,17 +2,33 @@
 //! `advance_fence` (spec 03 §Write fences): parsing it at the tool edge, and
 //! turning the state store's verdict into a tool outcome.
 
+use std::time::Duration;
+
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use crate::config::Action;
-use crate::state::fences::{self, Fence, FenceEpoch, FenceError, FenceKey, FenceScope, FenceTurn};
+use crate::exec::DEFAULT_STATEMENT_TIMEOUT_MS;
+use crate::state::fences::{
+    self, Fence, FenceEpoch, FenceError, FenceKey, FenceScope, FenceTurn, Patience, TurnError,
+};
 use crate::state::{FENCE_POOL_SIZE, FENCE_SHARE};
+use crate::transport::MCP_TIMEOUT;
 
 use super::ToolCtx;
 use super::audit_dispatch::{
     Outcome, OutcomeCode, Reply, WriteEffect, WriteState, error_outcome, load_grants,
 };
 use super::target::{Target, resolve_target};
+
+/// The longest a fenced write takes from its turn on the key to its answer:
+/// the statement ceiling, 10 s for a place in the caller's share of the
+/// target's connections and for one of them, and 5 s for the round trips
+/// around the statement and the audit row.
+const LONGEST_SEND: Duration = Duration::from_millis(DEFAULT_STATEMENT_TIMEOUT_MS as u64 + 15_000);
+/// How long a fenced call may wait before its write has to be on its way. One
+/// sent later could be cut off with its request, its outcome unknown.
+const PATIENCE: Duration = MCP_TIMEOUT.saturating_sub(LONGEST_SEND);
 
 const GRANT_ENDED: &str = "your query_write grant on this database ended while the call waited \
                            for its turn on the fence key; nothing was sent";
@@ -56,7 +72,8 @@ pub(super) async fn advance(
     target: &Target<'_>,
     fence: &Fence,
 ) -> Result<(), Box<Outcome>> {
-    Box::pin(record_epoch(ctx, target, fence, None)).await
+    let mut patience = Patience::until(Instant::now() + PATIENCE);
+    Box::pin(record_epoch(ctx, target, fence, None, &mut patience)).await
 }
 
 /// Take the fence's row lock for a write about to reach `target`. `Err` is
@@ -70,10 +87,11 @@ pub(super) async fn hold_for_write(
     // On the heap: every call's future has room for this one, and few calls
     // carry a fence.
     let held = Box::pin(async {
-        record_epoch(ctx, target, fence, caller).await?;
+        let mut patience = Patience::until(Instant::now() + PATIENCE);
+        record_epoch(ctx, target, fence, caller, &mut patience).await?;
         // A higher epoch may land in between: this turn checks again, under
         // the lock it keeps.
-        take_turn(ctx, target, fence, caller).await
+        take_turn(ctx, target, fence, caller, &mut patience).await
     });
     held.await
         .map_err(|refused: Box<Outcome>| Box::new(not_applied(*refused)))
@@ -86,13 +104,14 @@ async fn record_epoch(
     target: &Target<'_>,
     fence: &Fence,
     caller: Option<&str>,
+    patience: &mut Patience,
 ) -> Result<(), Box<Outcome>> {
-    let turn = take_turn(ctx, target, fence, caller).await?;
+    let turn = take_turn(ctx, target, fence, caller, patience).await?;
     // Dropping the turn on a refusal rolls it back.
     still_granted(ctx, target).await?;
     turn.release()
         .await
-        .map_err(|err| Box::new(state_failed(ctx, &err)))
+        .map_err(|err| Box::new(refused(ctx, &err.into())))
 }
 
 async fn take_turn(
@@ -100,17 +119,18 @@ async fn take_turn(
     target: &Target<'_>,
     fence: &Fence,
     caller: Option<&str>,
+    patience: &mut Patience,
 ) -> Result<FenceTurn, Box<Outcome>> {
     let scope = FenceScope {
         server: &target.server.name,
         database: &target.database.name,
     };
-    let refused = match fences::take_turn(ctx.fence_db, caller, scope, fence).await {
+    let answer = match fences::take_turn(ctx.fence_db, caller, scope, fence, patience).await {
         Ok(Ok(turn)) => return Ok(turn),
         Ok(Err(stale)) => stale_outcome(fence, stale.recorded),
-        Err(err) => state_failed(ctx, &err),
+        Err(err) => refused(ctx, &err),
     };
-    Err(Box::new(refused))
+    Err(Box::new(answer))
 }
 
 /// Prove, immediately before the target send, that the caller may still write
@@ -127,21 +147,13 @@ pub(super) async fn confirm(
     still_granted(ctx, target)
         .await
         .map_err(|refused| Box::new(not_applied(*refused)))?;
-    hold.confirm().await.map_err(|err| {
-        tracing::error!(
-            class = %crate::state::connect_error_class(&err),
-            request_id = %ctx.request.request_id,
-            "write fence hold lost before the send; write refused"
-        );
-        Box::new(not_applied(error_outcome(
-            OutcomeCode::Unavailable,
-            "write fence hold lost; nothing was sent",
-        )))
-    })
+    hold.confirm()
+        .await
+        .map_err(|err| Box::new(not_applied(refused(ctx, &err))))
 }
 
-/// A call can wait for its turn on the key as long as a request may last,
-/// and the grant that let it in can be revoked or expire meanwhile. It is
+/// A call can wait for its turn on the key for [`PATIENCE`], and the grant
+/// that let it in can be revoked or expire meanwhile. It is
 /// held to what a new call would be; grants that cannot be read allow nothing.
 async fn still_granted(ctx: ToolCtx<'_>, target: &Target<'_>) -> Result<(), Box<Outcome>> {
     let grants = load_grants(ctx).await?;
@@ -179,32 +191,37 @@ fn stale_outcome(fence: &Fence, recorded: FenceEpoch) -> Outcome {
     )
 }
 
-/// The fence store could not answer: transient, nothing was sent. No free slot
-/// nearly always means other fenced writes: this call's audit row went through
-/// the same server a moment ago.
-fn state_failed(ctx: ToolCtx<'_>, err: &sqlx::Error) -> Outcome {
-    if matches!(err, sqlx::Error::PoolTimedOut) {
-        tracing::warn!(
-            request_id = %ctx.request.request_id,
-            slots = FENCE_POOL_SIZE,
-            per_caller = FENCE_SHARE,
-            "no write-fence slot came free; fenced call refused"
-        );
-        let message = format!(
-            "too many fenced writes are waiting for their targets (at most {FENCE_SHARE} of one \
-             caller's and {FENCE_POOL_SIZE} in all), and none finished within 5 s; nothing was sent"
-        );
-        return error_outcome(OutcomeCode::Unavailable, &message);
+/// The call got no turn, or lost it: transient, and nothing was sent.
+fn refused(ctx: ToolCtx<'_>, err: &TurnError) -> Outcome {
+    let request_id = &ctx.request.request_id;
+    match err {
+        TurnError::State(source) => tracing::error!(
+            class = %crate::state::connect_error_class(source),
+            %request_id,
+            "write fence state call failed; fenced call refused"
+        ),
+        // Its text names no host and no caller.
+        busy => tracing::warn!(reason = %busy, %request_id, "fenced call refused"),
     }
-    tracing::error!(
-        class = %crate::state::connect_error_class(err),
-        request_id = %ctx.request.request_id,
-        "write fence state call failed"
-    );
-    error_outcome(
-        OutcomeCode::Unavailable,
-        "write fence store unavailable; nothing was sent",
-    )
+    error_outcome(OutcomeCode::Unavailable, &refusal(err))
+}
+
+fn refusal(err: &TurnError) -> String {
+    let what = match err {
+        TurnError::KeyBusy => format!(
+            "waited {} s for a turn on the fence key, which other calls held all that time",
+            PATIENCE.as_secs()
+        ),
+        TurnError::NoSlot => format!(
+            "too many fenced writes are waiting for their targets (at most {FENCE_SHARE} of one \
+             caller's and {FENCE_POOL_SIZE} in all), and none finished within 5 s"
+        ),
+        TurnError::TooLate => "waiting for the fence key and for the target left too little of \
+                               this call's time to run the write"
+            .to_owned(),
+        TurnError::State(_) => "write fence store unavailable, or the hold on the key lost".into(),
+    };
+    format!("{what}; nothing was sent")
 }
 
 /// A refused write's body says so: `write: not_applied`.
@@ -217,44 +234,5 @@ fn not_applied(mut outcome: Outcome) -> Outcome {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validate_parses_into_the_newtypes() {
-        let arg = FenceArg {
-            key: "work:7".into(),
-            epoch: 3,
-        };
-        let fence = arg.validate().unwrap();
-        assert_eq!(fence.key.as_str(), "work:7");
-        assert_eq!(fence.epoch.get(), 3);
-
-        let empty = FenceArg {
-            key: String::new(),
-            epoch: 1,
-        };
-        assert_eq!(empty.validate(), Err(FenceError::EmptyKey));
-        let huge = FenceArg {
-            key: "k".into(),
-            epoch: fences::FENCE_EPOCH_MAX + 1,
-        };
-        assert_eq!(huge.validate(), Err(FenceError::EpochTooLarge));
-    }
-
-    #[test]
-    fn stale_names_both_epochs_and_the_code() {
-        let fence = FenceArg {
-            key: "work:7".into(),
-            epoch: 3,
-        }
-        .validate()
-        .unwrap();
-        let outcome = not_applied(stale_outcome(&fence, FenceEpoch::try_from(5).unwrap()));
-        assert_eq!(outcome.code, OutcomeCode::StaleFence);
-        let message = outcome.error_message.unwrap_or_default();
-        assert!(message.contains("epoch 5"), "{message}");
-        assert!(message.contains("holds 3"), "{message}");
-        assert_eq!(outcome.write.map(|w| w.state), Some(WriteState::NotApplied));
-    }
-}
+#[path = "fence_tests.rs"]
+mod tests;

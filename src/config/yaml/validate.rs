@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use crate::config::schema::{
     Grant, Permission, Server, StreamSinkConfig, Subject, SyslogTransportKind,
 };
+use crate::config::shown::Name;
 
 use super::cluster::{validate_database_grant, validate_named_grant};
 use super::faults::{Faults, Place};
@@ -55,8 +56,9 @@ fn deprecate_ignored_keys(index: usize, outline: &Outline, faults: &mut Faults) 
     let place = Place::Sink(index);
     for key in outline.keys(place).filter(|key| *key != "kind") {
         let what = format!(
-            "logging.stream[{index}] is `kind: stdout`, which ignores `{key}`; remove it, or \
-             write the `kind` it belongs to"
+            "logging.stream[{index}] is `kind: stdout`, which ignores {}; remove it, or \
+             write the `kind` it belongs to",
+            Name(key)
         );
         faults.deprecate(place, key, what);
     }
@@ -162,8 +164,8 @@ fn validate_grant_target(
     }
     if grant.server != "*" && !servers.iter().any(|s| s.name == grant.server) {
         return Err(ConfigFileError::Invalid(format!(
-            "permission {subject} grants on unknown server `{}`",
-            grant.server
+            "permission {subject} grants on unknown server {}",
+            Name(&grant.server)
         )));
     }
     // A wildcard server still needs the database to exist somewhere: a typo
@@ -174,8 +176,9 @@ fn validate_grant_target(
         .any(|s| s.databases.iter().any(|d| d.name == grant.database));
     if grant.database != "*" && !declared {
         return Err(ConfigFileError::Invalid(format!(
-            "permission {subject} grants on unknown database `{}` of server `{}`",
-            grant.database, grant.server
+            "permission {subject} grants on unknown database {} of server `{}`",
+            Name(&grant.database),
+            grant.server
         )));
     }
     Ok(())

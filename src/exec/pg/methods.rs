@@ -1,5 +1,7 @@
 //! The [`DbAdapter`] methods: each picks a tier and the SQL to run on it.
 
+use std::time::Instant;
+
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -9,10 +11,11 @@ use super::super::query::{
 };
 use super::super::rejection::DbRejection;
 use super::super::sql_guard::Access;
+use super::cancel::ask_idle;
 use super::describe::Shape;
 use super::run::Call;
 use super::tier::Tier;
-use super::{PgAdapter, catalog, explain, introspect, sample};
+use super::{PgAdapter, catalog, explain, introspect, pool_metrics, sample};
 
 #[async_trait]
 impl DbAdapter for PgAdapter {
@@ -200,9 +203,19 @@ impl PgAdapter {
 
     /// Signal `request_id`'s backends of `tier`'s role.
     async fn cancel_on(&self, tier: &Tier, request_id: Uuid) -> Result<bool, ExecError> {
+        // Tested first, not signalled over like a dropped call's: the answer
+        // says whether anything ran, and a second signal would find nothing.
         // Acquired here, not by the statement: a login the target refuses
         // must take the connect-phase path.
-        let mut conn = self.acquire(tier, &tier.cancel_pool, request_id).await?;
+        let asked = Instant::now();
+        let mut conn = match ask_idle(&tier.cancel_pool, "SELECT 1").await {
+            Some(answered) => {
+                let kind = tier.pool_kind(&tier.cancel_pool);
+                pool_metrics::record_acquire_wait(&self.db_label, kind, asked.elapsed());
+                answered
+            }
+            None => self.acquire(tier, &tier.cancel_pool, request_id).await?,
+        };
         introspect::cancel_request(&mut conn, &self.origin(tier, request_id), request_id).await
     }
 }

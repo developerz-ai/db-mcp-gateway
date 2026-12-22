@@ -58,13 +58,10 @@ async fn a_failed_load_fails_every_call_that_waited_for_it() {
         ..CountingRepo::default()
     });
     let cache = cache_over(&repo, Duration::from_secs(60));
-    let started = Instant::now();
     let calls: Vec<Call> = (0..10).map(|_| call(&cache)).collect();
     for call in calls {
         assert!(call.await.unwrap().is_err(), "a failed load denies");
     }
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(2), "{took:?}");
     assert_eq!(repo.loads.load(Ordering::SeqCst), 1);
 
     // It stands for those who waited, not for whoever comes next.

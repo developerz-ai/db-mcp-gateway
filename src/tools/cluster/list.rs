@@ -9,6 +9,8 @@ use crate::exec::k8s::{
 };
 use crate::exec::weight::{all_to_measure, heap_bytes};
 
+use super::top::METRICS_API;
+
 /// Most objects asked for in one request.
 const PAGE_ITEMS: usize = 500;
 /// Most objects one scan looks at, and most requests it makes.
@@ -52,8 +54,9 @@ impl<K> Kept for (K, Value) {
 /// `view`, before the next one is made of its text: what is not needed is not
 /// held, nor charged to the call. All pages together stay within
 /// [`BODY_MAX_BYTES`]: a page that would pass it is left for the next call,
-/// and a first page that does is asked for again with fewer objects. A list
-/// that fails is no longer charged.
+/// and a first page that does is asked for again with fewer objects, unless
+/// the API gives them all whatever is asked for. A list that fails is no
+/// longer charged.
 pub(super) async fn list<T: Kept>(
     client: &ClusterClient,
     target: (&str, &str),
@@ -80,6 +83,7 @@ async fn read<T: Kept>(
     let mut room = BODY_MAX_BYTES;
     let mut page_items = PAGE_ITEMS;
     let mut begun = false;
+    let pages = !path.contains(METRICS_API);
     for _ in 0..SCAN_PAGES {
         let left = want - items.len();
         let asked = left.min(page_items);
@@ -88,7 +92,7 @@ async fn read<T: Kept>(
         query.extend(selectors.iter().filter_map(|(k, v)| Some((*k, (*v)?))));
         query.extend(next.as_deref().map(|token| ("continue", token)));
         let text = match client.get_page(path, &query, room).await {
-            Err(ClusterError::TooLarge) if items.is_empty() && asked > 1 => {
+            Err(ClusterError::TooLarge) if items.is_empty() && asked > 1 && pages => {
                 page_items = (asked / 4).max(1);
                 continue;
             }
@@ -108,7 +112,7 @@ async fn read<T: Kept>(
         room -= text.len();
         let page = Page::of(&text)?;
         next = page.next;
-        // Not every API behind the server honours `limit`, and no token leads
+        // The metrics API, for one, pays no attention to `limit`, and no token leads
         // to what is dropped here.
         let cut = page.items.len() > left;
         for item in page.items.into_iter().take(left) {

@@ -1204,7 +1204,7 @@ async fn every_target_statement_is_servable_by_a_transaction_mode_pooler() {
         (
             "SELECT * FROM dbmcp_no_such_table",
             "42P01",
-            "quote_ident(c.relname)",
+            "c.relname::text AS name",
         ),
     ] {
         let deadline = Instant::now() + PATIENCE;
@@ -1650,10 +1650,10 @@ async fn a_truncated_read_waits_for_its_rollback_to_be_answered() {
     assert!(capped.await.expect("capped read").truncated);
 }
 
-/// A read cut off at the row cap ends its transaction itself: `ROLLBACK`
-/// after a cancel, or `COMMIT` when the statement had ended anyway — a cancel
-/// is a wait for nothing then. Either went out by the time the rows are
-/// handed over, and neither is a warning. None is left queued for the
+/// A read cut off at the row cap ends its transaction itself, with a
+/// `ROLLBACK`: after a cancel, or without one when the statement had ended
+/// anyway — a cancel is a wait for nothing then. It went out by the time the
+/// rows are handed over, and is not a warning. None is left queued for the
 /// connection's release.
 #[tokio::test]
 #[serial_test::parallel(world)]
@@ -1661,9 +1661,9 @@ async fn a_truncated_read_ends_its_transaction_before_it_answers() {
     let wire = WireRecorder::start().await;
     ensure_read_role().await;
     let a = wire.adapter(1, DetachedTasks::new()).await;
-    for (sql, ends) in [
-        ("SELECT generate_series(1, 5000000)", "ROLLBACK"),
-        ("SELECT generate_series(1, 101)", "COMMIT"),
+    for (sql, cancels) in [
+        ("SELECT generate_series(1, 5000000)", true),
+        ("SELECT generate_series(1, 101)", false),
     ] {
         a.execute(read("SELECT 1")).await.expect("warm");
         wire.take();
@@ -1678,10 +1678,10 @@ async fn a_truncated_read_ends_its_transaction_before_it_answers() {
         assert_eq!(capped.rows.len(), 100, "{sql}");
         assert_eq!(warned, Vec::<String>::new(), "{sql}");
         let cancelled = seen.sent(b'Q', "pg_cancel_backend");
-        assert_eq!(cancelled, ends == "ROLLBACK", "{sql}");
+        assert_eq!(cancelled, cancels, "{sql}");
         assert!(
-            seen.sent(b'Q', ends),
-            "{sql}: no {ends} yet: {:?}",
+            seen.sent(b'Q', "ROLLBACK"),
+            "{sql}: no ROLLBACK yet: {:?}",
             seen.messages
         );
         let next = a.execute(read("SELECT 1")).await.expect("next call");

@@ -290,7 +290,7 @@ fn sampled_outcome(
         outcome.elapsed_ms = Some(elapsed_ms_since(started));
         return outcome;
     }
-    rows_outcome(id, result, shaping, NoExtraFields {})
+    rows_outcome(id, result, shaping, false, NoExtraFields {})
 }
 
 #[cfg(test)]

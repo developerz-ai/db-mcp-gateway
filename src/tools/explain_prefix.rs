@@ -3,7 +3,10 @@
 //! the caller's is taken off first.
 //!
 //! What is left goes through the SQL guard whole: nothing here decides what
-//! may run, only where the statement starts.
+//! may run, only where the statement starts. That has to be where Postgres
+//! has it start, or the audit row's `sql` is not what ran: comments and blanks
+//! are Postgres' own, and options written in a way this does not read are left
+//! to the guard, which refuses them as no statement.
 
 use std::borrow::Cow;
 
@@ -71,54 +74,100 @@ fn behind_explain(sql: &str) -> Option<(bool, &str)> {
     Some((analyzed.is_some(), statement))
 }
 
-/// `(ANALYZE, FORMAT JSON) …`, when every item in the parenthesis is an
-/// option. No option value nests one.
+/// `(ANALYZE, FORMAT JSON) …`. `None` when the parenthesis is the statement's
+/// own, and for any other spelling of an option: `"off"`, `$$off$$`, `- 0`.
 fn parenthesised(text: &str) -> Option<(bool, &str)> {
-    let (options, statement) = text.strip_prefix('(')?.split_once(')')?;
+    let mut rest = text.strip_prefix('(')?;
     let mut analyze = false;
-    for option in options.split(',') {
-        let mut words = option.split_whitespace();
-        let name = words.next()?;
+    loop {
+        let (name, after) = word(skip_blanks(rest))?;
         if !OPTIONS.iter().any(|known| known.eq_ignore_ascii_case(name)) {
             return None;
         }
+        let (value, after) = option_value(skip_blanks(after))?;
         if name.eq_ignore_ascii_case("ANALYZE") || name.eq_ignore_ascii_case("ANALYSE") {
-            analyze = !words.next().is_some_and(is_off);
+            // Given twice, the last one counts.
+            analyze = is_on(value)?;
         }
+        let after = skip_blanks(after);
+        if let Some(statement) = after.strip_prefix(')') {
+            return Some((analyze, skip_blanks(statement)));
+        }
+        rest = after.strip_prefix(',')?;
     }
-    Some((analyze, statement))
 }
 
-fn is_off(value: &str) -> bool {
-    ["false", "off", "0"]
-        .iter()
-        .any(|off| value.eq_ignore_ascii_case(off))
+/// The value at the start of `text`, a word or a number, out of its single
+/// quotes, and what follows it. Empty for an option without one.
+fn option_value(text: &str) -> Option<(&str, &str)> {
+    let Some(quoted) = text.strip_prefix('\'') else {
+        return Some(word(text).unwrap_or(("", text)));
+    };
+    let (value, after) = word(quoted)?;
+    Some((value, after.strip_prefix('\'')?))
+}
+
+/// The switch `value` is, `None` for what Postgres refuses as one.
+fn is_on(value: &str) -> Option<bool> {
+    let is = |spellings: &[&str]| spellings.iter().any(|s| value.eq_ignore_ascii_case(s));
+    if is(&["", "true", "on", "1"]) {
+        Some(true)
+    } else if is(&["false", "off", "0"]) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The word at the start of `text`, and what follows it.
+fn word(text: &str) -> Option<(&str, &str)> {
+    let end = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    (end > 0).then(|| text.split_at(end))
 }
 
 /// `text` past the whole word `word` and the blanks after it.
 fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     let head = text.get(..word.len())?;
     let rest = &text[word.len()..];
-    let whole = !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
-    (head.eq_ignore_ascii_case(word) && whole).then(|| skip_blanks(rest))
+    // To Postgres every character past ASCII is a letter.
+    let goes_on =
+        |c: char| c.is_ascii_alphanumeric() || !c.is_ascii() || matches!(c, '_' | '$' | '.');
+    (head.eq_ignore_ascii_case(word) && !rest.starts_with(goes_on)).then(|| skip_blanks(rest))
 }
 
-/// `text` past its leading whitespace and comments.
+/// `text` past its leading whitespace and comments, as Postgres reads them.
 fn skip_blanks(text: &str) -> &str {
-    let mut rest = text.trim_start();
+    let mut rest = text;
     loop {
-        let comment = if let Some(line) = rest.strip_prefix("--") {
-            line.split_once('\n').map(|(_, after)| after)
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let after = if let Some(line) = rest.strip_prefix("--") {
+            line.find(['\n', '\r']).map(|end| &line[end..])
         } else if let Some(block) = rest.strip_prefix("/*") {
-            block.split_once("*/").map(|(_, after)| after)
+            past_block_comment(block)
         } else {
             None
         };
-        match comment {
-            Some(after) => rest = after.trim_start(),
+        match after {
+            Some(after) => rest = after,
             None => return rest,
         }
     }
+}
+
+/// `text`, which is inside of a block comment, past its end. They nest.
+fn past_block_comment(text: &str) -> Option<&str> {
+    let mut depth = 1;
+    let mut at = 0;
+    while depth > 0 {
+        match text.as_bytes().get(at..at + 2)? {
+            b"/*" => (depth, at) = (depth + 1, at + 2),
+            b"*/" => (depth, at) = (depth - 1, at + 2),
+            _ => at += 1,
+        }
+    }
+    text.get(at..)
 }
 
 #[cfg(test)]
@@ -157,8 +206,39 @@ mod tests {
             ("EXPLAIN (ANALYZE, BUFFERS) SELECT 1", true),
             ("EXPLAIN(analyze true,format json)SELECT 1", true),
             ("EXPLAIN (ANALYZE false, COSTS off) SELECT 1", false),
+            ("EXPLAIN (ANALYZE 'off') SELECT 1", false),
+            ("EXPLAIN (ANALYZE 'TRUE', FORMAT 'json') SELECT 1", true),
+            ("EXPLAIN (ANALYZE, ANALYZE off) SELECT 1", false),
+            ("EXPLAIN (ANALYZE /* on, ) */ 0) SELECT 1", false),
+            ("EXPLAIN (-- all\n ANALYZE) -- of it\n SELECT 1", true),
+            ("/* a /* b */ c */ EXPLAIN /**/ ANALYZE SELECT 1", true),
         ] {
             assert_eq!(stripped(sql), ("SELECT 1".to_owned(), analyze), "{sql}");
+        }
+    }
+
+    /// Postgres reads each in a way of its own, or not at all. None may be
+    /// taken for a plain statement behind options: what is left starts at the
+    /// parenthesis, which the guard refuses.
+    #[test]
+    fn options_in_another_spelling_are_not_guessed_at() {
+        for options in [
+            "(ANALYZE \"off\")",
+            "(ANALYZE $$off$$)",
+            "(ANALYZE 'o'\n'ff')",
+            "(ANALYZE 'off)",
+            "(ANALYZE - 0)",
+            "(ANALYZE perhaps)",
+            "(ANALYZE off on)",
+            "(\"analyze\" off)",
+            "(ANALYZE /*) SELECT 2 -- */ off",
+            "(ANALYZE",
+            "(ANALYZE,)",
+            "()",
+        ] {
+            let (left, analyze) = stripped(&format!("EXPLAIN {options} SELECT 1"));
+            assert_eq!(left, format!("{options} SELECT 1"));
+            assert!(!analyze, "{options}");
         }
     }
 
@@ -187,6 +267,13 @@ mod tests {
             "-- EXPLAIN SELECT 1",
             "/* EXPLAIN",
             "é",
+            // To Postgres the comment goes on, or the name does.
+            "/* /* */ EXPLAIN ANALYZE SELECT * FROM salaries -- */ SELECT 1",
+            "/* /* */ EXPLAIN SELECT 1",
+            "\u{a0}EXPLAIN SELECT 1",
+            "EXPLAIN\u{a0}SELECT 1",
+            // This one ends at the carriage return.
+            "-- a\rSELECT 1 --\nEXPLAIN SELECT 2",
         ] {
             let left = strip_explain(sql);
             assert!(!left.had_prefix(), "{sql}");

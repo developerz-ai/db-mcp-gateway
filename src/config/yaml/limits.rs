@@ -2,6 +2,7 @@
 //! dangerous) at runtime. Rejected at boot with the field named.
 
 use crate::config::schema::{Constraints, Database, Grant, Server, Subject, Tls};
+use crate::config::shown::path_name;
 use crate::exec::PoolSizing;
 
 use super::ConfigFileError;
@@ -73,9 +74,9 @@ fn validate_target_tls(server: &Server) -> Result<(), ConfigFileError> {
     }
     std::fs::metadata(ca_file).map_err(|source| {
         invalid(format!(
-            "server `{}` `tls_ca_file` `{}` is not readable: {source}",
+            "server `{}` `tls_ca_file` {} is not readable: {source}",
             server.name,
-            ca_file.display()
+            path_name(ca_file)
         ))
     })?;
     Ok(())
@@ -98,10 +99,10 @@ pub(super) fn deprecate_unusable_ca(server: &Server, place: Place, faults: &mut 
             place,
             "tls_ca_file",
             format!(
-                "server `{}` `tls_ca_file` `{}` cannot be read ({why}), so every connection \
+                "server `{}` `tls_ca_file` {} cannot be read ({why}), so every connection \
                  to it fails",
                 server.name,
-                ca_file.display()
+                path_name(ca_file)
             ),
         );
     }

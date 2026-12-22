@@ -33,7 +33,7 @@ const ON_ERROR: [(OutcomeCode, &str); 14] = [
     ),
     (OutcomeCode::Timeout, "narrow the query or explain it first"),
     (OutcomeCode::UnsupportedBackend, "not on that server kind"),
-    (OutcomeCode::Cancelled, "cancel_query stopped it"),
+    (OutcomeCode::Cancelled, "stopped on the server"),
     (OutcomeCode::StaleFence, "superseded; stop"),
     (
         OutcomeCode::Unavailable,

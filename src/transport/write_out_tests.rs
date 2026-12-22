@@ -14,7 +14,8 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 
 use super::*;
-use crate::auth::{Identity, IdentityKind, SessionId};
+use crate::auth::{IdentityKind, SessionId};
+use crate::log_capture::BufWriter;
 use crate::transport::limit::{ConcurrencyLimiter, enforce};
 
 #[path = "write_out_h2_tests.rs"]
@@ -148,11 +149,23 @@ async fn until_admitted(addr: SocketAddr) {
     }
 }
 
+/// [`serve`] for a test that has something to do before the stall is over,
+/// which a loaded machine must not turn into it.
+async fn serve_patiently() -> Server {
+    let deadlines = Deadlines {
+        stall: 6 * STALL,
+        bytes_per_second: 256 * 1024,
+        wind_down: PATIENCE,
+    };
+    let limiter = ConcurrencyLimiter::with_caps(16, 2);
+    serve_to(limiter, deadlines, Some(caller())).await
+}
+
 /// The hole this closes: an answer counted against nobody from the moment
 /// its handler returned, so one caller could pile up any number unread.
 #[tokio::test]
 async fn unread_answers_keep_their_places_until_their_sockets_are_closed() {
-    let server = serve(PATIENCE).await;
+    let server = serve_patiently().await;
     let (first, head, _) = within("headers", ask(server.addr, "/large")).await;
     assert_eq!(status(&head), StatusCode::OK);
     assert!(head.contains(&format!("content-length: {LARGE}")), "{head}");
@@ -179,10 +192,11 @@ async fn unread_answers_keep_their_places_until_their_sockets_are_closed() {
     }
 }
 
-/// Reads for several times the stall deadline, and gets every byte.
+/// Reads for longer than the stall deadline, pausing for a fraction of it each
+/// time, and gets every byte.
 #[tokio::test]
 async fn a_slow_reader_is_not_cut_off() {
-    let server = serve(PATIENCE).await;
+    let server = serve_patiently().await;
     let (mut stream, _, body) = within("headers", ask(server.addr, "/large")).await;
     let started = Instant::now();
     let mut left = LARGE - body.len();
@@ -193,9 +207,9 @@ async fn a_slow_reader_is_not_cut_off() {
             .await
             .unwrap();
         left -= want;
-        tokio::time::sleep(STALL / 4).await;
+        tokio::time::sleep(STALL / 2).await;
     }
-    assert!(started.elapsed() > 2 * STALL, "too fast to prove anything");
+    assert!(started.elapsed() > 7 * STALL, "too fast to prove anything");
 }
 
 #[tokio::test]
@@ -210,45 +224,63 @@ async fn an_answer_read_or_abandoned_gives_its_place_back() {
     }
 }
 
-/// Outside axum-server there is no connection to close: the place still comes
-/// back.
-#[tokio::test]
-async fn without_a_connection_handle_the_place_comes_back_at_the_deadline() {
-    let held = Arc::new(Semaphore::new(1));
-    let permit = held.clone().try_acquire_owned().unwrap();
-    let request = Request::new(Body::empty());
+/// An answer to `request` without a connection, to be read within 20 ms, and
+/// the one place it holds.
+fn held(request: &Request, body: Body) -> (Response, Arc<Semaphore>) {
+    let place = Arc::new(Semaphore::new(1));
+    let permit = place.clone().try_acquire_owned().unwrap();
+    let held = Held {
+        request: InFlight::new(permit),
+        memory: None,
+    };
     let deadlines = Deadlines {
         stall: Duration::from_millis(20),
         ..deadlines(PATIENCE)
     };
-    let response = hold(
-        Response::new(Body::from(vec![b'x'; LARGE])),
-        Held {
-            request: InFlight::new(permit),
-            memory: None,
-        },
-        Connection::of(&request),
-        deadlines,
-    );
+    let mut answer = Response::new(body);
+    let id = "an-id-from-the-answer".parse().unwrap();
+    answer.headers_mut().insert(REQUEST_ID_HEADER, id);
+    let answer = hold(answer, held, Connection::of(request), deadlines);
+    (answer, place)
+}
+
+/// Outside axum-server there is no connection to close: the place still comes
+/// back.
+#[tokio::test]
+async fn without_a_connection_handle_the_place_comes_back_at_the_deadline() {
+    let request = Request::new(Body::empty());
+    let (response, held) = held(&request, vec![b'x'; LARGE].into());
     assert_eq!(held.available_permits(), 0);
     let _back = within("the place", held.acquire()).await.unwrap();
     let body = axum::body::to_bytes(response.into_body(), LARGE).await;
     assert!(body.is_err(), "a cut answer must not look whole");
 }
 
+/// Nothing else tells an operator which client it is that does not read. One
+/// that is not known has its request named by the answer.
+#[tokio::test]
+async fn the_log_names_the_request_and_the_caller() {
+    let log = BufWriter::default();
+    let subscriber = tracing_subscriber::fmt().json().with_writer(log.clone());
+    let _logging = tracing::subscriber::set_default(subscriber.finish());
+    let unknown = Request::new(Body::empty());
+    let mut known = Request::new(Body::empty());
+    let id = GatewayRequestId::of(&known);
+    known.extensions_mut().insert(id);
+    known.extensions_mut().insert(caller());
+    let from_the_answer = r#""request_id":"an-id-from-the-answer""#.to_owned();
+    let named = format!(r#""request_id":"{id}","user_sub":"reader""#);
+    for (request, who) in [(known, named), (unknown, from_the_answer)] {
+        let (_unread, held) = held(&request, vec![b'x'; LARGE].into());
+        let _back = within("the place", held.acquire()).await.unwrap();
+        let logged = log.contents();
+        let line = logged.lines().last().expect("a line");
+        assert!(line.contains(&who), "{who} in {line}");
+    }
+}
+
 #[tokio::test]
 async fn an_answer_without_a_body_holds_nothing() {
-    let held = Arc::new(Semaphore::new(1));
-    let permit = held.clone().try_acquire_owned().unwrap();
-    let request = Request::new(Body::empty());
-    let _accepted = hold(
-        Response::new(Body::empty()),
-        Held {
-            request: InFlight::new(permit),
-            memory: None,
-        },
-        Connection::of(&request),
-        Deadlines::default(),
-    );
+    let (_accepted, held) = held(&Request::new(Body::empty()), Body::empty());
     assert_eq!(held.available_permits(), 1);
 }

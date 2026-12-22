@@ -51,6 +51,10 @@ fn entries_past_the_cap_are_dropped_whole_named_and_reachable() {
         "{hint}"
     );
     assert!(hint.contains("`max_bytes`: 25"), "{hint}");
+    assert!(
+        hint.contains("2 left out for size, see `omitted`"),
+        "{hint}"
+    );
     let mut listed = entries(3);
     assert!(!fit(&mut listed, cap(25), false).truncated);
     assert_eq!(listed.len(), 3);
@@ -91,6 +95,11 @@ fn the_default_cap_holds_and_the_names_are_bounded() {
     assert!(kept.len() <= DEFAULT_MAX_BYTES, "{}", kept.len());
     assert_eq!(cut.omitted.len(), MAX_OMITTED_NAMES);
     assert_eq!(cut.omitted[0], format!("public.t{:04}", listed.len()));
+    let hint = cut.hint.expect("hint");
+    assert!(
+        hint.contains("the first 500 of them in `omitted`"),
+        "{hint}"
+    );
 }
 
 /// Tables past the scan are in neither the list nor the count, so nothing

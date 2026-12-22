@@ -31,6 +31,39 @@ fn server_state_stages_are_refused_wherever_they_stand() {
     }
 }
 
+/// Extended JSON has four ways to write the 1 of an `aggregate` that reads no
+/// collection. Nothing else that is not a string stands for a collection.
+#[test]
+fn an_aggregate_of_no_collection_is_the_number_one_however_it_is_spelled() {
+    let aggregate = |target: &str| {
+        validate_command(&format!(
+            r#"{{"aggregate":{target},"pipeline":[{{"$documents":[{{"a":1}}]}}],"cursor":{{}}}}"#
+        ))
+    };
+    for one in [
+        "1",
+        r#"{"$numberInt":"1"}"#,
+        r#"{"$numberLong":"1"}"#,
+        r#"{"$numberDouble":"1.0"}"#,
+    ] {
+        assert_eq!(aggregate(one), Ok(()), "{one}");
+    }
+    for other in [
+        "2",
+        r#"{"$numberInt":"2"}"#,
+        r#"{"$symbol":"system.profile"}"#,
+        r#"{"db":"admin","coll":"c"}"#,
+        "[1]",
+        "true",
+        "null",
+    ] {
+        let refused = Err(RejectReason::CollectionName("aggregate"));
+        assert_eq!(aggregate(other), refused, "{other}");
+    }
+    let find = validate_command(r#"{"find":{"$numberInt":"1"}}"#);
+    assert_eq!(find, Err(RejectReason::CollectionName("find")));
+}
+
 /// Every refusal carries the next step: what the command takes, or what to
 /// use instead.
 #[test]
@@ -44,6 +77,10 @@ fn a_refusal_says_what_to_send_instead() {
         (
             r#"{"aggregate":"c","pipeline":[{"$out":"x"}]}"#,
             "read-only",
+        ),
+        (
+            r#"{"aggregate":"c","pipeline":[{"$changeStream":{}}]}"#,
+            "never updates or deletes",
         ),
         (r#"{"find":1}"#, r#"{"find":"users"}"#),
         (

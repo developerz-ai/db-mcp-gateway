@@ -54,6 +54,16 @@ const REFUSED: &[(&str, Place, &[&str])] = &[
         &["`EXPLAIN ANALYZE`", "explain tool", "`analyze: true`"],
     ),
     (
+        "EXPLAIN ANALYZE DELETE FROM t",
+        None,
+        &["`EXPLAIN ANALYZE` of a write", "drop ANALYZE"],
+    ),
+    (
+        "EXPLAIN SHOW server_version",
+        None,
+        &["`EXPLAIN` of a `SHOW`", "with run_query"],
+    ),
+    (
         "WITH x AS (DELETE FROM t RETURNING a) SELECT a FROM x",
         Some((1, 12)),
         &["`DELETE` inside a query", "the whole statement"],
@@ -132,6 +142,20 @@ fn a_refusal_names_the_construct_its_place_and_the_way_out() {
         for name in *names {
             assert!(message.contains(name), "`{sql}`: no {name:?} in {message}");
         }
+    }
+}
+
+/// The explain tool runs no write, so nobody is sent there with one.
+#[test]
+fn only_a_read_is_sent_to_the_explain_tool_to_be_analyzed() {
+    for (sql, sent) in [
+        ("EXPLAIN ANALYZE SELECT 1", true),
+        ("EXPLAIN ANALYZE INSERT INTO t VALUES (1)", false),
+        ("EXPLAIN (ANALYZE) UPDATE t SET a = 1", false),
+    ] {
+        let refused = crate::exec::sql_guard::check_sql(sql, Access::ReadWrite);
+        let message = refused.expect_err(sql).to_string();
+        assert_eq!(message.contains("analyze: true"), sent, "{message}");
     }
 }
 

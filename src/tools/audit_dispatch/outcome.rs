@@ -189,8 +189,8 @@ pub(in crate::tools) fn guard_rejected(err: &GuardError) -> Outcome {
 }
 
 /// A `timeout` outcome names the budget it ran out of — in the message and
-/// as the body's `limit` — and points at `explain`, so the agent's next call
-/// can be a narrower query rather than the same one. `grant_timeout_ms` is
+/// as the body's `limit` — and points at a narrower query, or on Postgres at
+/// `explain`, so the agent's next call is not the same one. `grant_timeout_ms` is
 /// the merged grant's `statement_timeout_ms`; the budget the adapter applied
 /// is that clamped to the gateway ceiling. Any other outcome is untouched.
 pub(in crate::tools) fn note_timeout_limit(outcome: &mut Outcome, grant_timeout_ms: Option<u32>) {
@@ -200,7 +200,7 @@ pub(in crate::tools) fn note_timeout_limit(outcome: &mut Outcome, grant_timeout_
     let budget_ms = effective_timeout_ms(grant_timeout_ms);
     if let Some(message) = outcome.error_message.as_mut() {
         message.push_str(&format!(
-            " ({budget_ms} ms); check the plan with explain, or narrow the query"
+            " ({budget_ms} ms); narrow the query, or on Postgres check its plan with explain"
         ));
     }
     outcome.reply = Reply::LimitHit(HitLimit {

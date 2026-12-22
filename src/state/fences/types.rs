@@ -1,4 +1,5 @@
 //! A caller's fence, validated once at the tool edge: its key and its epoch.
+//! And the two ways to come away without a turn on it.
 
 /// Longest byte length of a fence key.
 pub const FENCE_KEY_MAX_BYTES: usize = 256;
@@ -81,6 +82,34 @@ impl std::fmt::Display for FenceEpoch {
 pub struct Fence {
     pub key: FenceKey,
     pub epoch: FenceEpoch,
+}
+
+/// The `(server, database)` a fence key lives on.
+#[derive(Debug, Clone, Copy)]
+pub struct FenceScope<'a> {
+    pub server: &'a str,
+    pub database: &'a str,
+}
+
+/// The recorded epoch is above the caller's: another holder owns the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stale {
+    pub recorded: FenceEpoch,
+}
+
+/// Why a call got no turn on its key, or may not use the one it has. Nothing
+/// may be sent for it.
+#[derive(Debug, thiserror::Error)]
+pub enum TurnError {
+    #[error("other calls held the fence key for as long as this one could wait")]
+    KeyBusy,
+    #[error("no fence connection came free for this caller")]
+    NoSlot,
+    #[error("too little of the request is left to send the write")]
+    TooLate,
+    /// The source can name the state DB's host and role: log its class only.
+    #[error("the fence store did not answer")]
+    State(#[from] sqlx::Error),
 }
 
 #[cfg(test)]

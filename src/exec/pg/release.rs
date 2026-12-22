@@ -28,12 +28,17 @@ const RESET_SESSION: &str = "RESET ALL; RESET SESSION AUTHORIZATION; RESET ROLE;
 /// different statement from the one the guard admitted.
 const PIN_LEXING: &str = "SET standard_conforming_strings = on";
 
-/// `after_connect` hook: pin the lexing setting the guard relies on.
+/// `after_connect` hook: pin the lexing setting the guard relies on. The driver
+/// closes a connection that fails here and opens another, so its caller sees at
+/// most a timeout; this line has the reason.
 pub(super) fn pin_lexing(
     conn: &mut PgConnection,
     _meta: PoolConnectionMetadata,
 ) -> BoxFuture<'_, Result<(), sqlx::Error>> {
-    Box::pin(async move { conn.execute(PIN_LEXING).await.map(|_| ()) })
+    Box::pin(async move {
+        let pinned = conn.execute(PIN_LEXING).await.map(drop);
+        pinned.inspect_err(|err| log_discarded(err, None, "new target connection not usable"))
+    })
 }
 
 /// Drops session advisory locks; appended to [`RESET_SESSION`].

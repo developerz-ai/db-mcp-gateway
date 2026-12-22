@@ -272,17 +272,27 @@ async fn an_approval_overtaken_by_a_revoke_releases_no_code() {
     assert!(location.is_none(), "sent to {location:?}");
 }
 
-/// No order forced: the revoke starts a little later each round, so that it
-/// falls before, into and after the other two.
+/// No order forced: the revoke starts a little later each round, up to twice
+/// what the other two take here, so that it falls before, into and after them.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn no_login_outlives_a_revoke_it_raced() {
     let mut login = Login::start().await;
     let mut survivors = Vec::new();
     let (mut signed_in, mut approved) = (0, 0);
+    let mut undisturbed = Duration::ZERO;
+    // The first is slower than the rest: it opens the connections.
+    for _ in 0..3 {
+        login.cleanup().await;
+        login.next_subject().await;
+        let started = Instant::now();
+        tokio::join!(login.redeem(), login.approve());
+        undisturbed = started.elapsed();
+    }
+    login.cleanup().await;
     for round in 0..ROUNDS {
         login.next_subject().await;
-        let delay = Duration::from_micros(250 * (round as u64 % 40));
+        let delay = undisturbed * (round as u32 % 40) / 20;
         let (redeemed, answer, ()) = tokio::join!(login.redeem(), login.approve(), async {
             tokio::time::sleep(delay).await;
             login.revoke().await;
@@ -295,6 +305,11 @@ async fn no_login_outlives_a_revoke_it_raced() {
         }
         login.cleanup().await;
     }
-    println!("{ROUNDS} rounds: {signed_in} signed in first, {approved} approved first");
     assert_eq!(survivors, Vec::new(), "of {ROUNDS} rounds");
+    for came_first in [signed_in, approved] {
+        assert!(
+            (1..ROUNDS).contains(&came_first),
+            "no race: signed in {signed_in} times, approved {approved} times of {ROUNDS}"
+        );
+    }
 }

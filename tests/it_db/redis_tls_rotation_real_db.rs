@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use serde_json::json;
@@ -64,6 +65,19 @@ async fn tls_front(current: watch::Receiver<TlsAcceptor>) -> u16 {
         }
     });
     port
+}
+
+/// Give the front `next` to serve, and wait until it has dropped every
+/// session of the certificate before: until then one may still answer. Each
+/// session holds a receiver for as long as it lives; the listener's is the
+/// one left.
+async fn rotate_to(certificate: &watch::Sender<TlsAcceptor>, next: TlsAcceptor) {
+    certificate.send(next).expect("the front is up");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while certificate.receiver_count() > 1 {
+        assert!(Instant::now() < deadline, "a session outlived its front");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// The dev Redis as reached on `port`, verified against `ca`.
@@ -120,7 +134,7 @@ async fn a_rotated_ca_file_is_read_without_a_restart() {
     // The server rotates first: until the file follows, every call is
     // refused, on the pooled connection it closed and on new ones.
     let (second, second_pem) = certificate();
-    rotate.send(second).expect("the front is up");
+    rotate_to(&rotate, second).await;
     for attempt in 1..=2 {
         let (_, refused) = call(&registry, &server).await;
         assert!(
@@ -137,7 +151,7 @@ async fn a_rotated_ca_file_is_read_without_a_restart() {
     // one after it may not.
     let (third, third_pem) = certificate();
     std::fs::write(&ca, third_pem).expect("rotate CA");
-    rotate.send(third).expect("the front is up");
+    rotate_to(&rotate, third).await;
     let _ = call(&registry, &server).await;
     let (_, after) = call(&registry, &server).await;
     assert_eq!(after.expect("the rotated CA is trusted"), json!([[0]]));

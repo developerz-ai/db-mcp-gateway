@@ -62,6 +62,8 @@ pub(super) fn limited(req: &Request, scope: ShedScope, mcp: bool) -> Response {
             json!({
                 "code": code,
                 "category": category,
+                // Nothing ran: always safe to send again.
+                "retryable": true,
                 "retry_after_s": RETRY_AFTER_S,
                 "request_id": request_id.to_string(),
             }),
@@ -104,4 +106,27 @@ fn shed_message(scope: ShedScope) -> String {
         ShedScope::Global | ShedScope::Oauth => "the gateway is at capacity",
     };
     format!("{what}; retry after {RETRY_AFTER_S} s")
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+
+    use super::*;
+
+    /// Agents are told to resend only what says `retryable`.
+    #[tokio::test]
+    async fn a_shed_mcp_request_says_that_it_can_be_sent_again() {
+        for (scope, code) in [
+            (ShedScope::Identity, "concurrency_limit_exceeded"),
+            (ShedScope::Global, "service_overloaded"),
+        ] {
+            let response = limited(&Request::new(Body::empty()), scope, true);
+            let body = to_bytes(response.into_body(), 4096).await.expect("a body");
+            let body: Value = serde_json::from_slice(&body).expect("JSON");
+            let data = &body["error"]["data"];
+            assert_eq!(data["code"], code, "{body}");
+            assert_eq!(data["retryable"], true, "{body}");
+        }
+    }
 }

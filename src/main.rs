@@ -20,7 +20,7 @@ use db_mcp_gateway::transport::tls;
 use tracing_appender::non_blocking::ErrorCounter;
 
 use startup::{
-    AuthGcTargets, Shutdown, boot_db_error, build_app_state, connect_state_db, init_logging,
+    AuthGcTargets, OwnDb, Shutdown, boot_db_error, build_app_state, connect_state_db, init_logging,
     install_recorder, report_boot_error, serve, spawn_audit_pruner, spawn_audit_reaper,
     spawn_auth_state_gc, spawn_dropped_lines_exporter, spawn_fence_sweeper, spawn_metrics_listener,
     spawn_shutdown_signal,
@@ -159,7 +159,7 @@ async fn run(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Res
     // holds a connection a request is waiting on.
     let background_db = state::connect_background(&config.state_db.url)
         .await
-        .map_err(|err| boot_db_error("state DB background pool", err))?;
+        .map_err(|err| boot_db_error(OwnDb::StateBackground, err))?;
     let app_state = build_app_state(
         config_file,
         &config,

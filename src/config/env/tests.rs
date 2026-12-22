@@ -8,23 +8,37 @@ fn valid_paths_are_accepted() {
 
 #[test]
 fn invalid_paths_are_rejected() {
-    // The last four panic the router at boot, or mount a path no request reaches.
+    for bad in ["", " ", "/", "mcp", "/with space", "  "] {
+        assert!(
+            matches!(validate_mcp_path(bad.into()), Err(ConfigError::McpPath(_))),
+            "expected `{bad}` to be rejected"
+        );
+    }
+}
+
+/// These panic the router at boot, take paths that are not theirs, or mount a
+/// path no request reaches. The refusal names what may not be in one.
+#[test]
+fn paths_the_router_would_not_take_literally_are_rejected() {
     for bad in [
-        "",
-        " ",
-        "/",
-        "mcp",
-        "/with space",
-        "  ",
         "/:mcp",
         "/v1/*rest",
         "/mcp?x=1",
         "/mcp#x",
+        "/{mcp",
+        "/mcp}",
+        "/{x}",
+        "/v1/{*rest}",
+        "/a{{b}}",
     ] {
+        let refused = validate_mcp_path(bad.into()).expect_err(bad);
         assert!(
-            validate_mcp_path(bad.into()).is_err(),
-            "expected `{bad}` to be rejected"
+            matches!(refused, ConfigError::McpPathUnroutable(_)),
+            "`{bad}`: {refused:?}"
         );
+        let message = refused.to_string();
+        assert!(message.contains("no `{`, `}`, `?` or `#`"), "{message}");
+        assert_eq!(refused.variable(), "MCP_PATH");
     }
 }
 

@@ -120,6 +120,21 @@ fn tool_error_names_the_cap_and_the_time_spent() {
     assert!(body["hint"].as_str().unwrap().contains("explain"));
 }
 
+/// One text for every engine and every tool: what only some of them have is
+/// said to be theirs, or not named.
+#[test]
+fn a_shared_hint_holds_for_every_call_that_gets_it() {
+    let timeout = hint(OutcomeCode::Timeout);
+    assert!(timeout.contains("on Postgres, explain"), "{timeout}");
+    let cancelled = hint(OutcomeCode::Cancelled);
+    assert!(cancelled.contains("or an operator"), "{cancelled}");
+    // No tool takes an argument it does not know, so naming one is a trap.
+    let shed = overloaded(Value::from(1), Uuid::new_v4(), Full::Caller, "m");
+    let shed = serde_json::to_value(shed).unwrap();
+    let shed = shed["error"]["data"]["hint"].as_str().unwrap();
+    assert!(!shed.contains('`'), "{shed}");
+}
+
 /// A DB rejection's body says where the DB stopped, its own hint beside the
 /// gateway's, and the closest real names.
 #[test]

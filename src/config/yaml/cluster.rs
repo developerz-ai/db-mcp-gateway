@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use crate::config::schema::{
     ClusterSelector, Grant, GrantScope, KubernetesTarget, Server, ServerKind, Subject,
 };
+use crate::config::shown::Name;
 use crate::exec::k8s::name::{is_label, is_subdomain};
 
 use super::ConfigFileError;
@@ -155,25 +156,29 @@ fn is_plain_base(url: &url::Url) -> bool {
         && url.fragment().is_none()
 }
 
+/// The first `job_run` or `mint_service_accounts` name that no object could
+/// have, by its place: the value failed its own shape check.
 fn bad_reference(target: &KubernetesTarget) -> Option<String> {
-    let jobs = target.job_run.iter();
-    let namespaces = jobs
-        .map(|job| &job.namespace)
-        .chain(target.mint_service_accounts.iter().map(|sa| &sa.namespace));
-    let names = target
-        .job_run
-        .iter()
-        .map(|job| &job.cronjob)
-        .chain(target.mint_service_accounts.iter().map(|sa| &sa.name));
-    namespaces
-        .filter(|ns| !is_label(ns))
-        .map(|ns| format!("`{ns}` is not a namespace name"))
-        .chain(
-            names
-                .filter(|name| !is_subdomain(name))
-                .map(|name| format!("`{name}` is not an object name")),
+    let jobs = target.job_run.iter().enumerate().map(|(at, job)| {
+        let entry = format!("job_run[{at}]");
+        (
+            entry,
+            ("namespace", &job.namespace),
+            ("cronjob", &job.cronjob),
         )
-        .next()
+    });
+    let accounts = target.mint_service_accounts.iter().enumerate();
+    let accounts = accounts.map(|(at, sa)| {
+        let entry = format!("mint_service_accounts[{at}]");
+        (entry, ("namespace", &sa.namespace), ("name", &sa.name))
+    });
+    jobs.chain(accounts)
+        .find_map(|(entry, (key, namespace), (name_key, name))| {
+            if !is_label(namespace) {
+                return Some(format!("`{entry}.{key}` is not a namespace name"));
+            }
+            (!is_subdomain(name)).then(|| format!("`{entry}.{name_key}` is not an object name"))
+        })
 }
 
 /// One grant of an action [`Action::is_named_only`] covers.
@@ -192,7 +197,7 @@ pub(super) fn validate_named_grant(
         return fail("must name one server; a wildcard never covers it".into());
     }
     let Some(server) = servers.iter().find(|s| s.name == grant.server) else {
-        return fail(format!("names unknown server `{}`", grant.server));
+        return fail(format!("names unknown server {}", Name(&grant.server)));
     };
     if server.kind != ServerKind::Kubernetes {
         return fail(format!(
@@ -232,9 +237,9 @@ pub(super) fn validate_database_grant(
     let action = grant.action.as_str();
     if grant.scope.is_some() {
         return Err(invalid(format!(
-            "permission {subject} `{action}` grant on `{}` sets `scope:`, which only \
+            "permission {subject} `{action}` grant on {} sets `scope:`, which only \
              `cluster_read`, `cluster_act` and `mint` take",
-            grant.server
+            Name(&grant.server)
         )));
     }
     let on_cluster = servers

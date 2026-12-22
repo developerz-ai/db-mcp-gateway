@@ -7,7 +7,7 @@
 //! need no IdP would be shed too.
 
 use std::future::Future;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -34,15 +34,21 @@ impl<'a> Refetch<'a> {
     }
 
     /// Fetch, unless a fetch failed while this caller was queued: that is the
-    /// answer it was waiting for. A later caller fetches again.
+    /// answer it was waiting for. A later caller fetches again. The time in the
+    /// queue counts towards `limit`: a fetch ahead that ended without a result,
+    /// its caller having hung up, was already part of this caller's wait.
     pub(super) async fn run<T>(
         &mut self,
+        limit: Duration,
         fetch: impl Future<Output = Result<T, AuthError>>,
     ) -> Result<T, AuthError> {
         if self.last_failure.is_some_and(|at| at >= self.queued_at) {
             return Err(AuthError::Discovery);
         }
-        let fetched = fetch.await;
+        let left = limit.saturating_sub(self.queued_at.elapsed());
+        let fetched = tokio::time::timeout(left, fetch)
+            .await
+            .unwrap_or(Err(AuthError::Discovery));
         if fetched.is_err() {
             *self.last_failure = Some(Instant::now());
         }
@@ -53,15 +59,16 @@ impl<'a> Refetch<'a> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     use futures::future::join_all;
 
     use super::*;
 
+    const LIMIT: Duration = Duration::from_secs(30);
+
     async fn failing_fetch(lock: &RefetchLock, fetches: &AtomicUsize) -> Result<(), AuthError> {
         let mut turn = Refetch::queue(lock).await;
-        turn.run(async {
+        turn.run(LIMIT, async {
             fetches.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(50)).await;
             Err(AuthError::Discovery)
@@ -82,5 +89,20 @@ mod tests {
             2,
             "a caller that arrives after the failure asks the IdP again"
         );
+    }
+
+    /// The caller ahead hung up on a silent IdP just before its own limit.
+    #[tokio::test]
+    async fn the_next_in_the_queue_waits_only_for_what_is_left() {
+        let lock = RefetchLock::default();
+        let waited = LIMIT - Duration::from_millis(50);
+        let mut turn = Refetch {
+            last_failure: lock.0.lock().await,
+            queued_at: Instant::now().checked_sub(waited).expect("uptime"),
+        };
+        let silent = std::future::pending::<Result<(), AuthError>>();
+        let answer = tokio::time::timeout(LIMIT / 3, turn.run(LIMIT, silent)).await;
+        assert!(matches!(answer, Ok(Err(AuthError::Discovery))));
+        assert!(turn.last_failure.is_some(), "shared with those behind it");
     }
 }

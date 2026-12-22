@@ -4,10 +4,13 @@
 
 use std::time::Duration;
 
+use serde_json::Value;
+use sqlx::Executor as _;
 use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
 
 use crate::boot_binary::{BinaryGateway, free_port, service_only_yaml};
-use crate::common::env::state_db_url;
+use crate::common::env::{state_db_url, state_pool};
 
 const TOKEN: &str = "dbmcp_svc_4444444444444444444444444444444444444444444444444444444444444442";
 const SECRET: &str = "hunter2-boot-secret";
@@ -149,4 +152,63 @@ async fn the_serving_pool_keeps_the_normal_acquire_timeout() {
         db_mcp_gateway::state::ACQUIRE_TIMEOUT
     );
     pool.close().await;
+}
+
+/// Why a gateway with this state DB and one attempt did not start.
+async fn boot_failure(state_db: &url::Url) -> Value {
+    let mut gateway = BinaryGateway::spawn(
+        &service_only_yaml("boot-refused", TOKEN),
+        &[
+            ("STATE_DB_URL", state_db.as_str()),
+            ("STATE_DB_CONNECT_TIMEOUT_SECONDS", "0"),
+        ],
+    );
+    let status = gateway.wait_exit(Duration::from_secs(45)).await;
+    assert!(!status.success());
+    let records = gateway.records();
+    let failure = records
+        .iter()
+        .find(|record| record["message"] == "gateway failed to start");
+    let failure = failure.unwrap_or_else(|| panic!("no record: {records:#?}"));
+    assert!(!failure.to_string().contains(SECRET), "password leaked");
+    failure.clone()
+}
+
+/// A server with no connection left answers, and the driver asks it again
+/// until the time is up: boot hears what it hears of a host that is not there,
+/// so what it advises has to fit both. A refused login it is told at once.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_full_state_db_and_a_refused_login_get_advice_that_fits() {
+    let role = format!("boot_full_{}", Uuid::new_v4().simple());
+    let admin = state_pool().await;
+    // None is left for this role, whoever else is connected.
+    let create = format!("CREATE ROLE {role} LOGIN PASSWORD '{SECRET}' CONNECTION LIMIT 0");
+    admin
+        .execute(sqlx::AssertSqlSafe(create))
+        .await
+        .expect("a role");
+    let mut state_db = url::Url::parse(&state_db_url()).expect("state DB url");
+    state_db.set_username(&role).expect("user");
+    state_db.set_password(Some(SECRET)).expect("password");
+
+    let full = boot_failure(&state_db).await;
+    state_db.set_password(Some("not-it")).expect("password");
+    let refused = boot_failure(&state_db).await;
+    let drop = format!("DROP ROLE {role}");
+    admin
+        .execute(sqlx::AssertSqlSafe(drop))
+        .await
+        .expect("dropped");
+
+    let says = |failure: &Value, field: &str, text: &str| {
+        let said = failure[field].as_str().expect("text");
+        assert!(said.contains(text), "no `{text}`: {failure:#}");
+    };
+    assert_eq!(full["code"], "database_unreachable", "{full:#}");
+    says(&full, "cause", "pool_timed_out");
+    says(&full, "remedy", "`max_connections`");
+    assert_eq!(refused["code"], "database_refused", "{refused:#}");
+    says(&refused, "cause", "database/28P01");
+    says(&refused, "remedy", "28P01");
 }

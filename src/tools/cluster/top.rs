@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::authz::CLUSTER_WIDE_TARGET;
 use crate::exec::Access;
+use crate::exec::k8s::ClusterError;
 use crate::exec::k8s::resource::object_path;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
@@ -18,7 +19,11 @@ use super::grant::{EVERY_NAMESPACE, NO_NAMESPACE};
 use super::list::list;
 
 const TOOL: &str = crate::mcp::protocol::K8S_TOP_TOOL;
-const METRICS_API: &str = "metrics.k8s.io/v1beta1";
+/// It answers every object at once, whatever `limit` says.
+pub(super) const METRICS_API: &str = "metrics.k8s.io/v1beta1";
+const TOO_MANY: &str = "the metrics API answers every object at once, whatever `limit`, and this is \
+                        more than the gateway reads; pass one `namespace`, or ask metrics_query \
+                        where the server has it";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,7 +92,10 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     let (target, want) = ((path.as_str(), kind), limit as usize);
     let listed = list(&client, target, &[], None, want, |item| brief(&item))
         .await
-        .map_err(|err| call.failed(err))?;
+        .map_err(|err| match err {
+            ClusterError::TooLarge => call.invalid(TOO_MANY),
+            err => call.failed(err),
+        })?;
     let mut usage = listed.items;
     let truncated = fit(&mut usage) || listed.more;
     let rows = usage.len();

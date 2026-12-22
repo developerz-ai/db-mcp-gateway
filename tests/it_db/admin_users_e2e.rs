@@ -466,6 +466,19 @@ async fn admin_patches_user_audit_carries_before_and_after() {
     body["group"] = json!(["admins"]);
     assert_eq!(send(&body).await.status(), StatusCode::BAD_REQUEST);
 
+    // Another user's body on this id: the ids were mixed up, nobody gets the
+    // groups.
+    let audited = latest_audit_for_target(&h.pool, target_id).await;
+    let mixed_up = json!({ "user_sub": admin_sub, "groups": ["admins"] });
+    let resp = send(&mixed_up).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let refused: Value = resp.json().await.unwrap();
+    assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    let request = client().get(&user).bearer_auth(&jwt);
+    let unchanged: Value = request.send().await.unwrap().json().await.unwrap();
+    assert_eq!(unchanged, changed);
+    assert_eq!(latest_audit_for_target(&h.pool, target_id).await, audited);
+
     // A list ignores a query parameter it does not know (3.0 will not).
     let page = client()
         .get(format!("{}/admin/v1/users?limit=1&ofset=5", h.base_url))

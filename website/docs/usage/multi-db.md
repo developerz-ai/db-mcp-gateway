@@ -133,13 +133,13 @@ Even within an allowed command, these are rejected at any depth (pipeline stage,
 | `$where` | JS predicate evaluation — can have side effects; static analysis of arbitrary JS for purity is impossible, so the conservative choice is reject all |
 | `$_…` | Operators the server keeps for itself |
 | `$currentOp`, `$planCacheStats`, `$queryStats`, `$listSessions`, … | Answer with other sessions' operations, not documents; `$listCatalog` and its like, with other databases |
-| `$changeStream` | Never ends: poll with `find`, a `sort` and a `filter` on `_id` |
+| `$changeStream` | Never ends, and the gateway has no equivalent. Where documents are only added and `_id` grows, `find` with a `sort` and a `filter` on `_id` reads what is new; updates and deletes do not show that way |
 
 A blocked operator returns `forbidden_sql` with the operator name; the *values* in the command are not in the error message (so a `$where` clause that referenced PII doesn't leak it).
 
 Also `forbidden_sql`: reading a `system.*` collection (`system.profile` holds other sessions' queries), whether the command names it or a `$lookup`, `$graphLookup` or `$unionWith` does, and a stage that names a collection in another database.
 
-A read of a collection that does not exist is an error, not an empty result: `undefined_object`, with the closest names in `near_misses`. (Mongo itself answers "no documents", which reads like "no data".)
+A read of a collection that does not exist is an error, not an empty result: `undefined_object`, with the closest names in `near_misses` when the catalog lists them in time. (Mongo itself answers "no documents", which reads like "no data".)
 
 ## Mongo result shape
 
@@ -247,7 +247,7 @@ A `score` is the server's decimal text — `"2.5"`, not `2.5` — so no precisio
 
 - `LRANGE`, `ZRANGE` (index, `BYSCORE`, `BYLEX`, `REV`), `ZREVRANGE*`, `ZRANGEBY*`, `XRANGE` / `XREVRANGE`, `LPOS`: the stop index, `LIMIT` or `COUNT` is clamped to the cap (or appended); past 100 elements, only as many as fit 32 MiB by the weight of the first 100. `LPOS` looks at 100,000 elements at most. When it finds fewer matches than you asked for and the list is longer, it is `forbidden_sql` and names the `LRANGE` that reads on; with a `MAXLEN` of your own (up to 100,000) you get what was found within it. Telling a longer list takes `LLEN`, so an ACL user with `+lpos` and not `+llen` gets that refusal whenever a match is missing: grant `+llen`, or set `MAXLEN`.
 - `HRANDFIELD`, `SRANDMEMBER`, `ZRANDMEMBER`: the count is clamped to the cap, sign kept. An index, `LIMIT` or count that is not a plain integer is `invalid_arguments`.
-- `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`: run as an internal `HSCAN` / `SSCAN` loop that stops at the cap or 32 MiB. Same output shape; `HGETALL` order is scan order. A custom ACL must allow `HSCAN` / `SSCAN` (both are in `+@read`).
+- `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`: run as an internal `HSCAN` / `SSCAN` loop that stops at the cap or 32 MiB. Same output shape; `HGETALL` order is scan order. Redis authorizes each of them as the `HSCAN` or `SSCAN` it becomes: a custom ACL must allow those (both are in `+@read`), and one that should keep a hash or set from being read whole must deny those, not `HGETALL`. Every other command is authorized under its own name.
 - `SUNION`, `SINTER`, `SDIFF`: refused `forbidden_sql` when `SCARD` says the result could exceed `row_limit` — read the sets with `SSCAN`, or count with `SINTERCARD`.
 - `GET`, `HGET`, `GETRANGE`, `SUBSTR`: a value over 32 MiB is never fetched — zero rows, `truncated: true`. `MGET`, `HMGET`: at most the cap's worth of keys, and only as many as fit 32 MiB.
 

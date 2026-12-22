@@ -28,12 +28,14 @@ fn follow(call: &Value, hint: &str) -> Option<Value> {
 fn every_call() -> Vec<Value> {
     let mut calls = Vec::new();
     for detail in [None, Some("names"), Some("columns"), Some("full")] {
-        for set in 0..8 {
+        for set in 0..32 {
             let mut call = json!({});
             for (bit, (key, value)) in [
                 ("schema", "sales"),
-                ("table", "crm.orders"),
                 ("search", "order"),
+                ("table", "crm.orders"),
+                ("table", "\"orders\""),
+                ("table", "app.\"crm\".\"orders\""),
             ]
             .into_iter()
             .enumerate()
@@ -72,9 +74,10 @@ fn meaning(call: &Value) -> Value {
 fn no_hint_leads_back_to_a_call_already_made() {
     let schemas = ["public".to_owned(), "sales".to_owned()];
     type Hint<'a> = &'a dyn Fn(&Arguments) -> String;
-    let on_postgres: Hint<'_> = &|args| postgres(args, &schemas);
-    let without_schemas: Hint<'_> = &|args| postgres(args, &[]);
-    for hint_for in [on_postgres, without_schemas, &mongo] {
+    let on_postgres: Hint<'_> = &|args| postgres(args, Some(&schemas));
+    let without_schemas: Hint<'_> = &|args| postgres(args, Some(&[]));
+    let schemas_unread: Hint<'_> = &|args| postgres(args, None);
+    for hint_for in [on_postgres, without_schemas, schemas_unread, &mongo] {
         for start in every_call() {
             let mut made = Vec::new();
             let mut call = start.clone();
@@ -102,7 +105,7 @@ fn a_miss_at_the_default_detail_leads_to_materialized_views() {
         json!({ "search": "daily" }),
         json!({ "schema": "public", "search": "daily" }),
     ] {
-        let hint = postgres(&arguments(&call), &["public".to_owned()]);
+        let hint = postgres(&arguments(&call), Some(&["public".to_owned()]));
         assert!(hint.contains("materialized views"), "{call}: {hint}");
         let next = follow(&call, &hint).expect("a call");
         assert_eq!(
@@ -116,27 +119,60 @@ fn a_miss_at_the_default_detail_leads_to_materialized_views() {
 #[test]
 fn a_searched_term_is_named_not_suggested_again() {
     let call = json!({ "search": "order", "detail": "names" });
-    let hint = postgres(&arguments(&call), &["public".to_owned()]);
+    let hint = postgres(&arguments(&call), Some(&["public".to_owned()]));
     assert!(hint.contains(r#"in any schema contains "order""#), "{hint}");
     assert!(hint.contains("`schemas`"), "{hint}");
 }
 
 #[test]
-fn a_qualified_table_is_taken_apart() {
-    let call = json!({ "table": "sales.orders", "detail": "full" });
-    let hint = postgres(&arguments(&call), &[]);
-    assert_eq!(
-        follow(&call, &hint),
-        Some(json!({ "schema": "sales", "table": "orders", "detail": "full" }))
-    );
+fn a_table_written_as_in_sql_is_taken_apart() {
+    for (table, schema, bare) in [
+        ("sales.orders", Some("sales"), "orders"),
+        (r#""sales"."orders""#, Some("sales"), "orders"),
+        (r#"sales."Order.Items""#, Some("sales"), "Order.Items"),
+        (r#""my.sales".orders"#, Some("my.sales"), "orders"),
+        (r#""an ""old"" order""#, None, r#"an "old" order"#),
+        ("app.sales.orders", Some("sales"), "orders"),
+    ] {
+        let call = json!({ "table": table, "detail": "full" });
+        let next = follow(&call, &postgres(&arguments(&call), Some(&[]))).expect(table);
+        assert_eq!(next["table"], bare, "{table}");
+        assert_eq!(next["schema"].as_str(), schema, "{table}");
+    }
+}
+
+/// Neither is SQL's spelling of a name, so it is the name looked for.
+#[test]
+fn any_other_table_is_searched_for_as_it_stands() {
+    for table in ["orders", ".orders", "sales.", "\"orders", "\"a\"b", "a\"b"] {
+        let call = json!({ "table": table });
+        let next = follow(&call, &postgres(&arguments(&call), Some(&[]))).expect(table);
+        assert_eq!(next["search"], table);
+    }
 }
 
 /// With nowhere left to look, no call is suggested.
 #[test]
 fn an_empty_database_says_so() {
     let call = json!({ "detail": "names" });
-    let hint = postgres(&arguments(&call), &["public".to_owned()]);
+    let hint = postgres(&arguments(&call), Some(&["public".to_owned()]));
     assert!(hint.contains("sees no table in this database"), "{hint}");
     let hint = mongo(&arguments(&call));
     assert!(hint.contains("sees no collection"), "{hint}");
+}
+
+/// Not known is not none: the answer has no `schemas` to point at, and does
+/// not say that there is nothing.
+#[test]
+fn schemas_that_could_not_be_read_are_not_called_empty() {
+    for call in [
+        json!({ "detail": "names" }),
+        json!({ "schema": "sales", "detail": "full" }),
+        json!({ "search": "order", "detail": "names" }),
+    ] {
+        let hint = postgres(&arguments(&call), None);
+        assert!(!hint.contains("in this database"), "{call}: {hint}");
+        assert!(!hint.contains("`schemas`"), "{call}: {hint}");
+        assert!(hint.contains("`search`"), "{call}: {hint}");
+    }
 }

@@ -21,6 +21,11 @@ pub enum ConfigError {
     #[error("invalid MCP_PATH `{0}`: must be a non-empty absolute path (e.g. `/mcp`)")]
     McpPath(String),
     #[error(
+        "invalid MCP_PATH `{0}`: the router cannot mount it as it is written. Use a plain path \
+         such as `/mcp`: no `{{`, `}}`, `?` or `#`, and no segment that starts with `:` or `*`"
+    )]
+    McpPathUnroutable(String),
+    #[error(
         "invalid MCP_PATH `{0}`: that path is already served by the gateway \
          (probes, OAuth, discovery metadata, or the admin API). Pick another, e.g. `/mcp`"
     )]
@@ -92,7 +97,7 @@ impl ConfigError {
         match self {
             Self::Bind { .. } => "GATEWAY_BIND",
             Self::MetricsBind { .. } | Self::MetricsBindCollides(_) => "METRICS_BIND",
-            Self::McpPath(_) | Self::McpPathReserved(_) => "MCP_PATH",
+            Self::McpPath(_) | Self::McpPathUnroutable(_) | Self::McpPathReserved(_) => "MCP_PATH",
             Self::StateDbPoolSize { .. }
             | Self::StateDbPoolSizeZero
             | Self::StateDbPoolSizeAboveConcurrency { .. } => "STATE_DB_POOL_SIZE",

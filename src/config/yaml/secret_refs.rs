@@ -56,14 +56,20 @@ impl ConfigFile {
             let token = server.kubernetes.as_ref()?.token_file.clone();
             Some((site, Cow::Owned(Password::File(token))))
         });
-        let tokens = self.service_accounts.iter().flat_map(|account| {
-            account.tokens.iter().enumerate().map(|(index, token)| {
-                let site = SecretSite::ServiceToken {
-                    account: account.name.clone(),
-                    index,
-                };
-                (site, Cow::Borrowed(token))
-            })
+        let accounts = self.service_accounts.iter().enumerate();
+        let tokens = accounts.flat_map(|(at, account)| {
+            let label = account.label(at);
+            account
+                .tokens
+                .iter()
+                .enumerate()
+                .map(move |(index, token)| {
+                    let site = SecretSite::ServiceToken {
+                        account: label.clone(),
+                        index,
+                    };
+                    (site, Cow::Borrowed(token))
+                })
         });
         databases.chain(clusters).chain(tokens)
     }

@@ -44,6 +44,25 @@ fn unset_or_empty_rust_log_logs_info_but_not_agent_sql() {
     }
 }
 
+/// The driver logs an `ERROR` for each connection a pool turned away, with the
+/// server's words, although the pool goes on trying. `RUST_LOG` brings it back.
+#[test]
+fn the_drivers_line_for_each_refused_connection_is_off_by_default() {
+    let logged = |rust_log| {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = buf.clone();
+        let filter = env_filter(rust_log).expect("filter");
+        let subscriber = super::json_subscriber(filter, move || BufSink(sink.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(target: "sqlx_core::pool::inner", "error returned from after_connect");
+        });
+        let bytes = buf.lock().expect("buffer").clone();
+        !bytes.is_empty()
+    };
+    assert!(!logged(None));
+    assert!(logged(Some("info")));
+}
+
 /// U6: a line with no fields of its own, logged inside the dispatch span,
 /// still names the request, tool and server.
 #[test]
