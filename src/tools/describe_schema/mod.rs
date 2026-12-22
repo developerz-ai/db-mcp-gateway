@@ -224,7 +224,15 @@ async fn compute_outcome(
         request_id: ctx.request.request_id,
     };
     let list = list_schemas(target.server.kind, args);
-    let catalog = match catalog::read(adapter.as_ref(), query, list).await {
+    // Known only once the tables are read, so the intent row cannot say it:
+    // the completion row does.
+    let listing = || {
+        read.name(format!(
+            "{} [schemas listed]",
+            header.sql.unwrap_or_default()
+        ));
+    };
+    let catalog = match catalog::read(adapter.as_ref(), query, list, listing).await {
         Ok(catalog) => catalog,
         Err(err) => return outcome_from_exec_error(err, started, &ERROR_MESSAGES),
     };

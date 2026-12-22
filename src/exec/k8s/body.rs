@@ -20,7 +20,7 @@ pub(super) async fn read_json(
         let text = read_whole(response, max, memory).await?;
         let tree = tree(&text, memory)?;
         if let Some(memory) = memory {
-            memory.shrink(text.len());
+            memory.shrink(text.capacity());
         }
         Ok(tree)
     })
@@ -42,7 +42,8 @@ pub(super) async fn read_whole(
     .await
 }
 
-/// At most `max` bytes of the body, and whether there was more.
+/// At most `max` bytes of the body, and whether there was more. The buffer is
+/// charged by its capacity, each time before it grows.
 pub(super) async fn read_capped(
     mut response: Response,
     max: usize,
@@ -56,8 +57,13 @@ pub(super) async fn read_capped(
             .map_err(|err| ClusterError::from_transport(&err))?
         {
             let taken = chunk.len().min(max - body.len());
-            if let Some(memory) = memory {
-                memory.grow(taken).map_err(ClusterError::NoMemory)?;
+            let (needed, room) = (body.len() + taken, body.capacity());
+            if needed > room {
+                let larger = needed.max(2 * room).min(max);
+                if let Some(memory) = memory {
+                    memory.grow(larger - room).map_err(ClusterError::NoMemory)?;
+                }
+                body.reserve_exact(larger - body.len());
             }
             body.extend_from_slice(&chunk[..taken]);
             if taken < chunk.len() {

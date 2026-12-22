@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 
 use super::{Arguments, DEFAULT_SCHEMA, Detail};
 
+/// The arguments it follows take the place of all that narrow the call.
+const INSTEAD: &str = "instead (`server`, `database` and `reason` stay)";
+
 /// The default `detail` reads `information_schema`, which leaves them out.
 const ALSO_MATERIALIZED: &str = "materialized views included, whose columns come with `detail`: \
                                  \"full\"";
@@ -23,7 +26,7 @@ pub(super) fn postgres(args: &Arguments, schemas: Option<&[String]>) -> String {
         if named || default_detail {
             let place = if named { " where you looked" } else { "" };
             return format!(
-                "no table or column name{place} contains {}: call again with {} instead, which \
+                "no table or column name{place} contains {}: call again with {} {INSTEAD}, which \
                  looks in every schema, {ALSO_MATERIALIZED}",
                 json!(term),
                 json!({ "search": term, "detail": "names" }),
@@ -45,7 +48,7 @@ pub(super) fn postgres(args: &Arguments, schemas: Option<&[String]>) -> String {
             return format!("`table` is the bare name: call again with {bare} added");
         }
         return format!(
-            "nothing in schema {} is named {}: call again with {} instead, which looks for it in \
+            "nothing in schema {} is named {}: call again with {} {INSTEAD}, which looks for it in \
              every schema, {ALSO_MATERIALIZED}",
             json!(args.schema.as_deref().unwrap_or(DEFAULT_SCHEMA)),
             json!(table),
@@ -56,7 +59,7 @@ pub(super) fn postgres(args: &Arguments, schemas: Option<&[String]>) -> String {
     let there = |names: &[String]| names.iter().any(|name| name == schema);
     if schemas.is_none_or(there) && default_detail {
         return format!(
-            "no table in schema {}: call again with {} instead, which lists everything it holds, \
+            "no table in schema {}: call again with {} {INSTEAD}, which lists everything it holds, \
              {ALSO_MATERIALIZED}",
             json!(schema),
             json!({ "schema": schema, "detail": "names" }),
@@ -70,7 +73,7 @@ pub(super) fn postgres(args: &Arguments, schemas: Option<&[String]>) -> String {
         ),
         Some(names) if names.iter().any(|name| name != schema) => format!(
             "the read role sees nothing in schema {}: call again with another of `schemas` as \
-             `schema`",
+             `schema`, one not tried yet; with none left, it sees no table in this database",
             json!(schema)
         ),
         Some(_) => "the read role sees no table in this database; the gateway operator grants it \
@@ -94,7 +97,7 @@ pub(super) fn mongo(args: &Arguments) -> String {
 
 fn nothing_like(relation: &str, name: &str, next: &Value) -> String {
     format!(
-        "no collection name {relation} {}: call again with {next} instead",
+        "no collection name {relation} {}: call again with {next} {INSTEAD}",
         json!(name)
     )
 }

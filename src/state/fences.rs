@@ -69,11 +69,13 @@ pub use types::{
 const BEGIN_SQL: &str = "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '120s'; \
      SET LOCAL lock_timeout = '100ms'";
 
-/// How often a waiting call asks for its turn on a key. Nobody queues: a key
-/// that comes free goes to whoever asks next. `advance_fence`, which shuts an
-/// old holder out, asks more often than that one's waiting writes.
-fn ask_every(caller: Option<&str>) -> Duration {
-    Duration::from_millis(if caller.is_some() { 50 } else { 20 })
+/// How often a waiting call asks for its turn on a key: less often the longer
+/// it has `waited`. Nobody queues: a key that comes free goes to whoever asks
+/// next. `advance_fence`, which shuts an old holder out, asks more often than
+/// a write that has waited as long.
+fn ask_every(caller: Option<&str>, waited: Duration) -> Duration {
+    let write = (waited / 10).clamp(Duration::from_millis(50), Duration::from_millis(500));
+    caller.map_or(write * 2 / 5, |_| write)
 }
 
 /// One try at a turn: the wait for a connection to the state DB (5 s), and
@@ -184,6 +186,7 @@ pub async fn take_turn(
     fence: &Fence,
     patience: &mut Patience,
 ) -> Result<Result<FenceTurn, Stale>, TurnError> {
+    let asked = Instant::now();
     let (mut key_busy, mut lost_one) = (false, false);
     loop {
         if patience.left().is_zero() {
@@ -197,7 +200,8 @@ pub async fn take_turn(
             Ok(Some(answer)) => return Ok(answer),
             Ok(None) => {
                 key_busy = true;
-                tokio::time::sleep(ask_every(caller).min(patience.left())).await;
+                let pause = ask_every(caller, asked.elapsed());
+                tokio::time::sleep(pause.min(patience.left())).await;
             }
             // The end of the call's patience cut this try short, nothing that
             // happened to the state DB or the pool.
@@ -289,6 +293,8 @@ pub async fn prune_idle(pool: &PgPool, idle_days: i32) -> Result<u64, sqlx::Erro
 
 #[cfg(test)]
 #[test]
-fn advance_fence_asks_more_often_than_a_write() {
-    assert!(ask_every(None) < ask_every(Some("user")));
+fn a_call_asks_less_often_the_longer_it_waits_and_advance_fence_the_most_often() {
+    let at = |caller| [0, 1, 30].map(|s| ask_every(caller, Duration::from_secs(s)).as_millis());
+    assert_eq!(at(Some("user")), [50, 100, 500]);
+    assert_eq!(at(None), [20, 40, 200]);
 }

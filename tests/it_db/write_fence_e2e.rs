@@ -704,6 +704,78 @@ async fn a_grant_revoked_while_advance_fence_waits_leaves_the_epoch() {
     fx.finish().await;
 }
 
+/// Overwrite `column` of the grant, and let the gateway see it.
+async fn change_grant(
+    fx: &Fixture,
+    cache: &PermissionsCache,
+    (grant, column, value): (uuid::Uuid, &str, String),
+) {
+    let sql = format!("UPDATE permissions_grants SET {column} = '{value}' WHERE id = $1");
+    let update = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(grant);
+    update.execute(&fx.gw.state_db).await.unwrap();
+    let change = PermissionsChange::User(fx.gw.user_sub.clone());
+    cache.apply(&change).await;
+}
+
+/// The call was checked against the grant as it was: one that by now sets
+/// other limits, or wants a reason, does not cover it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_changed_while_the_call_waits_stops_it() {
+    for (tool, constraints) in [
+        ("run_query", json!({ "row_limit": 1 })),
+        ("advance_fence", json!({ "require_reason": true })),
+    ] {
+        let proxy = StallProxy::start().await;
+        let (fx, repo, grant, cache) = writer_by_store_grant(&proxy).await;
+        let mut args = json!({ "fence": { "key": fx.key, "epoch": 7 } });
+        if tool == "run_query" {
+            args["sql"] = format!("INSERT INTO \"{}\" (epoch) VALUES (7)", fx.table).into();
+        }
+        let change = change_grant(&fx, &cache, (grant, "constraints", constraints.to_string()));
+        let resp = answer_after_a_revocation(&fx, &proxy, change, (tool, args)).await;
+        let body = payload(&resp);
+        assert_eq!(body["code"], "unavailable", "{resp}");
+        assert_eq!(body["retryable"], true, "{resp}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("changed while the call"), "{message}");
+        assert_eq!(fx.latest(tool, "changed").await.outcome, "unavailable");
+        assert_eq!(fx.recorded().await, Some(0), "the epoch moved");
+        assert!(!fx.sequence_touched().await, "the write reached the target");
+        let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+        forget_store_user(&fx, user.unwrap().id).await;
+        fx.finish().await;
+    }
+}
+
+/// The grant runs out while the hold is asked for its last sign of life.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_that_ends_during_the_last_check_stops_the_write() {
+    let proxy = StallProxy::start().await;
+    let (fx, repo, grant, cache) = writer_by_store_grant(&proxy).await;
+    let ends = chrono::Utc::now() + Duration::from_secs(3);
+    change_grant(&fx, &cache, (grant, "expires_at", ends.to_rfc3339())).await;
+    proxy.when_sent("SELECT 1\0", Fault::GoSilent);
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let fence = json!({ "key": fx.key, "epoch": 1 });
+    let write = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
+    eventually("the hold is checked", || async { proxy.fault_met() }).await;
+    while chrono::Utc::now() <= ends {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    proxy.resume();
+
+    let resp = write.await.unwrap();
+    assert_ended_while_waiting(&resp);
+    assert!(!fx.sequence_touched().await, "the write reached the target");
+    let row = fx.latest("run_query", "grant ran out").await;
+    assert_eq!(row.outcome, "forbidden");
+    let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+    forget_store_user(&fx, user.unwrap().id).await;
+    fx.finish().await;
+}
+
 /// Another holder keeps the key for longer than a call can wait and still
 /// send its write in time. Both tools say so themselves, long before the
 /// request is cut off, and nothing was sent.

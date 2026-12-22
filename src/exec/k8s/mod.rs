@@ -24,4 +24,4 @@ pub use body::kept_if_read;
 pub use client::{BODY_MAX_BYTES, ClusterClient, Write, base_url};
 pub use error::ClusterError;
 pub use redact::scrub;
-pub use tree::{Page, tree};
+pub use tree::{PAGE_OBJECTS_MAX, Page, tree};

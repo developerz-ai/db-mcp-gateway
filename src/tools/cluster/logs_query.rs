@@ -98,11 +98,12 @@ async fn compute(
     bad_part: Option<String>,
 ) -> Answer {
     let namespace = args.namespace.as_deref();
-    let whole = match args.query {
-        Some(_) => &FREE_QUERY,
-        None => &EVERY_NAMESPACE,
+    // A `namespace` beside a free query does not hold it there.
+    let (scope, whole) = match args.query {
+        Some(_) => (None, &FREE_QUERY),
+        None => (namespace, &EVERY_NAMESPACE),
     };
-    let cluster = call.read(&args.server, namespace, whole)?;
+    let cluster = call.read(&args.server, scope, whole)?;
     let Some(base) = &cluster.target.loki_url else {
         return Err(call.not_configured(&LOKI));
     };
@@ -167,9 +168,11 @@ async fn newest(
     let end = chrono::Utc::now();
     let start = end - chrono::Duration::seconds(i64::from(since));
     let (start, end) = (start.to_rfc3339(), end.to_rfc3339());
-    // A metric query, which starts with a function, has no lines to limit:
-    // asked again it would be as large.
-    let of_lines = !query.trim_start().starts_with(char::is_alphabetic);
+    // A log query starts with its selector, parentheses aside. A metric query
+    // has no lines to limit: asked again it would be as large.
+    let of_lines = query
+        .trim_start_matches(['(', ' ', '\t', '\r', '\n'])
+        .starts_with('{');
     let mut lines = limit;
     loop {
         let asked = lines.to_string();

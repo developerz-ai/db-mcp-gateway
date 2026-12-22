@@ -120,6 +120,10 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
                  container that has not started has none yet, and `previous` needs an earlier \
                  run; k8s_get on the pod shows its containers and their states",
             ),
+            ClusterError::TooLarge => call.invalid(
+                "the last line of this log alone is more than the 4 MiB the gateway reads, so its \
+                 end cannot be shown, whatever the arguments",
+            ),
             err => call.failed(err),
         })?;
     let (shown, cut) = newest(&log, lines as usize);
@@ -159,8 +163,11 @@ async fn read_end(
         query.extend([("tailLines", tail.as_str()), ("limitBytes", bytes.as_str())]);
         let (log, cut) = client.get_text(path, &query, READ_MAX_BYTES).await?;
         // What was cut off is the end.
-        if !cut || asked == 1 {
+        if !cut {
             return Ok((log, asked));
+        }
+        if asked == 1 {
+            return Err(ClusterError::TooLarge);
         }
         drop(log);
         before.restore();

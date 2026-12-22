@@ -45,7 +45,9 @@ fn rolled_back(by: Option<TruncatedBy>) -> String {
         None => "a larger `max_cell_bytes` shows the cut cells whole",
     };
     format!(
-        "the statement was rolled back: `rows_affected` says how many rows it would change; {more}"
+        "the statement was rolled back: `rows_affected` says how many rows it would change; \
+         {more}. Every run, this one too, advances sequences for good, and what its triggers do \
+         outside the transaction stays done"
     )
 }
 

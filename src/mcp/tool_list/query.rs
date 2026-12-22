@@ -122,7 +122,7 @@ pub(super) fn explain() -> Tool {
                 "server":   { "type": "string" },
                 "database": { "type": "string" },
                 "sql":      { "type": "string",
-                              "description": "The bare statement, no EXPLAIN in front." },
+                              "description": "The bare statement; an EXPLAIN in front is accepted, not needed." },
                 "analyze":  { "type": "boolean", "default": false },
                 "params":   params_schema(),
                 "reason":   { "type": "string", "description": REASON_DESCRIPTION }

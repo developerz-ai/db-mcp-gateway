@@ -86,6 +86,11 @@ fn objects(seen: &Seen) -> (u16, Value) {
         "/api/v1/namespaces/web/pods/short/log" => container_log(seen, &numbered(300, 0)),
         "/api/v1/namespaces/web/pods/long/log" => container_log(seen, &numbered(300, 2000)),
         "/api/v1/namespaces/web/pods/heavy/log" => container_log(seen, &numbered(6000, 2000)),
+        "/api/v1/namespaces/web/pods/calmed/log" => {
+            container_log(seen, &(numbered(4000, 2000) + &numbered(1300, 0)))
+        }
+        // One line in one part, which `tailLines` cannot make smaller.
+        "/api/v1/namespaces/web/pods/unsplit/log" => (200, json!("x".repeat(5 * 1024 * 1024))),
         "/api/v1/namespaces/web/pods/huge/log" => {
             let line = format!("first\nHEAD {} TAIL\n", "x".repeat(300 * 1024));
             container_log(seen, &line)
@@ -837,13 +842,19 @@ async fn more_log_than_is_read_answers_its_newest_lines() {
     assert_eq!(asked, ["5000", "1250", "312"]);
 
     // A metric query has no lines to ask fewer of: once is enough.
-    let sent = stub.seen().len();
-    let rate = json!({ "server": "k", "query": "rate({a=\"long\"}[1m])", "limit": 5000 });
-    let (code, body) = agent.call(None, "logs_query", rate).await;
-    assert_eq!(code, "invalid_arguments", "{body}");
-    let message = body["message"].as_str().unwrap();
-    assert!(message.contains("`since_seconds`"), "{message}");
-    assert_eq!(stub.seen().len(), sent + 1);
+    for query in [
+        "rate({a=\"long\"}[1m])",
+        "( (rate({a=\"long\"}[1m])))",
+        "2 * rate({a=\"long\"}[1m])",
+    ] {
+        let sent = stub.seen().len();
+        let rate = json!({ "server": "k", "query": query, "limit": 5000 });
+        let (code, body) = agent.call(None, "logs_query", rate).await;
+        assert_eq!(code, "invalid_arguments", "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("`since_seconds`"), "{message}");
+        assert_eq!(stub.seen().len(), sent + 1, "{query}");
+    }
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
@@ -1056,6 +1067,20 @@ async fn the_last_line_written_is_always_in_the_answer() {
         );
         assert_eq!(stub.seen().len() - before, requests, "{pod}");
     }
+
+    // The second read fits whole, and is not what was asked for all the same.
+    let args = json!({ "server": "k", "namespace": "web", "pod": "calmed", "tail_lines": 5000 });
+    let (code, body) = agent.call(None, "k8s_logs", args).await;
+    assert_eq!(code, "ok", "{}", body["message"]);
+    assert_eq!(body["log"].as_str().unwrap().lines().count(), 1250);
+    assert_eq!(body["truncated_by"], "byte_cap");
+
+    // A line that is not read to its end has none to show.
+    let args = json!({ "server": "k", "namespace": "web", "pod": "unsplit" });
+    let (code, body) = agent.call(None, "k8s_logs", args).await;
+    assert_eq!(code, "invalid_arguments", "{}", body["message"]);
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("the last line of this log"), "{message}");
 
     // A line no answer holds: its end, which came last.
     let args = json!({ "server": "k", "namespace": "web", "pod": "huge" });

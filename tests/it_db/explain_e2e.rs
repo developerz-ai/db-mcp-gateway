@@ -295,6 +295,7 @@ async fn the_callers_own_explain_is_taken_off() {
         let timed = body["plan"][0]["Plan"]["Actual Total Time"].is_number();
         assert_eq!(timed, analyzed, "{sql}: {body}");
         assert!(body["note"].as_str().is_some_and(|n| n.contains("EXPLAIN")));
+        assert!(body["data_notice"].is_string(), "{sql}: {body}");
         assert_audit_outcome(pool, sub, "explain", "success", sql).await;
     }
 

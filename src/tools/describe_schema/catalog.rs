@@ -35,11 +35,13 @@ pub(super) enum ListSchemas {
 
 /// Both reads share one statement budget, the query's. The tables are the
 /// answer: once they are read, no failure of the second read takes them away.
-/// A cancellation does, for it is of the call.
+/// A cancellation does, for it is of the call. `listing` is told before the
+/// second is sent.
 pub(super) async fn read(
     adapter: &dyn DbAdapter,
     query: SchemaQuery<'_>,
     list: ListSchemas,
+    listing: impl FnOnce(),
 ) -> Result<Catalog, ExecError> {
     let schemas = SchemaQuery {
         detail: SchemaDetail::Schemas,
@@ -64,6 +66,7 @@ pub(super) async fn read(
     let (started, request_id) = (Instant::now(), schemas.request_id);
     let listed = match remaining_budget(schemas.statement_timeout_ms, elapsed_ms) {
         Ok(left_ms) => {
+            listing();
             let schemas = SchemaQuery {
                 statement_timeout_ms: Some(left_ms),
                 ..schemas

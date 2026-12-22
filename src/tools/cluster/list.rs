@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::exec::answer_memory::{AnswerMemory, Checkpoint};
 use crate::exec::k8s::{
-    BODY_MAX_BYTES, ClusterClient, ClusterError, Page, kept_if_read, scrub, tree,
+    BODY_MAX_BYTES, ClusterClient, ClusterError, PAGE_OBJECTS_MAX, Page, kept_if_read, scrub, tree,
 };
 use crate::exec::weight::{all_to_measure, heap_bytes};
 
@@ -13,8 +13,9 @@ use super::top::METRICS_API;
 
 /// Most objects asked for in one request.
 const PAGE_ITEMS: usize = 500;
-/// Most objects one scan looks at, and most requests it makes.
-pub(super) const SCAN_ITEMS: usize = 5000;
+/// Most objects one scan looks at, and most requests it makes. One object more
+/// in a page tells that there are others.
+pub(super) const SCAN_ITEMS: usize = PAGE_OBJECTS_MAX - 1;
 const SCAN_PAGES: usize = 20;
 
 #[derive(Debug)]
@@ -120,7 +121,7 @@ async fn read<T: Kept>(
             let mut item = view(scrub(kind, item));
             kept += item.settle();
             items.push(item);
-            let held = before.keep(text.len() + kept);
+            let held = before.keep(text.capacity() + kept);
             held.map_err(ClusterError::NoMemory)?;
         }
         drop(text);

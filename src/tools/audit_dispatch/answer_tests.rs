@@ -223,7 +223,8 @@ fn a_dry_run_says_what_shows_more() {
         let body = succeeded(cut, true);
         let hint = format!(
             "the statement was rolled back: `rows_affected` says how many rows it would change; \
-             {more}"
+             {more}. Every run, this one too, advances sequences for good, and what its triggers do \
+             outside the transaction stays done"
         );
         assert_eq!(body["hint"], hint, "{cut:?}: {body}");
         assert_eq!(body["dry_run"], true, "{body}");

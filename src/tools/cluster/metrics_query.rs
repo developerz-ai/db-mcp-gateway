@@ -147,11 +147,12 @@ async fn compute(
     bad_part: Option<String>,
 ) -> Answer {
     let namespace = args.namespace.as_deref();
-    let whole = match args.query {
-        Some(_) => &FREE_QUERY,
-        None => &EVERY_NAMESPACE,
+    // A `namespace` beside a free query does not hold it there.
+    let (scope, whole) = match args.query {
+        Some(_) => (None, &FREE_QUERY),
+        None => (namespace, &EVERY_NAMESPACE),
     };
-    let cluster = call.read(&args.server, namespace, whole)?;
+    let cluster = call.read(&args.server, scope, whole)?;
     let Some(base) = &cluster.target.prometheus_url else {
         return Err(call.not_configured(&PROMETHEUS));
     };

@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 use super::*;
 use crate::exec::answer_memory::{AnswerBudget, Full};
 
-const REFUSALS: [(&str, QueryFault); 15] = [
+const REFUSALS: [(&str, QueryFault); 17] = [
     (
         "parse error at line 1, col 17: syntax error: unexpected $end, expecting } or ,",
         QueryFault::Syntax(Some((1, 17))),
@@ -60,6 +60,15 @@ const REFUSALS: [(&str, QueryFault); 15] = [
     ),
     (
         r#"{"errorType":"execution","error":"found duplicate series for the match group {job=\"s3cr3t\"}"}"#,
+        QueryFault::Unknown,
+    ),
+    // What a label says is no reason, nor is a place in it one in the query.
+    (
+        r#"{"errorType":"execution","error":"found duplicate series for the match group {job=\"parse error at line 7, col 3: \"}"}"#,
+        QueryFault::Unknown,
+    ),
+    (
+        r#"pipeline error: 'JSONParserErr' for series: '{app="parse error at line 7, col 3: "}'"#,
         QueryFault::Unknown,
     ),
     (
@@ -167,22 +176,38 @@ async fn answer_all(listener: TcpListener, answer: String, requests: usize) {
 #[tokio::test]
 async fn a_read_that_fails_is_no_longer_charged() {
     let budget = AnswerBudget::new(4 * 1024 * 1024);
-    let share = budget.share();
     let too_large = format!("[{}0]", "0,".repeat(100_000));
     let malformed = "[".repeat(100_000);
     for (body, max) in [(too_large, 150_000), (malformed, 200_000)] {
         let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
         let (listener, backend) = local(Duration::from_secs(5)).await;
         let served = tokio::spawn(answer_all(listener, head + &body, 1));
-        let read = async {
-            assert!(backend.get("q", &[], max).await.is_err());
-            // All of the caller's half, less what every charge pays on top.
-            let other = budget.call(&share).hold(1_800_000);
-            assert_eq!(other, Ok(()), "still charged");
-        };
-        budget.call(&share).scope(read).await;
+        let account = budget.call(&budget.share());
+        account.hold(1_000).unwrap();
+        let read = account.clone().scope(backend.get("q", &[], max)).await;
+        assert!(read.is_err());
+        assert_eq!(account.held(), 1_000, "still charged");
         served.await.unwrap();
     }
+}
+
+/// A buffer grows by as much as it has, and what is not filled is there too.
+#[tokio::test]
+async fn a_body_is_charged_by_the_room_it_takes() {
+    let budget = AnswerBudget::new(16 * 1024 * 1024);
+    let account = budget.call(&budget.share());
+    let body = "x".repeat(3_000_000);
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+    let (listener, _) = local(Duration::from_secs(5)).await;
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = tokio::spawn(answer_all(listener, head + &body, 1));
+    let response = reqwest::get(&url).await.unwrap();
+    let (text, _) = read_capped(response, 8 * 1024 * 1024, Some(&account))
+        .await
+        .unwrap();
+    assert!(text.capacity() > text.len(), "{}", text.capacity());
+    assert_eq!(account.held(), text.capacity());
+    served.await.unwrap();
 }
 
 /// What a cluster sends is charged to the call while it is read. The reply to

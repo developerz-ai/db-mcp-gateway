@@ -162,7 +162,7 @@
           },
           "sql": {
             "type": "string",
-            "description": "The bare statement, no EXPLAIN in front."
+            "description": "The bare statement; an EXPLAIN in front is accepted, not needed."
           },
           "analyze": {
             "type": "boolean",

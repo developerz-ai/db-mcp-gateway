@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::config::Action;
+use crate::config::{Action, Grant};
 use crate::exec::DEFAULT_STATEMENT_TIMEOUT_MS;
 use crate::mcp::request_clock;
 use crate::state::fences::{
@@ -37,6 +37,8 @@ const GRANT_ENDED: &str = "your query_write grant on this database ended while t
                            for its turn on the fence key; nothing was sent";
 const GRANT_ENDED_HINT: &str = "list_databases says what you may do there now; the gateway \
                                 operator grants access";
+const GRANT_CHANGED: &str = "your grant on this database changed while the call waited for its \
+                             turn on the fence key: call again; nothing was sent";
 
 /// `fence` as the caller sends it; [`FenceArg::validate`] makes it a [`Fence`].
 #[derive(Debug, Deserialize)]
@@ -70,13 +72,16 @@ impl FenceArg {
 struct Wait<'a> {
     /// Whose share of the fence pool a held connection counts against.
     caller: Option<&'a str>,
+    /// The action whose constraints the call was checked against.
+    checked: Action,
     patience: Patience,
 }
 
 impl<'a> Wait<'a> {
-    fn begin(caller: Option<&'a str>) -> Self {
+    fn begin(caller: Option<&'a str>, checked: Action) -> Self {
         Self {
             caller,
+            checked,
             patience: Patience::until(send_by()),
         }
     }
@@ -98,7 +103,7 @@ pub(super) async fn advance(
     target: &Target<'_>,
     fence: &Fence,
 ) -> Result<(), Box<Outcome>> {
-    let mut wait = Wait::begin(None);
+    let mut wait = Wait::begin(None, Action::QueryWrite);
     Box::pin(record_epoch(ctx, target, fence, &mut wait)).await
 }
 
@@ -109,7 +114,8 @@ pub(super) async fn hold_for_write(
     target: &Target<'_>,
     fence: &Fence,
 ) -> Result<FenceTurn, Box<Outcome>> {
-    let mut wait = Wait::begin(Some(ctx.identity.user_sub.as_str()));
+    let caller = ctx.identity.user_sub.as_str();
+    let mut wait = Wait::begin(Some(caller), Action::QueryRead);
     // On the heap: every call's future has room for this one, and few calls
     // carry a fence.
     let held = Box::pin(async {
@@ -152,7 +158,7 @@ async fn take_turn(
     let turn = fences::take_turn(pool, wait.caller, scope, fence, patience).await;
     let turn = turn.map_err(|err| Box::new(refused(ctx, &err)))?;
     // Dropping the turn on a refusal rolls it back.
-    still_granted(ctx, target).await?;
+    still_granted(ctx, target, wait.checked, &load_grants(ctx).await?)?;
     turn.map_err(|stale| Box::new(stale_outcome(fence, stale.recorded)))
 }
 
@@ -167,26 +173,39 @@ pub(super) async fn confirm(
     let Some(hold) = hold else {
         return Ok(());
     };
-    still_granted(ctx, target)
+    let proof = async {
+        let grants = load_grants(ctx).await?;
+        let proven = hold.confirm().await;
+        proven.map_err(|err| Box::new(refused(ctx, &err)))?;
+        // After both waits: a grant can run out during either.
+        still_granted(ctx, target, Action::QueryRead, &grants)
+    };
+    proof
         .await
-        .map_err(|refused| Box::new(not_applied(*refused)))?;
-    hold.confirm()
-        .await
-        .map_err(|err| Box::new(not_applied(refused(ctx, &err))))
+        .map_err(|refused: Box<Outcome>| Box::new(not_applied(*refused)))
 }
 
 /// A call can wait for its turn on the key for [`PATIENCE`], and the grant
-/// that let it in can be revoked or expire meanwhile. It is held to what a new
-/// call would be; grants that cannot be read allow nothing.
-async fn still_granted(ctx: ToolCtx<'_>, target: &Target<'_>) -> Result<(), Box<Outcome>> {
-    let grants = load_grants(ctx).await?;
+/// that let it in can be revoked, expire or change meanwhile. It may go on
+/// only under the constraints it was `checked` against, those of `target`.
+fn still_granted(
+    ctx: ToolCtx<'_>,
+    target: &Target<'_>,
+    checked: Action,
+    grants: &[Grant],
+) -> Result<(), Box<Outcome>> {
     let (server, database) = (&target.server.name, &target.database.name);
-    if resolve_target(ctx, &grants, Action::QueryWrite, server, database).is_some() {
-        return Ok(());
+    let now = |action| resolve_target(ctx, grants, action, server, database);
+    let (Some(_), Some(now)) = (now(Action::QueryWrite), now(checked)) else {
+        let mut refused = error_outcome(OutcomeCode::Forbidden, GRANT_ENDED);
+        refused.reply = Reply::Hinted(GRANT_ENDED_HINT);
+        return Err(Box::new(refused));
+    };
+    if now.constraints != target.constraints {
+        let changed = error_outcome(OutcomeCode::Unavailable, GRANT_CHANGED);
+        return Err(Box::new(changed));
     }
-    let mut refused = error_outcome(OutcomeCode::Forbidden, GRANT_ENDED);
-    refused.reply = Reply::Hinted(GRANT_ENDED_HINT);
-    Err(Box::new(refused))
+    Ok(())
 }
 
 /// Release a hold once the target call is over. The write's outcome stands

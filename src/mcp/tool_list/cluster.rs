@@ -98,14 +98,17 @@ fn k8s_logs() -> Tool {
         K8S_LOGS_TOOL,
         "Container logs",
         "The tail of one container's log, with timestamps, up to 256 KiB: the last line written \
-         is always there, and `truncated_by` says what left older ones out. `previous` reads \
-         the instance before the last restart. Needs cluster_read on the namespace.",
+         is always there (one of over 4 MiB may be refused), and `truncated_by` says what left \
+         older ones out. `previous` reads the instance before the last restart. Needs \
+         cluster_read on the namespace.",
         &["namespace", "pod"],
         json!({
             "namespace": { "type": "string", "description": NAMESPACE },
             "pod":       { "type": "string" },
             "container": { "type": "string" },
-            "tail_lines": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 200 },
+            "tail_lines": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 200,
+                            "description": "Counted as `kubectl logs --tail` does: a line of over \
+                                            16 KiB is several, so a few may start inside one." },
             "since_seconds": { "type": "integer", "minimum": 1 },
             "previous":  { "type": "boolean", "default": false }
         }),
@@ -251,7 +254,8 @@ fn metrics_query() -> Tool {
             "since_seconds": { "type": "integer", "minimum": 1, "maximum": 604800 },
             "step_seconds":  { "type": "integer", "minimum": 1,
                                "description": "Needs `since_seconds`: between the points of \
-                                               that range; 60 when left out." },
+                                               that range; 60 when left out. Raised where that \
+                                               makes more than 500 points." },
             "limit":     { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100,
                            "description": "Series returned." }
         }),

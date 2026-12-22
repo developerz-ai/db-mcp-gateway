@@ -14,6 +14,8 @@ fn follow(call: &Value, hint: &str) -> Option<Value> {
     let start = start + ": call again with ".len();
     let next: Value = serde_json::from_str(&hint[start..=end]).expect("arguments are JSON");
     if hint[end..].starts_with("} instead") {
+        // Not among them, and a grant may require it.
+        assert!(hint.contains("`reason` stay"), "{hint}");
         return Some(next);
     }
     assert!(hint[end..].starts_with("} added"), "{hint}");
@@ -159,6 +161,10 @@ fn an_empty_database_says_so() {
     assert!(hint.contains("sees no table in this database"), "{hint}");
     let hint = mongo(&arguments(&call));
     assert!(hint.contains("sees no collection"), "{hint}");
+    // Of two empty schemas each would lead to the other for ever.
+    let both = ["public".to_owned(), "sales".to_owned()];
+    let hint = postgres(&arguments(&call), Some(&both));
+    assert!(hint.contains("not tried yet; with none left"), "{hint}");
 }
 
 /// Not known is not none: the answer has no `schemas` to point at, and does

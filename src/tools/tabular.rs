@@ -79,9 +79,10 @@ struct RowsPayload<'a, E> {
 }
 
 /// Success outcome for a row result sized by `shaping`, with the tool's own
-/// `extra` fields beside the shared ones. A call that changed nothing is
-/// refused when there is no memory for its answer. One that did answers
-/// without its rows, since it must not read as failed.
+/// `extra` fields beside the shared ones. A read is refused when there is no
+/// memory for its answer. A write, rolled back or not, answers without its
+/// rows: it must not read as failed, and to run it again is not free of
+/// effects.
 pub(super) fn rows_outcome<E: Serialize>(
     id: Value,
     result: ExecResult,
@@ -89,11 +90,11 @@ pub(super) fn rows_outcome<E: Serialize>(
     effect: Effect,
     extra: E,
 ) -> Outcome {
-    let committed = effect == Effect::Committed;
+    let read = effect == Effect::Nothing;
     let elapsed_ms = Some(i64::try_from(result.elapsed_ms).unwrap_or(i64::MAX));
     let memory = AnswerMemory::current();
     let refused = memory.as_ref().and_then(AnswerMemory::refused);
-    if let Some(full) = refused.filter(|_| !committed) {
+    if let Some(full) = refused.filter(|_| read) {
         return no_memory(full, elapsed_ms);
     }
     let shape = |rows, truncated| {
@@ -106,7 +107,7 @@ pub(super) fn rows_outcome<E: Serialize>(
     if let Some(memory) = &memory
         && let Err(full) = memory.at_least(sizing.json_bytes)
     {
-        if !committed {
+        if read {
             return no_memory(full, elapsed_ms);
         }
         (rows, sizing) = shape(Vec::new(), true);
