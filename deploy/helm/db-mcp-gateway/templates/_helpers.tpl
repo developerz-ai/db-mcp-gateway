@@ -127,14 +127,15 @@ An extraEnv entry takes the place of the chart's own of the same name. */}}
 {{- toYaml (concat $env (.Values.extraEnv | default list)) }}
 {{- end -}}
 
-{{/* Where startup and liveness ask: the metrics listener, unless METRICS_BIND
-from extraEnv is another than the chart's own. The kubelet may not find that one
-(another port, one address, IPv6 alone), so then the gateway's own port. */}}
+{{/* Where startup and liveness ask: the metrics listener, unless extraEnv binds
+either listener elsewhere than the chart does. The kubelet may then not find the
+metrics one (another port, one address, a cluster of IPv6 alone), so it asks the
+gateway's own port, as in 2.9. */}}
 {{- define "gateway.healthPort" -}}
 {{- $port := "port: metrics" }}
-{{- $own := printf "0.0.0.0:%v" .Values.metrics.port }}
+{{- $own := dict "GATEWAY_BIND" "0.0.0.0:8443" "METRICS_BIND" (printf "0.0.0.0:%v" .Values.metrics.port) }}
 {{- range .Values.extraEnv }}
-{{- if and (eq .name "METRICS_BIND") (ne (toString .value) $own) }}
+{{- if and (hasKey $own .name) (ne (toString .value) (get $own .name)) }}
 {{- $port = printf "port: gateway\nscheme: %s" (include "gateway.probeScheme" $) }}
 {{- end }}
 {{- end }}

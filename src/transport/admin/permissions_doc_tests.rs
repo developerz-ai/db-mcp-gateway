@@ -114,7 +114,7 @@ fn the_grants_a_document_may_have_are_those_of_the_spec() {
 }
 
 /// A body of 16 MiB has room for four million names, and takes many times that
-/// once read, in whichever list of a grant they are.
+/// once read, in whichever list of a grant they are; or for one very long name.
 #[test]
 fn a_posted_document_is_not_read_past_what_there_is_memory_for() {
     let grant = |field: &str, value: JsonValue| {
@@ -124,10 +124,14 @@ fn a_posted_document_is_not_read_past_what_there_is_memory_for() {
         grant
     };
     let names: Vec<_> = (0..100_000).map(|n| n.to_string()).collect();
+    let long = "x".repeat(4 * MIB);
     for grants in [
         vec![grant("database", json!("d")); 10_000],
         vec![grant("except", json!(names))],
         vec![grant("scope", json!({ "namespaces": names }))],
+        vec![grant("except", json!([long]))],
+        vec![grant("server", json!(long))],
+        vec![grant("subject", json!({ "group": long }))],
     ] {
         let body = json!({ "grants": grants }).to_string();
         let parse = || serde_json::from_str::<DiffRequest>(&body);
@@ -136,10 +140,41 @@ fn a_posted_document_is_not_read_past_what_there_is_memory_for() {
         assert!(most <= 2 * MIB, "{most} of {}", body.len());
 
         // Where there is room it is charged what it takes: nothing is cloned.
+        // But for a list of one, which has four places.
         let (read, _, most) = in_a_call(64 * MIB, || parse().expect("room"));
         let entries = read.grants.0.expect("right");
         let charged: usize = entries.iter().map(entry_bytes).sum();
-        assert!(most <= charged, "{most} held, {charged} charged");
+        assert!(most <= charged + 1024, "{most} held, {charged} charged");
+    }
+}
+
+/// A namespace counts once, however often it is posted.
+#[test]
+fn a_repeated_namespace_is_charged_once() {
+    let body = json!({ "grants": [{
+        "subject": { "user": "u" }, "server": "s", "database": "", "action": "cluster_read",
+        "scope": { "namespaces": vec!["web"; 100_000] },
+    }] });
+    let body = body.to_string();
+    let read = || serde_json::from_str::<DiffRequest>(&body).expect("room for one");
+    let (read, refused, _) = in_a_call(2 * MIB, read);
+    assert_eq!(refused, None);
+    let entries = read.grants.0.expect("right");
+    assert!(entry_bytes(&entries[0]) < 2 * 1024);
+}
+
+/// What an export says beside its grants is not copied to be thrown away.
+#[test]
+fn a_long_text_nobody_reads_takes_no_memory() {
+    for unread in ["source", "profile"] {
+        let mut grant = json!({ "subject": { "user": "u" }, "server": "s", "database": "d",
+                                "action": "query_read" });
+        grant[unread] = json!("x".repeat(4 * MIB));
+        let body = json!({ "grants": [grant] }).to_string();
+        let read = || serde_json::from_str::<DiffRequest>(&body).is_ok();
+        let (read, refused, most) = in_a_call(2 * MIB, read);
+        assert_eq!((read, refused), (true, None), "{unread}");
+        assert!(most < MIB, "{unread}: {most}");
     }
 }
 

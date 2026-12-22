@@ -25,7 +25,7 @@ use crate::state::permissions::pg::export::{all_live_grants, owned_grant_bytes};
 use super::error::AdminError;
 use super::grant_view::{Each, Origin, Unusable, grant_json, usable_grants};
 use super::middleware::AdminActor;
-use super::permissions_diff::{Diff, Entry, bare_bytes, bare_entry_bytes};
+use super::permissions_diff::{Diff, Entry, POSTED_BYTES, bare_bytes};
 use super::permissions_diff::{desired_entry, entry, entry_bytes};
 use super::read_audit::{AdminRead, ReadScope, audit_read};
 use super::validation::{invalid_body, store_error};
@@ -186,7 +186,7 @@ impl<'de> Deserialize<'de> for Desired {
                             return Ok(Desired(Err(wrong)));
                         }
                     };
-                    AnswerMemory::charge(bare_entry_bytes(&entry))
+                    AnswerMemory::charge(POSTED_BYTES)
                         .map_err(|_| de::Error::custom("no memory for the grants"))?;
                     entries.push(entry);
                 }

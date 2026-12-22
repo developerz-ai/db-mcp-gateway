@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
+use serde::de::IgnoredAny;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value as JsonValue, json};
@@ -16,28 +17,28 @@ use crate::config::{Action, Constraints, Grant};
 use crate::exec::weight::buffer;
 
 use super::grant_view::{Each, Unusable, constraints_json, subject_json};
-use super::name::Name;
+use super::name::{Name, distinct};
 
 /// `{"group": …}` or `{"user": …}`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubjectDoc {
     #[serde(default)]
-    pub group: Option<String>,
+    pub group: Option<Name>,
     #[serde(default)]
-    pub user: Option<String>,
+    pub user: Option<Name>,
 }
 
 /// One grant of a desired document — the export's own shape, so an export
 /// edited and posted back diffs cleanly. Export-only keys (`source`,
-/// `grant_id`, `expired`, `profile`) are accepted and ignored: a profile is
-/// already folded into `constraints`.
+/// `grant_id`, `expired`, `profile`) are accepted and ignored, the texts among
+/// them unread: a profile is already folded into `constraints`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocGrant {
     pub subject: SubjectDoc,
-    pub server: String,
-    pub database: String,
+    pub server: Name,
+    pub database: Name,
     pub action: Action,
     #[serde(default)]
     pub constraints: Constraints,
@@ -49,13 +50,13 @@ pub struct DocGrant {
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, rename = "source")]
-    pub _source: Option<String>,
+    pub _source: IgnoredAny,
     #[serde(default, rename = "grant_id")]
     pub _grant_id: Option<uuid::Uuid>,
     #[serde(default, rename = "expired")]
     pub _expired: Option<bool>,
     #[serde(default, rename = "profile")]
-    pub _profile: Option<String>,
+    pub _profile: IgnoredAny,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,7 +82,7 @@ pub(super) struct Body {
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     ClusterWide,
-    Namespaces(BTreeSet<Name>),
+    Namespaces(#[serde(deserialize_with = "distinct")] BTreeSet<Name>),
 }
 
 pub(super) type Entry = (Key, Body);
@@ -108,14 +109,14 @@ pub(super) fn entry(subject: Subject, grant: Grant) -> Entry {
 /// A desired grant as an entry; `Err` names what is wrong with it.
 pub(super) fn desired_entry(doc: DocGrant) -> Result<Entry, &'static str> {
     let subject = match (doc.subject.group, doc.subject.user) {
-        (Some(group), None) => Subject::Group(group),
-        (None, Some(user)) => Subject::User(user),
+        (Some(group), None) => Subject::Group(group.0),
+        (None, Some(user)) => Subject::User(user.0),
         _ => return Err("subject must name exactly one of `group` or `user`"),
     };
     let key = Key {
         subject,
-        server: doc.server,
-        database: doc.database,
+        server: doc.server.0,
+        database: doc.database.0,
         action: doc.action.as_str(),
     };
     Ok((
@@ -142,27 +143,27 @@ fn body(
     }
 }
 
-/// What the entry of a grant that lists no names takes, in a list and then
-/// among the [`Grouped`]: its texts, and the rest by the allocator.
+/// What an entry takes beside its names, in a list and then among the
+/// [`Grouped`], by the allocator.
+const ENTRY_BYTES: usize = 720;
+/// What is left to charge of a posted one, whose names were charged as they were
+/// read ([`Name`]): with the places of the three in its [`Key`].
+pub(super) const POSTED_BYTES: usize = ENTRY_BYTES - 3 * Name::PLACES;
+
+/// What the entry of a grant that lists no names takes.
 pub(super) fn bare_bytes(subject: &Subject, server: &str, database: &str) -> usize {
     let (Subject::Group(name) | Subject::User(name)) = subject;
-    720 + buffer(name.len()) + buffer(server.len()) + buffer(database.len())
+    ENTRY_BYTES + buffer(name.len()) + buffer(server.len()) + buffer(database.len())
 }
 
 /// And what the names of `entry` do.
-pub(super) fn entry_bytes(entry: &Entry) -> usize {
-    let (_, body) = entry;
+pub(super) fn entry_bytes((key, body): &Entry) -> usize {
     let namespaces = match &body.scope {
         Some(Scope::Namespaces(names)) => names.iter().map(Name::bytes).sum(),
         _ => 0,
     };
     let except = body.except.iter().map(Name::bytes).sum::<usize>();
-    bare_entry_bytes(entry) + except + namespaces
-}
-
-/// Posted names are charged as they are read ([`Name`]), before their entry.
-pub(super) fn bare_entry_bytes((key, _): &Entry) -> usize {
-    bare_bytes(&key.subject, &key.server, &key.database)
+    bare_bytes(&key.subject, &key.server, &key.database) + except + namespaces
 }
 
 type Grouped = BTreeMap<Key, Vec<Body>>;

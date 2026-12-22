@@ -169,24 +169,26 @@ fn the_rendered_chart_keeps_the_probe_contract() {
 fn extra_env_replaces_what_the_chart_sets() {
     let metrics = serde_json::json!({"path": "/healthz", "port": "metrics"});
     let own = serde_json::json!({"path": "/healthz", "port": "gateway", "scheme": "HTTPS"});
-    for (bind, asked) in [
-        ("0.0.0.0:9090", &metrics),
-        ("[::]:9090", &own),
-        ("0.0.0.0:9191", &own),
-        ("127.0.0.1:9090", &own),
+    for (name, bind, asked) in [
+        ("METRICS_BIND", "0.0.0.0:9090", &metrics),
+        ("METRICS_BIND", "[::]:9090", &own),
+        ("METRICS_BIND", "0.0.0.0:9191", &own),
+        ("METRICS_BIND", "127.0.0.1:9090", &own),
+        ("GATEWAY_BIND", "0.0.0.0:8443", &metrics),
+        ("GATEWAY_BIND", "[::]:8443", &own),
     ] {
-        let set = format!("extraEnv[0].name=METRICS_BIND,extraEnv[0].value={bind}");
+        let set = format!("extraEnv[0].name={name},extraEnv[0].value={bind}");
         let Some(manifests) = rendered("full-values.yaml", &[set.as_str()]) else {
             return;
         };
         let pod = &of_kind(&manifests, "Deployment")["spec"]["template"]["spec"];
         let gateway = &pod["containers"][0];
         let env = gateway["env"].as_array().unwrap();
-        let binds: Vec<_> = env.iter().filter(|e| e["name"] == "METRICS_BIND").collect();
+        let binds: Vec<_> = env.iter().filter(|e| e["name"] == name).collect();
         assert_eq!(binds.len(), 1, "{binds:?}");
         assert_eq!(binds[0]["value"], bind);
         for probe in ["startupProbe", "livenessProbe"] {
-            assert_eq!(gateway[probe]["httpGet"], *asked, "{bind}: {probe}");
+            assert_eq!(gateway[probe]["httpGet"], *asked, "{name}={bind}: {probe}");
         }
     }
 }
