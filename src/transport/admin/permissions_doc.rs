@@ -35,7 +35,9 @@ use super::{ReadState, charged};
 /// grants with full constraints, with room to spare, where every other admin
 /// body is one record. The only bound on a diff beside the memory it is charged
 /// for: a grant count limit that followed the store's size refused an export
-/// once a grant was revoked from a store past it.
+/// once a grant was revoked from a store past it. It also bounds what is not
+/// charged while a document is read: the body itself, and the parser's buffer
+/// for the one text with escapes in it that it is decoding.
 pub(super) const DIFF_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Every grant evaluation can use: YAML blocks, then every live DB grant

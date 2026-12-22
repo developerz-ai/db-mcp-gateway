@@ -1,12 +1,13 @@
 //! A name in a permissions document.
 
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use serde::de::{self, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::exec::answer_memory::{AnswerMemory, Checkpoint};
+use crate::exec::answer_memory::AnswerMemory;
 use crate::exec::weight::buffer;
 
 /// A posted one is charged before it is copied out of the body: one can be as
@@ -22,6 +23,19 @@ impl Name {
     pub(super) fn bytes(&self) -> usize {
         Self::PLACES + buffer(self.0.capacity())
     }
+
+    fn charged<E: de::Error>(text: &str) -> Result<Self, E> {
+        AnswerMemory::charge(Self::PLACES + buffer(text.len()))
+            .map_err(|_| E::custom("no memory for the names"))?;
+        Ok(Self(text.to_owned()))
+    }
+}
+
+/// Compared as its text is.
+impl Borrow<str> for Name {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
 }
 
 impl<'de> Deserialize<'de> for Name {
@@ -36,9 +50,7 @@ impl<'de> Deserialize<'de> for Name {
             }
 
             fn visit_str<E: de::Error>(self, text: &str) -> Result<Name, E> {
-                AnswerMemory::charge(Name::PLACES + buffer(text.len()))
-                    .map_err(|_| E::custom("no memory for the names"))?;
-                Ok(Name(text.to_owned()))
+                Name::charged(text)
             }
         }
 
@@ -46,7 +58,7 @@ impl<'de> Deserialize<'de> for Name {
     }
 }
 
-/// Names that count once each. The charge of a repeated one goes with it.
+/// Names that count once each: a repeated one is neither charged nor copied.
 pub(super) fn distinct<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeSet<Name>, D::Error> {
@@ -61,17 +73,36 @@ pub(super) fn distinct<'de, D: Deserializer<'de>>(
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut names: A) -> Result<Self::Value, A::Error> {
             let mut kept = BTreeSet::new();
-            loop {
-                let before = Checkpoint::here();
-                let Some(name) = names.next_element()? else {
-                    return Ok(kept);
-                };
-                if !kept.insert(name) {
-                    before.restore();
-                }
-            }
+            while names.next_element_seed(Next(&mut kept))?.is_some() {}
+            Ok(kept)
         }
     }
 
     deserializer.deserialize_seq(Names)
+}
+
+/// The next of a list, which goes where the others are.
+struct Next<'a>(&'a mut BTreeSet<Name>);
+
+impl<'de> DeserializeSeed<'de> for Next<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Next<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<(), E> {
+        if !self.0.contains(text) {
+            self.0.insert(Name::charged(text)?);
+        }
+        Ok(())
+    }
 }

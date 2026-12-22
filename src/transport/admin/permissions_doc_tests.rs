@@ -148,19 +148,22 @@ fn a_posted_document_is_not_read_past_what_there_is_memory_for() {
     }
 }
 
-/// A namespace counts once, however often it is posted.
+/// A namespace counts once, however often it is posted, and where there is no
+/// room for a second one.
 #[test]
 fn a_repeated_namespace_is_charged_once() {
+    let long = "x".repeat(3 * MIB / 2);
+    let names = [vec!["web"; 100_000], vec![long.as_str(); 3]].concat();
     let body = json!({ "grants": [{
         "subject": { "user": "u" }, "server": "s", "database": "", "action": "cluster_read",
-        "scope": { "namespaces": vec!["web"; 100_000] },
+        "scope": { "namespaces": names },
     }] });
     let body = body.to_string();
     let read = || serde_json::from_str::<DiffRequest>(&body).expect("room for one");
     let (read, refused, _) = in_a_call(2 * MIB, read);
     assert_eq!(refused, None);
     let entries = read.grants.0.expect("right");
-    assert!(entry_bytes(&entries[0]) < 2 * 1024);
+    assert!(entry_bytes(&entries[0]) < long.len() + 2 * 1024);
 }
 
 /// What an export says beside its grants is not copied to be thrown away.

@@ -70,6 +70,8 @@ async fn an_answer_is_charged_as_its_text_until_it_is_read() {
 
     let unread = ask("/large").await;
     // The larger one first: refused, it leaves nothing that the next could meet.
+    // With its frames 200 is charged 392: of the 1024 there are 432 left beside
+    // the text, and would be 132 beside the rows as well.
     assert!(!fits(700).await, "beside the text");
     assert!(fits(200).await, "the rows are gone");
     // Part by part, as a connection does: more follows once one is let go.
