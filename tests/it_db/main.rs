@@ -129,6 +129,7 @@ mod pg_pooler_errors_e2e;
 mod pg_result_budget_real_db;
 mod pg_round_trips_real_db;
 mod pg_type_rendering_real_db;
+mod pg_unanswered_end_real_db;
 mod pg_unnamed_statements_real_db;
 mod pg_write_tier_real_db;
 mod pool_sizing_real_db;

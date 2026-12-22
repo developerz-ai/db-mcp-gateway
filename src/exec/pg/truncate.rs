@@ -37,7 +37,8 @@ use super::error::is_query_canceled;
 /// is cancelled first unless it `finished`. Cleanup outcome is deliberately
 /// NOT propagated to the caller: the truncated rows already collected are the
 /// result, and a valid truncated read must not be turned into a
-/// client-visible failure by cleanup noise.
+/// client-visible failure by cleanup noise. `false` when the server did not
+/// confirm the rollback: the connection must not serve another call.
 ///
 /// A cancel that matches no backend is accepted without a warning —
 /// equivalent to success, and so is the cancelled statement's own error.
@@ -50,13 +51,15 @@ pub(super) async fn roll_back_truncated(
     finished: bool,
     cancel_pool: &PgPool,
     tag: &BackendTag,
-) {
+) -> bool {
     if !finished {
         cancel_and_drain(&mut tx, cancel_pool, tag).await;
     }
-    if tx.rollback().await.is_err() {
+    let rolled_back = tx.rollback().await.is_ok();
+    if !rolled_back {
         tracing::warn!(backend = %tag, "rollback after truncation failed");
     }
+    rolled_back
 }
 
 /// Stop the statement of `tx` and read it to its end. That leaves an aborted

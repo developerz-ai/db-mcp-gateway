@@ -2,9 +2,9 @@
 //! the query the server pointed into reads from (`sources`), and which names
 //! stand around that place.
 
-use super::keywords::{is_alias, is_keyword};
+use super::keywords::{is_alias, is_keyword, starts_query};
 use super::scan::{Kind, Name, Token, tokens};
-use super::sources::Reader;
+use super::sources;
 
 /// Names taken from one comparison or argument list. Each is compared with
 /// all before it, and then with every column the catalog answers.
@@ -27,16 +27,13 @@ pub(super) struct Source {
     /// Its name, `[schema, table]` or `[table]`. `None` for a CTE, a subquery
     /// or a function: their columns are in no catalog.
     pub(super) relation: Option<Chain>,
-    /// Of a query around the one pointed into, which can name it too.
-    pub(super) outer: bool,
 }
 
 impl Source {
-    /// Whether a column written behind `of` is one of its. A bare one can be
-    /// of any table of its own query; of a query around it, it is only when
-    /// nothing nearer has the name, which is not known of a CTE.
+    /// Whether a column written behind `of` is one of its; a bare one can be
+    /// of any.
     pub(super) fn is_meant(&self, of: Option<&str>) -> bool {
-        of.map_or(!self.outer, |of| self.called.text == of)
+        of.is_none_or(|of| self.called.text == of)
     }
 }
 
@@ -45,9 +42,12 @@ pub(super) struct Statement {
     pub(super) tokens: Vec<Token>,
     /// The token the server pointed at.
     pub(super) refused: Option<usize>,
-    /// What can be named there, the nearest query's first.
+    /// What the query around it reads from and can name there; nothing when
+    /// that is not certain.
     pub(super) sources: Vec<Source>,
-    /// The token the query around it starts at.
+    /// The CTEs that can be read there.
+    pub(super) ctes: Vec<Name>,
+    /// The token that query starts at.
     query: usize,
 }
 
@@ -60,7 +60,11 @@ impl Statement {
         };
         read.refused = read.token_at(sql, position);
         if let Some(refused) = read.refused {
-            (read.query, read.sources) = Reader::new(&read).sources_at(refused);
+            read.query = refused;
+            if let Some(query) = sources::read(&read, refused) {
+                read.ctes = query.ctes;
+                (read.query, read.sources) = query.plain.unwrap_or((refused, Vec::new()));
+            }
         }
         read
     }
@@ -132,6 +136,11 @@ impl Statement {
     /// The names between the parenthesis at `open` and its counterpart, as
     /// [`Self::operands`] gives them.
     pub(super) fn arguments(&self, open: usize) -> (Vec<Chain>, bool) {
+        self.names_in(open + 1, self.closed(open))
+    }
+
+    /// The counterpart of the parenthesis at `open`, or the end.
+    fn closed(&self, open: usize) -> usize {
         let mut depth = 0usize;
         let close = (open..self.tokens.len()).find(|at| {
             if self.is_symbol_at(*at, '(') {
@@ -141,14 +150,18 @@ impl Statement {
             }
             depth == 0
         });
-        self.names_in(open + 1, close.unwrap_or(self.tokens.len()))
+        close.unwrap_or(self.tokens.len())
     }
 
     fn names_in(&self, from: usize, to: usize) -> (Vec<Chain>, bool) {
         let (mut names, mut param, mut i) = (Vec::new(), false, from);
         while i < to {
             param |= self.tokens[i].kind == Kind::Param;
-            if self.tokens[i].name().is_none() {
+            // The names of a query in it are of other tables.
+            if self.is_symbol_at(i, '(') && self.word(i + 1).is_some_and(starts_query) {
+                i = self.closed(i);
+            }
+            if self.tokens.get(i).and_then(Token::name).is_none() {
                 i += 1;
                 continue;
             }
@@ -222,19 +235,13 @@ impl Statement {
         }
     }
 
-    /// `AS (`, `AS MATERIALIZED (`, `AS NOT MATERIALIZED (`.
-    pub(super) fn opens_cte(&self, at: usize) -> bool {
+    /// The parenthesis of the `AS (`, `AS MATERIALIZED (` or
+    /// `AS NOT MATERIALIZED (` at `at`.
+    pub(super) fn cte_body(&self, at: usize) -> Option<usize> {
         let mut body = at + 1;
         body += usize::from(self.is_keyword_at(body, "not"));
         body += usize::from(self.is_keyword_at(body, "materialized"));
-        self.is_keyword_at(at, "as") && self.is_symbol_at(body, '(')
-    }
-
-    /// The name, not a keyword, right before `at`.
-    pub(super) fn name_before(&self, at: usize) -> Option<&Name> {
-        let at = at.checked_sub(1)?;
-        let name = self.tokens.get(at)?.name()?;
-        (!self.word(at).is_some_and(is_keyword)).then_some(name)
+        (self.is_keyword_at(at, "as") && self.is_symbol_at(body, '(')).then_some(body)
     }
 
     pub(super) fn follows(&self, at: usize, keyword: &str) -> bool {

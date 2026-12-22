@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use sqlx::{Executor, PgConnection, Row};
+use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 use super::super::adapter::{ExecError, ExecResult};
@@ -14,6 +15,12 @@ use super::tier::TierKind;
 
 /// Bound on the cancel's one round trip, on a connection already acquired.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a cancel waits for a call that is between two of its round trips,
+/// and how often it looks. Up to seven come before the statement runs (a
+/// column needs the text cast), 300 ms each on the longest healthy link.
+const BETWEEN_TRIPS: Duration = Duration::from_secs(3);
+const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
 /// Statistics for every table in `schema` (or just `table`) the read role
 /// may `SELECT`: the statistics views list every table in the database, and
@@ -83,27 +90,51 @@ pub(super) fn merge_activity(read: ExecResult, write: ExecResult, row_limit: u32
     }
 }
 
-/// Signal every backend of the tier's role that carries `request_id`'s tag.
-/// Runs on a cancel-pool connection, so it is never queued behind the query
-/// it targets. `pg_cancel_backend` on an own-role backend needs no privilege.
+/// Stop what every backend of the tier's role that carries `request_id`'s tag
+/// runs, and say whether there was a statement to stop. Runs on a cancel-pool
+/// connection, so it is never queued behind the query it targets.
+/// `pg_cancel_backend` on an own-role backend needs no privilege.
 /// A simple query, for the reason `cancel::cancel_backend` is one.
+///
+/// Postgres ignores a cancel of a backend that is idle in its transaction, as
+/// a call's is between two round trips: that one is waited for, not signalled.
+/// A signal can come just too late as well, for a round trip that has ended.
+/// So it is sent until no transaction goes on: it is over, or aborted.
 pub(super) async fn cancel_request(
     conn: &mut PgConnection,
     origin: &Origin<'_>,
     request_id: Uuid,
 ) -> Result<bool, ExecError> {
     let sql = format!(
-        "SELECT count(*) FILTER (WHERE pg_cancel_backend(pid)) FROM pg_stat_activity \
-         WHERE usename = current_user AND application_name LIKE '{}%'",
+        "SELECT count(*) FILTER (WHERE CASE WHEN state LIKE 'idle%' THEN false \
+           ELSE pg_cancel_backend(pid) END) > 0, \
+           count(*) FILTER (WHERE state IS DISTINCT FROM 'idle in transaction (aborted)') > 0 \
+         FROM pg_stat_activity \
+         WHERE usename = session_user AND application_name LIKE '{}%'",
         RequestPrefix::of(request_id)
     );
-    let cancel = conn.fetch_one(sqlx::AssertSqlSafe(sql));
-    let row = match tokio::time::timeout(CANCEL_TIMEOUT, cancel).await {
-        Ok(row) => row.map_err(|err| classify(err, origin, ""))?,
-        Err(_elapsed) => return Err(ExecError::Timeout),
-    };
-    let signalled: i64 = row.try_get(0).map_err(|err| classify(err, origin, ""))?;
-    Ok(signalled > 0)
+    let until = Instant::now() + BETWEEN_TRIPS;
+    let mut signalled = false;
+    loop {
+        let cancel = conn.fetch_one(sqlx::AssertSqlSafe(sql.as_str()));
+        let row = match timeout(CANCEL_TIMEOUT, cancel).await {
+            Ok(row) => row.map_err(|err| classify(err, origin, ""))?,
+            Err(_elapsed) => return Err(ExecError::Timeout),
+        };
+        let seen = |at: usize| {
+            row.try_get::<bool, _>(at)
+                .map_err(|err| classify(err, origin, ""))
+        };
+        let (ran, goes_on) = (seen(0)?, seen(1)?);
+        signalled |= ran;
+        if !goes_on {
+            return Ok(signalled);
+        }
+        if Instant::now() >= until {
+            return Ok(ran);
+        }
+        sleep(LOOK_AGAIN).await;
+    }
 }
 
 #[cfg(test)]

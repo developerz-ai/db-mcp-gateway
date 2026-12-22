@@ -1,5 +1,7 @@
 //! What happens to a connection between two callers: the session is wiped
-//! before the pool hands it out again.
+//! before the pool hands it out again. One rule holds for every pool, whatever
+//! the last user left unread or gave up on: a connection goes back once it has
+//! answered (see [`answered`]), or it is closed.
 
 use futures::future::BoxFuture;
 use sqlx::pool::PoolConnectionMetadata;
@@ -44,32 +46,50 @@ pub(super) fn pin_lexing(
 /// Drops session advisory locks; appended to [`RESET_SESSION`].
 const UNLOCK_ALL: &str = "SELECT pg_advisory_unlock_all()";
 
-/// `after_release` hook: wipe session state before a connection serves the
-/// next caller. A failed reset discards the connection, and so does one that
-/// takes longer than anybody waits for a connection: the pool counts it until
-/// then, and over a link that died silently it would never end.
+/// `after_release` hook of a query pool: wipe session state before a
+/// connection serves the next caller.
 ///
 /// The driver names no statement on these connections (see `config`), so it
 /// has nothing of its own to close first. The read buffer is given back: one
-/// huge row must not stay allocated on an idle connection.
+/// huge row must not stay allocated on an idle connection. That comes last,
+/// for the reset reads what is left of a dropped call's row.
 pub(super) fn reset_on_release(
     conn: &mut PgConnection,
     _meta: PoolConnectionMetadata,
 ) -> BoxFuture<'_, Result<bool, sqlx::Error>> {
     Box::pin(async move {
+        let clean = answered(reset(conn), "connection reset failed; discarding").await;
         conn.shrink_buffers();
-        let reset = match tokio::time::timeout(POOL_ACQUIRE_TIMEOUT, reset(conn)).await {
-            Ok(reset) => reset,
-            Err(_elapsed) => Err(sqlx::Error::PoolTimedOut),
-        };
-        match reset {
-            Ok(()) => Ok(true),
-            Err(err) => {
-                log_discarded(&err, None, "connection reset failed; discarding");
-                Ok(false)
-            }
-        }
+        Ok(clean)
     })
+}
+
+/// `after_release` hook of a cancel pool, whose connections have no session to
+/// wipe. A cancel can be given up on at any moment, by its call's deadline or
+/// its client.
+pub(super) fn ping_on_release(
+    conn: &mut PgConnection,
+    _meta: PoolConnectionMetadata,
+) -> BoxFuture<'_, Result<bool, sqlx::Error>> {
+    Box::pin(async move { Ok(answered(conn.ping(), "cancel connection silent; discarding").await) })
+}
+
+/// Whether a connection's last `answer` came, in the time anybody waits for a
+/// connection; `or_else` is the log line when it did not. The pool counts the
+/// connection until then, and its own ping has no bound: over a link that died
+/// silently it would keep the place until the kernel gives up, a quarter of an
+/// hour later.
+async fn answered(
+    answer: impl Future<Output = Result<(), sqlx::Error>>,
+    or_else: &'static str,
+) -> bool {
+    let answer = match tokio::time::timeout(POOL_ACQUIRE_TIMEOUT, answer).await {
+        Ok(answer) => answer,
+        Err(_elapsed) => Err(sqlx::Error::PoolTimedOut),
+    };
+    answer
+        .inspect_err(|err| log_discarded(err, None, or_else))
+        .is_ok()
 }
 
 /// The reset, sent again when the first try only met the end of what came

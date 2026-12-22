@@ -7,17 +7,20 @@
 
 use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::config::{Database, Password, Server};
+use db_mcp_gateway::exec::answer_memory::AnswerBudget;
 use db_mcp_gateway::exec::{
     Access, DbAdapter, DbRejection, ExecError, ExecQuery, ExecResult, Identifier, MongoAdapter,
     PoolSizing, SampleQuery,
 };
 use mongodb::bson::doc;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
-use crate::common::mongo_target::{TARGET_HOST, database, server, side_client, target_port};
+use crate::common::mongo_target::{
+    TARGET_HOST, database, server, side_client, target_port, wire_message,
+};
 
 const PASSWORD: &str = "unknown-dev-only";
 
@@ -140,14 +143,12 @@ async fn proxy_that_swallows_the_listing() -> u16 {
                 tokio::spawn(async move {
                     let _ = tokio::io::copy(&mut from_target, &mut to_client).await;
                 });
-                let mut request = vec![0; 64 * 1024];
-                while let Ok(n @ 1..) = from_client.read(&mut request).await {
-                    let request = &request[..n];
+                while let Some(request) = wire_message(&mut from_client).await {
                     let holds = |text: &[u8]| request.windows(text.len()).any(|at| at == text);
                     if holds(b"listCollections") && !holds(b"usres") && !holds(b"empty") {
                         continue;
                     }
-                    if to_target.write_all(request).await.is_err() {
+                    if to_target.write_all(&request).await.is_err() {
                         return;
                     }
                 }
@@ -230,6 +231,26 @@ async fn a_missing_collection_is_refused_without_its_near_misses_too() {
     assert_eq!(rejection.sqlstate(), "26");
     assert!(rejection.near_misses().is_empty(), "{rejection:?}");
     assert!(present.expect("it exists").rows.is_empty());
+}
+
+/// A lookup whose one row had no room in the call's answer memory found
+/// something: it is no proof that the collection is missing.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_lookup_that_was_cut_does_not_prove_a_collection_missing() {
+    /// What a call may hold before it is counted.
+    const FREE_BYTES: usize = 64 * 1024;
+    let scratch = Scratch::create().await;
+    let a = scratch.adapter().await;
+    let nothing_left = AnswerBudget::new(0);
+    let memory = nothing_left.call(&nothing_left.share());
+    memory.hold(FREE_BYTES).expect("free of charge");
+    let empty = memory.clone().scope(run(&a, r#"{"find":"empty"}"#)).await;
+    scratch.drop().await;
+
+    assert!(memory.refused().is_some(), "the lookup had room after all");
+    let empty = empty.unwrap_or_else(|err| panic!("it exists: {err:?}"));
+    assert!(empty.rows.is_empty(), "{empty:?}");
 }
 
 /// Empty is an answer when the collection is there: an empty one, a filter

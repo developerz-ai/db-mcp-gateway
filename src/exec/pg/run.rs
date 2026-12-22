@@ -1,7 +1,7 @@
 //! Per-query transaction orchestration: open the transaction in the caller's
 //! access mode, tagged and under the DB-side `statement_timeout`; then arm
-//! the cancel guard, stream rows up to the budget, and commit, roll back
-//! (`dry_run`) or cancel.
+//! the cancel guard, stream rows up to the budget, and end it (see `ending`),
+//! all by the call's deadline.
 //!
 //! Every step here is a round trip the caller waits for, and against a target
 //! in another region they are all of its latency. A warm read costs five —
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use sqlx::{Connection, Executor, PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::Semaphore;
+use tokio::time::timeout_at;
 
 use crate::audit::drain::DetachedTasks;
 
@@ -20,9 +21,9 @@ use super::super::query::{ExecQuery, QueryParam};
 use super::super::sql_guard::Access;
 use super::cancel::{BackendTag, CancelOnDrop};
 use super::describe::{Described, Shape, describe_read};
-use super::error::{Origin, classify, classify_commit};
+use super::ending::Ending;
+use super::error::{Origin, classify};
 use super::stream::stream_rows;
-use super::truncate::roll_back_truncated;
 
 /// Postgres' own fallback for a locale that does not say.
 const DEFAULT_MONEY_DIGITS: u8 = 2;
@@ -48,6 +49,15 @@ pub(super) struct RunCtx<'a> {
     pub(super) tag: BackendTag,
     /// When it began to: the opening counts against the call's time.
     pub(super) started: Instant,
+    /// When the call's time is over.
+    pub(super) deadline: tokio::time::Instant,
+}
+
+/// What a call answers.
+pub(super) struct Answered {
+    pub(super) result: ExecResult,
+    /// The server confirmed that the transaction is over.
+    pub(super) ended: bool,
 }
 
 /// Open `query`'s transaction on `conn`: one message, so one round trip and
@@ -75,12 +85,13 @@ pub(super) async fn open_transaction<'c>(
     conn.begin_with(sqlx::AssertSqlSafe(opening)).await
 }
 
-/// Run `call` in `tx` and end it.
+/// Run `call` in `tx` and end it, both by `ctx.deadline`: what the call may
+/// say when that passes depends on which of the two it cut off.
 pub(super) async fn run_query(
-    tx: Transaction<'_, Postgres>,
+    mut tx: Transaction<'_, Postgres>,
     ctx: &RunCtx<'_>,
     call: Call<'_>,
-) -> Result<ExecResult, ExecError> {
+) -> Result<Answered, ExecError> {
     // A drop (agent disconnect) must cancel the backend running our query —
     // dropping `tx` alone won't stop it. The guard holds the *cancel* pool so
     // the cancel can always acquire, even when every connection in the query
@@ -90,34 +101,57 @@ pub(super) async fn run_query(
         ctx.tag.clone(),
         ctx.detached.clone(),
     );
-    // By the time this resolves — Ok OR Err — the backend has stopped
+    // By the time these resolve — Ok OR Err — the backend has stopped
     // executing our query, so we disarm before returning. The guard stays
-    // armed ONLY if this future is dropped while awaiting (agent disconnect
-    // / outer `tokio::time::timeout`): the one case where the backend is
-    // still running and must be cancelled.
-    let result = answer(tx, ctx, call).await;
-    cancel.disarm();
+    // armed ONLY if this future is dropped while awaiting (agent disconnect)
+    // or the deadline passes: the cases where the backend may still be
+    // running and must be cancelled.
+    let Ok(answered) = timeout_at(ctx.deadline, answer(&mut tx, ctx, call)).await else {
+        return Err(ExecError::Timeout);
+    };
+    let ended = match answered {
+        Ok((result, ending)) => {
+            let ended = timeout_at(ctx.deadline, ending.run(tx, ctx, call.query)).await;
+            if ended.is_ok() {
+                cancel.disarm();
+            }
+            ended
+                .unwrap_or_else(|_elapsed| ending.unanswered(ctx, call.query))
+                .map(|ended| Answered {
+                    result: ExecResult {
+                        elapsed_ms: ctx.started.elapsed().as_millis() as u64,
+                        ..result
+                    },
+                    ended,
+                })
+        }
+        Err(err) => {
+            cancel.disarm();
+            Err(err)
+        }
+    };
     let budget_ms = effective_timeout_ms(call.query.statement_timeout_ms);
-    result.map_err(|err| cancelled_before_budget(err, ctx.started.elapsed(), budget_ms))
+    ended.map_err(|err| cancelled_before_budget(err, ctx.started.elapsed(), budget_ms))
 }
 
 /// A read whose columns the caller chose is described first (see
 /// [`describe`](super::describe)): when a column's type has no binary form
 /// the driver can take, the text-cast statement runs instead of it — once.
+/// What it answers, and how its transaction is to end.
 async fn answer(
-    mut tx: Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Postgres>,
     ctx: &RunCtx<'_>,
     call: Call<'_>,
-) -> Result<ExecResult, ExecError> {
+) -> Result<(ExecResult, Ending), ExecError> {
     let Call { query, params, .. } = call;
     let origin = &ctx.origin;
     let reads = query.access == Access::ReadOnly;
     let mut described = match (reads, call.shape) {
-        (true, Shape::Asked) => Some(describe_read(&mut tx, query, params, origin).await?),
+        (true, Shape::Asked) => Some(describe_read(tx, query, params, origin).await?),
         (true, Shape::Known) | (false, _) => None,
     };
     let money_digits = if may_return_money(call, described.as_ref()) {
-        money_digits(&mut tx, origin).await?
+        money_digits(tx, origin).await?
     } else {
         DEFAULT_MONEY_DIGITS
     };
@@ -126,51 +160,36 @@ async fn answer(
         .and_then(|described| described.recast.as_deref())
         .unwrap_or(query.sql);
     let to_run = ExecQuery { sql, ..*query };
-    let collected = stream_rows(
-        &mut tx,
-        &to_run,
-        params,
-        origin,
-        ctx.large_rows,
-        money_digits,
-    )
-    .await?;
+    let collected = stream_rows(tx, &to_run, params, origin, ctx.large_rows, money_digits).await?;
     // A zero-row read has no row to name its columns (#136): its description
     // does.
     let unnamed = reads && collected.columns.is_empty();
     if unnamed && described.is_none() {
-        described = Some(describe_read(&mut tx, query, params, origin).await?);
+        described = Some(describe_read(tx, query, params, origin).await?);
     }
     let (columns, column_types) = match described {
         Some(described) if unnamed => (described.columns, described.column_types),
         _ => (collected.columns, collected.column_types),
     };
-    if reads && collected.truncated {
-        roll_back_truncated(tx, collected.finished, ctx.cancel_pool, &ctx.tag).await;
+    let ending = if reads && collected.truncated {
+        Ending::Cut {
+            finished: collected.finished,
+        }
     } else if query.dry_run {
-        // The statement ran to completion; its effect is discarded. A failed
-        // rollback is an error: the change must not be reported as undone
-        // unless it was.
-        tx.rollback()
-            .await
-            .map_err(|e| classify(e, origin, query.sql))?;
+        Ending::DryRun
     } else {
-        // A write is never cut short: the stream was drained, so the
-        // statement completed, and it commits whether or not the `RETURNING`
-        // rows were truncated. A failed commit is an error — never success
-        // after a rollback.
-        tx.commit()
-            .await
-            .map_err(|e| classify_commit(e, query.access, origin, query.sql))?;
-    }
-    Ok(ExecResult {
+        Ending::Commit
+    };
+    let result = ExecResult {
         columns,
         column_types,
         rows: collected.rows,
         truncated: collected.truncated,
-        elapsed_ms: ctx.started.elapsed().as_millis() as u64,
+        // Known once the transaction has ended.
+        elapsed_ms: 0,
         rows_affected: (!reads).then_some(collected.rows_affected),
-    })
+    };
+    Ok((result, ending))
 }
 
 /// Whether a `money` value may come back. A read's description says; a write

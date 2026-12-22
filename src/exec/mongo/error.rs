@@ -28,14 +28,21 @@ const UNAUTHORIZED: i32 = 13;
 const INTERRUPTED: i32 = 11601;
 
 /// Replies about the server's own state — unreachable members, a shutdown,
-/// an election under way — which no change to the command can fix.
+/// an election under way, a cursor that went between two of its batches —
+/// which no change to the command can fix. The driver's own list of what a
+/// read may be repeated after is among them.
 const SERVER_STATE: &[i32] = &[
     6,     // HostUnreachable
     7,     // HostNotFound
+    43,    // CursorNotFound
     89,    // NetworkTimeout
     91,    // ShutdownInProgress
     133,   // FailedToSatisfyReadPreference
+    134,   // ReadConcernMajorityNotAvailableYet
+    136,   // CappedPositionLost
+    175,   // QueryPlanKilled: an index or the collection was dropped meanwhile
     189,   // PrimarySteppedDown
+    262,   // ExceededTimeLimit
     9001,  // SocketException
     10107, // NotWritablePrimary
     11600, // InterruptedAtShutdown

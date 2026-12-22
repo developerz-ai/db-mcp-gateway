@@ -85,12 +85,6 @@ pub(super) fn shape_fetched(
             truncated: true,
             ..shape_reply(shape, reply, row_limit)?
         }),
-        // Only single-value commands (shape `value`) answer `TooLarge`.
-        Fetched::TooLarge => Ok(Shaped {
-            columns: vec!["value".to_string()],
-            rows: Vec::new(),
-            truncated: true,
-        }),
     }
 }
 

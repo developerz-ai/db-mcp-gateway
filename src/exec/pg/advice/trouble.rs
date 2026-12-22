@@ -85,13 +85,15 @@ impl Trouble {
             Self::NoRelation { schema, name } => lookup::relations(schema.as_deref(), name),
             Self::NotInFrom { .. } => Vec::new(),
             Self::NoColumn { .. } | Self::Ambiguous { .. } => columns().into_iter().collect(),
-            Self::NoFunction { name, arguments } => {
-                let mut asked = lookup::functions(name);
-                if !arguments.names.is_empty() {
-                    asked.extend(columns());
-                }
-                asked
-            }
+            // The answers most likely to be of use come first.
+            Self::NoFunction { name, arguments } => [
+                lookup::signatures(name),
+                columns().filter(|_| !arguments.names.is_empty()),
+                lookup::functions(name),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             Self::Mismatch(operands) | Self::BadLiteral(operands) => {
                 let asked = columns().filter(|_| !operands.names.is_empty());
                 asked.into_iter().collect()

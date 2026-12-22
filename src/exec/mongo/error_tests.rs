@@ -115,7 +115,11 @@ async fn classified(code: i32) -> ExecError {
 /// `syntax_error`, an agent rewrites a query that was right.
 #[tokio::test]
 async fn replies_about_the_servers_state_are_unavailable() {
-    for code in [91, 189, 10107, 11600, 11602, 13435, 13436] {
+    // What the driver itself repeats a read after (`RETRYABLE_READ_CODES`),
+    // then what a cursor answers that went between two batches.
+    for code in [
+        11600, 11602, 10107, 13435, 13436, 189, 91, 7, 6, 89, 9001, 134, 262, 43, 136, 175,
+    ] {
         let mapped = classified(code).await;
         assert!(
             matches!(mapped, ExecError::Unavailable),

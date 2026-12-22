@@ -15,8 +15,9 @@ use std::fmt;
 /// messages are one line, so this only bounds a pathological echo of input.
 const MAX_MESSAGE_CHARS: usize = 512;
 
-/// Longest advice kept beside a rejection: a table's columns, by name.
-const MAX_ADVICE_CHARS: usize = 2_048;
+/// Longest advice kept beside a rejection, in bytes. What makes it keeps its
+/// lists well within.
+const MAX_ADVICE: usize = 4_096;
 
 /// Stand-in for the configured role name inside a server message.
 const ROLE_PLACEHOLDER: &str = "\"<role>\"";
@@ -103,13 +104,21 @@ impl DbRejection {
         self
     }
 
-    /// The gateway's own `advice`, behind whatever hint the server gave.
-    pub(crate) fn with_advice(mut self, advice: &str, role: &str) -> Self {
-        if !advice.is_empty() {
-            let advice = redact_role(advice, role, MAX_ADVICE_CHARS);
+    /// The gateway's own `advice`, behind whatever hint the server gave: each
+    /// sentence whole or not at all, since half a name reads as another one.
+    pub(crate) fn with_advice(mut self, advice: &[String], role: &str) -> Self {
+        let mut told = String::new();
+        for sentence in advice {
+            let sentence = redact_role(sentence, role, usize::MAX);
+            if told.len() + sentence.len() <= MAX_ADVICE {
+                told.push_str(if told.is_empty() { "" } else { "; " });
+                told.push_str(&sentence);
+            }
+        }
+        if !told.is_empty() {
             self.hint = Some(match self.hint {
-                Some(hint) => format!("{hint} {advice}"),
-                None => advice,
+                Some(hint) => format!("{hint} {told}"),
+                None => told,
             });
         }
         self
@@ -252,13 +261,19 @@ mod tests {
 
     #[test]
     fn advice_follows_the_servers_hint_with_the_role_redacted() {
-        let r = DbRejection::new("42883", "m", "app").with_advice(r#"a "app""#, "app");
-        assert_eq!(r.hint(), Some(r#"a "<role>""#));
-        let r = DbRejection::new("42883", "m", "app")
-            .with_hint(Some("Cast it."), "app")
-            .with_advice("x is uuid", "app")
-            .with_advice("", "app");
-        assert_eq!(r.hint(), Some("Cast it. x is uuid"));
+        let told = |advice: &[&str]| {
+            let advice: Vec<String> = advice.iter().map(|text| (*text).to_owned()).collect();
+            let r = DbRejection::new("42883", "m", "app").with_hint(Some("Cast it."), "app");
+            r.with_advice(&advice, "app").hint().map(str::to_owned)
+        };
+        assert_eq!(told(&[]).as_deref(), Some("Cast it."));
+        assert_eq!(
+            told(&[r#"a "app""#, "x is uuid"]).as_deref(),
+            Some(r#"Cast it. a "<role>"; x is uuid"#)
+        );
+        // Too long, it is left out and not cut, which could be in a name.
+        let long = "customer_id, ".repeat(MAX_ADVICE / 10);
+        assert_eq!(told(&["a", &long, "b"]).as_deref(), Some("Cast it. a; b"));
     }
 
     #[test]
