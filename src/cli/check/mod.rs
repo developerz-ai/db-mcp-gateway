@@ -16,7 +16,9 @@ mod warnings;
 use std::io::Read as _;
 use std::path::Path;
 
-use db_mcp_gateway::config::{ConfigFile, ConfigFileError, ConfigLoadError, Ready, Secrets};
+use db_mcp_gateway::config::{
+    ConfigFile, ConfigFileError, ConfigLoadError, Ready, Secrets, shown_path,
+};
 use serde::Serialize;
 
 pub use budget::{cancel_pool_size, server_budget};
@@ -58,7 +60,7 @@ fn check(args: &CheckArgs) -> Result<Report, CliError> {
     let mut report = Report {
         gateway_version: env!("CARGO_PKG_VERSION"),
         git_sha: crate::startup::git_sha(),
-        config: args.config.display().to_string(),
+        config: shown_path(&args.config),
         valid: false,
         secrets_resolved: false,
         errors: Vec::new(),
@@ -141,5 +143,45 @@ fn env_errors() -> impl Iterator<Item = String> {
 fn print_lines(label: &str, lines: &[String]) {
     for line in lines {
         println!("{label}: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// As a server, a database, or the file itself, there or not.
+    #[test]
+    fn a_token_pasted_as_a_name_is_not_in_the_report() {
+        let token = format!("dbmcp_svc_{}", "0123456789abcdef".repeat(4));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(&token);
+        let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+        let yaml = format!(
+            "servers:
+  - name: {token}
+    kind: postgres
+    host: h
+    databases: [{{ name: {token}, role: ro, password: '${{ENV:PW}}' }}]
+  - name: {token}2
+    kind: kubernetes
+    host: h
+    kubernetes: {{ ca_file: {ca}, token_file: /t }}
+"
+        );
+        std::fs::write(&file, yaml).unwrap();
+        for (config, refs) in [(file, 2), (PathBuf::from(&token), 0)] {
+            let report = check(&CheckArgs {
+                config,
+                no_secrets: true,
+                json: true,
+            });
+            let report = report.unwrap();
+            assert_eq!(report.secret_refs.len(), refs, "{:?}", report.errors);
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(!json.contains(&token), "{json}");
+        }
     }
 }

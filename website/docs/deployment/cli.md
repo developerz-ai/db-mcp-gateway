@@ -30,7 +30,7 @@ Parses and validates the file and reports the errors together, not just the firs
 
 - every `${ENV:…}` / `${FILE:…}` reference resolves; a failure names its site — `servers[prod].databases[app].write_password (write tier)`, `service_accounts[ci-bot].tokens[0]`;
 - every service token is one `mint-service-token` makes, and no two are the same;
-- `PERMISSIONS_DB_DSN` is set, with `permissions_store.driver: mysql`;
+- `PERMISSIONS_DB_DSN` is set and parses, with `permissions_store.driver: mysql`;
 - the `ca_file` of every `logging.stream` syslog sink holds a CA.
 
 `--no-secrets` leaves out the first three, which need a secret's value, and says so, so a CI job can validate the committed YAML with none of the production secrets. Exit `0` when there is no error (warnings allowed), `1` otherwise.

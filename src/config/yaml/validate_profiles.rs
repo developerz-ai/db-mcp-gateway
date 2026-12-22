@@ -20,9 +20,10 @@ pub(super) fn validate_except(
     }
     if grant.database != "*" {
         return Err(invalid(format!(
-            "permission {subject} grant on `{}`/`{}` sets `except:`, which only applies \
+            "permission {subject} grant on {}/{} sets `except:`, which only applies \
              to `database: \"*\"`",
-            grant.server, grant.database
+            Name(&grant.server),
+            Name(&grant.database)
         )));
     }
     for name in &grant.except {
@@ -32,8 +33,8 @@ pub(super) fn validate_except(
             .any(|s| s.databases.iter().any(|d| d.name == *name));
         if !declared {
             return Err(invalid(format!(
-                "permission {subject} grant on `{}` excepts unknown database {}",
-                grant.server,
+                "permission {subject} grant on {} excepts unknown database {}",
+                Name(&grant.server),
                 Name(name)
             )));
         }
@@ -49,16 +50,18 @@ pub(super) fn validate_connect_name(server: &Server, db: &Database) -> Result<()
     };
     if server.kind == ServerKind::Redis {
         return Err(invalid(format!(
-            "database `{}` in redis server `{}` sets `connect_name`; a redis database \
+            "database {} in redis server {} sets `connect_name`; a redis database \
              is addressed by its index `name` — remove it",
-            db.name, server.name
+            Name(&db.name),
+            Name(&server.name)
         )));
     }
     if connect_name.trim().is_empty() {
         return Err(invalid(format!(
-            "database `{}` in server `{}` has empty `connect_name`; omit it to connect \
+            "database {} in server {} has empty `connect_name`; omit it to connect \
              to `name`",
-            db.name, server.name
+            Name(&db.name),
+            Name(&server.name)
         )));
     }
     Ok(())

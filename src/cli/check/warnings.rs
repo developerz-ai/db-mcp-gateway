@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use db_mcp_gateway::config::{Action, ConfigFile, Password, ServerKind, Tls};
+use db_mcp_gateway::config::{Action, ConfigFile, Password, ServerKind, Tls, shown};
 
 use super::env_names::{GATEWAY_ENV_PREFIXES, KNOWN_ENV};
 
@@ -26,12 +26,12 @@ pub fn tls_warnings(config: &ConfigFile) -> Vec<String> {
             (ServerKind::Postgres, Tls::Required) => Some(format!(
                 "server `{}`: target TLS is encrypted but the server certificate is NOT verified \
                  (set `tls: verify_full`)",
-                server.name
+                shown(&server.name)
             )),
             (_, Tls::Insecure) => Some(format!(
                 "server `{}`: target TLS is disabled; credentials and results cross the network \
                  in plaintext",
-                server.name
+                shown(&server.name)
             )),
             _ => None,
         })

@@ -78,6 +78,26 @@ fn boot_and_the_check_refuse_the_same() {
     }
 }
 
+/// The CA is a pipe nobody writes to: reading it would keep boot from ever
+/// saying what it refused before.
+#[test]
+fn boot_takes_no_step_after_one_it_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("ca.pem");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let yaml = accounts(&[("bot", "${ENV:READY_TEST_UNSET}")])
+        + &format!(
+            "logging: {{ stream: [{}] }}\n",
+            tls_sink(&pipe.display().to_string())
+        );
+    let (done, refused) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(Ready::of(config(&yaml)).err()));
+    let refused = refused.recv_timeout(std::time::Duration::from_secs(20));
+    let refused = refused.expect("boot does not wait").expect("refused");
+    assert!(refused.is_unresolved_secret(), "{refused:?}");
+}
+
 /// One run shows all of it, and a token that does not resolve only once.
 #[test]
 fn the_check_reports_every_step_and_leaves_out_what_needs_a_secret() {

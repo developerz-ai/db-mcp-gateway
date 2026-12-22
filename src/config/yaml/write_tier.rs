@@ -7,6 +7,7 @@
 //! the SQL guard.
 
 use crate::config::schema::{Action, Database, Grant, Server, ServerKind, Subject};
+use crate::config::shown::Name;
 
 use super::ConfigFileError;
 use super::roles::{reject_superuser_role, validate_role};
@@ -14,7 +15,13 @@ use super::roles::{reject_superuser_role, validate_role};
 /// `write_role` and `write_password` come as a pair, on postgres only, and
 /// the write role is never the read role.
 pub(super) fn validate_write_role(db: &Database, server: &Server) -> Result<(), ConfigFileError> {
-    let where_ = || format!("database `{}` in server `{}`", db.name, server.name);
+    let where_ = || {
+        format!(
+            "database {} in server {}",
+            Name(&db.name),
+            Name(&server.name)
+        )
+    };
     let role = match (&db.write_role, &db.write_password) {
         (None, None) => return Ok(()),
         (Some(role), Some(_)) => role,
@@ -78,10 +85,11 @@ pub(super) fn validate_write_grant(
     match read_only {
         None => Ok(()),
         Some((server, db)) => Err(invalid(format!(
-            "permission {subject} grants `query_write` on database `{}` of \
-             server `{}`, which has no `write_role`; add `write_role` + \
+            "permission {subject} grants `query_write` on database {} of \
+             server {}, which has no `write_role`; add `write_role` + \
              `write_password` or narrow the grant",
-            db.name, server.name
+            Name(&db.name),
+            Name(&server.name)
         ))),
     }
 }

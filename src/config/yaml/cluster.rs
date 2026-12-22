@@ -20,8 +20,8 @@ pub(super) fn validate_kubernetes(server: &Server) -> Result<(), ConfigFileError
     };
     let fail = |what: String| {
         Err(invalid(format!(
-            "kubernetes server `{}`: {what}",
-            server.name
+            "kubernetes server {}: {what}",
+            Name(&server.name)
         )))
     };
     if crate::exec::k8s::base_url(server).is_err() {
@@ -108,7 +108,7 @@ pub(super) fn validate_shared_backends(servers: &[Server], faults: &mut Faults) 
         };
         let names: Vec<String> = members
             .iter()
-            .map(|(index, _)| format!("`{}`", servers[*index].name))
+            .map(|(index, _)| Name(&servers[*index].name).to_string())
             .collect();
         let shared = invalid(format!(
             "kubernetes servers {} share one `{field}_url`: {what}; give each a \
@@ -181,11 +181,12 @@ fn bad_reference(target: &KubernetesTarget) -> Option<String> {
         })
 }
 
-/// One grant of an action [`Action::is_named_only`] covers.
+/// One grant of an action [`Action::is_named_only`] covers. `servers` is `None`
+/// for an expired one, whose cluster may be gone.
 pub(super) fn validate_named_grant(
     subject: &Subject,
     grant: &Grant,
-    servers: &[Server],
+    servers: Option<&[Server]>,
 ) -> Result<(), ConfigFileError> {
     let action = grant.action.as_str();
     let fail = |what: String| {
@@ -196,22 +197,24 @@ pub(super) fn validate_named_grant(
     if grant.server == "*" {
         return fail("must name one server; a wildcard never covers it".into());
     }
-    let Some(server) = servers.iter().find(|s| s.name == grant.server) else {
-        return fail(format!("names unknown server {}", Name(&grant.server)));
-    };
-    if server.kind != ServerKind::Kubernetes {
-        return fail(format!(
-            "on `{}` is refused: the action applies to kubernetes servers only",
-            server.name
-        ));
+    if let Some(servers) = servers {
+        let Some(server) = servers.iter().find(|s| s.name == grant.server) else {
+            return fail(format!("names unknown server {}", Name(&grant.server)));
+        };
+        if server.kind != ServerKind::Kubernetes {
+            return fail(format!(
+                "on {} is refused: the action applies to kubernetes servers only",
+                Name(&server.name)
+            ));
+        }
     }
     if !grant.except.is_empty() {
         return fail("does not take `except:`".into());
     }
     let Some(scope) = &grant.scope else {
         return fail(format!(
-            "on `{}` needs a `scope:` (`cluster_wide` or `{{ namespaces: [..] }}`)",
-            server.name
+            "on {} needs a `scope:` (`cluster_wide` or `{{ namespaces: [..] }}`)",
+            Name(&grant.server)
         ));
     };
     if !grant.database.is_empty() {
@@ -247,9 +250,9 @@ pub(super) fn validate_database_grant(
         .any(|s| s.name == grant.server && s.kind == ServerKind::Kubernetes);
     if on_cluster {
         return Err(invalid(format!(
-            "permission {subject} grants `{action}` on kubernetes server `{}`, which has no \
+            "permission {subject} grants `{action}` on kubernetes server {}, which has no \
              databases",
-            grant.server
+            Name(&grant.server)
         )));
     }
     Ok(())

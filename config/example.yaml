@@ -124,8 +124,9 @@ servers:
   # the defaults of every database below it, so an entry may be a bare name.
   # `connect_name` is the database's real name when `name` (what grants, tools
   # and the audit log say) differs; `auth_database` is where the role lives when
-  # that is not the database itself. `tls_ca_file` replaces the system roots,
-  # needs `tls: verify_full`, and is read at boot.
+  # that is not the database itself. `tls_ca_file` replaces the system roots and
+  # needs `tls: verify_full`. MongoDB reads it when the database's pool opens:
+  # boot only warns of one without a usable certificate, `--check` fails on it.
   # - name: documents
   #   kind: mongo
   #   description: "Product catalogue"

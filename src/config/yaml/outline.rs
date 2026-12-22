@@ -7,6 +7,8 @@ use std::path::Path;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_saphyr::{Location, Spanned};
 
+use crate::config::shown_path;
+
 use super::non_leaking_options;
 
 /// The item of the file a failure is about, by its index in each list.
@@ -83,8 +85,8 @@ impl Outline {
         });
         let at = key.or_else(|| item?.at);
         match at.filter(|at| *at != Location::UNKNOWN) {
-            Some(at) => format!("{}:{}:{}", path.display(), at.line(), at.column()),
-            None => path.display().to_string(),
+            Some(at) => format!("{}:{}:{}", shown_path(path), at.line(), at.column()),
+            None => shown_path(path),
         }
     }
 
