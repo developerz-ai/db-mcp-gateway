@@ -24,8 +24,8 @@
 # new slot starts with the dependencies another build here already compiled. One
 # run per slot at a time (flock): pass --slot to run beside another agent
 # (default: default).
-# A slot unused for two days, or for an hour when less than 20 GB of disk is
-# free, is deleted by the next run of any slot.
+# A slot unused for six hours, or for one when less than 40 GB of disk is free, is
+# deleted by the next run of any slot; `bin/dev clean` does it at once.
 set -euo pipefail
 # Relative paths name files from where you ran it, like any other tool.
 prefix=$(git rev-parse --show-prefix)
@@ -93,6 +93,8 @@ export DBMCP_COMPOSE_FILE=$root/docker-compose.dev.yml
 . bin/lib/queue.sh
 # shellcheck source=bin/lib/report.sh
 . bin/lib/report.sh
+# shellcheck source=bin/lib/disk.sh
+. bin/lib/disk.sh
 slots=$root/target/snapshot
 base=$slots/$slot
 tree=$base/tree
@@ -195,11 +197,14 @@ slot_git index "$tree" clean -ffdxq
 # Cargo keeps each compiled dependency in a directory of its own
 # (debug/build/<package>/<hash>), named the same in every checkout and written
 # once, its fingerprint/*.json last. So the finished ones of any other build
-# directory can be copied, even while that build runs. From one donor only: two
+# directory can be used, even while that build runs. From one donor only: two
 # builds of one crate may not link together. The gateway's own crate is left
-# out, its files here are newer than any copy. sccache does not do this: a crate
-# that includes a file its build script wrote (serde_core) embeds the target
-# path, so it and everything above it misses in every new directory.
+# out, its files here are newer than any copy. The libraries, 97% of the 1.7 GB,
+# are hard links: rustc and the linker replace such a file, they never write into
+# one. The rest is copied, a build script does write into its files. sccache does
+# not do this: a crate that includes a file its build script wrote (serde_core)
+# embeds the target path, so it and everything above it misses in every new
+# directory.
 finished_units() {
   (cd "$1" && find debug/build -mindepth 4 -maxdepth 4 -path '*/fingerprint/*.json' \
     ! -path 'debug/build/db-mcp-gateway/*' -printf '%h\n' 2>/dev/null) | sed 's,/fingerprint$,,' | sort -u
@@ -212,11 +217,13 @@ seed_dependencies() {
     if (( count > most )); then most=$count donor=$dir; fi
   done
   [[ -n $donor ]] || return 0
-  echo "snapshot-check: new slot, copying $most compiled dependencies from ${donor#"$root"/}"
+  echo "snapshot-check: new slot, taking $most compiled dependencies from ${donor#"$root"/}"
   rm -rf "$base/seed"
   mkdir -p "$base/seed"
-  # A copy that fails costs a cold build, never a wrong one.
-  if (cd "$donor" && finished_units "$donor" | xargs -d '\n' cp -a --parents -t "$base/seed"); then
+  # One that fails costs a cold build, never a wrong one.
+  if (cd "$donor" && finished_units "$donor" | xargs -d '\n' cp -al --parents -t "$base/seed") \
+    && (cd "$base/seed" && find debug -type f ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.so' -print0) \
+      | (cd "$donor" && xargs -0r cp -a --parents --remove-destination -t "$base/seed"); then
     mv "$base/seed" "$base/target"
   else
     rm -rf "$base/seed"
@@ -224,20 +231,26 @@ seed_dependencies() {
 }
 [[ -d $base/target ]] || seed_dependencies
 
-# Bound the disk: a slot costs 3-5 GB. The lock file's date is the slot's last
-# use, and it outlives the slot: a waiter may have it open.
+# Bound the disk. Without debug info the gateway's own builds take a fifth less of
+# it, and less CPU. A failing test still names file and line, only the frames of
+# RUST_BACKTRACE lose theirs; the dependencies are built without it everywhere.
+export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-false}
+# Another profile, dependency set or toolchain gives every target of the gateway
+# a new name, and cargo never deletes what it built under the old one: 2.4 GB
+# each time. `cargo clean` wants the tag cargo puts into a directory it made
+# itself, a seeded one has none.
+generation="debug=$CARGO_PROFILE_DEV_DEBUG $(slot_git index "$tree" ls-files -s -- Cargo.toml Cargo.lock rust-toolchain.toml)"
+built=$(cat "$base/generation" 2>/dev/null) || built=$generation
+if [[ -d $base/target && $built != "$generation" ]]; then
+  echo 'Signature: 8a477f597d28d172789f06886806bc55' > "$base/target/CACHEDIR.TAG"
+  (cd "$tree" && cargo clean --quiet --offline -p db-mcp-gateway --target-dir "$base/target") \
+    || echo "snapshot-check: the slot's builds for other dependencies stay on the disk" >&2
+fi
+echo "$generation" > "$base/generation"
 touch "$base/lock"
-unused=(-mtime +1)
-free_gb=$(df -Pk "$slots" | awk 'NR == 2 { print int($4 / 1048576) }')
-(( ${free_gb:-99} >= 20 )) || unused=(-mmin +60)
-for old in "$slots"/*/; do
-  [[ -n $(find "$old" -maxdepth 1 -name lock "${unused[@]}") && -d $old/tree ]] || continue
-  (
-    exec 6>>"$old/lock"
-    flock -n 6 && echo "snapshot-check: deleting the idle slot $(basename "$old")" \
-      && rm -rf "${old:?}"/{tree,target,objects,index,overlay}
-  ) || true
-done
+idle=360
+(( $(disk_free_gb) >= 40 )) || idle=60
+disk_idle_slots "$idle"
 
 export CARGO_TARGET_DIR=$base/target CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 # The slot's build directory is private, so its own compile needs no turn on

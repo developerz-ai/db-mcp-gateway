@@ -22,7 +22,7 @@ cp -r bin/lib "$repo/bin/"
 cat > "$work/tools/cargo" <<'CARGO'
 #!/usr/bin/env bash
 if [[ " $* " != *' --message-format=json '* ]]; then
-  { printf '%s %s\n' "${0##*/}" "$*"; echo "cwd=$PWD target=$CARGO_TARGET_DIR"; } >> "$CALLS"
+  { printf '%s %s\n' "${0##*/}" "$*"; echo "cwd=$PWD target=${CARGO_TARGET_DIR:-}"; } >> "$CALLS"
   exit
 fi
 args=$*
@@ -181,22 +181,43 @@ unset UNCOMPILED
 git_ rm -rq --cached tests && git_ commit -qm no-tests && rm -r "$repo/tests"
 
 # A new slot takes finished dependency units from another build directory, and
-# nothing else: not an unfinished unit, not the gateway's own crate.
-unit() { mkdir -p "$1/$2/fingerprint" "$1/$2/out"; echo "$2" > "$1/$2/out/lib"; }
+# nothing else: not an unfinished unit, not the gateway's own crate. Libraries
+# are the donor's files, on the disk once; what a build script may write into is
+# a file of the slot's own.
+unit() { mkdir -p "$1/$2/fingerprint" "$1/$2/out"; echo "$2" | tee "$1/$2/out/lib.rlib" > "$1/$2/out/generated.rs"; }
 donor=$repo/target/debug/build
 unit "$donor" serde/aaa; echo '{}' > "$donor/serde/aaa/fingerprint/lib-serde.json"
 unit "$donor" half/bbb
 unit "$donor" db-mcp-gateway/ccc; echo '{}' > "$donor/db-mcp-gateway/ccc/fingerprint/lib.json"
 snap --slot seeded src/new.rs -- true || fail "seeding failed: $(<"$work/out")"
-grep -qF 'copying 1 compiled dependencies from target' "$work/out" || fail "seed not announced: $(<"$work/out")"
+grep -qF 'taking 1 compiled dependencies from target' "$work/out" || fail "seed not announced: $(<"$work/out")"
 [[ $(cd "$repo/target/snapshot/seeded/target/debug/build" && echo */*) == serde/aaa ]] || fail 'wrong units seeded'
-snap --slot seeded src/new.rs -- true && ! grep -qF copying "$work/out" || fail 'an existing slot was seeded again'
+unit=serde/aaa/out seeded=$repo/target/snapshot/seeded/target/debug/build
+[[ $seeded/$unit/lib.rlib -ef $donor/$unit/lib.rlib ]] || fail 'a library was copied, not linked'
+[[ ! $seeded/$unit/generated.rs -ef $donor/$unit/generated.rs && $(<"$seeded/$unit/generated.rs") == serde/aaa ]] \
+  || fail 'a file a build script writes is shared with the donor'
+snap --slot seeded src/new.rs -- true && ! grep -qF 'new slot' "$work/out" || fail 'an existing slot was seeded again'
 
-# A slot unused for two days is deleted, unless a run holds it.
+# Another dependency set renames every target of the gateway: what was built
+# under the old names goes, once.
+cleans() { grep -c '^cargo clean ' "$work/calls" || true; }
+[[ $(cleans) == 0 ]] || fail 'the builds were deleted for the same dependencies'
+echo new > "$repo/Cargo.lock"
+snap --slot seeded Cargo.lock -- true || fail "the run after new dependencies failed: $(<"$work/out")"
+grep -qxF "cargo clean --quiet --offline -p db-mcp-gateway --target-dir $repo/target/snapshot/seeded/target" "$work/calls" \
+  || fail "old builds stay: $(<"$work/calls")"
+snap --slot seeded Cargo.lock -- true && [[ $(cleans) == 0 ]] || fail 'the builds were deleted again'
+rm "$repo/Cargo.lock"
+CARGO_PROFILE_DEV_DEBUG=full snap --slot seeded src/new.rs -- sh -c 'echo "debug=$CARGO_PROFILE_DEV_DEBUG"' || fail 'own debug setting failed'
+[[ $(cleans) == 1 && $(tail -1 "$work/out") == debug=full ]] || fail "another profile: $(<"$work/out")"
+snap --slot seeded src/new.rs -- sh -c 'echo "debug=$CARGO_PROFILE_DEV_DEBUG"' && [[ $(tail -1 "$work/out") == debug=false ]] \
+  || fail "a slot builds debug info: $(tail -1 "$work/out")"
+
+# A slot unused for six hours is deleted, unless a run holds it.
 snap --slot old src/new.rs -- true && snap --slot held src/new.rs -- true
-touch -d '3 days ago' "$repo/target/snapshot/"{old,held}/lock
+touch -d '7 hours ago' "$repo/target/snapshot/"{old,held}/lock
 exec 5>>"$repo/target/snapshot/held/lock"
-touch -d '3 days ago' "$repo/target/snapshot/held/lock"
+touch -d '7 hours ago' "$repo/target/snapshot/held/lock"
 flock 5
 snap src/mine.rs -- true || fail "pruning run failed: $(<"$work/out")"
 exec 5>&-
@@ -204,9 +225,10 @@ exec 5>&-
 [[ -e $repo/target/snapshot/held/tree && -e $repo/target/snapshot/seeded/tree ]] || fail 'a slot in use, or a recent one, was deleted'
 # A nearly full disk shortens that to an hour.
 touch -d '2 hours ago' "$repo/target/snapshot/seeded/lock"
+disk() { printf '#!/usr/bin/env bash\necho header\necho "/dev/x 100 90 %s 90%% /"\n' "$(($1 * 1048576))" > "$work/tools/df"; chmod +x "$work/tools/df"; }
+disk 41
 snap src/mine.rs -- true && [[ -e $repo/target/snapshot/seeded/tree ]] || fail 'a slot used today was deleted with disk to spare'
-printf '#!/usr/bin/env bash\necho header\necho "/dev/x 100 90 1048576 90%% /"\n' > "$work/tools/df"
-chmod +x "$work/tools/df"
+disk 39
 touch -d '2 hours ago' "$repo/target/snapshot/seeded/lock"
 snap src/mine.rs -- true && [[ ! -e $repo/target/snapshot/seeded/tree ]] || fail 'an idle slot survived a full disk'
 rm "$work/tools/df"
