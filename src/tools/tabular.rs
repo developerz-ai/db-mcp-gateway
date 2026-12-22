@@ -79,20 +79,20 @@ struct RowsPayload<'a, E> {
 }
 
 /// Success outcome for a row result sized by `shaping`, with the tool's own
-/// `extra` fields beside the shared ones. A read with no memory for its answer
-/// is refused; a write answers without its rows, since it has been made and
-/// must not read as failed.
+/// `extra` fields beside the shared ones. A call that changed nothing is
+/// refused when there is no memory for its answer. One that did, `committed`,
+/// answers without its rows, since it must not read as failed.
 pub(super) fn rows_outcome<E: Serialize>(
     id: Value,
     result: ExecResult,
     shaping: RowShaping,
+    committed: bool,
     extra: E,
 ) -> Outcome {
     let elapsed_ms = Some(i64::try_from(result.elapsed_ms).unwrap_or(i64::MAX));
     let memory = AnswerMemory::current();
-    let wrote = result.rows_affected.is_some();
     let refused = memory.as_ref().and_then(AnswerMemory::refused);
-    if let Some(full) = refused.filter(|_| !wrote) {
+    if let Some(full) = refused.filter(|_| !committed) {
         return no_memory(full, elapsed_ms);
     }
     let shape = |rows, truncated| {
@@ -105,7 +105,7 @@ pub(super) fn rows_outcome<E: Serialize>(
     if let Some(memory) = &memory
         && let Err(full) = memory.at_least(sizing.json_bytes)
     {
-        if !wrote {
+        if !committed {
             return no_memory(full, elapsed_ms);
         }
         (rows, sizing) = shape(Vec::new(), true);

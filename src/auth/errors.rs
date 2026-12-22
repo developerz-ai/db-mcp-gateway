@@ -6,6 +6,7 @@
 //! through logs and error responses.
 
 use super::oauth::StoreError;
+use crate::state::stall::is_connection_lost;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -104,8 +105,9 @@ impl From<StoreError> for AuthError {
 /// one statement.
 fn is_outage(err: &sqlx::Error) -> bool {
     match err {
-        sqlx::Error::Io(_)
-        | sqlx::Error::Tls(_)
+        // Also what a pooler in front of the server says for itself.
+        lost if is_connection_lost(lost) => true,
+        sqlx::Error::Tls(_)
         | sqlx::Error::PoolTimedOut
         | sqlx::Error::PoolClosed
         | sqlx::Error::WorkerCrashed => true,
@@ -114,10 +116,11 @@ fn is_outage(err: &sqlx::Error) -> bool {
     }
 }
 
-/// Connection failure (08), login refused (28), out of connections (53),
-/// shutdown or a statement cut short (57), and a standby mid-failover (25006).
+/// What the server says of itself on a connection it keeps, or as it refuses a
+/// new one: login refused (28), out of connections or memory (53), a statement
+/// cut short (57), a lock not free in time (55P03).
 fn is_outage_sqlstate(code: &str) -> bool {
-    matches!(code.get(..2), Some("08" | "28" | "53" | "57")) || code == "25006"
+    matches!(code.get(..2), Some("28" | "53" | "57")) || code == "55P03"
 }
 
 #[cfg(test)]
@@ -127,6 +130,7 @@ mod tests {
     use axum::response::IntoResponse;
 
     use super::*;
+    use crate::pg_error::tests::received;
     use crate::transport::app_state::offline_for_tests;
 
     async fn answer(err: AuthError) -> (StatusCode, serde_json::Value) {
@@ -184,16 +188,39 @@ mod tests {
                 AuthError::StateUnavailable
             ));
         }
-        for code in ["08006", "28P01", "53300", "57P01", "57P03", "25006"] {
-            assert!(is_outage_sqlstate(code), "{code}");
-        }
-        for code in ["23505", "25001", "42P01", "P0001", ""] {
-            assert!(!is_outage_sqlstate(code), "{code}");
-        }
         assert!(matches!(
             AuthError::from(sqlx::Error::RowNotFound),
             AuthError::State(_)
         ));
+    }
+
+    /// Off the wire, as the server sends it or a pooler in front of it.
+    #[tokio::test]
+    async fn an_outage_is_told_from_a_refused_statement_by_who_says_what() {
+        for (severity, code, from_the_server) in [
+            ("ERROR", "08006", true),
+            ("ERROR", "25006", true),
+            ("ERROR", "53300", true),
+            ("ERROR", "55P03", true),
+            ("ERROR", "57014", true),
+            ("FATAL", "28P01", true),
+            ("FATAL", "53300", true),
+            ("FATAL", "57P01", true),
+            ("FATAL", "57P03", true),
+            ("FATAL", "58000", false),
+            ("FATAL", "3D000", false),
+            ("FATAL", "28P01", false),
+        ] {
+            let err = AuthError::from(received(severity, code, from_the_server).await);
+            assert!(
+                matches!(err, AuthError::StateUnavailable),
+                "{severity} {code}: {err:?}"
+            );
+        }
+        for code in ["23505", "25001", "42P01", "58030", "P0001"] {
+            let err = AuthError::from(received("ERROR", code, true).await);
+            assert!(matches!(err, AuthError::State(_)), "{code}: {err:?}");
+        }
     }
 
     #[test]

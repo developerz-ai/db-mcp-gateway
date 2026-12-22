@@ -22,7 +22,7 @@ use super::cancel::{BackendTag, CancelOnDrop};
 use super::describe::{Described, Shape, describe_read};
 use super::error::{Origin, classify, classify_commit};
 use super::stream::stream_rows;
-use super::truncate::cancel_and_rollback;
+use super::truncate::roll_back_truncated;
 
 /// Postgres' own fallback for a locale that does not say.
 const DEFAULT_MONEY_DIGITS: u8 = 2;
@@ -46,7 +46,7 @@ pub(super) struct RunCtx<'a> {
     pub(super) large_rows: &'a Semaphore,
     /// The tag [`open_transaction`] opened the transaction with.
     pub(super) tag: BackendTag,
-    /// When it did.
+    /// When it began to: the opening counts against the call's time.
     pub(super) started: Instant,
 }
 
@@ -145,8 +145,8 @@ async fn answer(
         Some(described) if unnamed => (described.columns, described.column_types),
         _ => (collected.columns, collected.column_types),
     };
-    if !collected.finished {
-        cancel_and_rollback(tx, ctx.cancel_pool, &ctx.tag).await;
+    if reads && collected.truncated {
+        roll_back_truncated(tx, collected.finished, ctx.cancel_pool, &ctx.tag).await;
     } else if query.dry_run {
         // The statement ran to completion; its effect is discarded. A failed
         // rollback is an error: the change must not be reported as undone

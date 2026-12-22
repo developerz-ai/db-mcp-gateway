@@ -34,6 +34,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::blackhole_proxy::Proxy;
 use crate::common::audit::{DispatchSinks, latest_audit};
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::{state_pool, target_db_url};
@@ -81,9 +82,16 @@ async fn monitor() -> PgPool {
 
 /// An adapter and the set its detached cancels run on.
 async fn adapter() -> (Arc<PgAdapter>, DetachedTasks) {
+    adapter_at(pg_target::target_port()).await
+}
+
+/// [`adapter`], over whatever forwards `port` to the target.
+async fn adapter_at(port: u16) -> (Arc<PgAdapter>, DetachedTasks) {
     let cancels = DetachedTasks::new();
+    let mut target = pg_target::server();
+    target.port = port;
     let adapter = PgAdapter::open(
-        &pg_target::server(),
+        &target,
         &pg_target::database(),
         PoolSizing::default(),
         cancels.clone(),
@@ -95,6 +103,14 @@ async fn adapter() -> (Arc<PgAdapter>, DetachedTasks) {
 
 /// Run `sql` through `adapter` under [`STATEMENT_TIMEOUT`].
 async fn execute(adapter: &PgAdapter, sql: &str) -> Result<ExecResult, ExecError> {
+    execute_as(adapter, Uuid::new_v4(), sql).await
+}
+
+async fn execute_as(
+    adapter: &PgAdapter,
+    request_id: Uuid,
+    sql: &str,
+) -> Result<ExecResult, ExecError> {
     adapter
         .execute(ExecQuery {
             sql,
@@ -103,7 +119,7 @@ async fn execute(adapter: &PgAdapter, sql: &str) -> Result<ExecResult, ExecError
             row_limit: 1,
             access: Access::ReadOnly,
             dry_run: false,
-            request_id: Uuid::new_v4(),
+            request_id,
         })
         .await
 }
@@ -165,16 +181,21 @@ async fn assert_cancelled(monitor: &PgPool, marker: &str, cancels: &DetachedTask
         .drain(by.saturating_duration_since(Instant::now()))
         .await
         .expect("every cancel reached the server, none queued behind a stuck query");
+    let mut last_seen = Vec::new();
     loop {
-        let active = active_pids(monitor, marker, false).await;
+        let seen = tokio::time::timeout_at(by, active_pids(monitor, marker, false)).await;
+        // An answer that comes later shows nothing: by then the statement's
+        // own timeout may have ended it.
+        let Some(active) = seen.ok().filter(|_| Instant::now() < by) else {
+            panic!(
+                "backends {last_seen:?} not seen to stop in time: \
+                 pg_cancel_backend may not have fired (CancelOnDrop wiring broken)"
+            );
+        };
         if active.is_empty() {
             return;
         }
-        assert!(
-            Instant::now() < by,
-            "backends {active:?} still active after the abort: \
-             pg_cancel_backend may not have fired (CancelOnDrop wiring broken)"
-        );
+        last_seen = active;
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
@@ -368,4 +389,111 @@ async fn concurrent_aborts_do_not_queue_on_query_pool() {
     .await
     .expect("query pool serves the next caller after N aborted queries");
     assert_eq!(next.rows.len(), 1);
+}
+
+/// A cancel whose pool holds nothing but dead connections has this long: one
+/// short wait for all of them, and a login.
+const PAST_SILENCE: Duration = Duration::from_secs(3);
+
+/// A call asleep in the target behind a link that has gone silent, as a NAT or
+/// a firewall forgets connections: no byte passes any more and neither end is
+/// told. Gone with it are both connections of the cancel pool, idle by then.
+/// New connections go through.
+struct Silenced {
+    monitor: PgPool,
+    adapter: Arc<PgAdapter>,
+    cancels: DetachedTasks,
+    request_id: Uuid,
+    marker: String,
+    call: JoinHandle<Result<ExecResult, ExecError>>,
+    by: Instant,
+}
+
+impl Silenced {
+    async fn start(test: &str) -> Self {
+        let monitor = monitor().await;
+        let target = (pg_target::TARGET_HOST.to_string(), pg_target::target_port());
+        let link = Proxy::start(target).await;
+        let (adapter, cancels) = adapter_at(link.addr.port()).await;
+
+        // Side by side, so each opens a connection of its own.
+        let nobody = [Uuid::new_v4(), Uuid::new_v4()];
+        let cancelled = tokio::join!(
+            adapter.cancel_request(nobody[0]),
+            adapter.cancel_request(nobody[1])
+        );
+        assert!(matches!(cancelled, (Ok(false), Ok(false))), "{cancelled:?}");
+        let connections: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
+             AND (position($1 in query) > 0 OR position($2 in query) > 0)",
+        )
+        .bind(nobody[0].simple().to_string())
+        .bind(nobody[1].simple().to_string())
+        .fetch_one(&monitor)
+        .await
+        .expect("pg_stat_activity lookup");
+        assert_eq!(connections, 2, "the cancel pool is full");
+
+        let request_id = Uuid::new_v4();
+        let (marker, sql) = tagged_sleep(test);
+        let by = Instant::now() + CANCELLED_WITHIN;
+        let call = tokio::spawn({
+            let adapter = adapter.clone();
+            async move { execute_as(&adapter, request_id, &sql).await }
+        });
+        await_asleep(&monitor, &marker, 1, by).await;
+        // The pool pings a connection once more before it counts as idle, and
+        // nothing tells when it has.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        link.freeze_all();
+        Self {
+            monitor,
+            adapter,
+            cancels,
+            request_id,
+            marker,
+            call,
+            by,
+        }
+    }
+}
+
+/// The cancel of a dropped call does not wait for one dead connection after
+/// the other while the statement runs on.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_dropped_call_is_cancelled_past_silent_cancel_connections() {
+    let silenced = Silenced::start("silent-drop").await;
+    let dropped = Instant::now();
+    abort_all(vec![silenced.call]).await;
+    assert_cancelled(
+        &silenced.monitor,
+        &silenced.marker,
+        &silenced.cancels,
+        silenced.by,
+    )
+    .await;
+    let took = dropped.elapsed();
+    assert!(took < PAST_SILENCE, "the statement ran on for {took:?}");
+}
+
+/// Nor does `cancel_query`, which goes over the same pool.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn cancel_query_gets_past_silent_cancel_connections() {
+    let silenced = Silenced::start("silent-tool").await;
+    let asked = Instant::now();
+    let cancelled = silenced.adapter.cancel_request(silenced.request_id).await;
+    let took = asked.elapsed();
+    assert!(matches!(cancelled, Ok(true)), "{took:?}: {cancelled:?}");
+    assert!(took < PAST_SILENCE, "the cancel took {took:?}");
+    assert_cancelled(
+        &silenced.monitor,
+        &silenced.marker,
+        &silenced.cancels,
+        silenced.by,
+    )
+    .await;
+    // Its own link is silent too: it would wait for its answer until the end.
+    abort_all(vec![silenced.call]).await;
 }

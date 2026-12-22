@@ -104,10 +104,31 @@ async fn a_guessed_server_is_answered_with_the_callers_own() {
         let (code, body) = agent.call(None, tool, args).await;
         assert_eq!(code, "forbidden", "{tool}: {body}");
         let hint = body["hint"].as_str().unwrap();
-        for wanted in ["db (postgres: app)", "k (kubernetes)", "list_servers"] {
+        for wanted in ["db (postgres: app)", "k (kubernetes)", "whoami"] {
             assert!(hint.contains(wanted), "{tool} {wanted}: {hint}");
         }
         assert!(!body.to_string().contains("other"), "{tool}: {body}");
     }
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// `list_databases` shows no database that is open to `history_read` alone, so
+/// its refusal names the one tool that reads it, and does not lead back.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_history_grant_leads_to_the_history() {
+    let stub = stub().await;
+    let grant = "      - { server: db, database: app, action: history_read }\n";
+    let agent = booted(&stub, grant).await;
+    let (code, body) = agent
+        .call(None, "list_databases", json!({ "server": "db" }))
+        .await;
+    assert_eq!(code, "forbidden", "{body}");
+    let hint = body["hint"].as_str().unwrap();
+    let step = "history_read on app, which unlocks get_query_history";
+    assert!(hint.contains(step), "{hint}");
+    let there = json!({ "server": "db", "database": "app" });
+    let (code, body) = agent.call(None, "get_query_history", there).await;
+    assert_eq!(code, "ok", "{body}");
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }

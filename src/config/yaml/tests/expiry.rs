@@ -59,6 +59,47 @@ fn a_grant_ends_at_its_instant_for_every_reader() {
     assert_eq!(state(ends), (false, false, 0, 1));
 }
 
+/// Grants of one subject and action that end together: the warning tells them
+/// apart, by where they stand and by what they are on.
+#[test]
+fn each_expired_grant_is_named_by_its_place_and_target() {
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let yaml = format!(
+        "servers:
+  - {{ name: pg, kind: postgres, host: h, role: ro, password: x, databases: [app, billing] }}
+  - {{ name: k, kind: kubernetes, host: h, kubernetes: {{ ca_file: {ca}, token_file: /t }} }}
+permissions:
+  - group: ops
+  - group: agents
+    grants:
+      - {{ server: pg, database: app, action: query_read, expires_at: 2020-01-31T18:00:00Z }}
+      - {{ server: pg, database: '*', action: query_read }}
+      - {{ server: pg, database: billing, action: query_read, expires_at: 2020-01-31T18:00:00Z }}
+      - {{ server: k, action: mint, scope: {{ namespaces: [web, api] }}, expires_at: 2020-01-31T18:00:00Z }}
+      - {{ server: k, action: mint, scope: cluster_wide, expires_at: 2020-01-31T18:00:00Z }}
+"
+    );
+    let config = ConfigFile::from_yaml_str(&yaml).expect("old grants load");
+    let warnings = config.expired_grants(Utc::now());
+    let expected = [
+        ("permissions[1].grants[0]: ", "grant on `pg`/`app` expired"),
+        (
+            "permissions[1].grants[2]: ",
+            "grant on `pg`/`billing` expired",
+        ),
+        (
+            "permissions[1].grants[3]: ",
+            "`k` (namespaces `web`, `api`)",
+        ),
+        ("permissions[1].grants[4]: ", "`k` (cluster wide)"),
+    ];
+    assert_eq!(warnings.len(), expected.len(), "{warnings:#?}");
+    for (warning, (entry, target)) in warnings.iter().zip(expected) {
+        assert!(warning.starts_with(entry), "{entry}: {warning}");
+        assert!(warning.contains(target), "{target}: {warning}");
+    }
+}
+
 /// Time the file by the clock, not by who last deployed it: a config whose
 /// grant has run out still boots, and says so.
 #[test]

@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
+use crate::exec::ExecResult;
+use crate::exec::answer_memory::{AnswerBudget, MIN_ANSWER_MEMORY_BYTES};
 use crate::tools::audit_dispatch::{OutcomeCode, Reply, error_outcome};
 
 #[test]
@@ -29,6 +31,55 @@ fn a_rejected_write_is_not_called_indeterminate() {
         outcome.error_message.as_deref(),
         Some(ERROR_MESSAGES.sql_rejected)
     );
+}
+
+/// Without memory for its rows a write is a success that says not to send it
+/// again. A dry run was rolled back: refused like a read, to be sent again.
+#[tokio::test]
+async fn a_dry_run_without_memory_is_not_told_that_it_ran() {
+    let answer = async |dry_run| {
+        let budget = AnswerBudget::new(MIN_ANSWER_MEMORY_BYTES);
+        let memory = budget.call(&budget.share());
+        let others = budget.call(&budget.share());
+        others.hold(usize::MAX).expect("one full answer fits");
+        memory.hold(usize::MAX).expect("and so does another");
+        let third = budget.call(&budget.share());
+        assert!(third.hold(usize::MAX).is_err(), "no room for a third");
+        let result = ExecResult {
+            columns: vec!["note".into()],
+            column_types: Vec::new(),
+            rows: Vec::new(),
+            truncated: true,
+            elapsed_ms: 1,
+            rows_affected: Some(1),
+        };
+        let shaping = RowShaping {
+            limit: RowLimit {
+                effective: 10,
+                asked: 10,
+            },
+            caps: ByteCaps::default(),
+            kind: ServerKind::Postgres,
+        };
+        let id = Value::from(1);
+        third
+            .scope(async move { result_outcome(id, result, shaping, dry_run) })
+            .await
+    };
+    let rolled_back = answer(true).await;
+    assert_eq!(rolled_back.code, OutcomeCode::Unavailable);
+    assert!(
+        matches!(rolled_back.reply, Reply::Overloaded(_)),
+        "{:?}",
+        rolled_back.reply
+    );
+    let committed = answer(false).await;
+    assert_eq!(committed.code, OutcomeCode::Success);
+    let Reply::Response(response) = committed.reply else {
+        panic!("an answer: {:?}", committed.reply);
+    };
+    let response = serde_json::to_string(&response).expect("serializes");
+    assert!(response.contains("the statement ran, once"), "{response}");
 }
 
 #[test]

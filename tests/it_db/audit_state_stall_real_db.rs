@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::audit_state_support::{ScratchDatabase, StallProxy};
+use crate::audit_state_support::{Fault, ScratchDatabase, StallProxy};
 use crate::common::audit::{calls_for_request, find_intent};
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::{state_db_url, state_pool};
@@ -19,15 +19,21 @@ use db_mcp_gateway::audit::reaper::{self, ReapCursor};
 use db_mcp_gateway::audit::{self, AuditRow, CallIntent, OutcomeCode};
 use db_mcp_gateway::exec::Access;
 use db_mcp_gateway::state;
-use db_mcp_gateway::state::fences::{self, Fence, FenceEpoch, FenceKey, FenceScope, FenceTurn};
+use db_mcp_gateway::state::fences::{
+    self, Fence, FenceEpoch, FenceKey, FenceScope, FenceTurn, Patience, Stale, TurnError,
+};
 use db_mcp_gateway::state::permissions::pg::notify::{self, Liveness};
-use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
-use tokio::time::{sleep, timeout};
+use sqlx::{Connection, PgConnection, PgPool};
+use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 const ONE: NonZeroU32 = NonZeroU32::new(1).expect("1 is non-zero");
 const TWO: NonZeroU32 = NonZeroU32::new(2).expect("2 is non-zero");
+
+/// Less than a call waits for a connection that does not come free, and room
+/// for a loaded machine.
+const WITHOUT_A_WAIT: Duration = Duration::from_secs(4);
 
 fn user() -> String {
     format!("stall-{}", Uuid::new_v4().simple())
@@ -201,10 +207,8 @@ async fn a_connection_that_died_in_use_gives_its_slot_back() {
     proxy.drop_silently();
     drop(in_use);
 
-    timeout(Duration::from_secs(4), pool.acquire())
-        .await
-        .expect("the slot is free well before a caller's acquire timeout")
-        .expect("a new connection takes it");
+    let acquired = pool.acquire().await;
+    acquired.expect("a new connection takes the slot before the caller's wait is over");
 }
 
 /// Calls queued on one write fence wait without a connection each, so they
@@ -231,7 +235,7 @@ async fn calls_queued_on_a_fence_leave_the_pool_to_audit_writes() {
                     server: &server,
                     database: "app",
                 };
-                let turn = fences::take_turn(&pool, None, scope, &fence).await;
+                let turn = fences::take_turn(&pool, None, scope, &fence, &mut patience()).await;
                 turn.unwrap().unwrap().release().await.unwrap();
             })
         })
@@ -240,7 +244,7 @@ async fn calls_queued_on_a_fence_leave_the_pool_to_audit_writes() {
     // Many writes, so that the queue has formed for most of them.
     for _ in 0..50 {
         let row = completion(Uuid::new_v4(), &user);
-        timeout(Duration::from_secs(2), audit::log(&pool, &row))
+        timeout(WITHOUT_A_WAIT, audit::log(&pool, &row))
             .await
             .expect("an audit write finds a connection beside the queue")
             .expect("and commits");
@@ -265,17 +269,26 @@ async fn calls_queued_on_a_fence_leave_the_pool_to_audit_writes() {
 /// The fence of a write in flight, in the two turns a write takes: others wait
 /// for a row they can see, not for one that is still being inserted.
 async fn hold(pool: &PgPool, scope: FenceScope<'_>, fence: &Fence) -> FenceTurn {
-    let recorded = fences::take_turn(pool, None, scope, fence).await;
+    let recorded = fences::take_turn(pool, None, scope, fence, &mut patience()).await;
     let recorded = recorded.expect("fence store answers").expect("not stale");
     recorded.release().await.expect("epoch commits");
-    let held = fences::take_turn(pool, None, scope, fence).await;
+    let held = fences::take_turn(pool, None, scope, fence, &mut patience()).await;
     held.expect("fence store answers").expect("not stale")
 }
 
+/// That of a call which has just begun.
+fn patience() -> Patience {
+    Patience::until(Instant::now() + Duration::from_secs(30))
+}
+
 fn fence_on(key: &str) -> Fence {
+    epoch_on(key, 1)
+}
+
+fn epoch_on(key: &str, epoch: u64) -> Fence {
     Fence {
         key: FenceKey::parse(key).unwrap(),
-        epoch: FenceEpoch::try_from(1).unwrap(),
+        epoch: FenceEpoch::try_from(epoch).unwrap(),
     }
 }
 
@@ -298,27 +311,32 @@ async fn fenced_writes_in_flight_leave_the_request_pool_alone() {
     let mut in_flight = Vec::new();
     for n in 0..state::FENCE_POOL_SIZE {
         let fence = fence_on(&format!("work:{n}"));
-        let turn = fences::take_turn(&fences, None, scope, &fence).await;
+        let turn = fences::take_turn(&fences, None, scope, &fence, &mut patience()).await;
         in_flight.push(turn.expect("fence store answers").expect("not stale"));
     }
 
     let rows: Vec<_> = (0..10).map(|_| completion(Uuid::new_v4(), &user)).collect();
     let audited = futures::future::join_all(rows.iter().map(|row| audit::log(&request, row)));
-    let audited = timeout(Duration::from_secs(1), audited)
+    let audited = timeout(WITHOUT_A_WAIT, audited)
         .await
         .expect("no audit write waits for a target");
     assert!(audited.iter().all(Result::is_ok), "{audited:?}");
-    let one_more = fence_on("work:one more");
-    let refused = timeout(
-        state::ACQUIRE_TIMEOUT * 2,
-        fences::take_turn(&fences, None, scope, &one_more),
-    )
-    .await
-    .expect("refused in bounded time");
-    assert!(
-        matches!(refused, Err(sqlx::Error::PoolTimedOut)),
-        "{refused:?}"
-    );
+    // A call has 5 s for a slot, whichever of its turns has to wait for one.
+    let (one_more, asked) = (fence_on("work:one more"), Instant::now());
+    let mut patience = patience();
+    let give_way = async {
+        sleep(Duration::from_secs(3)).await;
+        in_flight.pop().expect("in flight").release().await
+    };
+    let first = fences::take_turn(&fences, None, scope, &one_more, &mut patience);
+    let (first, gave_way) = tokio::join!(first, give_way);
+    gave_way.expect("release");
+    let first = first.expect("in time for a slot").expect("not stale");
+    let second = fences::take_turn(&fences, None, scope, &one_more, &mut patience).await;
+    assert!(matches!(second, Err(TurnError::NoSlot)), "{second:?}");
+    let waited = asked.elapsed();
+    assert!(waited < state::ACQUIRE_TIMEOUT * 3 / 2, "{waited:?}");
+    in_flight.push(first);
 
     for turn in in_flight {
         turn.release().await.expect("release");
@@ -351,13 +369,186 @@ async fn a_call_waiting_on_a_fence_is_no_error_to_the_state_db() {
         .await;
         first.release().await.expect("release");
     };
-    let waiting = fences::take_turn(&pool, None, scope, &fence);
+    let mut patience = patience();
+    let waiting = fences::take_turn(&pool, None, scope, &fence, &mut patience);
     let (turn, ()) = tokio::join!(waiting, release_once_asked);
     let turn = turn.expect("gets its turn").expect("not stale");
     turn.release().await.expect("release");
     let conns = proxy.conns();
     assert!(!conns.iter().any(|conn| conn.has_heard("ERROR")));
     forget_fences(&pool, &server).await;
+}
+
+/// A turn may meet a connection that died without a word at each of its steps.
+/// It takes another, or already knows what it asked for; it never waits for
+/// an answer that does not come until its request is cut off.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_silent_connection_costs_a_fenced_call_seconds_not_its_answer() {
+    let proxy = StallProxy::start().await;
+    let pool = state::connect(&proxy.url(&state_db_url()), TWO)
+        .await
+        .expect("connects through the proxy");
+    let direct = state_pool().await;
+    let server = format!("stall-{}", Uuid::new_v4().simple());
+    let scope = FenceScope {
+        server: &server,
+        database: "app",
+    };
+    let (old, new) = (fence_on("work:1"), epoch_on("work:1", 2));
+
+    // Its first statement is not answered.
+    proxy.when_sent("SET LOCAL lock_timeout", Fault::GoSilent);
+    let mut patience_of = patience();
+    let turn = fences::take_turn(&pool, None, scope, &new, &mut patience_of);
+    let turn = timeout(ONE_SILENCE, turn).await.expect("bounded");
+    assert!(proxy.fault_met());
+    let turn = turn.expect("a second connection").expect("not stale");
+    turn.release().await.expect("epoch commits");
+
+    // It has learned that it is stale, and its ROLLBACK is not answered.
+    proxy.when_sent("ROLLBACK", Fault::GoSilent);
+    let mut patience_of = patience();
+    let stale = fences::take_turn(&pool, None, scope, &old, &mut patience_of);
+    let stale = timeout(ONE_SILENCE, stale).await.expect("bounded");
+    let recorded = new.epoch;
+    assert_eq!(stale.expect("answers").err(), Some(Stale { recorded }));
+    until_only_live_ones_are_left(&proxy, &pool).await;
+
+    // It is not its turn yet, and the ROLLBACK before the next try is lost.
+    let holder = hold(&direct, scope, &new).await;
+    proxy.when_sent("ROLLBACK", Fault::GoSilent);
+    let release = async {
+        eventually("the call is turned away", || async { proxy.fault_met() }).await;
+        holder.release().await.expect("release");
+    };
+    let mut patience_of = patience();
+    let waiting = fences::take_turn(&pool, None, scope, &new, &mut patience_of);
+    let (turn, ()) = tokio::join!(timeout(ONE_SILENCE, waiting), release);
+    let turn = turn.expect("bounded").expect("answers").expect("not stale");
+    turn.release().await.expect("epoch commits");
+    until_only_live_ones_are_left(&proxy, &pool).await;
+    forget_fences(&direct, &server).await;
+}
+
+/// More than a try at a turn on a silent connection takes (7 s), and less
+/// than two.
+const ONE_SILENCE: Duration = Duration::from_secs(12);
+
+/// The connection that went silent is closed: the pool serves nobody with it.
+/// The `ROLLBACK` that silenced it may still be on its way. In the end the
+/// server hears it, and lets go of the key.
+async fn until_only_live_ones_are_left(proxy: &StallProxy, pool: &PgPool) {
+    eventually("the silent connection is closed", || async {
+        let conns = proxy.conns();
+        let mut silent = conns.iter().filter(|conn| conn.is_silent());
+        proxy.fault_met() && silent.all(|conn| conn.is_closed())
+    })
+    .await;
+    sqlx::query("SELECT 1").execute(pool).await.expect("serves");
+    proxy.resume();
+}
+
+/// A turn that comes too late for its request is not used: opening the target
+/// took the time that was left.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_write_that_no_longer_fits_its_request_is_not_confirmed() {
+    let pool = state_pool().await;
+    let server = format!("stall-{}", Uuid::new_v4().simple());
+    let scope = FenceScope {
+        server: &server,
+        database: "app",
+    };
+    let fence = fence_on("work:1");
+    let mut patience = Patience::until(Instant::now() + Duration::from_secs(1));
+    let turn = fences::take_turn(&pool, None, scope, &fence, &mut patience).await;
+    let mut turn = turn.expect("fence store answers").expect("not stale");
+    sleep(Duration::from_millis(1100)).await;
+    let late = turn.confirm().await;
+    assert!(matches!(late, Err(TurnError::TooLate)), "{late:?}");
+    turn.release().await.expect("release");
+    forget_fences(&pool, &server).await;
+}
+
+/// While an index on `audit_calls` is built, every audit write waits for its
+/// lock. The gateway gives a try up; the backend behind it has to end as well,
+/// or each try leaves one behind, beyond what the pool may have.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn audit_writes_that_wait_for_a_lock_leave_no_backend_behind() {
+    let scratch = ScratchDatabase::create().await;
+    let pool = state::connect(&scratch.url, TWO).await.expect("migrates");
+    let mut direct = PgConnection::connect(&scratch.url).await.unwrap();
+    let mut building = PgConnection::connect(&scratch.url).await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE audit_calls, audit_call_intents IN SHARE MODE")
+        .execute(&mut building)
+        .await
+        .unwrap();
+    let (logs, _guard) = capture_logs();
+
+    let request_id = Uuid::new_v4();
+    let writes = tokio::spawn({
+        let (pool, row) = (pool.clone(), completion(request_id, "stall-lock"));
+        async move {
+            let intent = intent(request_id, "stall-lock");
+            tokio::join!(
+                audit::intent::record(&pool, &intent),
+                audit::log(&pool, &row)
+            )
+        }
+    });
+    eventually("both writes try again", || async {
+        logs.contains("did not serve a call") && logs.contains("audit intent write failed")
+    })
+    .await;
+    for _ in 0..10 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&mut direct)
+        .await
+        .unwrap();
+        assert!(waiting <= i64::from(TWO.get()), "{waiting} for a pool of 2");
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    building.close().await.unwrap();
+    let (intent, completion) = writes.await.expect("no panic");
+    intent.expect("the intent commits once the lock is free");
+    completion.expect("and so does the completion");
+    direct.close().await.unwrap();
+    pool.close().await;
+    scratch.drop_database().await;
+}
+
+/// A disconnected write's row says whether it may have committed, which its
+/// intent knows. The pooled connections have died without a word. The lookup
+/// gives the one it met up like an audit write does, with most of its 15 s
+/// left for a new one.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn the_lookup_of_an_intents_access_replaces_silent_connections() {
+    let (proxy, direct) = (StallProxy::start().await, state_pool().await);
+    let request_id = Uuid::new_v4();
+    let user = user();
+    audit::intent::record(&direct, &intent(request_id, &user))
+        .await
+        .expect("intent commits");
+    let pool = state::connect(&proxy.url(&state_db_url()), TWO)
+        .await
+        .expect("connects through the proxy");
+    drop((pool.acquire().await.unwrap(), pool.acquire().await.unwrap()));
+    eventually("both are idle", || async { pool.num_idle() == 2 }).await;
+
+    proxy.drop_silently();
+    let request_id = request_id.to_string();
+    let access = audit::intent::access_of(&pool, &request_id);
+    let access = timeout(Duration::from_secs(10), access)
+        .await
+        .expect("one silent connection takes 5 s of the lookup's time");
+    assert_eq!(access.expect("answered"), Some(Access::ReadOnly));
 }
 
 async fn forget_fences(pool: &PgPool, server: &str) {

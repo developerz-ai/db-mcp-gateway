@@ -25,7 +25,7 @@ claude mcp add --transport http db-gateway https://db.internal.acme.com/mcp
 | | Connection string | db-mcp-gateway |
 |---|---|---|
 | Setup | Minutes | An afternoon: deployment, an OIDC app, roles, grants |
-| Taking one person out | Change the shared password and hand it to everybody else | Remove them from the group, or [revoke their sessions](deployment/admin-api.md#revoke-a-users-sessions), which reaches every replica within 30 s |
+| Taking one person out | Change the shared password and hand it to everybody else | Remove them from the group, which counts from their next login, and [revoke their sessions](deployment/admin-api.md#revoke-a-users-sessions), which reaches every replica within 30 s by default |
 | Latency | Direct | One more hop and two audit writes ([measured](benchmarks.md)) |
 
 Right for a personal or throwaway database, where nobody needs to know who ran what.

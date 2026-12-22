@@ -127,9 +127,24 @@ impl Backend {
                     &body,
                 ))))
             }
+            503 => {
+                let refusal = read_capped(response, REFUSAL_MAX_BYTES, memory.as_ref());
+                let (body, _) = refusal.await?;
+                Err(if is_query_timeout(&body) {
+                    ClusterError::Timeout.into()
+                } else {
+                    ClusterError::from_status(503).into()
+                })
+            }
             status => Err(ClusterError::from_status(status).into()),
         }
     }
+}
+
+/// Whether a 503 is Prometheus' own `--query.timeout`, which the same query
+/// runs into again, and not a server that is starting or gone.
+fn is_query_timeout(refusal: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(refusal).is_ok_and(|said| said["errorType"] == "timeout")
 }
 
 /// The system roots are files, read anew for each client: off the async

@@ -12,8 +12,8 @@ const MIB: usize = 1024 * 1024;
 /// The size of a budget nobody sized.
 pub const DEFAULT_ANSWER_MEMORY_BYTES: usize = 96 * MIB;
 
-/// What a gateway needs beside answers and rows: the SQL guard's two threads,
-/// each parsing the costliest statement (229), and itself at rest (40).
+/// What a gateway needs beside answers and rows: the SQL guard's two threads
+/// together (229), and itself at rest (40).
 pub const BESIDE_ANSWERS_BYTES: usize = (229 + 40) * MIB;
 
 /// The most one call is charged: the rows, or the text made of them, and the
@@ -49,18 +49,23 @@ impl Pool {
         })
     }
 
-    fn take(&self, bytes: usize) -> bool {
+    /// Have `after` bytes instead of `before` or, where there is no room for
+    /// that, `refused`; whether there was. All in one step: of two calls that
+    /// each hold what the other is short of, the second finds it free.
+    fn swap(&self, before: usize, after: usize, refused: usize) -> bool {
         let mut taken = self.taken.load(Ordering::Acquire);
-        while let Some(sum) = taken.checked_add(bytes).filter(|sum| *sum <= self.cap) {
+        loop {
+            let others = taken - before;
+            let fits = others.saturating_add(after) <= self.cap;
+            let now = others + if fits { after } else { refused };
             match self
                 .taken
-                .compare_exchange_weak(taken, sum, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange_weak(taken, now, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return true,
-                Err(now) => taken = now,
+                Ok(_) => return fits,
+                Err(seen) => taken = seen,
             }
         }
-        false
     }
 
     fn give_back(&self, bytes: usize) {
@@ -150,20 +155,16 @@ impl AnswerMemory {
     /// that calls refusing each other do not all fail: whoever asked drops
     /// what it has. The refusal is remembered.
     pub fn hold(&self, bytes: usize) -> Result<(), Full> {
-        let before = counted(self.held());
-        let after = counted(bytes);
-        if let Some(more) = after.checked_sub(before) {
-            if let Err(full) = self.take(more) {
-                self.0.held.store(0, Ordering::Release);
-                self.give_back(before);
-                let _ = self.0.full.set(full);
-                return Err(full);
-            }
-        } else {
-            self.give_back(before - after);
-        }
-        self.0.held.store(bytes, Ordering::Release);
-        Ok(())
+        self.swap(bytes, 0).inspect_err(|full| {
+            let _ = self.0.full.set(*full);
+        })
+    }
+
+    /// Hold `bytes` more if there is room for them. If not nothing changes, and
+    /// it is no refusal: for what a call can do without.
+    pub(super) fn grow_if_room(&self, bytes: usize) -> bool {
+        let held = self.held();
+        self.swap(held.saturating_add(bytes), held).is_ok()
     }
 
     /// Hold `bytes` in all, or what is held already if that is more.
@@ -189,20 +190,27 @@ impl AnswerMemory {
         self.0.held.load(Ordering::Acquire)
     }
 
-    fn take(&self, bytes: usize) -> Result<(), Full> {
-        if !self.0.caller.take(bytes) {
-            return Err(Full::Caller);
-        }
-        if !self.0.process.take(bytes) {
-            self.0.caller.give_back(bytes);
-            return Err(Full::Process);
-        }
-        Ok(())
-    }
-
-    fn give_back(&self, bytes: usize) {
-        self.0.process.give_back(bytes);
-        self.0.caller.give_back(bytes);
+    /// Hold `bytes` in all, or `refused` where there is no room for them. The
+    /// caller's share is asked first: one that has used it up takes nothing
+    /// from the others, not even for a moment.
+    fn swap(&self, bytes: usize, refused: usize) -> Result<(), Full> {
+        let Account {
+            process, caller, ..
+        } = &*self.0;
+        let (before, after) = (counted(self.held()), counted(bytes));
+        let left = counted(refused);
+        let swapped = if !caller.swap(before, after, left) {
+            process.swap(before, left, left);
+            Err(Full::Caller)
+        } else if !process.swap(before, after, left) {
+            caller.swap(after, left, left);
+            Err(Full::Process)
+        } else {
+            Ok(())
+        };
+        let held = if swapped.is_ok() { bytes } else { refused };
+        self.0.held.store(held, Ordering::Release);
+        swapped
     }
 }
 

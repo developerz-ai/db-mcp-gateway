@@ -24,7 +24,8 @@ pub(super) struct Kind {
     field: &'static str,
     tool: &'static str,
     /// Next steps: without the backend, and after an answer that never came
-    /// or was too large.
+    /// or was too large. The second holds for free `query` text as for its
+    /// parts, so it names no argument that only one of the two takes.
     without: &'static str,
     narrow: &'static str,
 }
@@ -34,14 +35,16 @@ pub(super) const LOKI: Kind = Kind {
     field: "loki_url",
     tool: LOGS_QUERY_TOOL,
     without: "read one pod's log with k8s_logs on this server",
-    narrow: "shorten `since_seconds`, or pick fewer streams with `matchers`, e.g. on `pod` or `app`",
+    narrow: "shorten `since_seconds` (3600 when left out), or read fewer streams: match more \
+             labels, e.g. pod or app",
 };
 pub(super) const PROMETHEUS: Kind = Kind {
     name: "Prometheus",
     field: "prometheus_url",
     tool: METRICS_QUERY_TOOL,
     without: "current CPU and memory on this server are in k8s_top",
-    narrow: "shorten `since_seconds`, raise `step_seconds`, or add `matchers` or an `aggregate`",
+    narrow: "read fewer series: match more labels, or aggregate; a range also gets smaller with a \
+             shorter `since_seconds` or a larger `step_seconds`",
 };
 
 impl Call<'_> {

@@ -20,8 +20,8 @@
 //! coverage for the tool path lives in the integration tests (see
 //! `tests/it_db/run_query_e2e.rs` and `tests/it_db/cancellation_real_db.rs`).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::common::gateway::config_file;
@@ -68,15 +68,15 @@ async fn spawn_counted_blackhole() -> (u16, Arc<AtomicUsize>) {
 }
 
 /// A listener that hangs up on every client, so an open fails at once, and
-/// how many it has hung up on: a real attempt shows there.
-async fn spawn_hangup() -> (u16, Arc<AtomicUsize>) {
+/// when it took each of them: a real attempt shows there, before it fails.
+async fn spawn_hangup() -> (u16, Arc<Mutex<Vec<Instant>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&attempts);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let taken = Arc::clone(&attempts);
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
-            counter.fetch_add(1, Ordering::SeqCst);
+            taken.lock().unwrap().push(Instant::now());
             drop(client);
         }
     });
@@ -207,10 +207,9 @@ async fn a_failed_open_is_cached_briefly_then_retried() {
     let registry = AdapterRegistry::new();
     let (server, database) = target(&config, "first");
 
-    let began = Instant::now();
     assert!(registry.get_or_open(server, database).await.is_err());
-    let dialled = attempts.load(Ordering::SeqCst);
-    assert!(dialled > 0, "the open never reached the target");
+    let dialled = attempts.lock().unwrap().clone();
+    let failed = dialled.last().expect("the open never reached the target");
 
     let cached = registry.get_or_open(server, database).await;
     assert!(
@@ -218,7 +217,7 @@ async fn a_failed_open_is_cached_briefly_then_retried() {
         "a just-failed target answers unavailable"
     );
     assert_eq!(
-        attempts.load(Ordering::SeqCst),
+        *attempts.lock().unwrap(),
         dialled,
         "the remembered failure must not dial the target again"
     );
@@ -228,14 +227,15 @@ async fn a_failed_open_is_cached_briefly_then_retried() {
         FAILED_OPEN_TTL * 3,
         async || {
             assert!(registry.get_or_open(server, database).await.is_err());
-            attempts.load(Ordering::SeqCst) > dialled
+            attempts.lock().unwrap().len() > dialled.len()
         },
     )
     .await;
+    // Dial to dial: how long the retry itself took says nothing.
+    let waited = attempts.lock().unwrap()[dialled.len()].duration_since(*failed);
     assert!(
-        began.elapsed() >= FAILED_OPEN_TTL,
-        "retried before the TTL: {:?}",
-        began.elapsed()
+        waited >= FAILED_OPEN_TTL,
+        "retried before the TTL: {waited:?}"
     );
 }
 

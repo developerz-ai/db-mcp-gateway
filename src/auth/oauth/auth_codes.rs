@@ -14,7 +14,6 @@ use tokio::sync::Mutex;
 use super::{GrantIdentity, StoreError, hash_secret};
 use crate::auth::state_deadline::{bounded, bounded_sweep};
 use crate::state::oauth::{self as db, AuthCodeRow, NewAuthCode};
-use crate::state::ping;
 
 /// Cap on live authorization codes. Each code is one-time and redeemed
 /// immediately; this cap bounds storage from unused/leaked codes.
@@ -166,7 +165,7 @@ impl AuthCodes {
 
     async fn take_hash(&self, hash: [u8; 32]) -> Result<Option<AuthCode>, StoreError> {
         match &self.backend {
-            Backend::Db(pool) => bounded(db::take_auth_code(pool, &hash))
+            Backend::Db(pool) => bounded(take_code(pool, &hash))
                 .await
                 .map(|row| row.map(|row| AuthCode::from_row(hash, row)))
                 .map_err(|_| backend_error("take")),
@@ -230,10 +229,13 @@ fn insert_mem(map: &mut HashMap<[u8; 32], AuthCode>, entry: AuthCode) -> bool {
     true
 }
 
+async fn take_code(pool: &PgPool, hash: &[u8]) -> Result<Option<AuthCodeRow>, sqlx::Error> {
+    db::take_auth_code(&mut *db::connection(pool).await?, hash).await
+}
+
+/// Never from a standby: a code it has not heard of yet is not a spent one.
 async fn read_code(pool: &PgPool, hash: &[u8]) -> Result<Option<AuthCodeRow>, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    // A code that a standby has not heard of yet is not a spent one.
-    ping(&mut conn).await?;
+    let mut conn = db::connection(pool).await?;
     sqlx::query_as(
         "SELECT user_sub, email, groups, code_challenge, redirect_uri, client_id, expires_at \
          FROM oauth_auth_codes WHERE code_hash = $1 AND expires_at > now()",

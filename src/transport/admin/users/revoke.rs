@@ -72,6 +72,7 @@ pub async fn revoke_sessions(
     );
     atx.audit(action, target, id, Some(before), Some(after))
         .await?;
+    state.sessions.committing(&revoked).await;
     // Grants are untouched, so no cached grant set changes.
     atx.commit(&state.cache, None).await?;
     // Tombstone only after commit: a rolled-back revoke must not log anyone out.

@@ -20,6 +20,7 @@ servers:
     kind: postgres
     host: secret.internal
     databases: [{{ name: app, role: ro, password: x }}]
+  - {{ name: fresh, kind: postgres, host: fresh.internal, databases: [] }}
   - name: cluster
     kind: kubernetes
     host: k8s.internal
@@ -32,6 +33,12 @@ permissions:
   - group: readers
     grants:
       - {{ server: prod, database: app, action: schema_read }}
+  - group: auditors
+    grants:
+      - {{ server: prod, database: billing, action: history_read }}
+  - group: everywhere
+    grants:
+      - {{ server: "*", database: "*", action: schema_read }}
   - group: operators
     grants:
       - {{ server: cluster, action: cluster_read, scope: {{ namespaces: [web, api] }} }}
@@ -78,12 +85,12 @@ fn refused_with(
 /// holds nothing on is real, a cluster's and its kind included.
 #[test]
 fn an_ungranted_server_reads_exactly_like_one_that_does_not_exist() {
-    for groups in [&[][..], &["readers"], &["operators"]] {
+    for groups in [&[][..], &["readers"], &["auditors"], &["operators"]] {
         for tool in [RUN_QUERY, DESCRIBE_SCHEMA, LIST_DATABASES] {
             let database = (tool != LIST_DATABASES).then_some("app");
             let unknown = refused_with(&[], groups, (tool, "nosuch", database));
             assert_eq!(unknown.0, OutcomeCode::Forbidden);
-            for real in ["secret", "hidden-cluster"] {
+            for real in ["secret", "fresh", "hidden-cluster"] {
                 let ungranted = refused_with(&[], groups, (tool, real, database));
                 assert_eq!(ungranted, unknown, "{groups:?} {tool} {real}");
             }
@@ -104,7 +111,7 @@ fn a_guessed_name_is_answered_with_the_names_the_caller_has() {
     assert_eq!(message, "no grants for this server/database");
     assert!(hint.contains("prod (postgres: app)"), "{hint}");
     assert!(hint.contains("cluster (kubernetes)"), "{hint}");
-    assert!(hint.contains("list_servers"), "{hint}");
+    assert!(hint.contains("whoami"), "{hint}");
     for unseen in ["secret", "hidden-cluster", "billing"] {
         assert!(!hint.contains(unseen), "{unseen}: {hint}");
     }
@@ -133,6 +140,33 @@ fn a_grant_too_narrow_for_the_tool_is_named() {
     assert!(message.contains("do not cover run_query"), "{message}");
     assert!(hint.contains("schema_read"), "{hint}");
     assert!(hint.contains(DESCRIBE_SCHEMA), "{hint}");
+}
+
+/// `list_databases` leaves such a database out, so nothing may lead there.
+#[test]
+fn a_database_open_to_history_alone_is_named_with_the_tool_it_unlocks() {
+    let asked = (LIST_DATABASES, "prod", None);
+    let (code, message, hint) = refused_with(&[], &["auditors"], asked);
+    assert_eq!(code, OutcomeCode::Forbidden);
+    assert_eq!(
+        message,
+        "your grants on this server do not cover list_databases"
+    );
+    let step = "history_read on billing, which unlocks get_query_history";
+    assert!(hint.contains(step), "{hint}");
+
+    let (_, _, hint) = refused(&["auditors"], "primary", "app");
+    assert!(hint.contains("prod (postgres: billing)"), "{hint}");
+    assert!(!hint.contains("list_databases"), "{hint}");
+}
+
+/// A grant on every database shows it, so "no grants" would be wrong.
+#[test]
+fn a_server_without_a_database_says_so_to_who_may_see_it() {
+    let (code, message, hint) = refused_with(&[], &["everywhere"], (LIST_DATABASES, "fresh", None));
+    assert_eq!(code, OutcomeCode::Forbidden);
+    assert_eq!(message, "this server has no database configured");
+    assert!(hint.contains("prod (postgres: app, billing)"), "{hint}");
 }
 
 #[test]

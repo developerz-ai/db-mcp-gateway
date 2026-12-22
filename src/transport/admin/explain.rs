@@ -9,6 +9,9 @@
 //! the user's current SSO claims), `none` (no `permissions_users` row, so no
 //! groups) and `assumed` (from the body) are simulations, which a session
 //! holding other claims can contradict.
+//!
+//! A stored grant evaluation cannot read denies every call of its user, so
+//! it is listed under `unusable` and the decision is `deny`.
 //! Read-only; audited as `admin.explain`.
 
 use axum::Json;
@@ -26,7 +29,7 @@ use crate::state::permissions::pg::export::live_user_by_sub;
 
 use super::ReadState;
 use super::error::AdminError;
-use super::grant_view::{Origin, constraints_json, grant_json, subject_json};
+use super::grant_view::{Origin, constraints_json, grant_json, subject_json, usable_grants};
 use super::middleware::AdminActor;
 use super::read_audit::{AdminRead, ReadScope, audit_read};
 use super::validation::{internal, invalid_body, trimmed_non_empty};
@@ -59,7 +62,7 @@ pub async fn explain(
     let server = trimmed_non_empty(&body.server, "server", rid)?;
     let database = trimmed_non_empty(&body.database, "database", rid)?;
 
-    let (identity, db_rows, groups_source) = match &subject {
+    let (identity, db_rows, groups_source): (_, Vec<_>, _) = match &subject {
         Subject::User(sub) => {
             let (groups, source) = match body.groups.clone() {
                 Some(groups) => (groups, "assumed"),
@@ -77,18 +80,16 @@ pub async fn explain(
                 .live_grants_for_sub(sub)
                 .await
                 .map_err(|err| internal("explain grants", err, rid))?;
+            let rows = rows.into_iter().map(|row| (sub.clone(), row)).collect();
             (identity(sub, groups), rows, source)
         }
         // No `user:` block can match an empty subject (boot rejects blank
         // ones), so a group question sees group grants only.
         Subject::Group(group) => (identity("", vec![group.clone()]), Vec::new(), "group"),
     };
-    let db_ids: Vec<_> = db_rows.iter().map(|r| r.id).collect();
-    let db_grants = db_rows
-        .into_iter()
-        .map(authz::to_config_grant)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| internal("explain decode", err, rid))?;
+    let (usable, unusable) = usable_grants(db_rows);
+    let (db_ids, db_grants): (Vec<_>, Vec<_>) =
+        usable.into_iter().map(|(id, _, grant)| (id, grant)).unzip();
 
     let config = state.config.load();
     let now = Utc::now();
@@ -102,7 +103,11 @@ pub async fn explain(
         now,
     )
     .collect();
-    let decision = authz::decide(matches.iter().copied());
+    let decision = if unusable.is_empty() {
+        authz::decide(matches.iter().copied())
+    } else {
+        Decision::Deny
+    };
     let matched = matches
         .iter()
         .map(|m| match m.source {
@@ -111,8 +116,20 @@ pub async fn explain(
                 .map(|origin| grant_json(origin, &subject, m.grant, now)),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let expired = expired_db_grants(&db_grants, &db_ids, body.action, target, now)
-        .map(|(id, grant)| grant_json(Origin::Db(id), &subject, grant, now))
+    let would_match =
+        |g: &Grant| !g.is_live_at(now) && authz::grant_applies(g, body.action, &server, &database);
+    let expired_yaml = config
+        .permissions
+        .iter()
+        .filter(|block| authz::subject_matches(&block.subject, &identity))
+        .flat_map(|block| block.grants.iter().map(move |g| (&block.subject, g)))
+        .filter(|(_, g)| would_match(g))
+        .map(|(subject, g)| grant_json(Origin::Yaml, subject, g, now));
+    let expired = expired_yaml
+        .chain(
+            expired_db_grants(&db_grants, &db_ids, body.action, target, now)
+                .map(|(id, grant)| grant_json(Origin::Db(id), &subject, grant, now)),
+        )
         .collect::<Vec<_>>();
     let declared = config
         .servers
@@ -147,6 +164,7 @@ pub async fn explain(
         "target_declared": declared,
         "matched": matched,
         "expired": expired,
+        "unusable": unusable,
     })))
 }
 

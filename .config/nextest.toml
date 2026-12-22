@@ -53,7 +53,6 @@ binary(it_global) | (binary(it_db) & (
   | test(=exec_run_query::read_access_cannot_write_on_a_write_capable_role)
   | test(=pg_error_redaction_real_db::a_cancel_refused_at_login_carries_no_server_text)
   | test(=write_fence_e2e::a_lost_hold_fails_its_confirm)
-  | test(=write_fence_e2e::a_newer_advance_waits_for_an_older_write_in_flight)
   | test(=write_fence_e2e::a_write_whose_hold_dies_before_the_send_is_refused_unsent)
 ))
 """

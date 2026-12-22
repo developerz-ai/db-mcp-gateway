@@ -6,14 +6,13 @@ use std::collections::HashSet;
 use redis::aio::MultiplexedConnection;
 use redis::{RedisError, Value as Reply};
 
-use super::super::rejector::MAX_SCAN_COUNT;
 use super::ranges::UNWEIGHED;
-use super::{BoundError, Fetched, affordable, byte_budget, weight};
+use super::{BoundError, Fetched, affordable, byte_budget, heaviest_count, weight};
 
 /// `HGETALL`/`HKEYS`/`HVALS`/`SMEMBERS` as an `HSCAN`/`SSCAN` loop that stops
 /// once `cap` items or the byte budget are collected. `COUNT` starts at
 /// [`UNWEIGHED`] and then follows the weight of what came, up to
-/// [`MAX_SCAN_COUNT`]: a thousand megabyte values never come in one page.
+/// [`heaviest_count`]: a thousand megabyte values never come in one page.
 /// The reply is laid out as the native command's would be (flat
 /// field/value pairs, or one element per item), so shaping is unchanged.
 /// A cursor scan may repeat an item; repeats are dropped.
@@ -74,7 +73,7 @@ pub(super) async fn collection(
         }
         cursor = next;
         let seen = i64::try_from(seen.len()).unwrap_or(i64::MAX);
-        count = affordable(bytes, seen, bytes).clamp(1, MAX_SCAN_COUNT.into());
+        count = affordable(bytes, seen, bytes).clamp(1, heaviest_count(seen));
     }
 }
 

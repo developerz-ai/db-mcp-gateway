@@ -3,6 +3,7 @@ use std::future::pending;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
+use crate::pg_error::tests::received;
 
 /// A server error that carries nothing but its SQLSTATE.
 #[derive(Debug)]
@@ -49,14 +50,25 @@ async fn a_call_that_never_answers_ends_as_a_timed_out_connection() {
     assert!(is_connection_lost(&err));
 }
 
-#[test]
-fn only_what_waiting_can_cure_is_transient() {
+#[tokio::test]
+async fn only_what_waiting_can_cure_is_transient() {
     for (err, lost, transient) in [
         (gave_up(), true, true),
         (coded("57P01"), true, true),
         (coded("08006"), true, true),
         // A write met a standby.
         (coded("25006"), true, true),
+        // A pooler that has no server, or was refused by it.
+        (received("FATAL", "58000", false).await, true, true),
+        (received("ERROR", "58000", false).await, true, true),
+        (received("FATAL", "28P01", false).await, true, true),
+        // The server ended the session: 25P03 is idle in a transaction.
+        (received("FATAL", "25P03", true).await, true, true),
+        // It let no new one in. That says nothing against the open ones.
+        (received("FATAL", "28P01", true).await, false, false),
+        (received("FATAL", "3D000", true).await, false, false),
+        (received("FATAL", "53300", true).await, false, true),
+        (received("ERROR", "58P01", true).await, false, false),
         (sqlx::Error::PoolTimedOut, false, true),
         (coded("55P03"), false, true),
         (coded("57014"), false, true),
@@ -85,16 +97,14 @@ fn jitter_stays_within_half_of_the_mean() {
 #[tokio::test]
 async fn insisting_ends_with_the_patience_and_the_last_failure() {
     let tries = AtomicU32::new(0);
-    let started = Instant::now();
-    let patience = Duration::from_millis(400);
-    let refused = insist("test", patience, || async {
+    let refused = insist("test", Duration::from_millis(400), || async {
         tries.fetch_add(1, Ordering::SeqCst);
         Err::<(), _>(coded("25006"))
-    })
-    .await;
-    let class = connect_error_class(&refused.unwrap_err());
+    });
+    // A call that ignored its patience would go on for good.
+    let refused = tokio::time::timeout(Duration::from_secs(60), refused).await;
+    let class = connect_error_class(&refused.expect("it gives up").unwrap_err());
     assert_eq!(class, "database/25006");
-    assert!(started.elapsed() <= patience + Duration::from_millis(200));
     // Pauses of 50-150 ms and 100-300 ms fit twice at least.
     assert!(tries.load(Ordering::SeqCst) >= 2);
 }

@@ -12,6 +12,11 @@ const COLUMN: &str = "call describe_schema with `table` set to the table you rea
 const RELATION: &str = "call describe_schema with `search` set to part of the name: it looks in \
                         every schema; outside `public`, write schema.table";
 const AMBIGUOUS: &str = "write the column with the table or alias it comes from (`o.id`)";
+const FUNCTION: &str = "no function you may call has that name: take the one you meant from \
+                        `near_misses`";
+const ARGUMENTS: &str = "no function or operator of that name takes these argument types: check \
+                         the name, compare the types with a signature in `near_misses` or the \
+                         column types describe_schema lists, and cast (`x::uuid`)";
 const TYPES: &str = "nothing takes these argument types: compare them with the column types \
                      describe_schema lists, and cast (`x::uuid`)";
 const PARAMS: &str = "give `params` one value per $n in the statement, in order, or write the \
@@ -31,13 +36,22 @@ pub(super) fn after_rejection(rejection: &DbRejection) -> Option<&'static str> {
         "42703" => COLUMN,
         "42P01" => RELATION,
         "42702" => AMBIGUOUS,
-        "42883" | "42804" | "42846" => TYPES,
+        "42883" if names_functions(rejection) => FUNCTION,
+        "42883" => ARGUMENTS,
+        "42804" | "42846" => TYPES,
         // `08P01`: how a placeholder nothing was bound to is refused.
         "42P02" | "08P01" => PARAMS,
         "42P18" => UNTYPED,
         "22P02" | "22003" | "22007" | "22008" => VALUE,
         _ => return None,
     })
+}
+
+/// Whether the near misses of an unknown function are other names. Of one that
+/// exists with other arguments they are its signatures, `round(numeric,integer)`.
+fn names_functions(rejection: &DbRejection) -> bool {
+    let first = rejection.near_misses().first();
+    first.is_some_and(|near| !near.ends_with(')'))
 }
 
 /// By what the guard refused. `None` for a statement type: the code's own
@@ -47,8 +61,13 @@ pub(super) fn after_guard(refused: &GuardError) -> Option<&'static str> {
         GuardError::Parse(_) => UNPARSED,
         GuardError::MultiStatement(_) => "send one statement per call",
         GuardError::ExplainAnalyze => {
-            "call the explain tool with the bare statement and `analyze: true`"
+            "call the explain tool with the bare statement; `analyze: true` runs a read for real \
+             timings, a write can only be planned, without it"
         }
+        GuardError::ExplainAnalyzeWrite => {
+            "a write can only be planned: call again without ANALYZE, or without `analyze: true`"
+        }
+        GuardError::ExplainShow => "send the SHOW by itself with run_query",
         GuardError::DeniedFunction(_) => {
             "no grant allows this function; get the answer without it, do not retry"
         }
@@ -94,6 +113,18 @@ mod tests {
         }
     }
 
+    /// A cast does not find a function by a name it does not have.
+    #[test]
+    fn a_misspelled_function_is_not_a_question_of_types() {
+        let near = |names: &[&str]| {
+            let names = names.iter().map(|name| (*name).to_owned()).collect();
+            after_rejection(&DbRejection::new("42883", "m", "app").with_near_misses(names))
+        };
+        assert_eq!(near(&["round", "\"Round\""]), Some(FUNCTION));
+        assert_eq!(near(&["round(numeric,integer)"]), Some(ARGUMENTS));
+        assert_eq!(near(&[]), Some(ARGUMENTS));
+    }
+
     /// These are `syntax_error` too, whose own hint is about names.
     #[test]
     fn a_refusal_about_types_or_params_says_so() {
@@ -116,7 +147,13 @@ mod tests {
     fn a_guard_refusal_is_not_always_a_missing_grant() {
         assert_eq!(after_guard(&GuardError::Parse(None)), Some(UNPARSED));
         let analyze = after_guard(&GuardError::ExplainAnalyze);
-        assert!(analyze.is_some_and(|step| step.contains("`analyze: true`")));
+        assert!(analyze.is_some_and(|step| step.contains("`analyze: true` runs a read")));
+        assert!(analyze.is_some_and(|step| step.contains("a write can only be planned")));
+        // Neither is waiting for a grant.
+        let write = after_guard(&GuardError::ExplainAnalyzeWrite);
+        assert!(write.is_some_and(|step| step.contains("without ANALYZE")));
+        let show = after_guard(&GuardError::ExplainShow);
+        assert!(show.is_some_and(|step| step.contains("run_query")));
         assert_eq!(after_guard(&GuardError::NotAllowed("DROP")), None);
     }
 }

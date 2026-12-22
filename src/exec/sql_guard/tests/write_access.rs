@@ -63,11 +63,11 @@ fn write_mode_allows_explain_of_a_write() {
     ok_write("EXPLAIN DELETE FROM users WHERE id = 1");
     rejected_write(
         "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
-        Refusal::ExplainAnalyze,
+        Refusal::ExplainAnalyzeWrite,
     );
     rejected_write(
         "EXPLAIN (ANALYZE) DELETE FROM users",
-        Refusal::ExplainAnalyze,
+        Refusal::ExplainAnalyzeWrite,
     );
 }
 
@@ -84,7 +84,7 @@ fn write_mode_rejects_explain_analyse_spelling() {
         "EXPLAIN (ANALYSE on, FORMAT JSON) UPDATE users SET x = 1",
         "EXPLAIN (ANALYZE on) INSERT INTO t VALUES (1)",
     ] {
-        rejected_write(sql, Refusal::ExplainAnalyze);
+        rejected_write(sql, Refusal::ExplainAnalyzeWrite);
     }
     // sqlparser 0.63 does not know the bare `ANALYSE` keyword and fails the
     // parse; a bump that learns it sets `analyze`. Either way, never Ok.
@@ -94,9 +94,21 @@ fn write_mode_rejects_explain_analyse_spelling() {
     ] {
         let got = check_sql(sql, Access::ReadWrite);
         assert!(
-            matches!(got, Err(Refusal::Parse(_) | Refusal::ExplainAnalyze)),
+            matches!(got, Err(Refusal::Parse(_) | Refusal::ExplainAnalyzeWrite)),
             "expected `{sql}` rejected, got {got:?}"
         );
+    }
+}
+
+/// Under ANALYZE as without it, what no grant runs is told that, not how to
+/// see its plan.
+#[test]
+fn explain_analyze_of_a_schema_change_is_refused_as_one() {
+    for sql in [
+        "EXPLAIN ANALYZE CREATE TABLE t AS SELECT 1",
+        "EXPLAIN (ANALYZE) CREATE TABLE t (id int)",
+    ] {
+        rejected_write_not_allowed(sql, "CREATE");
     }
 }
 

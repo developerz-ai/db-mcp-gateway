@@ -2,15 +2,20 @@
 //! where it helps, the list of schemas. Each is a transaction of its own, so
 //! on a distant target the list costs as much again as the answer.
 
+use std::time::Instant;
+
+use uuid::Uuid;
+
 use crate::exec::adapter::effective_timeout_ms;
 use crate::exec::{DbAdapter, ExecError, ExecResult, SchemaDetail, SchemaQuery};
 
 #[derive(Debug)]
 pub(super) struct Catalog {
     pub result: ExecResult,
-    /// The schemas the read role may use, when they were looked up.
+    /// The schemas the read role may use; `None` when they were not wanted,
+    /// or could not be read.
     pub schemas: Option<Vec<String>>,
-    /// Milliseconds the adapter spent on all of it.
+    /// Milliseconds all of it took.
     pub elapsed_ms: u64,
 }
 
@@ -26,7 +31,9 @@ pub(super) enum ListSchemas {
     Never,
 }
 
-/// Both reads share one statement budget, the query's.
+/// Both reads share one statement budget, the query's. The tables are the
+/// answer: once they are read, no failure of the second read takes them away.
+/// A cancellation does, for it is of the call.
 pub(super) async fn read(
     adapter: &dyn DbAdapter,
     query: SchemaQuery<'_>,
@@ -50,23 +57,43 @@ pub(super) async fn read(
             elapsed_ms,
         });
     }
-    let left_ms = remaining_budget(schemas.statement_timeout_ms, elapsed_ms)?;
-    let listed = adapter
-        .describe_schema(SchemaQuery {
-            statement_timeout_ms: Some(left_ms),
-            ..schemas
-        })
-        .await?;
-    let names = listed
-        .rows
-        .iter()
-        .filter_map(|row| row.first()?.as_str().map(str::to_owned))
-        .collect();
+    let (started, request_id) = (Instant::now(), schemas.request_id);
+    let listed = match remaining_budget(schemas.statement_timeout_ms, elapsed_ms) {
+        Ok(left_ms) => {
+            let schemas = SchemaQuery {
+                statement_timeout_ms: Some(left_ms),
+                ..schemas
+            };
+            adapter.describe_schema(schemas).await
+        }
+        Err(spent) => Err(spent),
+    };
+    let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(Catalog {
         result,
-        schemas: Some(names),
-        elapsed_ms: elapsed_ms.saturating_add(listed.elapsed_ms),
+        schemas: names_in(listed, request_id)?,
+        elapsed_ms: elapsed_ms.saturating_add(took_ms),
     })
+}
+
+/// The schemas in `listed`; `None` where they could not be read, unless
+/// because the call was cancelled.
+fn names_in(
+    listed: Result<ExecResult, ExecError>,
+    request_id: Uuid,
+) -> Result<Option<Vec<String>>, ExecError> {
+    match listed {
+        Ok(listed) => {
+            let names = listed.rows.iter();
+            let names = names.filter_map(|row| row.first()?.as_str().map(str::to_owned));
+            Ok(Some(names.collect()))
+        }
+        Err(ExecError::Cancelled) => Err(ExecError::Cancelled),
+        Err(err) => {
+            tracing::warn!(%request_id, %err, "schemas not read; the listing goes without them");
+            Ok(None)
+        }
+    }
 }
 
 /// What is left of the statement budget (`grant`, clamped as the adapter

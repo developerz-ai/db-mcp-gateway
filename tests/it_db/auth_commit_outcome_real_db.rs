@@ -39,12 +39,14 @@ const REDIRECT: &str = "http://127.0.0.1:54601/callback";
 pub(crate) enum Fault {
     /// It lands; its reply never comes, and the connection stays open.
     ReplyHeld,
+    /// It lands, and the connection breaks before the reply gets through.
+    ReplyLost,
     /// It never arrives: the connection breaks first.
     Lost,
 }
 
 pub(crate) struct CommitProxy {
-    addr: SocketAddr,
+    pub(crate) addr: SocketAddr,
     armed: Arc<Mutex<Option<Fault>>>,
     conns: Arc<Mutex<Vec<AbortHandle>>>,
 }
@@ -79,7 +81,7 @@ impl CommitProxy {
         self.armed.lock().unwrap().is_none()
     }
 
-    fn assert_fired(&self) {
+    pub(crate) fn assert_fired(&self) {
         assert!(self.has_fired(), "no COMMIT was sent");
     }
 
@@ -87,13 +89,16 @@ impl CommitProxy {
         wait_for("the COMMIT", || self.has_fired()).await;
     }
 
-    /// Break every connection, as a failover does, and see the next one opened.
+    /// Break every connection, as a restart does; new ones work.
+    pub(crate) fn cut(&self) -> usize {
+        let conns = self.conns.lock().unwrap();
+        conns.iter().for_each(AbortHandle::abort);
+        conns.len()
+    }
+
+    /// [`Self::cut`], and see the next connection opened.
     pub(crate) async fn cut_until_reconnected(&self) {
-        let broken = {
-            let conns = self.conns.lock().unwrap();
-            conns.iter().for_each(AbortHandle::abort);
-            conns.len()
-        };
+        let broken = self.cut();
         wait_for("a new connection", || {
             self.conns.lock().unwrap().len() > broken
         })
@@ -119,6 +124,11 @@ async fn forward(mut client: TcpStream, mut server: TcpStream, armed: Arc<Mutex<
                 let commits = sent.windows(7).any(|bytes| bytes == b"COMMIT\0");
                 let fault = if commits { armed.lock().unwrap().take() } else { None };
                 if matches!(fault, Some(Fault::Lost)) || server.write_all(sent).await.is_err() {
+                    return;
+                }
+                if matches!(fault, Some(Fault::ReplyLost)) {
+                    // The server has answered, so the COMMIT has landed.
+                    let _ = server.read(&mut from_server).await;
                     return;
                 }
                 if matches!(fault, Some(Fault::ReplyHeld)) {

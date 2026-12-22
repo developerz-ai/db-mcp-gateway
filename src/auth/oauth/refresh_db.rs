@@ -135,8 +135,7 @@ impl RefreshTokens {
             return Ok(false);
         };
         let revoked = end_chain(&mut tx, &sub, chain_id).await?;
-        tx.commit().await?;
-        sessions.committed(None, &revoked).await;
+        sessions.commit_revoke(tx, &revoked).await?;
         Ok(true)
     }
 }

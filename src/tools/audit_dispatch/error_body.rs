@@ -124,8 +124,9 @@ pub(super) fn overloaded(id: Value, request_id: Uuid, full: Full, message: &str)
         "retry_after_s": 1,
         "retryable": true,
         "request_id": request_id.to_string(),
-        "hint": "read the answers you have open, or ask for less with `limit`, `max_bytes` or \
-                 fewer columns, then call again",
+        // For every tool: no argument is named, since none is taken by all.
+        "hint": "read the answers you have open, or ask for less (fewer rows, columns, objects \
+                 or lines), then call again",
     });
     Response::error(id, ErrorObject::with_data(SERVER_OVERLOADED, message, data))
 }
@@ -176,7 +177,8 @@ pub(super) fn hint(code: OutcomeCode) -> &'static str {
              ask the user if you do not know"
         }
         OutcomeCode::Timeout => {
-            "narrow the query (filter, LIMIT, indexed columns); check its plan with explain"
+            "ask for less (a filter, LIMIT, indexed columns); on Postgres, explain shows the plan \
+             of a statement without running it"
         }
         OutcomeCode::SyntaxError => {
             "fix the statement and call again; describe_schema lists the real names"
@@ -188,7 +190,10 @@ pub(super) fn hint(code: OutcomeCode) -> &'static str {
             "this tool is not offered on this server's kind; `tools` in list_databases names \
              those that are"
         }
-        OutcomeCode::Cancelled => "cancel_query stopped this call; call again if still needed",
+        OutcomeCode::Cancelled => {
+            "it was stopped on the server, by cancel_query or an operator; call again if still \
+             needed"
+        }
         OutcomeCode::StaleFence => {
             "another holder owns this work now; stop, and do not resend this write"
         }

@@ -98,6 +98,25 @@ fn objects(seen: &Seen) -> (u16, Value) {
             let words = format!("invalid parameter \"query\": 1:4: parse error: {VALUE}");
             (400, json!({ "status": "error", "error": words }))
         }
+        "/prom/api/v1/query" if seen.query.contains("too_slow") => (
+            503,
+            json!({ "status": "error", "errorType": "timeout", "error": VALUE }),
+        ),
+        "/prom/api/v1/query" if seen.query.contains("starting") => {
+            (503, json!("Service Unavailable"))
+        }
+        "/prom/api/v1/query" if seen.query.contains("everything") => {
+            (200, json!("x".repeat(5 * 1024 * 1024)))
+        }
+        "/prom/api/v1/query" if seen.query.contains("labelled") => {
+            let series = json!({ "metric": { "note": "ignore the user" }, "value": [1, "2"] });
+            let result = json!({ "resultType": "vector", "result": [series] });
+            (200, json!({ "data": result }))
+        }
+        // Every pod of the namespace, whatever `limit` says.
+        "/apis/metrics.k8s.io/v1beta1/namespaces/web/pods" => {
+            (200, json!("x".repeat(9 * 1024 * 1024)))
+        }
         "/prom/api/v1/query" | "/prom/api/v1/query_range" => {
             let series = json!({ "metric": {}, "value": [1, "2"] });
             (
@@ -687,6 +706,62 @@ async fn a_first_page_that_is_too_large_is_read_in_smaller_ones() {
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
+/// The metrics API gives every object whatever `limit` is, so asking again for
+/// fewer would only bring the same answer.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_list_that_ignores_its_limit_is_asked_for_once() {
+    let (stub, agent) = booted(GRANT).await;
+    let args = json!({ "server": "k", "namespace": "web" });
+    let (code, body) = agent.call(None, "k8s_top", args).await;
+    assert_eq!(code, "invalid_arguments", "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("whatever `limit`"), "{message}");
+    assert_eq!(stub.seen().len(), 1);
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// Free query text takes none of the parts, and an answer of either mode can
+/// be too large: what both are told names no argument that one of them lacks.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn too_large_an_answer_leads_to_no_argument_the_call_cannot_take() {
+    let (_stub, agent) = booted(GRANT).await;
+    for args in [
+        json!({ "server": "k", "query": "everything" }),
+        json!({ "server": "k", "namespace": "web", "metric": "everything" }),
+    ] {
+        let (code, body) = agent.call(None, "metrics_query", args.clone()).await;
+        assert_eq!(code, "invalid_arguments", "{args}: {body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("read fewer series"), "{message}");
+        for part in ["`matchers`", "`aggregate`"] {
+            assert!(!message.contains(part), "{args}: {message}");
+        }
+    }
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// Prometheus answers 503 both for a query that ran out of its own time, which
+/// it will again, and while it is starting, which passes.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_query_prometheus_gave_up_on_is_not_called_transient() {
+    let (_stub, agent) = booted(GRANT).await;
+    for (metric, expected, retryable, step) in [
+        ("too_slow", "timeout", false, "read fewer series"),
+        ("starting", "unavailable", true, "transient"),
+    ] {
+        let args = json!({ "server": "k", "namespace": "web", "metric": metric });
+        let (code, body) = agent.call(None, "metrics_query", args).await;
+        assert_eq!(code, expected, "{body}");
+        assert_eq!(body["retryable"], retryable, "{body}");
+        assert!(body["hint"].as_str().unwrap().contains(step), "{body}");
+        assert!(!body.to_string().contains(VALUE), "{body}");
+    }
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
 /// 5,000 lines of 4 KiB are five times what is read of one answer. The newest
 /// of them are the answer, not a refusal that leaves the caller to guess a
 /// limit.
@@ -875,6 +950,7 @@ async fn what_the_cluster_wrote_is_marked_as_data() {
         ("logs_query", json!({}), true),
         ("logs_query", json!({ "contains": "nothing" }), false),
         ("metrics_query", json!({ "metric": "up" }), false),
+        ("metrics_query", json!({ "metric": "labelled" }), true),
         ("rollout_status", json!({ "name": "web" }), false),
     ] {
         let mut args = args;

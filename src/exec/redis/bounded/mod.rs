@@ -25,11 +25,15 @@
 //!   [`pages`]).
 //! - `SUNION`/`SINTER`/`SDIFF`: refused when the `SCARD` upper bound of the
 //!   result exceeds `row_limit`.
-//! - `GET`/`GETRANGE`/`SUBSTR`/`HGET`: `STRLEN`/`HSTRLEN` first (`GET` asks
-//!   for the first [`strings::PROBE_BYTES`] along with it); a value past
+//! - `GET`/`GETRANGE`/`SUBSTR`/`HGET`: `STRLEN`/`HSTRLEN` first; a value past
 //!   [`MAX_RESULT_BYTES`] is not fetched (zero rows, `truncated`).
 //!   `MGET`/`HMGET`: at most `cap` keys/fields, and only the prefix whose
 //!   summed length fits the byte budget.
+//!
+//! Redis authorizes by command name, so data comes from the command the
+//! caller sent; what is sent along with it answers with sizes only. The
+//! whole-collection reads are the exception: each is an `HSCAN` or `SSCAN` to
+//! the ACL, which the caller may send itself for the same data.
 //!
 //! Residual race (TOCTOU): the precheck and the read are separate commands,
 //! so a key can grow between them. The gateway's client-side timeout stays
@@ -53,7 +57,7 @@ use redis::aio::MultiplexedConnection;
 use redis::{RedisError, Value as Reply};
 
 use super::super::adapter::MAX_RESULT_BYTES;
-use super::rejector::{Command, by_value};
+use super::rejector::{Command, MAX_SCAN_COUNT, by_value};
 
 /// What a bounded read produced.
 #[derive(Debug)]
@@ -106,6 +110,17 @@ fn affordable(weight: i64, seen: i64, spent: i64) -> i64 {
     byte_budget().saturating_sub(spent).max(0) / each
 }
 
+/// The largest `COUNT` for a scan of rows that can weigh anything, `seen` of
+/// which came so far. Rows a `MATCH` left out say nothing about the weight of
+/// those it keeps.
+fn heaviest_count(seen: i64) -> i64 {
+    if seen < ranges::UNWEIGHED {
+        ranges::UNWEIGHED
+    } else {
+        MAX_SCAN_COUNT.into()
+    }
+}
+
 /// How far one call may go.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Bounds {
@@ -146,8 +161,7 @@ pub(super) async fn fetch(
             scans::ensure_set_algebra_fits(conn, name, args, row_limit).await?;
             Fetched::Reply(send(conn, name, args).await?)
         }
-        "GET" => strings::whole(conn, args).await?,
-        "GETRANGE" | "SUBSTR" | "HGET" => strings::single(conn, name, args).await?,
+        "GET" | "GETRANGE" | "SUBSTR" | "HGET" => strings::single(conn, name, args).await?,
         "MGET" | "HMGET" => strings::multiple(conn, name, args, cap).await?,
         _ => Fetched::Reply(send(conn, name, args).await?),
     })

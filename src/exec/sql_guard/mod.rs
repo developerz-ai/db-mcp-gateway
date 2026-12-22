@@ -79,7 +79,7 @@ use bounds::{check_bounds, check_length, with_parser_stack};
 use lexical::check_lexical;
 use parse::parse;
 use pg_scan::Lexeme;
-use shape::{check_statement_shape, explain_analyzes, required_access};
+use shape::{check_statement_shape, required_access, unwrap_explain};
 use statement::{never_runs, opening};
 use tokens::{check_show, check_single, check_tokens};
 use turns::off_the_worker;
@@ -118,7 +118,7 @@ impl<'a> GuardedSql<'a> {
     /// caller can only ever obtain a read statement. A long statement is
     /// guarded off the async worker, in turn with the others.
     pub async fn parse_async(sql: &'a str, access: Access) -> Result<Self, GuardError> {
-        Self::in_turn(None, sql, access).await
+        Self::in_turn(None, sql, access, false).await
     }
 
     /// [`GuardedSql::parse_async`] for `caller`, the audit subject: its long
@@ -129,18 +129,31 @@ impl<'a> GuardedSql<'a> {
         sql: &'a str,
         access: Access,
     ) -> Result<Self, GuardError> {
-        Self::in_turn(Some(caller), sql, access).await
+        Self::in_turn(Some(caller), sql, access, false).await
+    }
+
+    /// [`GuardedSql::parse_async_for`] for a statement the gateway will put an
+    /// `EXPLAIN` in front of: refused as if the caller had written it.
+    pub async fn parse_explained_for(
+        caller: &str,
+        sql: &'a str,
+        access: Access,
+    ) -> Result<Self, GuardError> {
+        Self::in_turn(Some(caller), sql, access, true).await
     }
 
     async fn in_turn(
         caller: Option<&str>,
         sql: &'a str,
         access: Access,
+        explained: bool,
     ) -> Result<Self, GuardError> {
         check_length(sql)?;
         // The turn can outlast a caller that goes away, so it has its own copy.
         let owned = sql.to_owned();
-        let guarding = off_the_worker(caller, sql.len(), move || guard_here(&owned, access));
+        let guarding = off_the_worker(caller, sql.len(), move || {
+            guard_here(&owned, access, explained)
+        });
         let required = guarding.await?;
         Ok(Self { sql, required })
     }
@@ -173,17 +186,19 @@ pub fn check_sql(sql: &str, access: Access) -> Result<(), GuardError> {
 /// [`check_sql`], returning the access the admitted statement needs.
 fn guard(sql: &str, access: Access) -> Result<Access, GuardError> {
     check_length(sql)?;
-    guard_here(sql, access)
+    guard_here(sql, access, false)
 }
 
-fn guard_here(sql: &str, access: Access) -> Result<Access, GuardError> {
+/// `explained`: the statement will run under an `EXPLAIN` of the gateway's own.
+fn guard_here(sql: &str, access: Access, explained: bool) -> Result<Access, GuardError> {
     #[cfg(any(test, feature = "test-support"))]
     hold::wait_if_held(sql);
     let lexemes = check_lexical(sql)?;
     check_bounds(sql, &lexemes)?;
     check_single(sql, &lexemes)?;
     let opens_with = opening(sql, &lexemes);
-    let required = match with_parser_stack(|| inspect(sql, &lexemes, access, opens_with)) {
+    let inspected = with_parser_stack(|| inspect(sql, &lexemes, (access, explained), opens_with));
+    let required = match inspected {
         // The parser reads some statements only in part, and some not at all.
         Err(GuardError::Parse(_)) if never_runs(opens_with) => {
             return Err(GuardError::NotAllowed(opens_with));
@@ -199,7 +214,7 @@ fn guard_here(sql: &str, access: Access) -> Result<Access, GuardError> {
 fn inspect(
     sql: &str,
     lexemes: &[Lexeme],
-    access: Access,
+    (access, explained): (Access, bool),
     opens_with: &'static str,
 ) -> Result<Access, GuardError> {
     let statements = parse(sql)?;
@@ -213,23 +228,7 @@ fn inspect(
         }
     };
 
-    // Unwrap `EXPLAIN` wrappers so shape and visitor operate on the actual
-    // target statement. ANALYZE — in either spelling — executes the wrapped
-    // statement, so it fails fast here before any further inspection.
-    let mut stmt: &Statement = statement;
-    while let Statement::Explain {
-        analyze,
-        options,
-        statement,
-        ..
-    } = stmt
-    {
-        if explain_analyzes(*analyze, options.as_deref()) {
-            return Err(GuardError::ExplainAnalyze);
-        }
-        stmt = statement;
-    }
-
+    let stmt = unwrap_explain(statement, explained, opens_with)?;
     check_statement_shape(stmt, access, opens_with)?;
     if matches!(stmt, Statement::ShowVariable { .. }) {
         check_show(sql, lexemes)?;

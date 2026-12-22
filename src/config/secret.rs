@@ -29,6 +29,8 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use super::shown::{Name, path_name};
+
 /// A secret reference as written in YAML. The variant tells us where the real
 /// value lives; we resolve eagerly at startup.
 ///
@@ -86,9 +88,9 @@ impl<'de> Deserialize<'de> for Password {
 /// What can go wrong with a secret reference: at parse time (bad shape) or
 /// at resolve time (env unset, file missing, backend not implemented).
 ///
-/// `Display` carries the *reference* (env var name, file path) — that's
-/// operationally useful and not itself a secret — but never the resolved
-/// value.
+/// `Display` carries the *reference* (env var name, file path), never the
+/// resolved value, and not a reference that is a credential itself
+/// (`${ENV:<token>}`, a token under `token_file:`).
 #[derive(Debug, thiserror::Error)]
 pub enum SecretError {
     // No payload: a typo like `${hunter2}` would otherwise echo the
@@ -101,22 +103,22 @@ pub enum SecretError {
     /// Unset and set-but-empty share a variant: both leave the ref
     /// unresolved, and the request path already maps this variant to its
     /// stable `PasswordUnresolved` shape.
-    #[error("env var `{0}` referenced in config is unset or empty in process environment")]
+    #[error("env var {} referenced in config is unset or empty in process environment", Name(.0))]
     EnvNotSet(String),
 
-    #[error("env var `{0}` referenced in config holds an invalid UTF-8 value")]
+    #[error("env var {} referenced in config holds an invalid UTF-8 value", Name(.0))]
     EnvNotUtf8(String),
 
     /// Names the cause too: "no such file" is a mount that is not there yet,
     /// "permission denied" one that is there for another user.
-    #[error("secret file `{path}` referenced in config could not be read: {source}")]
+    #[error("secret file {} referenced in config could not be read: {source}", path_name(.path))]
     FileUnreadable {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
 
-    #[error("secret file `{0}` referenced in config is empty")]
+    #[error("secret file {} referenced in config is empty", path_name(.0))]
     FileEmpty(PathBuf),
 
     #[error("secret backend `{0}` is not implemented in this build")]

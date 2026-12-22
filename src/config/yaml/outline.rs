@@ -22,6 +22,24 @@ pub(super) enum Place {
     Sink(usize),
 }
 
+impl Place {
+    /// `permissions[0].grants[2]`: the entries whose message may have to hold a
+    /// name back ([`crate::config::shown`]), so the file's line is not all an
+    /// operator has. The others name their server, database or section.
+    pub fn entry(self) -> Option<String> {
+        match self {
+            Self::Permission(block) => Some(format!("permissions[{block}]")),
+            Self::Grant(block, index) => Some(format!("permissions[{block}].grants[{index}]")),
+            Self::ServiceAccount(index) => Some(format!("service_accounts[{index}]")),
+            Self::Admin
+            | Self::PermissionsStore
+            | Self::Server(_)
+            | Self::Database(..)
+            | Self::Sink(_) => None,
+        }
+    }
+}
+
 /// The shape of the file: its keys and lists, and no value of it.
 #[derive(Debug, Default)]
 pub(super) struct Outline(Node);

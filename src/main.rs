@@ -168,13 +168,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     );
     let auth = &app_state.oauth.auth;
     spawn_auth_state_gc(
-        AuthGcTargets {
-            sessions: auth.sessions.clone(),
-            flows: auth.flows.clone(),
-            codes: auth.codes.clone(),
-            refresh: auth.refresh.clone(),
-            client_registry: app_state.oauth.client_registry.clone(),
-        },
+        AuthGcTargets::new(&auth.sessions, &auth.config, &background_db),
         shutdown.stop.clone(),
     );
     // Cloned before `serve` takes the state: the detached audit work must be

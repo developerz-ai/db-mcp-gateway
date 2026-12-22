@@ -13,7 +13,6 @@ use super::pending_flows::{
 use super::{ClientName, GrantIdentity, OAuthBridge, StoreError};
 use crate::auth::state_deadline::{bounded, bounded_sweep};
 use crate::state::oauth::{self as db, ConsentCaps, ConsentRow, NewConsent};
-use crate::state::ping;
 
 /// The `bridge` column. Its own type so the stored shape is explicit and
 /// `OAuthBridge` carries no serde surface.
@@ -80,9 +79,10 @@ pub(super) async fn take(
     pool: &PgPool,
     state_hash: &[u8; 32],
 ) -> Result<Option<Option<OAuthBridge>>, StoreError> {
-    let taken = bounded(db::take_flow(pool, state_hash))
+    let take = async { db::take_flow(&mut *db::connection(pool).await?, state_hash).await };
+    let taken = bounded(take)
         .await
-        .map_err(|_| backend_error("take flow"))?;
+        .map_err(|_: sqlx::Error| backend_error("take flow"))?;
     match taken {
         None => Ok(None),
         Some(None) => Ok(Some(None)),
@@ -109,7 +109,7 @@ pub(super) async fn insert_consent(
         total: PENDING_CONSENTS_MAX_SIZE as i64,
     };
     let write = async {
-        let mut tx = pool.begin().await?;
+        let mut tx = db::begin(pool).await?;
         db::insert_consent(&mut tx, &row, CONSENT_TTL, caps).await?;
         tx.commit().await
     };
@@ -123,9 +123,9 @@ pub(super) async fn find_consent(
     consent_hash: &[u8; 32],
 ) -> Result<Option<PendingConsent>, StoreError> {
     let read = async {
-        let mut conn = pool.acquire().await?;
-        // A consent that a standby has not heard of yet is not an answered one.
-        ping(&mut conn).await?;
+        // Never from a standby: a consent it has not heard of yet is not an
+        // answered one.
+        let mut conn = db::connection(pool).await?;
         sqlx::query_as::<_, ConsentRow>(
             "SELECT csrf_hash, user_sub, email, groups, bridge FROM oauth_pending_consents \
              WHERE consent_hash = $1 AND expires_at > now()",
@@ -149,7 +149,7 @@ pub(super) async fn spend_consent(
     code_hash: &[u8; 32],
 ) -> Result<bool, StoreError> {
     let spend = async {
-        let mut tx = pool.begin().await?;
+        let mut tx = db::begin(pool).await?;
         db::lock_subject(&mut *tx, sub).await?;
         let held = db::take_consent(&mut *tx, consent_hash).await?.is_some();
         if !held {
@@ -167,9 +167,10 @@ pub(super) async fn take_consent(
     pool: &PgPool,
     consent_hash: &[u8; 32],
 ) -> Result<Option<PendingConsent>, StoreError> {
-    let taken = bounded(db::take_consent(pool, consent_hash))
+    let take = async { db::take_consent(&mut *db::connection(pool).await?, consent_hash).await };
+    let taken = bounded(take)
         .await
-        .map_err(|_| backend_error("take consent"))?;
+        .map_err(|_: sqlx::Error| backend_error("take consent"))?;
     let Some(row) = taken else {
         return Ok(None);
     };

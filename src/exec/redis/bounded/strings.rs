@@ -1,5 +1,7 @@
 //! String-sized reads: the length is checked before the value is fetched,
-//! so one value can never exceed the byte budget in gateway memory.
+//! so one value can never exceed the byte budget in gateway memory. A probe
+//! only ever answers with a length: the value comes from the caller's own
+//! command, which is the one the ACL is asked about.
 
 use redis::aio::MultiplexedConnection;
 use redis::{RedisResult, Value as Reply};
@@ -7,45 +9,14 @@ use redis::{RedisResult, Value as Reply};
 use super::rewrite::{fitting_prefix, getrange_len};
 use super::{BoundError, Fetched, byte_budget, send};
 
-/// The part of a `GET` asked for before the length is known.
-pub(super) const PROBE_BYTES: usize = 1024 * 1024;
-
-/// `GET key`. The length and the first [`PROBE_BYTES`] come in one round
-/// trip, which is all a present value of an ordinary size takes. An empty
-/// answer is a missing key or an empty string, which only `GET` tells apart.
-pub(super) async fn whole(
-    conn: &mut MultiplexedConnection,
-    args: &[String],
-) -> Result<Fetched, BoundError> {
-    let [key] = args else {
-        // The wrong number of arguments: the server refuses it, no data.
-        return Ok(Fetched::Reply(send(conn, "GET", args).await?));
-    };
-    let mut pipe = redis::pipe();
-    pipe.ignore_errors();
-    pipe.cmd("STRLEN").arg(key);
-    pipe.cmd("GETRANGE").arg(key).arg(0).arg(PROBE_BYTES - 1);
-    let (length, start): (RedisResult<i64>, RedisResult<Vec<u8>>) = pipe.query_async(conn).await?;
-    let length = length?;
-    match start {
-        // Shorter than what was asked for: all of it, whatever the length
-        // said a moment before.
-        Ok(value) if !value.is_empty() && value.len() < PROBE_BYTES => {
-            Ok(Fetched::Reply(Reply::BulkString(value)))
-        }
-        _ if length > byte_budget() => Ok(Fetched::TooLarge),
-        // Longer, empty, or an ACL that allows `GET` but not `GETRANGE`.
-        Ok(_) | Err(_) => Ok(Fetched::Reply(send(conn, "GET", args).await?)),
-    }
-}
-
-/// `GETRANGE`/`SUBSTR key start end`, `HGET key field`.
+/// `GET key`, `GETRANGE`/`SUBSTR key start end`, `HGET key field`.
 pub(super) async fn single(
     conn: &mut MultiplexedConnection,
     name: &str,
     args: &[String],
 ) -> Result<Fetched, BoundError> {
     let size = match (name, args) {
+        ("GET", [key]) => Some(length(conn, "STRLEN", key, None).await?),
         ("HGET", [key, field]) => Some(length(conn, "HSTRLEN", key, Some(field)).await?),
         ("GETRANGE" | "SUBSTR", [key, start, end]) => {
             match (start.parse::<i64>(), end.parse::<i64>()) {

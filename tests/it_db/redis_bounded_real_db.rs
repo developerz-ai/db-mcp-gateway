@@ -10,7 +10,8 @@ use crate::common::redis_target::{
     unique_key,
 };
 use db_mcp_gateway::config::{Database, Password};
-use db_mcp_gateway::exec::{ExecError, ExecResult, PoolSizing, RedisAdapter};
+use db_mcp_gateway::exec::{ExecError, ExecResult, PoolSizing, RedisAdapter, RejectionKind};
+use redis::aio::MultiplexedConnection;
 use serde_json::json;
 
 /// `SRANDMEMBER k -2000000000` on a one-member set would make the server
@@ -340,13 +341,14 @@ async fn a_range_past_the_first_read_is_whole() {
     }
 }
 
-/// Follow `next_cursor` to the end, `row_limit` rows a call.
+/// Follow `next_cursor` to the end, `row_limit` rows a call: the rows without
+/// their cursor, and the calls it took.
 async fn page_through(
-    a: &db_mcp_gateway::exec::RedisAdapter,
+    a: &RedisAdapter,
     flavor: Flavor,
     row_limit: u32,
     argv: impl Fn(&str) -> String,
-) -> (Vec<String>, usize) {
+) -> (Vec<Vec<String>>, usize) {
     let (mut seen, mut calls, mut cursor) = (Vec::new(), 0, "0".to_string());
     loop {
         let sql = argv(&cursor);
@@ -356,12 +358,13 @@ async fn page_through(
         assert!(calls < 10_000, "{name}: the scan never ends");
         assert!(!page.truncated, "{name}: rows were dropped by {sql}");
         assert!(page.rows.len() <= row_limit as usize, "{name}: {sql}");
-        seen.extend(
-            page.rows
-                .iter()
-                .filter_map(|row| row[1].as_str())
-                .map(str::to_owned),
-        );
+        // An empty page is a cursor and nulls.
+        seen.extend(page.rows.iter().filter_map(|row| {
+            let cells = row[1..].iter();
+            cells
+                .map(|cell| cell.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        }));
         cursor = page.rows[0][0].as_str().expect("a cursor").to_owned();
         if cursor == "0" {
             return (seen, calls);
@@ -370,7 +373,8 @@ async fn page_through(
 }
 
 /// The same `size` names as a set, a hash, a sorted set and keys, so every
-/// command of the `SCAN` family has them to find.
+/// command of the `SCAN` family has them to find. The nth name has the value
+/// `vn` in the hash and the score `n` in the sorted set.
 struct Scannable {
     /// Leads every name. Fresh each time: where a name lands in a server's
     /// table follows from the name and a seed the server keeps for life, so
@@ -386,23 +390,17 @@ impl Scannable {
         let names: Vec<String> = (0..size).map(|i| format!("{prefix}:{i:04}")).collect();
         let collections = ["set", "hash", "zset"].map(|kind| format!("{prefix}-{kind}"));
         let [set, hash, zset] = &collections;
-        let with = |before: bool, text: &str| -> Vec<String> {
-            names
-                .iter()
-                .flat_map(|name| {
-                    let pair = [name.clone(), text.to_string()];
-                    if before {
-                        [pair[1].clone(), pair[0].clone()]
-                    } else {
-                        pair
-                    }
-                })
-                .collect()
-        };
+        let numbered = || names.iter().cloned().enumerate();
+        let valued: Vec<String> = numbered()
+            .flat_map(|(n, name)| [name, format!("v{n}")])
+            .collect();
+        let scored: Vec<String> = numbered()
+            .flat_map(|(n, name)| [n.to_string(), name])
+            .collect();
         seed(side, &["SADD", set], &names).await;
-        seed(side, &["HSET", hash], &with(false, "v")).await;
-        seed(side, &["ZADD", zset], &with(true, "1")).await;
-        seed(side, &["MSET"], &with(false, "v")).await;
+        seed(side, &["HSET", hash], &valued).await;
+        seed(side, &["ZADD", zset], &scored).await;
+        seed(side, &["MSET"], &valued).await;
         Self {
             prefix,
             names,
@@ -410,44 +408,53 @@ impl Scannable {
         }
     }
 
-    /// Every way to scan for them, `CURSOR` standing for the cursor. Plain
-    /// `SCAN` walks everyone's keys, so what it finds is held to the prefix.
-    fn scans(&self) -> Vec<String> {
+    /// Every way to scan for them, `CURSOR` standing for the cursor, and the
+    /// row it has to find for each name. Plain `SCAN` walks everyone's keys,
+    /// so what it finds is held to the prefix.
+    fn scans(&self) -> Vec<(String, Vec<Vec<String>>)> {
         let prefix = &self.prefix;
+        let rows = |beside: Option<&str>| -> Vec<Vec<String>> {
+            let names = self.names.iter().enumerate();
+            names
+                .map(|(n, name)| {
+                    let beside = beside.map(|kind| format!("{kind}{n}"));
+                    [Some(name.clone()), beside].into_iter().flatten().collect()
+                })
+                .collect()
+        };
         let mut scans = vec![
-            r#"["SCAN","CURSOR"]"#.to_owned(),
-            format!(r#"["SCAN","CURSOR","MATCH","{prefix}:*"]"#),
+            (r#"["SCAN","CURSOR"]"#.to_owned(), rows(None)),
+            (
+                format!(r#"["SCAN","CURSOR","MATCH","{prefix}:*"]"#),
+                rows(None),
+            ),
         ];
-        for (command, key) in ["SSCAN", "HSCAN", "ZSCAN"].iter().zip(&self.collections) {
-            scans.push(format!(r#"["{command}","{key}","CURSOR"]"#));
-            scans.push(format!(
-                r#"["{command}","{key}","CURSOR","MATCH","{prefix}:*"]"#
-            ));
+        let commands = [("SSCAN", None), ("HSCAN", Some("v")), ("ZSCAN", Some(""))];
+        for ((command, beside), key) in commands.into_iter().zip(&self.collections) {
+            for options in [String::new(), format!(r#","MATCH","{prefix}:*""#)] {
+                let scan = format!(r#"["{command}","{key}","CURSOR"{options}]"#);
+                scans.push((scan, rows(beside)));
+            }
         }
         scans
     }
 
-    async fn assert_all_found(
-        &self,
-        a: &db_mcp_gateway::exec::RedisAdapter,
-        flavor: Flavor,
-        row_limit: u32,
-    ) {
-        for scan in self.scans() {
+    async fn assert_all_found(&self, a: &RedisAdapter, flavor: Flavor, row_limit: u32) {
+        for (scan, expected) in self.scans() {
             let (mut seen, _) = page_through(a, flavor, row_limit, |cursor| {
                 scan.replace("CURSOR", cursor)
             })
             .await;
-            seen.retain(|name| name.starts_with(&format!("{}:", self.prefix)));
+            seen.retain(|row| row[0].starts_with(&format!("{}:", self.prefix)));
             seen.sort();
             seen.dedup();
-            let missing: Vec<_> = self.names.iter().filter(|n| !seen.contains(n)).collect();
+            let missing: Vec<_> = expected.iter().filter(|row| !seen.contains(row)).collect();
             assert!(
-                missing.is_empty() && seen.len() == self.names.len(),
+                missing.is_empty() && seen.len() == expected.len(),
                 "{}: {scan}, {row_limit} rows a page: {} of {} lost: {missing:.100?}",
                 flavor.name(),
                 missing.len(),
-                self.names.len(),
+                expected.len(),
             );
         }
     }
@@ -539,9 +546,9 @@ async fn heavy_values_are_paged_not_dropped() {
         let a = adapter(flavor, PoolSizing::default()).await;
         let mut side = admin(flavor).await;
         let h = unique_key("heavy");
-        let megabyte = "x".repeat(MIB);
         let names: Vec<String> = (0..45).map(|i| format!("f{i:02}")).collect();
         for name in &names {
+            let megabyte = format!("{name}{}", "x".repeat(MIB));
             admin_cmd(&mut side, &["HSET", &h, name, &megabyte]).await;
         }
         let argv = format!(r#"["HSCAN","{h}","CURSOR"]"#);
@@ -557,7 +564,11 @@ async fn heavy_values_are_paged_not_dropped() {
         delete_keys(&mut side, &[&h]).await;
 
         let name = flavor.name();
-        assert_eq!(seen, names, "{name}");
+        let fields: Vec<&String> = seen.iter().map(|row| &row[0]).collect();
+        assert_eq!(fields, names.iter().collect::<Vec<_>>(), "{name}");
+        for row in &seen {
+            assert!(row[1].starts_with(&row[0]), "{name}: the value of another");
+        }
         assert!(calls >= 2, "{name}: 45 MiB in one answer");
         assert!(
             matches!(&refused, Err(ExecError::Forbidden(why)) if why.contains("too large")),
@@ -650,6 +661,114 @@ async fn a_position_past_the_search_names_the_range_to_read() {
     }
 }
 
+/// An adapter logged in as an ACL user of its own, which may run what
+/// `rules` allow, and that user's name.
+async fn adapter_allowed(
+    side: &mut MultiplexedConnection,
+    flavor: Flavor,
+    rules: &[&str],
+) -> (RedisAdapter, String) {
+    let user = format!("acl_{}", uuid::Uuid::new_v4().simple());
+    let password = format!(">{user}");
+    let mut argv = vec!["ACL", "SETUSER", &user, "on", &password, "~gw:*", "-@all"];
+    argv.extend(rules);
+    argv.push("+select");
+    admin_cmd(side, &argv).await;
+    let role = Database {
+        role: user.clone(),
+        password: Password::Literal(user.clone().into()),
+        ..database()
+    };
+    let a = RedisAdapter::open(&server(flavor), &role, PoolSizing::default())
+        .await
+        .expect("client builds");
+    (a, user)
+}
+
+/// Redis authorizes by command name. Whatever the gateway sends ahead of a
+/// command to learn sizes, the data comes only from the command itself: a
+/// user that may run every other read is still refused this one.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_command_is_authorized_under_its_own_name() {
+    for flavor in Flavor::ALL {
+        let mut side = admin(flavor).await;
+        let keys = ["string", "hash", "list", "set", "zset", "stream"].map(unique_key);
+        let [string, hash, list, set, zset, stream] = keys.each_ref().map(String::as_str);
+        for seed in [
+            &["SET", string, "a"][..],
+            &["HSET", hash, "f", "a"],
+            &["RPUSH", list, "a"],
+            &["SADD", set, "a"],
+            &["ZADD", zset, "1", "a"],
+            &["XADD", stream, "1-0", "f", "a"],
+        ] {
+            admin_cmd(&mut side, seed).await;
+        }
+        let a = adapter(flavor, PoolSizing::default()).await;
+
+        let own_name = [
+            &["GET", string][..],
+            &["GETRANGE", string, "0", "-1"],
+            &["SUBSTR", string, "0", "-1"],
+            &["MGET", string],
+            &["HGET", hash, "f"],
+            &["HMGET", hash, "f"],
+            &["HRANDFIELD", hash, "1"],
+            &["HSCAN", hash, "0"],
+            &["LRANGE", list, "0", "-1"],
+            &["LRANGE", list, "-1", "-1"],
+            &["LPOS", list, "a"],
+            &["SRANDMEMBER", set],
+            &["SSCAN", set, "0"],
+            &["SUNION", set],
+            &["SINTER", set],
+            &["SDIFF", set],
+            &["ZRANGE", zset, "0", "-1"],
+            &["ZRANGE", zset, "0", "9", "BYSCORE"],
+            &["ZREVRANGE", zset, "0", "-1"],
+            &["ZRANGEBYSCORE", zset, "0", "9"],
+            &["ZREVRANGEBYSCORE", zset, "9", "0"],
+            &["ZRANGEBYLEX", zset, "-", "+"],
+            &["ZREVRANGEBYLEX", zset, "+", "-"],
+            &["ZRANDMEMBER", zset],
+            &["ZSCAN", zset, "0"],
+            &["XRANGE", stream, "-", "+"],
+            &["XREVRANGE", stream, "+", "-"],
+            &["SCAN", "0"],
+        ];
+        // Documented: these are the scan they become.
+        let as_a_scan = [
+            (&["HGETALL", hash][..], "HSCAN"),
+            (&["HKEYS", hash], "HSCAN"),
+            (&["HVALS", hash], "HSCAN"),
+            (&["SMEMBERS", set], "SSCAN"),
+        ];
+        let mut wrong = Vec::new();
+        let own_name = own_name.into_iter().map(|argv| (argv, argv[0]));
+        for (argv, name) in own_name.chain(as_a_scan) {
+            let sql = json!(argv).to_string();
+            let allowed = run(&a, &sql, 10).await;
+            // A user of its own: Dragonfly takes some milliseconds to hold a
+            // connection that is already open to a changed rule.
+            let rules = ["+@read", &format!("-{}", name.to_lowercase())];
+            let (without, user) = adapter_allowed(&mut side, flavor, &rules).await;
+            let denied = run(&without, &sql, 10).await;
+            admin_cmd(&mut side, &["ACL", "DELUSER", &user]).await;
+            if !matches!(&allowed, Ok(answer) if !answer.rows.is_empty()) {
+                wrong.push(format!("{sql} allowed: {allowed:?}"));
+            }
+            if !matches!(&denied, Err(ExecError::Rejected(no)) if no.kind() == RejectionKind::PermissionDenied)
+            {
+                wrong.push(format!("{sql} without {name}: {denied:?}"));
+            }
+        }
+        delete_keys(&mut side, &keys.each_ref().map(String::as_str)).await;
+
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", flavor.name());
+    }
+}
+
 /// An ACL user that may run `LPOS` and not `LLEN` is not told that it lacks a
 /// permission for a command it never sent.
 #[tokio::test]
@@ -659,23 +778,7 @@ async fn a_position_without_the_right_to_the_length_says_how_to_ask() {
         let mut side = admin(flavor).await;
         let list = unique_key("short");
         admin_cmd(&mut side, &["RPUSH", &list, "a", "b"]).await;
-        let user = format!("lposonly_{}", uuid::Uuid::new_v4().simple());
-        let password = format!(">{user}");
-        admin_cmd(
-            &mut side,
-            &[
-                "ACL", "SETUSER", &user, "on", &password, "~gw:*", "-@all", "+lpos", "+select",
-            ],
-        )
-        .await;
-        let role = Database {
-            role: user.clone(),
-            password: Password::Literal(user.clone().into()),
-            ..database()
-        };
-        let a = RedisAdapter::open(&server(flavor), &role, PoolSizing::default())
-            .await
-            .expect("client builds");
+        let (a, user) = adapter_allowed(&mut side, flavor, &["+lpos"]).await;
 
         let found = ok(&a, flavor, &format!(r#"["LPOS","{list}","b"]"#), 10).await;
         let missing = run(&a, &format!(r#"["LPOS","{list}","c"]"#), 10).await;

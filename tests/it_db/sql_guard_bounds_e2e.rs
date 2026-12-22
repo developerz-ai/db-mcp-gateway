@@ -265,6 +265,7 @@ async fn a_callers_long_statements_leave_room_for_another_callers() {
         }
         let called = call(&other, "run_query", &long("SELECT 41 + 1 AS n")).await;
         assert_eq!(called.body["rows"], json!([[42]]), "{}", called.body);
+        assert_audited(&other, &called, "success").await;
         let more = holds.iter().any(|hold| hold.entered.try_recv().is_ok());
         assert!(started == 1 && !more, "one caller had every thread");
         drop(holds);
@@ -275,6 +276,21 @@ async fn a_callers_long_statements_leave_room_for_another_callers() {
         .expect("all answered");
     for called in own {
         assert!(!called.is_error, "{}", called.body);
+        assert_audited(&caller, &called, "success").await;
+    }
+}
+
+/// `SHOW` runs, but has no plan: refused before the target is asked for one.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn show_is_answered_by_run_query_and_refused_by_explain() {
+    let gateway = boot().await;
+    let shown = call(&gateway, "run_query", "SHOW server_version").await;
+    assert!(!shown.is_error, "{}", shown.body);
+    assert_audited(&gateway, &shown, "success").await;
+    for sql in ["SHOW server_version", "EXPLAIN SHOW server_version"] {
+        let called = call(&gateway, "explain", sql).await;
+        assert_refused(&gateway, &called, "forbidden_sql", "a setting has no plan").await;
     }
 }
 

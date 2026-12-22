@@ -1,9 +1,11 @@
 //! One-time authorization codes (`oauth_auth_codes`, migration 0022). Queries
-//! only — the TTL, cap and restore policy stay with `crate::auth::oauth`.
+//! only — the TTL and the cap stay with `crate::auth::oauth`.
 
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::{PgExecutor, PgPool};
+
+use super::begin;
 
 /// A code row to write. `code_hash` is the SHA-256 of the code — the raw code
 /// never reaches the DB.
@@ -36,7 +38,7 @@ pub async fn insert_auth_code_capped(
     ttl: chrono::Duration,
     cap: i64,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin(pool).await?;
     lock_auth_codes(&mut *tx).await?;
     let result = sqlx::query(
         "INSERT INTO oauth_auth_codes \

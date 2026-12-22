@@ -306,6 +306,72 @@ async fn the_callers_own_explain_is_taken_off() {
     assert_audit_outcome(pool, sub, "explain", "undefined_object", sql).await;
 }
 
+/// Whether `sql`, sent to Postgres as it stands, is an `EXPLAIN`, and one that
+/// ran its statement. `None` for what Postgres refuses.
+async fn as_postgres_reads(target: &sqlx::PgPool, sql: &str) -> Option<(bool, bool)> {
+    use sqlx::{Column, Row};
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_all(target)
+        .await
+        .ok()?;
+    let explained = rows.first()?.columns()[0].name() == "QUERY PLAN";
+    let mut plan = String::new();
+    for row in rows.iter().filter(|_| explained) {
+        plan += row.try_get_unchecked::<&str, _>(0).expect("plan text");
+    }
+    let ran = plan.to_lowercase().contains("actual");
+    Some((explained, ran))
+}
+
+/// The audit row holds the text as it came, so what the gateway takes from it
+/// is what Postgres would, or nothing: each text is put to both.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_explain_is_read_as_postgres_reads_it() {
+    let booted = boot_gateway().await;
+    let target = sqlx::PgPool::connect(&crate::common::env::target_db_url())
+        .await
+        .expect("target-db reachable; run `bin/dev up`");
+    let mut wrong = Vec::new();
+    for (sql, taken) in [
+        ("EXPLAIN (ANALYZE 'off') SELECT 1", true),
+        ("EXPLAIN (ANALYZE 'on', FORMAT 'json') SELECT 1", true),
+        ("EXPLAIN (ANALYZE, ANALYZE off) SELECT 1", true),
+        ("EXPLAIN (ANALYZE /* on, ) */ off) SELECT 1", true),
+        ("/* a /* b */ c */ EXPLAIN ANALYZE SELECT 1", true),
+        (
+            "/* /* */ EXPLAIN ANALYZE SELECT relname FROM pg_class -- */ SELECT 1",
+            true,
+        ),
+        ("-- a\rEXPLAIN SELECT 1", true),
+        ("EXPLAIN (ANALYZE \"off\") SELECT 1", false),
+        ("EXPLAIN (ANALYZE $$off$$) SELECT 1", false),
+        ("EXPLAIN (ANALYZE 'o'\n'ff') SELECT 1", false),
+        ("EXPLAIN (ANALYZE 00) SELECT 1", false),
+        ("EXPLAIN (ANALYZE perhaps) SELECT 1", false),
+        ("EXPLAIN (\"analyze\") SELECT 1", false),
+        ("EXPLAIN (ANALYZE /*) SELECT 1 -- */ off) SELECT 2", true),
+        (
+            "-- a\r SELECT 1 --\nEXPLAIN ANALYZE SELECT relname FROM pg_class",
+            false,
+        ),
+    ] {
+        let theirs = as_postgres_reads(&target, sql).await;
+        let resp = call_explain(&booted.url, &booted.bearer, sql).await;
+        let body = payload(&resp);
+        let ours = (resp["result"]["isError"] == false).then(|| {
+            let ran = body["plan"][0]["Plan"]["Actual Total Time"].is_number();
+            (body["note"].is_string(), ran)
+        });
+        let outcome = body["code"].as_str().unwrap_or("success");
+        assert_audit_outcome(&booted.state_db, &booted.user_sub, "explain", outcome, sql).await;
+        if ours.is_some() != taken || (taken && ours != theirs) {
+            wrong.push(format!("{sql:?}: {theirs:?}, taken as {ours:?}: {body}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A placeholder nobody bound is the other way an agent's `explain` fails:
 /// the hint names `params`, not a table to look up.
 #[tokio::test]

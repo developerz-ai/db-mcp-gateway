@@ -1,5 +1,8 @@
 //! The row cap pushed to the server.
 
+use mongodb::bson::RawDocumentBuf;
+use serde_json::json;
+
 use super::super::bson_json::raw_to_json;
 use super::*;
 use crate::exec::answer_memory::{AnswerBudget, Full};
@@ -44,6 +47,32 @@ fn aggregate_gets_a_trailing_limit_stage() {
         // One past the limit, so the first reply closes the cursor.
         Some(6)
     );
+}
+
+/// The reply is as large as the driver made it; what is made of it here is no
+/// more than the rows that are kept.
+#[test]
+fn a_distinct_reply_is_used_up_and_not_copied() {
+    let values: Vec<Bson> = (0..200_000).map(Bson::Int32).collect();
+    let reply = doc! { "values": values, "ok": 1.0 };
+    let (rows, _, most) = measure(|| distinct_rows(reply, 2).unwrap());
+    assert_eq!(rows.rows, [[json!(0)], [json!(1)]]);
+    assert!(rows.truncated);
+    assert!(most < 64 * 1024, "{most} bytes beside the reply");
+
+    let mixed = doc! { "values": [Bson::Null, "a", { "b": [1, 2.5] }, [3]] };
+    let rows = distinct_rows(mixed, 4).unwrap();
+    assert!(!rows.truncated);
+    let expected = [
+        json!(null),
+        json!("a"),
+        json!({ "b": [1, 2.5] }),
+        json!([3]),
+    ];
+    assert_eq!(rows.rows, expected.map(|value| [value]));
+    for other in [doc! { "ok": 1.0 }, doc! { "values": 1 }] {
+        assert!(matches!(distinct_rows(other, 1), Err(ExecError::Decode)));
+    }
 }
 
 /// Nulls take 9 bytes in a document and 72 as values: refused before they are

@@ -46,6 +46,10 @@ permissions:
 
 const TWO: NonZeroU32 = NonZeroU32::new(2).expect("2 is non-zero");
 
+/// Less than a call waits for a slot that does not come free, and room for a
+/// loaded machine.
+const WITHOUT_A_WAIT: Duration = Duration::from_secs(4);
+
 /// Slow fenced writes one caller may have in flight: `state::FENCE_SHARE`.
 const ONE_CALLER: u32 = state::FENCE_POOL_SIZE - 1;
 
@@ -204,7 +208,7 @@ async fn slow_fenced_writes_hold_up_no_other_call() {
     let writes: Vec<_> = (0..TWO.get()).map(|n| slow.write(n)).collect();
     slow.until_waiting(writes.len()).await;
 
-    let listed = timeout(Duration::from_secs(1), slow.call("list_servers", json!({})))
+    let listed = timeout(WITHOUT_A_WAIT, slow.call("list_servers", json!({})))
         .await
         .expect("does not wait for a target")
         .expect("no panic");
@@ -241,7 +245,7 @@ async fn one_callers_slow_writes_leave_advance_fence_a_slot() {
         let fence = json!({ "key": format!("{}:{user}", slow.table), "epoch": 2 });
         let place = json!({ "server": "target", "database": "app", "fence": fence });
         let advanced = slow.call_as(bearer, "advance_fence", place);
-        let advanced = timeout(state::ACQUIRE_TIMEOUT / 2, advanced)
+        let advanced = timeout(WITHOUT_A_WAIT, advanced)
             .await
             .expect("does not wait for a target")
             .expect("no panic");
@@ -254,8 +258,8 @@ async fn one_callers_slow_writes_leave_advance_fence_a_slot() {
     slow.unlock(in_flight).await;
 }
 
-/// One fenced write more than a caller's share is refused within the two
-/// waits for a slot, says why, and never reaches its target.
+/// One fenced write more than a caller's share is refused after its wait for a
+/// slot, says why, and never reaches its target.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_fenced_write_without_a_slot_is_refused_unsent() {

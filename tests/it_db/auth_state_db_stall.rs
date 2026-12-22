@@ -11,7 +11,7 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use db_mcp_gateway::auth::oauth::{PendingFlows, RefreshTokens};
-use db_mcp_gateway::auth::{AuthError, SessionStore};
+use db_mcp_gateway::auth::{AuthError, SessionCacheConfig, SessionStore};
 use db_mcp_gateway::state;
 use db_mcp_gateway::state::oauth::lock_subject;
 use futures::future::join_all;
@@ -203,7 +203,8 @@ async fn the_pending_login_sweep_recovers_after_a_stall() {
     assert_eq!(left, 0);
 }
 
-/// A replica that has the session cached and fresh does not need the state DB.
+/// A replica that has the session cached and fresh does not need the state DB,
+/// and once the entry is no longer fresh it does.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_cached_session_rides_out_a_stall_until_its_window_ends() {
@@ -212,13 +213,28 @@ async fn a_cached_session_rides_out_a_stall_until_its_window_ends() {
     let session = mint_chain(&direct, &sub).await.session;
     let chains = chains_of(&direct, &sub).await;
     let proxy = StallingProxy::start().await;
-    let store = SessionStore::new(proxy.pool(1).await);
+    let window = Duration::from_secs(2);
+    let config = SessionCacheConfig {
+        ttl: window,
+        ..SessionCacheConfig::default()
+    };
+    let store = SessionStore::with_cache_config(proxy.pool(1).await, config);
+    let cached_at = Instant::now();
     store.lookup(session.id).await.expect("cache it");
 
     proxy.set_stalled(true);
-    let started = Instant::now();
-    store.lookup(session.id).await.expect("served from cache");
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let served = store.lookup(session.id).await;
+    // Only an answer from inside the window has to come from the cache.
+    if cached_at.elapsed() < window {
+        served.expect("served from cache");
+    }
+    tokio::time::sleep(window.saturating_sub(cached_at.elapsed())).await;
+    let stale = store.lookup(session.id).await;
+    assert!(
+        matches!(stale, Err(AuthError::StateUnavailable)),
+        "past its window the entry is worth nothing, got {stale:?}"
+    );
     proxy.set_stalled(false);
+    store.lookup(session.id).await.expect("live again");
     cleanup_sub(&direct, &sub, &chains).await;
 }

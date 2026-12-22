@@ -234,10 +234,14 @@ async fn compute_outcome(
         let on_miss = missed.then(|| miss::mongo(args));
         mongo::render(detail, &catalog.result, unsampled, args.max_bytes, on_miss)
     } else {
-        let schemas = catalog.schemas.as_deref().unwrap_or_default();
-        let on_miss = missed.then(|| miss::postgres(args, schemas));
-        let (result, schemas) = (&catalog.result, catalog.schemas);
-        pg::render(detail, result, schemas, args.max_bytes, on_miss)
+        let schemas = catalog.schemas;
+        let otherwise = if missed {
+            Some(miss::postgres(args, schemas.as_deref()))
+        } else {
+            let unread = list == ListSchemas::Always && schemas.is_none();
+            unread.then(|| miss::SCHEMAS_UNREAD.to_owned())
+        };
+        pg::render(detail, &catalog.result, schemas, args.max_bytes, otherwise)
     };
     let Ok(listing) = rendered else {
         return error_outcome(
