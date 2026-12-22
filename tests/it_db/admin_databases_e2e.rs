@@ -347,6 +347,22 @@ async fn patch_with_dsn_field_is_rejected() {
         "rejected PATCH must not have changed the row's server"
     );
 
+    // What GET answers, sent back whole: only the fields that can change do.
+    let mut row = create;
+    row["db_type"] = json!("mysql");
+    row["created_at"] = json!("2001-01-01T00:00:00Z");
+    let resp = client()
+        .patch(format!("{}/admin/v1/databases/{}", h.base_url, id))
+        .bearer_auth(&jwt)
+        .json(&row)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let changed: Value = resp.json().await.unwrap();
+    assert_eq!(changed["db_type"], "mysql", "{changed}");
+    assert_ne!(changed["created_at"], row["created_at"], "{changed}");
+
     h.cleanup().await;
 }
 

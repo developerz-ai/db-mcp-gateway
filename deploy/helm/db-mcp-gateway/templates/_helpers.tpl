@@ -64,3 +64,56 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
 {{- $n -}}
 {{- end }}
+
+{{/* The container environment, shared by the Deployment and the config check. */}}
+{{- define "gateway.env" -}}
+- name: DB_MCP_GATEWAY_CONFIG
+  value: /etc/gateway/config/config.yml
+- name: GATEWAY_BIND
+  value: "0.0.0.0:8443"
+- name: METRICS_BIND
+  value: "0.0.0.0:{{ .Values.metrics.port }}"
+{{- /* An extraEnv entry of the same name replaces the default. */}}
+{{- $ownThreads := false }}
+{{- range .Values.extraEnv }}{{ if eq .name "TOKIO_WORKER_THREADS" }}{{ $ownThreads = true }}{{ end }}{{ end }}
+{{- if not $ownThreads }}
+- name: TOKIO_WORKER_THREADS
+  value: {{ include "db-mcp-gateway.workerThreads" . | quote }}
+{{- end }}
+- name: STATE_DB_CONNECT_TIMEOUT_SECONDS
+  value: {{ .Values.stateDb.connectTimeoutSeconds | quote }}
+- name: OIDC_ISSUER
+  value: {{ required "oidc.issuer is required" .Values.oidc.issuer | quote }}
+- name: OIDC_CLIENT_ID
+  value: {{ required "oidc.clientId is required" .Values.oidc.clientId | quote }}
+- name: OIDC_REDIRECT_URL
+  value: {{ required "oidc.redirectUrl is required" .Values.oidc.redirectUrl | quote }}
+- name: STATE_DB_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.secrets.existingSecret }}
+      key: {{ .Values.secrets.keys.stateDbUrl }}
+- name: SESSION_SIGNING_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.secrets.existingSecret }}
+      key: {{ .Values.secrets.keys.sessionSigningKey }}
+- name: OIDC_CLIENT_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.secrets.existingSecret }}
+      key: {{ .Values.secrets.keys.oidcClientSecret }}
+      optional: true
+{{- if .Values.tls.enabled }}
+- name: TLS_CERT_PATH
+  value: /etc/gateway/tls/tls.crt
+- name: TLS_KEY_PATH
+  value: /etc/gateway/tls/tls.key
+{{- else }}
+- name: TLS_DISABLED
+  value: "true"
+{{- end }}
+{{- with .Values.extraEnv }}
+{{- toYaml . | nindent 0 }}
+{{- end }}
+{{- end -}}

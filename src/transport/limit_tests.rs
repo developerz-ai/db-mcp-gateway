@@ -1,4 +1,14 @@
+use std::time::Duration;
+
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use uuid::Uuid;
+
 use super::*;
+use crate::audit::drain::DetachedTasks;
+use crate::audit::stream::StreamSinks;
+use crate::auth::{IdentityKind, SessionId};
+use crate::tools::RequestContext;
+use crate::tools::audit_dispatch::{AuditHeader, AuditStore, Upstream, audit_dispatch};
 
 #[tokio::test]
 async fn global_cap_sheds_when_exhausted() {
@@ -149,4 +159,60 @@ async fn held_permits(
         }
     }
     held
+}
+
+/// A dropped call still owes its audit row. While that is being written the
+/// caller has the place: opening and resetting calls in a loop would
+/// otherwise start fallback writes without end, against a state DB that is
+/// already slow.
+#[tokio::test]
+async fn a_dropped_call_keeps_its_place_until_its_audit_work_is_done() {
+    // A state DB that accepts connections and never says a word.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let state_db = PgPoolOptions::new()
+        .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(port));
+    let (sinks, tasks) = (StreamSinks::default(), DetachedTasks::new());
+    let store = AuditStore {
+        pool: &state_db,
+        sinks: &sinks,
+        tasks: &tasks,
+    };
+    let identity = Identity {
+        session_id: SessionId::new(),
+        user_sub: "caller".into(),
+        user_email: "caller@example.com".into(),
+        groups: Vec::new(),
+        issued_at: chrono::Utc::now(),
+        kind: IdentityKind::Sso,
+    };
+    let request = RequestContext {
+        ip: None,
+        agent_client: None,
+        request_id: Uuid::new_v4(),
+        upstream: Upstream::Absent,
+    };
+    let limiter = ConcurrencyLimiter::with_limits(4, 1, 16);
+    let place = limiter.try_identity("caller", None).await.expect("a place");
+    let work = std::future::pending();
+    let header = AuditHeader::untargeted("run_query");
+    let call = audit_dispatch(1.into(), &identity, &request, header, store, work);
+    let mut call = Box::pin(InFlight::new(place.permit).scope(call));
+    assert!(futures::poll!(&mut call).is_pending());
+
+    drop(call);
+    assert!(
+        limiter.try_identity("caller", None).await.is_none(),
+        "its audit row is still being written"
+    );
+
+    state_db.close().await;
+    let back = async {
+        while limiter.try_identity("caller", None).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), back)
+        .await
+        .expect("the place comes back with the end of the audit work");
 }

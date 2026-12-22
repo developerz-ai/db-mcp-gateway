@@ -1,5 +1,6 @@
-//! What a request holds of the gateway. The transport fills it; whoever
-//! outlives the handler keeps a clone.
+//! What a request holds of the gateway for as long as any of it is left: the
+//! handler running, its answer not yet read, or audit work a dropped call left
+//! behind. The transport fills it; whoever outlives the handler keeps a clone.
 
 use std::fmt;
 use std::future::Future;

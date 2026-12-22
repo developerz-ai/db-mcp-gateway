@@ -16,9 +16,12 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as JsonValue, json};
 
+use crate::transport::errors::retry_later;
+
 /// Admin-API failure modes. Variants map 1:1 to stable JSON error codes:
 /// `forbidden`, `unauthorized`, `not_found`, `invalid_request`, `conflict`,
-/// `internal`, `session_too_old`, `audit_unavailable`, `payload_too_large`.
+/// `internal`, `session_too_old`, `audit_unavailable`, `payload_too_large`,
+/// `timeout`.
 #[derive(Debug)]
 pub enum AdminErrorKind {
     /// Caller authenticated but is not in the configured admin group.
@@ -42,6 +45,8 @@ pub enum AdminErrorKind {
     /// The audit row for an admin read could not be written, so the read is
     /// refused (CLAUDE.md MUST #4). Retryable once the state DB recovers.
     AuditUnavailable,
+    /// The request ran past the admin routes' deadline and was dropped.
+    Timeout,
     /// Anything we can't classify — DB outage, audit-write failure, encoder
     /// bug. Logged with the source; the user-facing body is generic.
     Internal,
@@ -96,6 +101,10 @@ impl AdminError {
         Self::new(AdminErrorKind::AuditUnavailable)
     }
 
+    pub const fn timeout() -> Self {
+        Self::new(AdminErrorKind::Timeout)
+    }
+
     pub const fn internal() -> Self {
         Self::new(AdminErrorKind::Internal)
     }
@@ -131,6 +140,7 @@ impl AdminError {
             AdminErrorKind::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             AdminErrorKind::Conflict(_) => StatusCode::CONFLICT,
             AdminErrorKind::AuditUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            AdminErrorKind::Timeout => StatusCode::GATEWAY_TIMEOUT,
             AdminErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -145,6 +155,7 @@ impl AdminError {
             AdminErrorKind::PayloadTooLarge => "payload_too_large",
             AdminErrorKind::Conflict(_) => "conflict",
             AdminErrorKind::AuditUnavailable => "audit_unavailable",
+            AdminErrorKind::Timeout => "timeout",
             AdminErrorKind::Internal => "internal",
         }
     }
@@ -165,6 +176,11 @@ impl AdminError {
             AdminErrorKind::Invalid(msg) | AdminErrorKind::Conflict(msg) => msg.clone(),
             AdminErrorKind::AuditUnavailable => {
                 "audit log unavailable; the read was not performed".to_string()
+            }
+            // Dropped mid-commit, a write may still have landed.
+            AdminErrorKind::Timeout => {
+                "the request took too long and was stopped; re-read before repeating a write"
+                    .to_string()
             }
             AdminErrorKind::Internal => "internal error".to_string(),
         }
@@ -187,7 +203,11 @@ impl IntoResponse for AdminError {
             err.insert("request_id".to_string(), json!(rid));
         }
         let body = json!({ "error": JsonValue::Object(err) });
-        (self.status(), Json(body)).into_response()
+        let response = (self.status(), Json(body)).into_response();
+        match self.kind {
+            AdminErrorKind::AuditUnavailable => retry_later(response),
+            _ => response,
+        }
     }
 }
 

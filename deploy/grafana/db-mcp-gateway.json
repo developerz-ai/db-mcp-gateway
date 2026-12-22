@@ -330,6 +330,40 @@
       "options": {}
     },
     {
+      "type": "timeseries",
+      "title": "Refusals by tool and code",
+      "description": "Calls refused before or by the target. One tool that is refused most of the time is offered to callers who hold no grant for it, or is called wrongly.",
+      "id": 28,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(15, sum by (tool, outcome) (increase(tool_calls{job=~\"$job\",outcome=~\"forbidden|forbidden_sql|permission_denied|invalid_arguments|reason_required|unsupported_backend|undefined_object|syntax_error\"}[$__rate_interval])) > 0)",
+          "legendFormat": "{{tool}} {{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
       "type": "row",
       "title": "Audit",
       "id": 9,
@@ -338,7 +372,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 13
+        "y": 21
       },
       "panels": []
     },
@@ -354,7 +388,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 14
+        "y": 22
       },
       "targets": [
         {
@@ -405,7 +439,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 14
+        "y": 22
       },
       "targets": [
         {
@@ -456,7 +490,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 14
+        "y": 22
       },
       "targets": [
         {
@@ -498,7 +532,7 @@
         "h": 4,
         "w": 8,
         "x": 0,
-        "y": 22
+        "y": 30
       },
       "targets": [
         {
@@ -531,7 +565,7 @@
         "h": 4,
         "w": 8,
         "x": 8,
-        "y": 22
+        "y": 30
       },
       "targets": [
         {
@@ -564,7 +598,7 @@
         "h": 4,
         "w": 8,
         "x": 16,
-        "y": 22
+        "y": 30
       },
       "targets": [
         {
@@ -594,7 +628,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 26
+        "y": 34
       },
       "panels": []
     },
@@ -610,7 +644,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 27
+        "y": 35
       },
       "targets": [
         {
@@ -643,7 +677,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 27
+        "y": 35
       },
       "targets": [
         {
@@ -676,7 +710,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 27
+        "y": 35
       },
       "targets": [
         {
@@ -709,7 +743,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 35
+        "y": 43
       },
       "targets": [
         {
@@ -742,7 +776,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 35
+        "y": 43
       },
       "targets": [
         {
@@ -764,6 +798,49 @@
       "options": {}
     },
     {
+      "type": "timeseries",
+      "title": "Call duration by database",
+      "description": "A tool's own work on one database, audit write excluded. The p50 moves with the network distance to the target, the p95 with the queries.",
+      "id": 29,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 51
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (db, le) (rate(query_duration_seconds_bucket{job=~\"$job\",db=~\"$db\",db!=\"\"}[$__rate_interval])))",
+          "legendFormat": "{{db}} p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (db, le) (rate(query_duration_seconds_bucket{job=~\"$job\",db=~\"$db\",db!=\"\"}[$__rate_interval])))",
+          "legendFormat": "{{db}} p95",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
       "type": "row",
       "title": "State DB, auth and runtime",
       "id": 22,
@@ -772,7 +849,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 43
+        "y": 59
       },
       "panels": []
     },
@@ -788,7 +865,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 44
+        "y": 60
       },
       "targets": [
         {
@@ -821,7 +898,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 44
+        "y": 60
       },
       "targets": [
         {
@@ -854,7 +931,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 44
+        "y": 60
       },
       "targets": [
         {
@@ -896,7 +973,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 52
+        "y": 68
       },
       "targets": [
         {
@@ -929,7 +1006,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 52
+        "y": 68
       },
       "targets": [
         {
@@ -945,6 +1022,49 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "State DB acquire wait",
+      "description": "What a request waits for a state DB connection, probed every 15 s. At 5 s it times out.",
+      "id": 30,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 76
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (pool, le) (rate(state_db_pool_acquire_wait_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "{{pool}} p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (pool, le) (rate(state_db_pool_acquire_wait_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "{{pool}} p95",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
         },
         "overrides": []
       },

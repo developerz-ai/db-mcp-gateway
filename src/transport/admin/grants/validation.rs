@@ -6,11 +6,35 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::authz::ConstraintsPatch;
 use crate::config::Constraints;
-use crate::state::permissions::{GrantAction, GrantTarget, RepoError};
+use crate::state::permissions::{GrantAction, GrantTarget, PermissionsGrant, RepoError};
 
 use super::super::error::AdminError;
 use super::super::validation::{declared_server, store_error, trimmed_non_empty};
-use super::dto::CreateGrantRequest;
+use super::dto::{CreateGrantRequest, UpdateGrantRequest};
+
+/// A PATCH may name the grant's owner and target, but only as they are.
+pub(super) fn unmoved(
+    body: &UpdateGrantRequest,
+    grant: &PermissionsGrant,
+    request_id: &str,
+) -> Result<(), AdminError> {
+    let (server, database_id, wildcard) = grant.target.columns();
+    let moved = body.user_id.is_some_and(|id| id != grant.user_id)
+        || body.database_id.is_some_and(|id| Some(id) != database_id)
+        || body
+            .server
+            .as_deref()
+            .is_some_and(|name| Some(name) != server)
+        || body.db_name_wildcard.is_some_and(|all| all != wildcard);
+    if !moved {
+        return Ok(());
+    }
+    Err(AdminError::invalid(
+        "a grant keeps its user_id and target (database_id, server, db_name_wildcard); delete it \
+         and create another",
+    )
+    .with_request_id(request_id))
+}
 
 /// Parse the request body's target fields into a `GrantTarget`, rejecting
 /// every illegal combination the storage XOR CHECK would later catch.

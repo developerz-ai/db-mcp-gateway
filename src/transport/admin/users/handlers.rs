@@ -5,9 +5,9 @@
 //! immutable, so an unlocked read of it picks the branch before any lock.
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Extension, Path, State};
+use axum::http::{StatusCode, Uri};
 use axum::response::IntoResponse;
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ use crate::state::permissions::pg::{grants, users};
 use super::super::audited_tx::AuditedTx;
 use super::super::error::AdminError;
 use super::super::middleware::AdminActor;
-use super::super::page_query::{PageQuery, invalid_query};
+use super::super::page_query::PageQuery;
 use super::super::payload::{grant_payload, user_payload};
 use super::super::validation::{
     check_unchanged, internal, invalid_body, invalid_id, not_found, store_error,
@@ -83,12 +83,12 @@ pub async fn create(
 pub async fn list(
     State(state): State<UsersState>,
     Extension(actor): Extension<AdminActor>,
-    page: Result<Query<PageQuery>, QueryRejection>,
+    uri: Uri,
 ) -> Result<Json<Vec<UserResponse>>, AdminError> {
-    let Query(page) = page.map_err(|_| invalid_query(&actor.request_id))?;
+    let page = PageQuery::read(&uri, &actor.request_id)?;
     let users = state
         .repo
-        .list_users(page.to_page())
+        .list_users(page)
         .await
         .map_err(|err| internal("list_users", err, &actor.request_id))?;
     Ok(Json(users.into_iter().map(UserResponse::from).collect()))

@@ -1,5 +1,9 @@
-//! What answers hold in memory, counted for each call that has an account: the
-//! adapters charge their rows here, and a charge past the budget is refused.
+//! The memory answers may take, all calls together. An answer is rows while
+//! it is collected, or what a cluster sent, then text, and it stays until the
+//! client has read it. It is charged here before it grows, so a call that
+//! would not fit is refused rather than the process killed. Nothing waits: a
+//! caller that is refused can come back, one that queues would hold what it
+//! already has.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,11 +13,32 @@ use super::adapter::MAX_RESULT_BYTES;
 
 const MIB: usize = 1024 * 1024;
 
-/// The size of a budget nobody sized.
+/// What all answers together may take unless the operator says otherwise. In
+/// a pod of 512 MiB, at worst all at once:
+///
+/// | MiB | |
+/// |---|---|
+/// | 229 | the SQL guard, two threads each parsing the costliest statement |
+/// | 40 | the gateway at rest |
+/// | 128 | rows on their way in: one database, 4 connections, 32 MiB a row |
+/// | 96 | answers, and what clusters send for them |
+///
+/// That is 493. The third line is the driver's: it buffers a row whole before
+/// anything here sees it, so it grows with every further database whose rows
+/// are that large, and with larger rows (Postgres allows 1 GiB). Not in the
+/// table: request bodies, 1 MiB each at most, and what a call holds past
+/// [`LARGEST_ANSWER_BYTES`]. A result at the cap made of one-key objects takes
+/// 53 MiB, of nested ones 69; Prometheus' largest answer 48. Of these there is
+/// one for each half, and the row it came in is 2 MiB, not the 32 it has in
+/// the third line.
+///
+/// It holds only while freed buffers go back to the system. Left to itself
+/// glibc comes to keep those under 32 MiB, for each thread, and small ones in
+/// up to 8 heaps for each core; the image sets `MALLOC_MMAP_THRESHOLD_` and
+/// `MALLOC_ARENA_MAX` against that.
 pub const DEFAULT_ANSWER_MEMORY_BYTES: usize = 96 * MIB;
 
-/// What a gateway needs beside answers and rows: the SQL guard's two threads,
-/// each parsing the costliest statement (229), and itself at rest (40).
+/// The first two lines of that table: what a pod needs beside answers and rows.
 pub const BESIDE_ANSWERS_BYTES: usize = (229 + 40) * MIB;
 
 /// The most one call is charged: the rows, or the text made of them, and the
@@ -81,7 +106,8 @@ impl AnswerBudget {
         Self(Pool::new(bytes))
     }
 
-    /// Half of the budget.
+    /// Half: a caller that reads none of its answers cannot take the other
+    /// half from everyone else.
     pub fn share(&self) -> AnswerShare {
         AnswerShare(Pool::new(self.0.cap / 2))
     }

@@ -455,15 +455,41 @@ async fn patch_attempting_to_change_target_is_rejected() {
     let grant_id: Uuid = create["id"].as_str().unwrap().parse().unwrap();
     h.track_grant(grant_id);
 
-    // Target fields aren't in UpdateGrantRequest — deny_unknown_fields → 400.
-    let resp = client()
-        .patch(format!("{}/admin/v1/grants/{}", h.base_url, grant_id))
-        .bearer_auth(&jwt)
-        .json(&json!({ "database_id": Uuid::new_v4() }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // Refused beside a change that is allowed, which is then not made either:
+    // `200` would read as the grant having moved.
+    let grant = format!("{}/admin/v1/grants/{}", h.base_url, grant_id);
+    let send = async |body: Value| {
+        let request = client().patch(&grant).bearer_auth(&jwt).json(&body);
+        let response = request.send().await.unwrap();
+        (response.status(), response.json::<Value>().await.unwrap())
+    };
+    for moved in [
+        json!({ "database_id": Uuid::new_v4() }),
+        json!({ "user_id": Uuid::new_v4() }),
+        json!({ "server": "prod" }),
+        json!({ "db_name_wildcard": true }),
+    ] {
+        let mut body = moved;
+        body["action"] = json!("schema_read");
+        let (status, answer) = send(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    }
+    let audit = latest_audit_for_target(&h.pool, grant_id).await.unwrap();
+    assert_eq!(audit.0, "create", "a refused PATCH writes no audit row");
+
+    // What GET answers, edited and sent back whole.
+    let request = client().get(&grant).bearer_auth(&jwt);
+    let mut body: Value = request.send().await.unwrap().json().await.unwrap();
+    assert_eq!(body["action"], "query_read");
+    body["constraints"]["row_limit"] = json!(7);
+    let (status, answer) = send(body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["constraints"]["row_limit"], 7);
+    assert_eq!(answer["database_id"], body["database_id"]);
+    body["row_limit"] = json!(7);
+    let (status, answer) = send(body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "still closed: {answer}");
 
     h.cleanup().await;
 }

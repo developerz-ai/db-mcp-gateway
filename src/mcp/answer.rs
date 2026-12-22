@@ -22,7 +22,8 @@ const MOVED_FROM_BYTES: usize = 16 * 1024;
 const STRETCH_BYTES: usize = 64 * 1024;
 const STRETCH_ROOM: usize = STRETCH_BYTES + MOVED_FROM_BYTES;
 /// What a moved string is cut into, to be given back part by part. At this
-/// size each is a mapping of its own, so what is given back goes to the system.
+/// size each is a mapping of its own (`MALLOC_MMAP_THRESHOLD_`), so what is
+/// given back goes to the system.
 const CUT_BYTES: usize = 1024 * 1024;
 /// What is escaped at a time, and what a frame holds before it is sent.
 const PART_BYTES: usize = 16 * 1024;

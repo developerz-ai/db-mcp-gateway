@@ -17,25 +17,47 @@ use db_mcp_gateway::auth::{AuthConfig, ServiceTokenStore};
 use db_mcp_gateway::config::{Config, ConfigFile};
 use db_mcp_gateway::state;
 use db_mcp_gateway::transport::tls;
+use tracing_appender::non_blocking::ErrorCounter;
 
 use startup::{
-    AuthGcTargets, Shutdown, build_app_state, connect_state_db, init_logging, install_recorder,
-    serve, spawn_audit_pruner, spawn_audit_reaper, spawn_auth_state_gc,
-    spawn_dropped_lines_exporter, spawn_fence_sweeper, spawn_metrics_listener,
+    AuthGcTargets, Shutdown, boot_db_error, build_app_state, connect_state_db, init_logging,
+    install_recorder, report_boot_error, serve, spawn_audit_pruner, spawn_audit_reaper,
+    spawn_auth_state_gc, spawn_dropped_lines_exporter, spawn_fence_sweeper, spawn_metrics_listener,
+    spawn_shutdown_signal,
 };
 
-fn main() -> anyhow::Result<ExitCode> {
+fn main() -> ExitCode {
     // Parsed before Sentry and the runtime: a CLI run (`--check`, `login`, …)
     // is a short-lived tool that must not open an error stream or a log sink.
-    let config_path = match cli::Cli::parse().into_action()? {
-        cli::Action::Serve(path) => path,
-        cli::Action::Tool(tool) => return Ok(cli::run(tool)),
+    let config_path = match cli::Cli::parse().into_action() {
+        Ok(cli::Action::Serve(path)) => path,
+        Ok(cli::Action::Tool(tool)) => return cli::run(tool),
+        Err(err) => return cli::fail(&err),
     };
-    // GlitchTip/Sentry initializes FIRST, before the tokio runtime exists, so a
+    // Bound here so the non-blocking log queue drains last, after the record
+    // of a failed boot — see `init_logging`.
+    let (_log_guard, dropped_log_lines) = match init_logging() {
+        Ok(logging) => logging,
+        Err(err) => {
+            eprintln!("error: could not start logging: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match start(&config_path, dropped_log_lines) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            report_boot_error(&err, &config_path);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Result<()> {
+    // GlitchTip/Sentry initializes before the tokio runtime exists, so a
     // panic during runtime construction or `run()` is still captured. The guard
     // flushes its send queue on drop — bind it to a named local (never `let _ = …`)
-    // so it outlives every path through `main`, including the `Err` returns here
-    // and inside `block_on` (drop runs after `block_on` resolves → 2s flush).
+    // so it outlives every path through here, including the `Err` returns
+    // and those inside `block_on` (drop runs after `block_on` resolves → 2s flush).
     // CLAUDE.md non-negotiable #1: every outgoing event is credential-scrubbed
     // via the before_send hook in `sentry_scrub`. `init` compiles the scrubber's
     // patterns up front (`scrub::shared`) and fails if this build's `regex` features don't cover
@@ -57,27 +79,26 @@ fn main() -> anyhow::Result<ExitCode> {
             return Err(err.into());
         }
     };
-    let result = runtime.block_on(run(&config_path));
+    let result = runtime.block_on(run(config_path, dropped_log_lines));
 
     // `run()` returns `Err` for config-load / DB-connect / bind failures. Those
     // are normal returns, not panics, so the sentry `panic` integration never
-    // sees them — without this capture they'd reach stderr and never GlitchTip.
+    // sees them — without this capture they'd reach the log and never GlitchTip.
     // `anyhow::Error` is `AsRef<dyn StdError>`; the scrubber strips any
     // credential before the event ships (CLAUDE.md non-negotiable #1). The guard
-    // flushes on drop after `main` returns.
+    // flushes on drop.
     if let Err(ref err) = result {
         // `anyhow::Error` has two `AsRef<dyn StdError>` impls (± Send+Sync);
         // bind to the concrete trait object so `capture_error`'s `E` resolves.
         let err_ref: &(dyn std::error::Error + Send + Sync + 'static) = err.as_ref();
         sentry::capture_error(err_ref);
     }
-    result.map(|()| ExitCode::SUCCESS)
+    result
 }
 
-async fn run(config_path: &Path) -> anyhow::Result<()> {
-    // Bound for the whole of `run` so the non-blocking log queue drains on
-    // shutdown — see `init_logging`.
-    let (_log_guard, dropped_log_lines) = init_logging()?;
+async fn run(config_path: &Path, dropped_log_lines: ErrorCounter) -> anyhow::Result<()> {
+    let shutdown = Shutdown::default();
+    spawn_shutdown_signal(shutdown.stop.clone())?;
 
     // rustls 0.23 needs an explicit CryptoProvider; install before any TLS
     // path touches `RustlsConfig` (issue #12).
@@ -109,10 +130,9 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     }
 
     let config = Config::from_env()?;
+    startup::warn_if_memory_is_tight(config.answer_memory_bytes);
     let auth_config = AuthConfig::from_env()?;
     auth_config.check_bind(config.bind)?;
-
-    let shutdown = Shutdown::default();
 
     // Install the Prometheus recorder before anything starts emitting metrics.
     // `install_recorder` registers a process-wide global — tests bootstrap
@@ -126,19 +146,20 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     .await?;
     spawn_dropped_lines_exporter(dropped_log_lines, shutdown.finished.clone());
 
-    let state_db = connect_state_db(&config).await?;
-    // Pruner and GC get their own two connections so a long prune never holds
-    // a connection a request is waiting on.
+    // The one long wait of boot: a signal ends it. One that comes later finds
+    // `serve` watching the same token.
+    let state_db = tokio::select! {
+        connected = connect_state_db(&config) => connected?,
+        () = shutdown.stop.cancelled() => {
+            tracing::info!("stopped before the state DB was reached; nothing to drain");
+            return Ok(());
+        }
+    };
+    // The sweeps get their own two connections, so that a long one never
+    // holds a connection a request is waiting on.
     let background_db = state::connect_background(&config.state_db.url)
         .await
-        .map_err(|err| match err {
-            // The source can embed the DSN; only its credential-free class escapes.
-            state::StateDbError::Connect(source) => anyhow::anyhow!(
-                "state DB background pool: failed to connect ({}; DSN withheld)",
-                state::connect_error_class(&source)
-            ),
-            other => anyhow::Error::new(other),
-        })?;
+        .map_err(|err| boot_db_error("state DB background pool", err))?;
     let app_state = build_app_state(
         config_file,
         &config,
@@ -168,18 +189,13 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     );
     let auth = &app_state.oauth.auth;
     spawn_auth_state_gc(
-        AuthGcTargets {
-            sessions: auth.sessions.clone(),
-            flows: auth.flows.clone(),
-            codes: auth.codes.clone(),
-            refresh: auth.refresh.clone(),
-            client_registry: app_state.oauth.client_registry.clone(),
-        },
+        AuthGcTargets::new(&auth.sessions, &auth.config, &background_db),
         shutdown.stop.clone(),
     );
     // Cloned before `serve` takes the state: the detached audit work must be
     // drained after the listener stops, and the request pool closed after that.
     let detached = app_state.mcp.detached.clone();
+    let fence_db = app_state.mcp.fence_db.clone();
 
     let served = serve(
         &config,
@@ -188,7 +204,11 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         shutdown.stop.clone(),
     )
     .await;
-    let pools = [("background", background_db), ("request", state_db)];
+    let pools = [
+        ("background", background_db),
+        ("fence", fence_db),
+        ("request", state_db),
+    ];
     shutdown.finish(&detached, pools).await;
     served
 }

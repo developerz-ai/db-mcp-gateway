@@ -172,9 +172,7 @@ async fn connect_mysql_repo(
     config: &Config,
     finished: CancellationToken,
 ) -> anyhow::Result<Arc<dyn PermissionsRepo>> {
-    let dsn = std::env::var("PERMISSIONS_DB_DSN").map_err(|_| {
-        anyhow::anyhow!("permissions_store.driver = mysql requires PERMISSIONS_DB_DSN env")
-    })?;
+    let dsn = std::env::var("PERMISSIONS_DB_DSN").map_err(|_| PermissionsDsnMissing)?;
     let pool = state::connect_permissions_mysql(&dsn, config.state_db.pool_size)
         .await
         .map_err(|err| boot_db_error("mysql permissions store", err))?;
@@ -186,33 +184,33 @@ async fn connect_mysql_repo(
     Ok(Arc::new(MysqlPermissionsRepo::new(pool)))
 }
 
-/// Collapse a boot-time database bring-up failure into a credential-free error.
-///
-/// `StateDbError::Connect` wraps a `sqlx::Error` whose `Display` can embed the
-/// DSN — and therefore the password — when the URL is malformed or auth is
-/// rejected. `main` returns `anyhow::Result`, and a returned error is rendered
-/// to stderr through its source chain on process exit, so propagating that
-/// `#[source]` would print the credential. We log the error *type* plus the
-/// credential-free class from [`state::connect_error_class`] (same discipline
-/// as the admin handlers in `transport/admin/`) and return a source-free error
-/// that names the class — `error_type` alone is the constant
-/// `sqlx_core::error::Error`, so it told the operator nothing and made every
-/// distinct boot failure one indistinguishable GlitchTip issue. The class
-/// travels in the returned message for exactly that reason. `Migrate` failures
-/// name only migration versions, never credentials, so they're surfaced in full
-/// for operator debugging. CLAUDE.md non-negotiable #1.
-pub(super) fn boot_db_error(store: &'static str, err: state::StateDbError) -> anyhow::Error {
+/// `PERMISSIONS_DB_DSN` is unset (or not UTF-8) with the MySQL store selected.
+#[derive(Debug, thiserror::Error)]
+#[error("permissions_store.driver = mysql requires PERMISSIONS_DB_DSN env")]
+pub(super) struct PermissionsDsnMissing;
+
+/// One of the gateway's own databases could not be connected to at boot.
+/// Source-free on purpose: `sqlx::Error`'s `Display` can embed the DSN, and
+/// with it the password, when the URL is malformed or auth is rejected
+/// (CLAUDE.md non-negotiable #1). `class` is what escapes instead
+/// ([`state::connect_error_class`]): it tells an unreachable host from a
+/// refused login, in the log and in the GlitchTip issue title alike.
+#[derive(Debug, thiserror::Error)]
+#[error("{store}: failed to connect ({class}; DSN withheld)")]
+pub(super) struct BootDbError {
+    store: &'static str,
+    pub(super) class: String,
+}
+
+/// Collapse a boot-time database bring-up failure into a credential-free
+/// error. `Migrate` failures name only migration versions, never credentials,
+/// so they are surfaced in full for operator debugging.
+pub(crate) fn boot_db_error(store: &'static str, err: state::StateDbError) -> anyhow::Error {
     match err {
-        state::StateDbError::Connect(source) => {
-            let class = state::connect_error_class(&source);
-            tracing::error!(
-                store,
-                error_type = std::any::type_name_of_val(&source),
-                error_class = %class,
-                "boot database bring-up failed at connect"
-            );
-            anyhow::anyhow!("{store}: failed to connect ({class}; DSN withheld)")
-        }
+        state::StateDbError::Connect(source) => anyhow::Error::new(BootDbError {
+            store,
+            class: state::connect_error_class(&source),
+        }),
         state::StateDbError::Migrate(source) => {
             anyhow::Error::new(source).context(format!("{store}: migrations failed"))
         }

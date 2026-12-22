@@ -8,7 +8,9 @@ use db_mcp_gateway::transport::tls;
 
 mod background;
 mod boot;
+mod boot_error;
 mod logging;
+mod memory;
 mod metrics;
 mod serve;
 mod shutdown;
@@ -17,8 +19,10 @@ mod state_db;
 pub(crate) use background::{
     AuthGcTargets, spawn_audit_pruner, spawn_audit_reaper, spawn_auth_state_gc, spawn_fence_sweeper,
 };
-pub(crate) use boot::build_app_state;
+pub(crate) use boot::{boot_db_error, build_app_state};
+pub(crate) use boot_error::report as report_boot_error;
 pub(crate) use logging::{init_logging, spawn_dropped_lines_exporter};
+pub(crate) use memory::warn_if_tight as warn_if_memory_is_tight;
 pub(crate) use metrics::loaded::git_sha;
 pub(crate) use metrics::state_pools::spawn_state_pool_sampler;
 pub(crate) use metrics::{install_recorder, spawn_listener as spawn_metrics_listener};
@@ -26,12 +30,15 @@ pub(crate) use serve::serve;
 pub(crate) use shutdown::Shutdown;
 pub(crate) use state_db::{connect_budget_from_env, connect_state_db};
 
-/// Install the shutdown signal handlers and return a future that resolves on
-/// the first Ctrl-C or (on Unix) SIGTERM, so containers drain cleanly on
-/// `docker stop`. The awaited future cancels `stop` — the token `AppState`
-/// carries as `shutdown` — *before* axum starts draining, so `/healthz` and
-/// `/readyz` go 503 in time for k8s to pull the pod out of the Service
-/// endpoint set, and background loops wind down.
+/// Cancel `stop` on the first Ctrl-C or (on Unix) SIGTERM, so containers
+/// drain cleanly on `docker stop`. `stop` is the token `AppState` carries as
+/// `shutdown`: `/healthz` and `/readyz` go 503, k8s pulls the pod out of the
+/// Service endpoint set, background loops wind down and the server drains.
+///
+/// Called first thing in boot: the gateway is PID 1 in its container, and the
+/// kernel drops a SIGTERM PID 1 has no handler for. One that arrived while
+/// boot waited for the state DB was lost, and the pod then served until the
+/// SIGKILL at the end of its grace period, with no drain.
 ///
 /// The SIGTERM handler is registered **synchronously** here so a registration
 /// failure surfaces as an `Err` the caller bubbles to `main`, failing boot —
@@ -40,13 +47,11 @@ pub(crate) use state_db::{connect_budget_from_env, connect_state_db};
 /// exposes no separate install step, so its (rare) failure can only be caught
 /// when the future is polled; there we log and stall that arm so `select!`
 /// still waits for a real signal rather than shutting down spuriously.
-pub(crate) fn install_shutdown_signal(
-    stop: CancellationToken,
-) -> std::io::Result<impl std::future::Future<Output = ()>> {
+pub(crate) fn spawn_shutdown_signal(stop: CancellationToken) -> std::io::Result<()> {
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    Ok(async move {
+    tokio::spawn(async move {
         let ctrl_c = async {
             if let Err(error) = tokio::signal::ctrl_c().await {
                 tracing::error!(%error, "failed to install Ctrl-C handler");
@@ -66,9 +71,10 @@ pub(crate) fn install_shutdown_signal(
             _ = terminate => {},
         }
 
-        stop.cancel();
         tracing::info!("shutdown signal received");
-    })
+        stop.cancel();
+    });
+    Ok(())
 }
 
 /// Install the SIGHUP handler and spawn the reload loop: on every signal,

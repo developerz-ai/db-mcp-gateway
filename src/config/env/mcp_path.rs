@@ -16,6 +16,7 @@ const RESERVED_MCP_PATHS: &[&str] = &[
     "/auth/callback",
     "/auth/logout",
     "/authorize",
+    "/authorize/consent",
     "/token",
     "/revoke",
     "/register",
@@ -33,6 +34,7 @@ pub(super) fn validate_mcp_path(path: String) -> Result<String, ConfigError> {
         || !trimmed.starts_with('/')
         || trimmed == "/"
         || trimmed.contains(char::is_whitespace)
+        || !is_routable(trimmed)
     {
         return Err(ConfigError::McpPath(path));
     }
@@ -44,4 +46,13 @@ pub(super) fn validate_mcp_path(path: String) -> Result<String, ConfigError> {
         return Err(ConfigError::McpPathReserved(path));
     }
     Ok(trimmed.to_string())
+}
+
+/// The router panics on a segment that starts with `:` or `*`; `?` and `#` end
+/// a path, so no request reaches a route that holds one.
+fn is_routable(path: &str) -> bool {
+    !path.contains(['?', '#'])
+        && !path
+            .split('/')
+            .any(|segment| segment.starts_with([':', '*']))
 }

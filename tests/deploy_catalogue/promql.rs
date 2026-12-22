@@ -17,6 +17,8 @@ const TARGET_LABELS: &[&str] = &[
     "container",
     "endpoint",
 ];
+/// Prometheus writes `ALERTS` itself: a rule that reads its own keeps firing.
+const ALERTS_LABELS: &[&str] = &["alertname", "alertstate", "severity"];
 const PROMQL_KEYWORDS: &[&str] = &["and", "or", "unless", "bool", "offset", "inf", "nan"];
 const GROUPING: &[&str] = &[
     "by",
@@ -30,6 +32,9 @@ const GROUPING: &[&str] = &[
 /// The labels a scraped series name carries, or `None` when the catalogue
 /// has no such series. A histogram is scraped as `_bucket` / `_sum` / `_count`.
 fn series_labels(name: &str) -> Option<BTreeSet<&'static str>> {
+    if name == "ALERTS" {
+        return Some(ALERTS_LABELS.iter().copied().collect());
+    }
     let lookup = |base: &str| CATALOGUE.iter().find(|m| m.name == base);
     if let Some(metric) = lookup(name).filter(|m| m.kind != Kind::Histogram) {
         return Some(metric.labels.iter().copied().collect());
@@ -55,7 +60,7 @@ enum Token<'a> {
 
 fn tokens(expr: &str) -> Vec<Token<'_>> {
     let lexer = Regex::new(
-        r#"(?x)(?P<s>"[^"]*"|'[^']*')|(?P<v>\$\{[^}]*\}|\$\w+)|(?P<n>[0-9][0-9A-Za-z.]*)|(?P<i>[A-Za-z_:][A-Za-z0-9_:]*)|(?P<p>[^\s])"#,
+        r#"(?x)(?P<s>"[^"]*"|'[^']*')|(?P<v>\$\{[^}]*\}|\$\w+)|(?P<n>[0-9][0-9A-Za-z.]*)|(?P<i>[A-Za-z_][A-Za-z0-9_:]*)|(?P<p>[^\s])"#,
     )
     .unwrap();
     lexer
@@ -171,5 +176,7 @@ mod tests {
             check_promql("sum by (sink) (rate(tool_calls[5m]))", &outcomes).len(),
             1
         );
+        assert!(check_promql("max_over_time(pool_size[15m:30s])", &outcomes).is_empty());
+        assert_eq!(check_promql(r#"ALERTS{db="a"}"#, &outcomes).len(), 1);
     }
 }

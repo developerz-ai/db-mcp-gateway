@@ -52,10 +52,10 @@ shows the same with `curl`, the audit row it leaves, the browser login, and how 
 
 ## Install
 
-**v2.9.1 — stable, in production use.** Upgrading from 1.x: [`website/docs/deployment/upgrading-to-2.md`](website/docs/deployment/upgrading-to-2.md). One image, one YAML file, and one Postgres for the gateway's own state:
+**v2.10.0 — stable, in production use.** Upgrading from 1.x: [`website/docs/deployment/upgrading-to-2.md`](website/docs/deployment/upgrading-to-2.md). One image, one YAML file, and one Postgres for the gateway's own state:
 
 ```bash
-docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.9.1
+docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.10.0
 ```
 
 Public on GHCR, no auth needed to pull. Multi-arch (`linux/amd64`,

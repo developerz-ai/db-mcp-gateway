@@ -3,7 +3,9 @@ kind: PodDisruptionBudget
 metadata:
   name: db-mcp-gateway
 spec:
-  minAvailable: 1
+  # Not `minAvailable: 1`: in an overlay with one replica that blocks every
+  # node drain.
+  maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: db-mcp-gateway

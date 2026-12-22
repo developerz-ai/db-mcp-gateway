@@ -26,6 +26,7 @@ mod mcp_handler;
 mod mcp_headers;
 mod oauth;
 mod upstream;
+mod write_out;
 
 use std::sync::Arc;
 
@@ -64,6 +65,7 @@ pub fn router(config: &Config, state: AppState) -> Result<Router, TransportError
             config.max_concurrent_requests,
             config.max_concurrent_per_identity,
         )
+        .with_answer_memory(config.answer_memory_bytes)
         .with_mcp_path(&path),
     );
     let gated = Router::new()
@@ -88,7 +90,7 @@ pub fn router(config: &Config, state: AppState) -> Result<Router, TransportError
 
     // Genuinely open and uncapped: k8s probes (trusted infra traffic, no
     // bearer; `/metrics` is on its own listener), the static OAuth/OIDC discovery documents, and the
-    // constant `405` for `GET <mcp_path>`.
+    // constant `405` for `GET <mcp_path>`. What is not read is still cut off.
     let open = Router::new()
         .route(&path, get(mcp_handler::get_not_allowed))
         .route(
@@ -169,14 +171,23 @@ pub fn router(config: &Config, state: AppState) -> Result<Router, TransportError
             state.oauth.clone(),
             auth_middleware::bearer_auth,
         ));
-        router = router.merge(Bounds::Admin.apply(admin));
+        router = router.merge(
+            Bounds::Admin
+                .apply(admin)
+                .layer(middleware::map_response(admin::no_store)),
+        );
     }
 
     // Outermost, so every response — including 404/405, every rejection
-    // above and a caught panic — carries the request id.
+    // above and a caught panic — carries the request id, and is cut off when
+    // it is not read.
     Ok(router
         .layer(middleware::from_fn(catch_panic::catch_panic))
-        .layer(middleware::from_fn(request_id::assign)))
+        .layer(middleware::from_fn(request_id::assign))
+        .layer(middleware::from_fn_with_state(
+            write_out::Deadlines::default(),
+            write_out::cut_off_unread,
+        )))
 }
 
 /// Build a minimal router for protocol-only testing (no bearer auth required).
@@ -207,7 +218,32 @@ fn normalize_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
     use super::*;
+    use crate::transport::app_state::offline_for_tests;
+
+    /// Whoever makes it: a route without a limiter, a refusal before one, or
+    /// one that nothing here answers.
+    #[tokio::test]
+    async fn every_answer_with_a_body_has_to_be_read_in_time() {
+        let app = router(&Config::default(), offline_for_tests()).expect("router");
+        for (method, path) in [
+            ("GET", "/healthz"),
+            ("GET", "/.well-known/oauth-authorization-server"),
+            ("POST", "/mcp"),
+            ("POST", "/token"),
+            ("GET", "/authorize"),
+        ] {
+            let request = Request::builder().method(method).uri(path);
+            let request = request.body(Body::empty()).expect("request");
+            let response = app.clone().oneshot(request).await.expect("infallible");
+            let timed = response.extensions().get::<write_out::Timed>();
+            assert!(timed.is_some(), "{method} {path}: {}", response.status());
+        }
+    }
 
     #[test]
     fn normalize_path_adds_leading_slash() {

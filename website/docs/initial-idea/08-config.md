@@ -11,9 +11,11 @@ A single YAML file. Everything operational lives here. No per-environment forks 
 
 # Listener, state DB, TLS and OIDC settings are environment variables
 # (GATEWAY_BIND, METRICS_BIND, STATE_DB_URL, STATE_DB_POOL_SIZE, TLS_*, OIDC_*,
-# SESSION_TTL_HOURS) — see
+# SESSION_TTL_HOURS, ANSWER_MEMORY_MIB) — see
 # website/docs/deployment/quickstart.md §"The environment
-# variables the gateway reads".
+# variables the gateway reads". ANSWER_MEMORY_MIB
+# (96, at least 80) bounds what answers may hold until they are read: spec 03
+# §Resource safety.
 gateway:
   env: production               # rejects inline literal secrets; default: development
 

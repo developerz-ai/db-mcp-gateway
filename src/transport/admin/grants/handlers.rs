@@ -22,7 +22,7 @@ use super::super::validation::{
 };
 use super::validation::{
     constraints_to_json, future_expiry, map_create_grant_error, parse_action, parse_grant_target,
-    positive_bounds, positive_patch_bounds,
+    positive_bounds, positive_patch_bounds, unmoved,
 };
 use super::{CreateGrantRequest, GrantResponse, GrantsState, ListGrantsQuery, UpdateGrantRequest};
 
@@ -111,7 +111,7 @@ pub async fn patch(
     let rid = actor.request_id.as_str();
     let Path(id) = id.map_err(|_| invalid_id("grant", rid))?;
     let Json(body) = body.map_err(|rejection| invalid_body(&rejection, rid))?;
-    let patch = body.constraints.unwrap_or_default();
+    let patch = body.constraints.clone().unwrap_or_default();
     if body.action.is_none() && patch.is_empty() && body.expires_at.is_none() {
         return Err(AdminError::invalid(
             "PATCH body must set at least one of action, constraints, expires_at",
@@ -131,6 +131,7 @@ pub async fn patch(
         .await
         .map_err(|err| store_error("lock_grant", err, rid))?
         .ok_or_else(|| not_found(rid))?;
+    unmoved(&body, &before, rid)?;
     check_unchanged(body.expected_updated_at, before.updated_at, rid)?;
     // A stored object the schema can't read is refused, not overwritten:
     // the merge must start from what the resolver enforces today.

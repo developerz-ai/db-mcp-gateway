@@ -2,13 +2,19 @@
 //! shutdown drain, probes, restricted security context, the crate version,
 //! and a default config that parses.
 
+use std::process::Command;
+
 use db_mcp_gateway::config::ConfigFile;
+use regex::Regex;
 use serde_json::Value;
 
-use crate::{read, yaml};
+use crate::{docker_is_up, read, root, yaml};
 
-/// Spec 09 §Shutdown: 80 s request drain + 20 s detached audit + 2 × 10 s pool close.
+/// Spec 09 §Shutdown: 80 s request drain + 20 s detached audit + 10 s pool
+/// close, and 10 s to spare.
 const SHUTDOWN_DRAIN_SECONDS: u64 = 120;
+/// The longest state-DB stall that must leave the pods in their Service.
+const STALL_SECONDS: u64 = 18;
 
 #[test]
 fn chart_and_kustomize_keep_the_shutdown_and_security_contract() {
@@ -38,26 +44,160 @@ fn chart_and_kustomize_keep_the_shutdown_and_security_contract() {
         &container["securityContext"],
         "kustomize base",
     );
-    for (probe, path) in [
-        ("startupProbe", "/healthz"),
-        ("livenessProbe", "/healthz"),
-        ("readinessProbe", "/readyz"),
-    ] {
-        assert_eq!(
-            container[probe]["httpGet"]["path"], path,
-            "kustomize {probe}"
-        );
-        assert_eq!(
-            container[probe]["httpGet"]["scheme"], "HTTPS",
-            "kustomize {probe}"
-        );
-    }
+    assert_probes(container, "HTTPS", "kustomize base");
     let startup = &container["startupProbe"];
     let budget =
         startup["periodSeconds"].as_u64().unwrap() * startup["failureThreshold"].as_u64().unwrap();
     assert!(
         budget >= 60,
         "kustomize startupProbe shorter than STATE_DB_CONNECT_TIMEOUT_SECONDS"
+    );
+}
+
+/// The gateway port opens only once the state DB is reached and migrated, so
+/// a kubelet that asked it whether the process lives would kill a migration.
+/// Readiness is about serving, so it asks that port.
+fn assert_probes(container: &Value, scheme: &str, at: &str) {
+    for probe in ["startupProbe", "livenessProbe"] {
+        let get = &container[probe]["httpGet"];
+        assert_eq!(get["path"], "/healthz", "{at}: {probe}");
+        assert_eq!(get["port"], "metrics", "{at}: {probe}");
+        assert!(get["scheme"].is_null(), "{at}: {probe} speaks plain HTTP");
+    }
+    let readiness = &container["readinessProbe"];
+    assert_eq!(readiness["httpGet"]["path"], "/readyz", "{at}");
+    assert_eq!(readiness["httpGet"]["port"], "gateway", "{at}");
+    assert_eq!(readiness["httpGet"]["scheme"], scheme, "{at}");
+    let tolerated = readiness["periodSeconds"].as_u64().unwrap()
+        * readiness["failureThreshold"].as_u64().unwrap();
+    assert!(
+        tolerated > STALL_SECONDS,
+        "{at}: a stall of the state DB every replica shares takes all of them out"
+    );
+    assert_eq!(
+        container["terminationMessagePolicy"], "FallbackToLogsOnError",
+        "{at}: why boot failed is not in the pod's status"
+    );
+}
+
+/// The chart rendered with `values` (a file of its `ci/`) and `set`, one
+/// manifest each; `None` without docker. The image is the one
+/// `bin/check-deploy` pins.
+fn rendered(values: &str, set: &[&str]) -> Option<Vec<Value>> {
+    if !docker_is_up() {
+        eprintln!("skipping: docker is not available to render the chart");
+        return None;
+    }
+    let pinned = read("bin/check-deploy");
+    let helm = Regex::new(r"(?m)^HELM=(\S+)$")
+        .unwrap()
+        .captures(&pinned)
+        .expect("HELM image in bin/check-deploy")[1]
+        .to_owned();
+    let chart = "/deploy/helm/db-mcp-gateway";
+    let output = Command::new("docker")
+        .args(["run", "--rm", "--network=none", "-v"])
+        .arg(format!("{}:/deploy:ro", root().join("deploy").display()))
+        .args([helm.as_str(), "template", "gw", chart, "-f"])
+        .arg(format!("{chart}/ci/{values}"))
+        .args(set.iter().flat_map(|value| ["--set", *value]))
+        .output()
+        .expect("run docker");
+    assert!(
+        output.status.success(),
+        "helm template failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifests = String::from_utf8(output.stdout).unwrap();
+    Some(
+        manifests
+            .split("\n---\n")
+            .map(|doc| serde_saphyr::from_str(doc).unwrap_or_else(|e| panic!("{e}: {doc}")))
+            .filter(|doc: &Value| !doc.is_null())
+            .collect(),
+    )
+}
+
+fn of_kind<'a>(manifests: &'a [Value], kind: &str) -> &'a Value {
+    let mut found = manifests.iter().filter(|doc| doc["kind"] == kind);
+    let one = found.next().unwrap_or_else(|| panic!("no {kind}"));
+    assert!(found.next().is_none(), "more than one {kind}");
+    one
+}
+
+#[test]
+fn the_rendered_chart_keeps_the_probe_contract() {
+    for (values, scheme) in [
+        ("full-values.yaml", "HTTPS"),
+        ("plain-http-values.yaml", "HTTP"),
+    ] {
+        let Some(manifests) = rendered(values, &[]) else {
+            return;
+        };
+        let pod = &of_kind(&manifests, "Deployment")["spec"]["template"]["spec"];
+        assert_probes(&pod["containers"][0], scheme, values);
+    }
+}
+
+/// A budget one replica can never meet blocks every node drain.
+#[test]
+fn one_replica_can_still_be_evicted() {
+    let budget = yaml("deploy/kustomize/base/pdb.yaml");
+    assert_eq!(budget["spec"]["maxUnavailable"], 1);
+    assert!(budget["spec"]["minAvailable"].is_null());
+    for (set, floor) in [
+        ("replicaCount=1", Value::Null),
+        ("replicaCount=2", 1.into()),
+    ] {
+        let Some(manifests) = rendered("plain-http-values.yaml", &[set]) else {
+            return;
+        };
+        let spec = &of_kind(&manifests, "PodDisruptionBudget")["spec"];
+        assert_eq!(spec["minAvailable"], floor, "{set}");
+        assert_eq!(spec["maxUnavailable"].is_null(), !floor.is_null(), "{set}");
+    }
+}
+
+/// The check is only worth its pod if it sees what the gateway will see, and
+/// it must never be sent the gateway's traffic.
+#[test]
+fn the_config_check_runs_what_the_deployment_runs() {
+    let Some(manifests) = rendered("full-values.yaml", &["configCheck.enabled=true"]) else {
+        return;
+    };
+    let job = of_kind(&manifests, "Job");
+    let deployment = of_kind(&manifests, "Deployment");
+    let check = &job["spec"]["template"]["spec"]["containers"][0];
+    let gateway = &deployment["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(check["args"], serde_json::json!(["--check"]));
+    for same in ["image", "env", "securityContext"] {
+        assert_eq!(check[same], gateway[same], "{same}");
+    }
+    let mounts = |container: &Value| -> Vec<Value> {
+        let mounts = container["volumeMounts"].as_array().unwrap();
+        // The TLS Secret may not exist before the install, and `--check`
+        // does not read it; `/tmp` is scratch space.
+        let skipped = |mount: &Value| mount["name"] == "tls" || mount["name"] == "tmp";
+        mounts.iter().filter(|m| !skipped(m)).cloned().collect()
+    };
+    assert_eq!(mounts(check), mounts(gateway));
+    let config = |name: &Value| {
+        let maps = manifests.iter().filter(|doc| doc["kind"] == "ConfigMap");
+        let map = maps.clone().find(|doc| doc["metadata"]["name"] == *name);
+        map.unwrap_or_else(|| panic!("no ConfigMap {name}"))["data"]["config.yml"].clone()
+    };
+    let volume = |workload: &Value| {
+        workload["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"].clone()
+    };
+    assert_eq!(config(&volume(job)), config(&volume(deployment)));
+
+    let labels = &job["spec"]["template"]["metadata"]["labels"];
+    let selector = deployment["spec"]["selector"]["matchLabels"]
+        .as_object()
+        .unwrap();
+    assert!(
+        selector.iter().any(|(key, value)| labels[key] != *value),
+        "the check's pod matches the gateway's selector"
     );
 }
 

@@ -1,9 +1,9 @@
 //! CRUD handler functions for `/admin/v1/databases`.
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Extension, Path, State};
+use axum::http::{StatusCode, Uri};
 use axum::response::IntoResponse;
 use uuid::Uuid;
 
@@ -14,7 +14,7 @@ use crate::state::permissions::pg::{databases, grants};
 use super::super::audited_tx::AuditedTx;
 use super::super::error::AdminError;
 use super::super::middleware::AdminActor;
-use super::super::page_query::{PageQuery, invalid_query};
+use super::super::page_query::PageQuery;
 use super::super::payload::{database_payload, grant_payload};
 use super::super::validation::{
     check_unchanged, declared_database, declared_server, internal, invalid_body, invalid_id,
@@ -54,12 +54,12 @@ pub async fn create(
 pub async fn list(
     State(state): State<DatabasesState>,
     Extension(actor): Extension<AdminActor>,
-    page: Result<Query<PageQuery>, QueryRejection>,
+    uri: Uri,
 ) -> Result<Json<Vec<DatabaseResponse>>, AdminError> {
-    let Query(page) = page.map_err(|_| invalid_query(&actor.request_id))?;
+    let page = PageQuery::read(&uri, &actor.request_id)?;
     let databases = state
         .repo
-        .list_databases(page.to_page())
+        .list_databases(page)
         .await
         .map_err(|err| internal("list_databases", err, &actor.request_id))?;
     Ok(Json(

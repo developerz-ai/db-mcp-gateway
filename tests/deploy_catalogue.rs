@@ -152,6 +152,21 @@ fn slug(heading: &str) -> String {
         .collect()
 }
 
+/// A rule that reads `ALERTS` names an alert by a string nothing else checks:
+/// after a rename it would match nothing, and the page would end mid-outage.
+#[test]
+fn a_rule_that_reads_alerts_reads_its_own() {
+    let alertname = Regex::new(r#"ALERTS\{alertname="(\w+)""#).unwrap();
+    let mut readers = 0;
+    for rule in rules() {
+        for read in alertname.captures_iter(rule["expr"].as_str().expect("expr")) {
+            assert_eq!(rule["alert"], read[1], "{rule}");
+            readers += 1;
+        }
+    }
+    assert_eq!(readers, 1, "GatewayAuditUnavailable holds itself");
+}
+
 #[test]
 fn every_alert_and_outcome_has_a_runbook_section() {
     let runbook = read("deploy/runbook.md");
@@ -210,13 +225,16 @@ fn every_alert_and_outcome_has_a_runbook_section() {
     }
 }
 
-#[test]
-fn promtool_accepts_the_rules() {
-    let docker_up = Command::new("docker")
+fn docker_is_up() -> bool {
+    Command::new("docker")
         .arg("info")
         .output()
-        .is_ok_and(|o| o.status.success());
-    if !docker_up {
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn promtool_accepts_the_rules() {
+    if !docker_is_up() {
         eprintln!("skipping promtool check: docker is not available");
         return;
     }

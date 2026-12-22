@@ -32,6 +32,36 @@ Other code paths emit a subset of these fields when relevant (e.g. the audit pru
 
 Every line logged while a tool call runs — a target connect failure deep in the exec layer included — also carries the call's dispatch span as a nested `span` object: `{"name": "tool_dispatch", "request_id", "user_sub", "tool", "server", "db", "upstream_run_id", "upstream_actor"}` (absent upstream fields are omitted). Correlate such a line with its audit row by `span.request_id`; Alloy's `stage.json` reads it as `span.request_id`, Loki's `| json` exposes it as `span_request_id`. Lines outside a tool call carry no `span`.
 
+## Boot failures
+
+A gateway that cannot start logs one `ERROR` line and exits `1`. It is JSON like every other line, on the same stream, and no `RUST_LOG` value silences it. Nothing is printed on stderr, except the same cause and remedy as text when stderr is a terminal.
+
+```json
+{"timestamp":"…","level":"ERROR","message":"gateway failed to start","code":"secret_unresolved","cause":"1 secret reference(s) did not resolve:\n  - servers[prod].databases[app].password (read tier): …","remedy":"A secret file does not exist: create the Secret and mount it before the config that names it is rolled out, and check the mount path and the key.","config_path":"/etc/gateway/config/config.yml","version":"X.Y.Z","target":"boot"}
+```
+
+`code` is stable, for alert rules:
+
+| Code | What stopped boot |
+|---|---|
+| `config_unreadable` | The config file is not there or not readable |
+| `config_invalid` | The config does not parse or validate; every error is in `cause`. Often a config newer than the image: `version` is the running release |
+| `secret_unresolved` | An `${ENV:…}` or `${FILE:…}` reference: unset, not mounted, not readable, empty |
+| `service_token_invalid` | A service account's token is not one `mint-service-token` makes, or two accounts share one |
+| `environment_invalid` | An environment variable is missing or refused |
+| `tls_unreadable` | The served certificate or key |
+| `database_unreachable`, `database_read_only`, `database_refused`, `database_tls_failed`, `database_url_invalid` | The state DB, or the MySQL permissions store; `cause` names which, and the failure's class |
+| `migration_failed` | A migration of either |
+| `migration_blocked` | A migration of the state DB waited a minute for a table that another session keeps locked, or for another replica that is migrating; `remedy` says which. The migration that waited changed nothing |
+| `listener_failed` | `GATEWAY_BIND` or `METRICS_BIND` cannot be listened on |
+| `unknown` | Anything else; read `cause` |
+
+`cause` and `remedy` never hold a secret: the errors name variables, files and config fields, the state DB's connection URL is withheld, and the credential masker runs over the text. Under Kubernetes the chart sets `terminationMessagePolicy: FallbackToLogsOnError`, so `kubectl describe pod` shows the line too.
+
+## State DB statements
+
+A `slow statement` line (`target: "sqlx::query"`, `WARN`, over 1 s) is always about the gateway's own database, the state DB or the MySQL permissions store, never a target: target statements are not logged. It carries `store: "gateway"`, the statement's first words in `summary`, the whole statement in `db.statement` when it is longer than that, `elapsed_secs`, and a `remedy`. `SELECT 1` and `UNLISTEN *` are the gateway's own checks and listener; slow ones mean the state DB stalled. Alert on [`GatewayStateDbPoolWait`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaystatedbpoolwait) rather than on these lines.
+
 ## Audit stream
 
 `logging.stream` exports every `audit_calls` row — tool completions and the reaper's `abandoned` rows alike — after it commits ([spec 07 §Storage](../initial-idea/07-logging-retention.md#storage)):
@@ -57,6 +87,7 @@ No log line carries:
 - Database passwords (the `Password` type has a hand-rolled `Debug` that prints `<redacted>`)
 - OIDC client secrets or bearer tokens
 - Raw SQL error strings that may contain host:port (sqlx error `Display` is fine — its rendering does not include URLs)
+- Postgres notices: a function on a target can `RAISE` any row value, so the driver's `sqlx::postgres::notice` lines are off under every `RUST_LOG`, like the SQL parser's
 
 This is enforced by typed errors (spec 05) rather than a runtime scanner — every site logs typed values (`%err` where `err: thiserror::Error`, span fields whose types have audited `Display`/`Debug` impls). Reviewers of new log sites: if a value isn't a primitive or a type with a known-safe `Display`, don't interpolate it.
 

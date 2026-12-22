@@ -9,6 +9,8 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use super::ShedScope;
+use crate::auth::Identity;
+use crate::exec::answer_memory::Full;
 use crate::mcp::jsonrpc::{ErrorObject, Response as JsonRpcResponse, SERVER_OVERLOADED};
 use crate::transport::request_id::GatewayRequestId;
 
@@ -44,8 +46,10 @@ pub(super) fn limited(req: &Request, scope: ShedScope, mcp: bool) -> Response {
         ),
     };
     let request_id = GatewayRequestId::of(req);
+    let user_sub = req.extensions().get::<Identity>().map(|i| &*i.user_sub);
     tracing::warn!(
         %request_id,
+        user_sub,
         scope = scope.as_str(),
         path = req.uri().path(),
         "request shed by concurrency cap"
@@ -75,6 +79,23 @@ pub(super) fn limited(req: &Request, scope: ShedScope, mcp: bool) -> Response {
         .headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from(RETRY_AFTER_S));
     response
+}
+
+/// `body`, the JSON-RPC error of a call that ran and whose answer there was no
+/// memory for, as the answer to a shed request. Its audit row says so.
+pub(in crate::transport) fn no_memory(
+    full: Full,
+    body: &JsonRpcResponse,
+    request_id: GatewayRequestId,
+) -> Response {
+    let (status, scope) = match full {
+        Full::Caller => (StatusCode::TOO_MANY_REQUESTS, "answers_identity"),
+        Full::Process => (StatusCode::SERVICE_UNAVAILABLE, "answers_global"),
+    };
+    tracing::warn!(%request_id, scope, "answer dropped: no memory for it");
+    metrics::counter!("requests_shed_total", "scope" => scope).increment(1);
+    let retry_after = [(RETRY_AFTER, HeaderValue::from(RETRY_AFTER_S))];
+    (status, retry_after, Json(body)).into_response()
 }
 
 fn shed_message(scope: ShedScope) -> String {

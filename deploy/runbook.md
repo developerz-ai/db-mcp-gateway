@@ -18,7 +18,32 @@ Every agent-facing error carries a `request_id`; it matches `audit_calls.request
 
 ### GatewayAuditUnavailable
 
-**Means.** The durability of an audit row could not be confirmed. Tool calls were answered `audit_unavailable` (the intent row or the completion row failed), or admin API requests failed. An admin write answers `500 internal` when its audit insert, the cross-replica NOTIFY in the same transaction, or the commit failed: it is rolled back, unless only the reply to its commit was lost, so check `permissions_audit` by request id before repeating it. An audited admin read answers `503 audit_unavailable`. Audit is synchronous (MUST #4), so those callers are getting no answers. Severity critical.
+**Means.** The gateway keeps refusing calls: it cannot write their audit rows, and audit is synchronous (MUST #4), so nobody gets an answer. A refusal alone raises only [GatewayAuditWriteFailed](#gatewayauditwritefailed). This one pages when the refusal is not a stall that has passed, for one deployment (`job`, `namespace`, `service`), because either
+- the reaper has committed nothing for 4m, or never has: it works on the same state DB every 60 s, so the state DB is unreachable or wedged, or its role lost a right on the audit tables; or
+- calls were refused over more than about 90 s within 15m, whichever tools and pods they hit: the state DB answers but takes no audit row (a full disk).
+
+It pages 3m to 5m into an outage, with at least one refused call. It clears
+- in the first case when the reaper commits again, however long that takes, unless Prometheus itself was away for more than 5m in between: then it can clear too early. Refusals stop long before that: about 35 s into the outage `/readyz` has taken the pods out of the Service, and callers get the ingress's 503 instead. So no new refusals does not mean it is over;
+- in the second case 15m after the last refusal. With little traffic that is not proof either: make a call.
+
+**Does not cover.**
+- An outage that starts while nobody calls: no call is refused before the pods leave the Service. [GatewayStateDbPoolWait](#gatewaystatedbpoolwait) and then [GatewayAuditReaperStale](#gatewayauditreaperstale) warn.
+- Admin API writes failing alone, with the sweeps running: only [GatewayAuditWriteFailed](#gatewayauditwritefailed) fires.
+- Refusals more than 15m apart while the sweeps run, and the second case at a scrape interval over 1m.
+
+**Holds too long.** With an image before 2.10, which reports only whole sweeps: after every pod restarted, the new reaper first walks all retained intents. On a very large audit log that takes minutes: if calls succeed again, it is this.
+
+**First checks.**
+- `/readyz` on each replica (`503` = the state DB has not answered, or has taken no writes, for 15 s, or never since the pod started). `error_class=io/ReadOnlyFilesystem` in the logs, once per pool, is the second case: the gateway reaches a standby, so check where the state DB's name points after a failover. The calls refused meanwhile log `pool_timed_out`. Ready pods that refuse calls point at a lost grant or a full disk.
+- State DB health: connections (`max_connections`), disk full, a failover in progress, a read-only primary.
+- Gateway logs at `ERROR` with `audit write failed`: `class` names the cause (`database/<SQLSTATE>` for a lost grant or a full disk, `pool_timed_out`, `timeout`).
+- `state_db_pool_connections_in_use / state_db_pool_size` and [GatewayStateDbPoolWait](#gatewaystatedbpoolwait) — a saturated request pool waits, then fails the write.
+
+**Fixes.** Restore the state DB (free disk, raise `max_connections`, finish the failover). After an upgrade, re-run the role grants in [operations: state DB roles](../website/docs/deployment/operations.md#state-db-roles) — a new table without grants refuses inserts. Raise `STATE_DB_POOL_SIZE` when the pool is the bottleneck. Never disable audit to restore service.
+
+### GatewayAuditWriteFailed
+
+**Means.** The durability of an audit row could not be confirmed. Tool calls were answered `audit_unavailable` (the intent row or the completion row failed), or admin API requests failed. An admin write answers `500 internal` when its audit insert, the cross-replica NOTIFY in the same transaction, or the commit failed: it is rolled back, unless only the reply to its commit was lost, so check `permissions_audit` by request id before repeating it. An audited admin read answers `503 audit_unavailable`. Audit is synchronous (MUST #4), so those callers got no answer. One refusal is enough: a state DB that stalled for a few seconds and recovered leaves this warning and nothing else. While it goes on, [GatewayAuditUnavailable](#gatewayauditunavailable) pages.
 
 **How long it fires.** The alert looks at every scrape of the last 5m, not just the latest, so it clears up to 5m after its cause does, plus one evaluation interval (an evaluation just before the last such scrape leaves the window keeps it until the next one).
 - *Process still running.* The replica holds `audit_failure_recent{kind="write"}` at 1 for 15m after its last refusal, timed on its monotonic clock (no wall clock matters), so the alert clears 15m to 20m after the refusal, plus one evaluation interval. A refusal before Prometheus first saw the pod, which `increase()` cannot see, still fires when the first scrape comes within the 15m.
@@ -33,13 +58,9 @@ Every agent-facing error carries a `request_id`; it matches `audit_calls.request
 - Admin API failures on images 2.6.0 and older, which set no gauge for them. On later ones they set `audit_failure_recent` but are not in `tool_calls`, so the gauge is their only signal. A deadlock or serialization abort between two admins (`conflict`) is not an audit failure and sets nothing.
 - Which deployment: on a Prometheus shared by several gateways the alert is one, without labels. While it fires for one it does not re-fire for another.
 
-**First checks.**
-- `/readyz` on each replica (`503` = the state DB does not answer `SELECT 1` in 2 s).
-- State DB health: connections (`max_connections`), disk full, a failover in progress, replication lag on a read-only primary.
-- Gateway logs at `ERROR` around the alert: the failing insert's error names the cause (permission, constraint, connection).
-- `state_db_pool_connections_in_use / state_db_pool_size` — a saturated request pool waits, then fails the write.
+**First checks.** Whether it is over: `/readyz`, and `state_db_pool_acquire_wait_seconds` around the time. Then what stalled the state DB: a failover, a checkpoint or autovacuum, a noisy neighbour, a network change. The gateway logs `slow statement` lines with `store: "gateway"` for every state DB statement over 1 s.
 
-**Fixes.** Restore the state DB (free disk, raise `max_connections`, finish the failover). After an upgrade, re-run the role grants in [operations: state DB roles](../website/docs/deployment/operations.md#state-db-roles) — a new table without grants refuses inserts. Raise `STATE_DB_POOL_SIZE` when the pool is the bottleneck. Never disable audit to restore service.
+**Fixes.** None on the gateway for a single stall: callers may retry. Repeated ones: move the state DB to storage or a node with headroom. Otherwise as [GatewayAuditUnavailable](#gatewayauditunavailable).
 
 ### GatewayAuditWriteSlow
 
@@ -53,13 +74,13 @@ Every agent-facing error carries a `request_id`; it matches `audit_calls.request
 
 **Means.** `audit_fallback_failures_total` rose, or `audit_failure_recent{kind="fallback"}` is 1: a call's fallback audit write failed. Two ways to get there:
 - the agent disconnected before the completion row landed, and the detached write of the call's row failed;
-- the agent stayed connected, the completion write failed (the call was answered `audit_unavailable`, so [GatewayAuditUnavailable](#gatewayauditunavailable) fires too), and its one detached retry failed as well.
+- the agent stayed connected, the completion write failed (the call was answered `audit_unavailable`, so [GatewayAuditWriteFailed](#gatewayauditwritefailed) fires too), and its one detached retry failed as well.
 
 **What is recorded.**
 - *Recoverable:* calls that committed an intent row before reaching a target (`run_query`, `explain`, `describe_schema`, `sample_table`, `table_stats`, `db_activity`, `cancel_query`). Once the state DB is back, the reaper writes an `abandoned` row for each, about 2m20s after the intent at the earliest, with the caller, target, SQL, reason and access. The real outcome, row count and timing are lost; the `audit write failed` log line has the outcome when the completion write was the one that failed.
 - *Not recoverable:* calls with no intent. `list_servers`, `list_databases`, `get_query_history` and `whoami` never commit one; nor does any call that ended before its intent (bad arguments, `forbidden`, `forbidden_sql`, `reason_required`), or whose intent write itself failed. None of these reached a target. No audit row will appear; the gateway's `ERROR` lines for the `request_id` are the only trace.
 
-The gauge holds for 30m after a replica's last such failure and goes with the process, so the alert clears 30m to 35m after it (within 15m, by `increase()`, when the process is gone), plus one evaluation interval. Limits are under [GatewayAuditUnavailable](#gatewayauditunavailable).
+The gauge holds for 30m after a replica's last such failure and goes with the process, so the alert clears 30m to 35m after it (within 15m, by `increase()`, when the process is gone), plus one evaluation interval. Limits are under [GatewayAuditWriteFailed](#gatewayauditwritefailed).
 
 **First checks.** Same as [GatewayAuditUnavailable](#gatewayauditunavailable) — the state DB was refusing writes at that moment. Check that [GatewayAuditReaperStale](#gatewayauditreaperstale) is not also firing.
 
@@ -67,7 +88,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 ### GatewayOlderThanRules
 
-**Means.** For 15m the named instance has exported the gateway's `build_info` and `audit_abandoned_total` but no `audit_failure_recent`: its image is older than these rules (2.4.1 and older lack the gauge). Until it is rolled, [GatewayAuditUnavailable](#gatewayauditunavailable) and [GatewayAuditFallbackFailures](#gatewayauditfallbackfailures) have only `increase()` for it, so an audit failure before its first scrape is missed. Image 2.3.1 and older export no `build_info`, so this alert does not name them either.
+**Means.** For 15m the named instance has exported the gateway's `build_info` and `audit_abandoned_total` but no `audit_failure_recent`: its image is older than these rules (2.4.1 and older lack the gauge). Until it is rolled, [GatewayAuditWriteFailed](#gatewayauditwritefailed) and [GatewayAuditFallbackFailures](#gatewayauditfallbackfailures) have only `increase()` for it, so an audit failure before its first scrape is missed. Image 2.3.1 and older export no `build_info`, so this alert does not name them either.
 
 **First checks.** The `version` label of the alert against the image you meant to run; a stalled or paused rollout; a rollback.
 
@@ -79,7 +100,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 **First checks.**
 - Pod restarts and `OOMKilled` / exit reasons around the alert.
-- `terminationGracePeriodSeconds` ≥ 130 (120 s drain + preStop sleep): a shorter grace kills slow calls mid-drain on every rollout.
+- `terminationGracePeriodSeconds` ≥ 130 (120 s after `SIGTERM` + preStop sleep): a shorter grace kills slow calls mid-drain on every rollout.
 - `select * from audit_calls where outcome = 'abandoned' order by occurred_at desc limit 20;` — `access = 'write'` rows are writes that may or may not have committed: check the target.
 
 **Fixes.** Raise the grace period, the memory limit, or fix the crash. Follow up each abandoned write with its user.
@@ -134,11 +155,11 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 ### GatewayRequestsShed
 
-**Means.** Requests refused by a concurrency cap for 10 minutes (`requests_shed_total{scope}`): `global` = `MAX_CONCURRENT_REQUESTS` (agents see `service_overloaded`), `identity` = `MAX_CONCURRENT_PER_IDENTITY` (agents see `rate_limited`), `oauth` = the login routes' cap. Shed requests write no audit row.
+**Means.** Requests refused by a concurrency cap for 10 minutes (`requests_shed_total{scope}`): `global` = `MAX_CONCURRENT_REQUESTS` (agents see `service_overloaded`), `identity` = `MAX_CONCURRENT_PER_IDENTITY` (agents see `rate_limited`), `oauth` = the login routes' cap. Shed requests write no audit row, but for two scopes: `answers_identity` and `answers_global` are reads that ran and found no memory for their answer (`ANSWER_MEMORY_MIB`), audited as `unavailable`.
 
 **First checks.** Which scope; for `identity`, the caller with the most in-flight calls (`select user_email, count(*) from audit_calls where occurred_at > now() - interval '10 minutes' group by 1 order by 2 desc`); slow queries holding slots (`query_duration_seconds`).
 
-**Fixes.** `identity`: an agent fanning out — lower its parallelism or give a service account its own `max_concurrent_requests`. `global`: add replicas (HPA) or raise the cap if the targets have headroom. `oauth`: a login storm or a client retrying `/token` in a loop.
+**Fixes.** `identity`: an agent fanning out — lower its parallelism or give a service account its own `max_concurrent_requests`. `global`: add replicas (HPA) or raise the cap if the targets have headroom. `oauth`: a login storm or a client retrying `/token` in a loop. `answers_*`: find the client that does not read its answers, or lower its grant's `row_limit`; else raise `ANSWER_MEMORY_MIB` together with the container's memory.
 
 ### GatewayTlsCertExpiringSoon
 
@@ -178,17 +199,28 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 ### GatewayStateDbPoolSaturated
 
-**Means.** A state DB pool (`state_db_pool_connections_in_use / state_db_pool_size`, `pool` = `request` or `permissions_mysql`) above 90 % for 10 minutes. Audit writes and session lookups queue behind it.
+**Means.** A state DB pool (`state_db_pool_connections_in_use / state_db_pool_size`, `pool` = `request`, `background` or `permissions_mysql`) above 90 % for 10 minutes. Audit writes and session lookups queue behind `request`; the audit reaper, the pruner, the write-fence sweep and the auth GC behind `background`, which is fixed at 2.
 
 **First checks.** State DB latency ([GatewayAuditWriteSlow](#gatewayauditwriteslow)); request concurrency per replica.
 
-**Fixes.** Raise `STATE_DB_POOL_SIZE` (≤ `MAX_CONCURRENT_REQUESTS`) within the state DB's `max_connections`; fix the state DB's latency.
+**Fixes.** `request`: raise `STATE_DB_POOL_SIZE` (≤ `MAX_CONCURRENT_REQUESTS`) within the state DB's `max_connections`; fix the state DB's latency. `background`: two sweeps are slow at once, so look for a lock or a table without its index.
+
+### GatewayStateDbPoolWait
+
+**Means.** Half of the connections taken from a state DB pool in 5 minutes took over 1 s (`state_db_pool_acquire_wait_seconds`, taken every 15 s the way a request takes one; the acquire timeout is 5 s). Every call waits on the `request` pool for its session and its audit row, so all of them are slow, and refused with `audit_unavailable` once the wait passes 5 s.
+
+**First checks.**
+- `state_db_pool_connections_in_use / state_db_pool_size` near 1: the pool is full. Calls outnumber connections, or statements hold them too long ([GatewayAuditWriteSlow](#gatewayauditwriteslow)).
+- A pool with room: opening a connection, or the check of one that sat idle, is slow. Look at the state DB's CPU and `max_connections`, a pooler in front of it, DNS, the network.
+- `slow statement` lines with `store: "gateway"` in the gateway log.
+
+**Fixes.** Full pool: raise `STATE_DB_POOL_SIZE` within the state DB's `max_connections`. Otherwise restore the state DB's latency, or move it next to the gateway.
 
 ### GatewayTargetUnavailable
 
 **Means.** Over 25 % of calls to one database (`tool_calls_by_db{outcome="unavailable"}`) answered `unavailable` for 10 minutes. `/readyz` checks only the state DB, so the pods stay ready.
 
-**First checks.** See [`unavailable`](#unavailable). Target reachable from the pod (NetworkPolicy `egress.targets`); the role's password still valid (a rotated password not yet in the mounted Secret); the target's `max_connections`; a pooler in front of it.
+**First checks.** See [`unavailable`](#unavailable). `pool_acquire_wait_seconds` for that `db` tells the way to the target from its queries: a slow wait with a pool that is not full is the network, DNS, TLS or a pooler. Target reachable from the pod (NetworkPolicy `egress.targets`); the role's password still valid (a rotated password not yet in the mounted Secret); the target's `max_connections`; a pooler in front of it.
 
 **Fixes.** Restore the target or the path; update the password file and roll (or `SIGHUP`) so pools reopen with it.
 

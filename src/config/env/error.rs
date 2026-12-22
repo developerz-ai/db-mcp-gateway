@@ -45,6 +45,8 @@ pub enum ConfigError {
     },
     #[error("invalid {name} `{value}`: must be a positive integer (0 would shed every request)")]
     ConcurrencyCap { name: &'static str, value: String },
+    #[error("invalid ANSWER_MEMORY_MIB `{value}`: must be a whole number, at least {least}")]
+    AnswerMemory { value: String, least: usize },
     #[error("invalid AUDIT_RETENTION_DAYS `{value}`: {source}")]
     AuditRetentionDays {
         value: String,
@@ -95,6 +97,7 @@ impl ConfigError {
             | Self::StateDbPoolSizeZero
             | Self::StateDbPoolSizeAboveConcurrency { .. } => "STATE_DB_POOL_SIZE",
             Self::ConcurrencyCap { name, .. } => name,
+            Self::AnswerMemory { .. } => "ANSWER_MEMORY_MIB",
             Self::AuditRetentionDays { .. } | Self::AuditRetentionZero(_) => "AUDIT_RETENTION_DAYS",
             Self::PermissionsCacheTtl { .. } | Self::PermissionsCacheTtlTooLong(_) => {
                 "PERMISSIONS_CACHE_TTL_SECONDS"

@@ -12,6 +12,7 @@ pub use revoke::revoke_sessions;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -77,15 +78,28 @@ impl From<PermissionsUser> for UserResponse {
     }
 }
 
+/// Closed like every admin body: a misspelt `groups` or
+/// `expected_updated_at` is a 400, not a write without it. What `GET` answers
+/// and nobody may set is read and ignored, so that its answer can be edited
+/// and sent back.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateUserRequest {
     pub user_sub: String,
     pub user_email: String,
     #[serde(default)]
     pub groups: Vec<String>,
+    #[serde(default, rename = "id")]
+    pub _id: IgnoredAny,
+    #[serde(default, rename = "created_at")]
+    pub _created_at: IgnoredAny,
+    #[serde(default, rename = "updated_at")]
+    pub _updated_at: IgnoredAny,
 }
 
+/// Closed, and open to a whole `GET` answer, like [`CreateUserRequest`].
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateUserRequest {
     #[serde(default)]
     pub user_email: Option<String>,
@@ -95,6 +109,14 @@ pub struct UpdateUserRequest {
     /// differs.
     #[serde(default)]
     pub expected_updated_at: Option<DateTime<Utc>>,
+    #[serde(default, rename = "id")]
+    pub _id: IgnoredAny,
+    #[serde(default, rename = "user_sub")]
+    pub _user_sub: IgnoredAny,
+    #[serde(default, rename = "created_at")]
+    pub _created_at: IgnoredAny,
+    #[serde(default, rename = "updated_at")]
+    pub _updated_at: IgnoredAny,
 }
 
 /// Validate a `user_sub`: non-empty, bounded, and not a YAML service identity

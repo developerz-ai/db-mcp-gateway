@@ -1,6 +1,6 @@
 {{- $minGrace := add 120 .Values.preStopSleepSeconds -}}
 {{- if lt (int .Values.terminationGracePeriodSeconds) (int $minGrace) -}}
-{{- fail (printf "terminationGracePeriodSeconds must be >= %d: the gateway drains up to 120 s after SIGTERM, after a %d s preStop sleep" (int $minGrace) (int .Values.preStopSleepSeconds)) -}}
+{{- fail (printf "terminationGracePeriodSeconds must be >= %d: the gateway needs up to 120 s after SIGTERM, after a %d s preStop sleep" (int $minGrace) (int .Values.preStopSleepSeconds)) -}}
 {{- end -}}
 {{- $startupPeriod := int .Values.probes.startup.periodSeconds -}}
 {{- $startupBudget := add .Values.stateDb.connectTimeoutSeconds .Values.startupMarginSeconds -}}
@@ -52,6 +52,8 @@ spec:
         - name: gateway
           image: {{ include "gateway.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # A failed boot's last log line, cause and remedy, in `kubectl describe pod`.
+          terminationMessagePolicy: FallbackToLogsOnError
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           ports:
@@ -62,75 +64,27 @@ spec:
               containerPort: {{ .Values.metrics.port }}
               protocol: TCP
           env:
-            - name: DB_MCP_GATEWAY_CONFIG
-              value: /etc/gateway/config/config.yml
-            - name: GATEWAY_BIND
-              value: "0.0.0.0:8443"
-            - name: METRICS_BIND
-              value: "0.0.0.0:{{ .Values.metrics.port }}"
-            {{- /* An extraEnv entry of the same name replaces the default. */}}
-            {{- $ownThreads := false }}
-            {{- range .Values.extraEnv }}{{ if eq .name "TOKIO_WORKER_THREADS" }}{{ $ownThreads = true }}{{ end }}{{ end }}
-            {{- if not $ownThreads }}
-            - name: TOKIO_WORKER_THREADS
-              value: {{ include "db-mcp-gateway.workerThreads" . | quote }}
-            {{- end }}
-            - name: STATE_DB_CONNECT_TIMEOUT_SECONDS
-              value: {{ .Values.stateDb.connectTimeoutSeconds | quote }}
-            - name: OIDC_ISSUER
-              value: {{ required "oidc.issuer is required" .Values.oidc.issuer | quote }}
-            - name: OIDC_CLIENT_ID
-              value: {{ required "oidc.clientId is required" .Values.oidc.clientId | quote }}
-            - name: OIDC_REDIRECT_URL
-              value: {{ required "oidc.redirectUrl is required" .Values.oidc.redirectUrl | quote }}
-            - name: STATE_DB_URL
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: {{ .Values.secrets.keys.stateDbUrl }}
-            - name: SESSION_SIGNING_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: {{ .Values.secrets.keys.sessionSigningKey }}
-            - name: OIDC_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: {{ .Values.secrets.keys.oidcClientSecret }}
-                  optional: true
-            {{- if .Values.tls.enabled }}
-            - name: TLS_CERT_PATH
-              value: /etc/gateway/tls/tls.crt
-            - name: TLS_KEY_PATH
-              value: /etc/gateway/tls/tls.key
-            {{- else }}
-            - name: TLS_DISABLED
-              value: "true"
-            {{- end }}
-            {{- with .Values.extraEnv }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
+            {{- include "gateway.env" . | nindent 12 }}
           lifecycle:
             preStop:
               # Native sleep action (no shell in the distroless image).
               sleep:
                 seconds: {{ .Values.preStopSleepSeconds }}
+          # Startup and liveness ask the metrics listener: it answers from the
+          # start of boot, while the gateway port opens only after the state DB
+          # is reached and migrated. Asked there, a migration longer than the
+          # startup budget was killed half-way, on every restart.
           startupProbe:
             httpGet:
               path: /healthz
-              port: gateway
-              scheme: {{ include "gateway.probeScheme" . }}
+              port: metrics
             periodSeconds: {{ $startupPeriod }}
             timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
-            # Covers STATE_DB_CONNECT_TIMEOUT_SECONDS + margin: the listener
-            # binds only after boot reaches the state DB.
             failureThreshold: {{ div (add $startupBudget (sub $startupPeriod 1)) $startupPeriod }}
           livenessProbe:
             httpGet:
               path: /healthz
-              port: gateway
-              scheme: {{ include "gateway.probeScheme" . }}
+              port: metrics
             {{- toYaml .Values.probes.liveness | nindent 12 }}
           readinessProbe:
             httpGet:

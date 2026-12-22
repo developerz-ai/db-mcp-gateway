@@ -1,16 +1,16 @@
 //! Pure diff of a desired permissions document against the effective one.
 //! Grants are compared by key `(subject, server, database, action)`; a key
 //! present on both sides with different bodies (constraints, `except`,
-//! `expires_at`) is a change. Several grants under one key compare as a
+//! `scope`, `expires_at`) is a change. Several grants under one key compare as a
 //! sorted list, so duplicates are a difference too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
-use crate::config::schema::Subject;
+use crate::config::schema::{GrantScope, Subject};
 use crate::config::{Action, Constraints, Grant};
 
 use super::grant_view::{constraints_json, subject_json};
@@ -40,6 +40,9 @@ pub struct DocGrant {
     pub constraints: Constraints,
     #[serde(default)]
     pub except: Vec<String>,
+    /// How far a cluster grant reaches; its `database` is empty.
+    #[serde(default)]
+    pub scope: Option<GrantScope>,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, rename = "source")]
@@ -66,7 +69,25 @@ pub(super) struct Body {
     row_limit: Option<u32>,
     statement_timeout_ms: Option<u32>,
     except: Vec<String>,
+    scope: Option<Scope>,
     expires_at: Option<DateTime<Utc>>,
+}
+
+/// A [`GrantScope`], written the same, whose namespaces have no order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    ClusterWide,
+    Namespaces(BTreeSet<String>),
+}
+
+impl From<&GrantScope> for Scope {
+    fn from(scope: &GrantScope) -> Self {
+        match scope {
+            GrantScope::ClusterWide => Self::ClusterWide,
+            GrantScope::Namespaces(names) => Self::Namespaces(names.iter().cloned().collect()),
+        }
+    }
 }
 
 pub(super) type Entry = (Key, Body);
@@ -87,6 +108,7 @@ pub(super) fn entry(subject: &Subject, grant: &Grant) -> Entry {
             row_limit: c.row_limit,
             statement_timeout_ms: c.statement_timeout_ms,
             except,
+            scope: grant.scope.as_ref().map(Scope::from),
             expires_at: grant.expires_at,
         },
     )
@@ -101,6 +123,7 @@ pub(super) fn desired_entry(doc: DocGrant) -> Result<Entry, String> {
     };
     let mut grant = Grant::new(&doc.server, &doc.database, doc.action, doc.constraints);
     grant.except = doc.except;
+    grant.scope = doc.scope;
     grant.expires_at = doc.expires_at;
     Ok(entry(&subject, &grant))
 }
@@ -149,7 +172,7 @@ fn render_key(key: &Key) -> JsonValue {
 }
 
 fn render_body(body: &Body) -> JsonValue {
-    json!({
+    let mut out = json!({
         "constraints": constraints_json(&Constraints {
             require_reason: body.require_reason,
             row_limit: body.row_limit,
@@ -157,7 +180,12 @@ fn render_body(body: &Body) -> JsonValue {
         }),
         "except": body.except,
         "expires_at": body.expires_at,
-    })
+    });
+    // Like the export: on a cluster grant only.
+    if let Some(scope) = &body.scope {
+        out["scope"] = json!(scope);
+    }
+    out
 }
 
 fn render(key: &Key, body: &Body) -> JsonValue {
@@ -170,6 +198,7 @@ fn render(key: &Key, body: &Body) -> JsonValue {
 
 #[cfg(test)]
 mod tests {
+    use super::super::grant_view::{Origin, grant_json};
     use super::*;
 
     fn e(subject: Subject, db: &str, row_limit: Option<u32>) -> Entry {
@@ -210,6 +239,40 @@ mod tests {
             out["change"][0]["desired"][0]["constraints"]["row_limit"],
             1
         );
+    }
+
+    /// An exported cluster grant posts back as it is, and only what its scope
+    /// reaches is compared, not the order it was written in.
+    #[test]
+    fn a_cluster_grant_round_trips_and_compares_its_scope() {
+        let subject = Subject::Group("ops".into());
+        let scoped = |scope: GrantScope| {
+            let mut grant = Grant::new("k", "", Action::ClusterRead, Constraints::default());
+            grant.scope = Some(scope);
+            grant
+        };
+        let namespaces =
+            |names: &[&str]| GrantScope::Namespaces(names.iter().map(|n| (*n).into()).collect());
+        let compare = |current: &Grant, desired: &Grant| {
+            let exported = grant_json(Origin::Yaml, &subject, desired, Utc::now());
+            let doc: DocGrant = serde_json::from_value(exported).unwrap();
+            diff(
+                vec![entry(&subject, current)],
+                vec![desired_entry(doc).unwrap()],
+            )
+        };
+        let two = scoped(namespaces(&["a", "b"]));
+        for same in [&two, &scoped(namespaces(&["b", "a"]))] {
+            let out = compare(&two, same);
+            assert_eq!(out["unchanged"], 1, "{out}");
+        }
+        let out = compare(&two, &scoped(GrantScope::ClusterWide));
+        let change = &out["change"][0];
+        assert_eq!(
+            change["current"][0]["scope"],
+            json!({ "namespaces": ["a", "b"] })
+        );
+        assert_eq!(change["desired"][0]["scope"], "cluster_wide", "{out}");
     }
 
     #[test]

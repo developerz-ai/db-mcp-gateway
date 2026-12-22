@@ -177,6 +177,12 @@ pub(crate) const CATALOGUE: &[Metric] = &[
         &["pool"],
         "Open, idle state DB pool connections.",
     ),
+    metric(
+        "state_db_pool_acquire_wait_seconds",
+        Histogram,
+        &["pool"],
+        "Wait for a state DB pool connection, probed every 15 s, timed-out waits included.",
+    ),
     metric("sessions_created_total", Counter, &[], "Sessions created."),
     metric("sessions_revoked_total", Counter, &[], "Sessions revoked."),
     metric(

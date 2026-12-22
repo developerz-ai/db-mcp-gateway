@@ -30,8 +30,8 @@ nothing else. Discovery is driven by the sidebar and the "Get Started"
 CTA that jumps to `/docs/deployment/quickstart`. Shape lifted from
 `react-redux.js.org`: single centered hero, three-column card row below.
 
-- **Hero** (`website/src/pages/index.tsx`): 🛡️ brand mark inline with the
-  product name, one-line subtitle, two CTAs — "Get Started" (primary,
+- **Hero** (`website/src/pages/index.tsx`): the logo above the product name,
+  one-line subtitle, two CTAs — "Get Started" (primary,
   → quickstart) and "View on GitHub" (secondary, → repo URL from
   `customFields.ghUrl`).
 - **Feature cards** (`website/src/components/HomepageFeatures/`): exactly
@@ -47,6 +47,9 @@ CTA that jumps to `/docs/deployment/quickstart`. Shape lifted from
   icon (🔒 / 👤 / 📝) wrapped in `aria-hidden="true"` — emoji over an
   icon-font/SVG bundle keeps zero extra asset weight and renders
   consistently on every OS.
+
+The site shows the logo as `logo.webp` (30 KB); `logo.png` is for the README
+and link previews, which do not all read WebP.
 
 Adding a fourth card, a testimonials strip, or any block that isn't in
 this section requires a spec update in the same PR — landing shape is a
@@ -103,32 +106,6 @@ environment blocker: it reports a `NOT RUN:` notice naming the job, the reason
 and the command that enables it, and every other job is still graded, so the
 gate reaches a verdict on a box without Node dependencies:
 
-### Build/deploy artifact handoff
-
-Run 44838727519 on `d7e489d7` built the site and uploaded the `github-pages`
-artifact (id 14680230199, 1,079,030 bytes), but `deploy-pages` failed in the
-same second with `No artifacts named "github-pages" were found for this
-workflow run`. The guard step succeeded; the printf in its failure branch was
-never reached. The workflow was unchanged from the previous successful push.
-The cause is a visibility race: `actions/deploy-pages@fc324d3` lists artifacts
-once with no retry, so a deploy step immediately after the upload step cannot
-rely on the artifact being visible yet.
-
-The repaired workflow uses two jobs. A `build` job runs on every event and owns
-checkout, `setup-node` 20, `npm ci`, `npm run typecheck`, `npm run build`, the
-sensitive/config-asset guard below, `configure-pages`, and
-`upload-pages-artifact` with `name: github-pages` and `path: website/build`.
-The `deploy` job declares `needs: build`, keeps `if: github.event_name !=
-'pull_request'`, the `pages: write` and `id-token: write` permissions and the
-`github-pages` environment/url, and calls `deploy-pages` with `artifact_name:
-github-pages`. Both sides name the artifact explicitly and the upload finishes
-before deployment starts.
-
-`tests/bin/pages-workflow.test.sh` pins this handoff locally with broken and
-fixed fixtures, exercises the guard against clean, denylisted and scanner-error
-artifacts, then checks the deployed workflow itself. `bin/ci` runs it after the
-doc-anchor guard.
-
 ```bash
 NOT RUN: pages typecheck/build/artifact guard - website dependencies are absent (prepare: cd website && npm ci)
 ```
@@ -171,32 +148,32 @@ publishing job builds and checks the artifact before upload. Local validation
 combines these checks; it never uploads or deploys. Publishing remains CI-only
 and credentialed; passing local checks does not guarantee deployment success.
 
-## `onBrokenLinks: 'throw'`
+### Build and deploy are two jobs
 
-`docusaurus.config.ts` sets `onBrokenLinks: 'throw'` and
-`onBrokenMarkdownLinks: 'throw'` so a rename that breaks an internal doc
-link fails the build instead of shipping a dead link. Same guarantee as
-mdBook's `create-missing = false`, tighter — Docusaurus checks every
-markdown-to-markdown link PATH resolves too.
+`pages.yml` runs a `build` job on every event (typecheck, build, the guard
+above, upload of `website/build` as the artifact `github-pages`) and a `deploy`
+job that `needs: build`, skips pull requests and names the same artifact.
+`deploy-pages` lists a run's artifacts once, without a retry, so in one job it
+could look before the upload was visible and lose the deploy.
+`tests/bin/pages-workflow.test.sh` pins the split and exercises the guard against
+clean, denylisted and scanner-error artifacts; `bin/ci` runs it.
 
-Those two options cover link PATHS only. A same-page or cross-page
-heading ANCHOR fragment (`#some-heading`) is a separate validation, not
-a broken link: Docusaurus collects anchors and reports broken ones under
-`onBrokenAnchors`, which defaults to 'warn'. A fragment that points at a
-heading that does not exist therefore only WARNS in the build and still
-ships a dead anchor — anchor validation never blocks the build the way
-path validation does.
+## Broken links fail
 
-That separation is why the anchor guard exists
-(`tests/bin/doc-anchors.test.sh`): it resolves every heading fragment
-link in `website/docs` against the heading IDs the build renders
-(github-slugger rules — lowercased, the punctuation set and the control
-characters deleted, and each space (U+0020) replaced by one hyphen, so a
-run of N spaces becomes N hyphens) and fails when a fragment matches no
-heading. `bin/ci` runs the guard as its `doc-anchor guard` job — that
-gate is what fails on a broken anchor. The guard checks fragments only;
-path resolution stays with `onBrokenLinks` / `onBrokenMarkdownLinks`,
-and neither option is loosened.
+`docusaurus.config.ts` sets `onBrokenLinks`, `onBrokenMarkdownLinks` and
+`onBrokenAnchors` to `'throw'`, so a rename that breaks a link or a heading
+fragment (`#some-heading`, which Docusaurus only warns about by default) fails
+the build instead of shipping it.
+
+`tests/bin/doc-anchors.test.sh` checks the fragments again without Node, so a
+broken one also fails `bin/ci` on a box where the site is not built. It resolves
+every heading fragment in `website/docs` against the heading IDs the build
+renders (github-slugger rules: lowercased, the punctuation set and the control
+characters deleted, each space (U+0020) replaced by one hyphen, so a run of N
+spaces becomes N hyphens).
+
+Links in the Markdown outside the site (both READMEs, `SECURITY.md`,
+`examples/`) and the pages `llms.txt` lists are checked by `tests/doc_drift.rs`.
 
 ## Build-dir gitignore
 

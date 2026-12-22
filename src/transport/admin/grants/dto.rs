@@ -8,8 +8,8 @@
 //! field, so it can't be logged or echoed.
 
 use chrono::{DateTime, Utc};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
@@ -50,9 +50,11 @@ pub struct CreateGrantRequest {
 
 /// PATCH only touches the **mutable** fields. The target (Specific vs
 /// Wildcard) is the grant's identity — changing it would functionally be a
-/// different grant. To re-target, callers DELETE then POST. `deny_unknown_fields`
-/// enforces this: attempting to send `database_id`/`server`/`db_name_wildcard`
-/// via PATCH returns `400 invalid_request`.
+/// different grant. To re-target, callers DELETE then POST. The body may repeat
+/// owner and target as they are, so that what `GET` answers can be edited and
+/// sent back; naming others is `400 invalid_request`
+/// ([`super::validation::unmoved`]), or a grant meant to be narrowed would be
+/// answered `200` and stay as wide as it was.
 ///
 /// `constraints` is a per-key patch merged onto the stored object: a key the
 /// body leaves out keeps its value, so a PATCH can never loosen a constraint
@@ -72,6 +74,22 @@ pub struct UpdateGrantRequest {
     /// differs.
     #[serde(default)]
     pub expected_updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
+    #[serde(default)]
+    pub database_id: Option<Uuid>,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub db_name_wildcard: Option<bool>,
+    #[serde(default, rename = "id")]
+    pub _id: IgnoredAny,
+    #[serde(default, rename = "expired")]
+    pub _expired: IgnoredAny,
+    #[serde(default, rename = "created_at")]
+    pub _created_at: IgnoredAny,
+    #[serde(default, rename = "updated_at")]
+    pub _updated_at: IgnoredAny,
 }
 
 /// Public response shape. Mirrors `permissions_grants` rows; storage carries

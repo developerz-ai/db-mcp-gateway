@@ -1,7 +1,11 @@
 use serde_json::{Value, json};
 
+use axum::body::{HttpBody, to_bytes};
+use axum::http::Request as HttpRequest;
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+
 use super::*;
-use crate::mcp::jsonrpc::{INVALID_REQUEST, PARSE_ERROR};
+use crate::mcp::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, PARSE_ERROR};
 
 fn parse_err(body: &str) -> Value {
     serde_json::to_value(parse(body.as_bytes()).expect_err("must be rejected")).unwrap()
@@ -107,4 +111,62 @@ fn agent_client_prefers_user_agent_and_keeps_short_values() {
     assert_eq!(agent_client(&headers).as_deref(), Some("mcp-cli/1.0"));
     headers.insert(USER_AGENT, "claude-code/2.1".parse().unwrap());
     assert_eq!(agent_client(&headers).as_deref(), Some("claude-code/2.1"));
+}
+
+fn some_request_id() -> GatewayRequestId {
+    GatewayRequestId::of(&HttpRequest::new(axum::body::Body::empty()))
+}
+
+#[test]
+fn a_refused_argument_carries_what_a_tool_error_does() {
+    let id = some_request_id();
+    let hint = json!({ "hint": "fix it" });
+    let mut error = ErrorObject::with_data(INVALID_PARAMS, "missing field `sql`", hint);
+    complete_refusal(&mut error, id);
+    assert_eq!(
+        error.data,
+        Some(json!({
+            "hint": "fix it",
+            "code": "invalid_arguments",
+            "retryable": false,
+            "request_id": id.to_string(),
+        }))
+    );
+}
+
+#[test]
+fn completing_a_refusal_fills_gaps_and_overwrites_nothing() {
+    let id = some_request_id();
+    let mut bare = ErrorObject::internal("boom");
+    complete_refusal(&mut bare, id);
+    let data = bare.data.expect("filled in");
+    assert_eq!(bare.code, INTERNAL_ERROR);
+    assert_eq!(data["code"], "internal");
+    assert_eq!(data["request_id"], id.to_string());
+
+    let mut own = ErrorObject::with_data(INVALID_PARAMS, "m", json!({ "retryable": true }));
+    complete_refusal(&mut own, id);
+    assert_eq!(own.data.expect("kept")["retryable"], true);
+}
+
+/// The same bytes and headers `Json` sent, a known length included.
+#[tokio::test]
+async fn the_streamed_answer_is_the_envelope_byte_for_byte() {
+    let tool = r#"{"rows":[["a \"q\" é"]]}"#.to_owned();
+    for response in [
+        jsonrpc::Response::tool(json!("id-1"), tool.into()),
+        jsonrpc::Response::error(json!(7), ErrorObject::invalid_request()),
+    ] {
+        let expected = Json(&response).into_response();
+        let got = answer(response, None);
+        assert_eq!(
+            got.headers()[CONTENT_TYPE],
+            expected.headers()[CONTENT_TYPE]
+        );
+        let length = expected.body().size_hint().exact().unwrap();
+        assert_eq!(got.headers()[CONTENT_LENGTH], length.to_string());
+        let got = to_bytes(got.into_body(), 4096).await.unwrap();
+        let expected = to_bytes(expected.into_body(), 4096).await.unwrap();
+        assert_eq!(got, expected);
+    }
 }

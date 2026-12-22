@@ -13,7 +13,7 @@ The audit log is the system of record. The stdout log is a sidecar for operators
 
 Append-only record of every tool invocation, written synchronously **before** results return to the agent. If the audit write fails, the request fails. There is no "best effort" audit.
 
-Every `tools/call` gets one `audit_calls` row — including calls rejected before a tool ran (unknown tool, arguments that do not parse: `outcome = invalid_arguments`, `server_name`/`database_name` NULL). The one carve-out: a request shed at the concurrency caps (`429 rate_limited`, `503 service_overloaded`) is a log line and a metric only, so overload never adds a state-DB write per rejected request (spec [03](03-mcp-tools.md) §Errors).
+Every `tools/call` gets one `audit_calls` row — including calls rejected before a tool ran (unknown tool, arguments that do not parse: `outcome = invalid_arguments`, `server_name`/`database_name` NULL). The one carve-out: a request shed at the concurrency caps (`429 rate_limited`, `503 service_overloaded`) is a log line and a metric only, so overload never adds a state-DB write per rejected request (spec [03](03-mcp-tools.md) §Errors). A read that ran and was refused for want of memory answers with the same codes and has its row, `unavailable`.
 
 ### Intent and completion (two-phase)
 

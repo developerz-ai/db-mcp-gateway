@@ -23,12 +23,15 @@ use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, Promet
 use metrics_util::MetricKindMask;
 use tokio_util::sync::CancellationToken;
 
+use super::boot_error::BindError;
+
 /// Fixed buckets so the series aggregate across replicas (summaries do not).
 /// Spans a fast catalog read to the slowest statement timeout.
 const QUERY_DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
-/// From an idle connection handed straight over to the 5 s acquire timeout.
+/// From an idle connection handed straight over to the 5 s acquire timeout,
+/// which target and state DB pools share.
 const POOL_ACQUIRE_BUCKETS: &[f64] = &[
     0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
 ];
@@ -64,6 +67,10 @@ fn builder_with_idle_timeout(idle: Duration) -> Result<PrometheusBuilder, BuildE
         )?
         .set_buckets_for_metric(
             Matcher::Full("pool_acquire_wait_seconds".to_owned()),
+            POOL_ACQUIRE_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("state_db_pool_acquire_wait_seconds".to_owned()),
             POOL_ACQUIRE_BUCKETS,
         )
         .map(|b| {
@@ -116,7 +123,11 @@ async fn spawn_listener_with(
 ) -> anyhow::Result<SocketAddr> {
     let listener = tokio::net::TcpListener::bind(bind)
         .await
-        .map_err(|err| anyhow::anyhow!("failed to bind METRICS_BIND {bind}: {err}"))?;
+        .map_err(|source| BindError {
+            var: "METRICS_BIND",
+            addr: bind,
+            source,
+        })?;
     let local = listener.local_addr()?;
     tokio::spawn(async move {
         let served = axum::serve(listener, router(handle, probe))

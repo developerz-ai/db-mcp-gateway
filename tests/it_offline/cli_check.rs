@@ -159,9 +159,9 @@ fn boot_reports_every_config_error_at_once() {
         &[("TLS_DISABLED", "true")],
     );
     assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("7 config errors"), "{stderr}");
-    assert!(!stderr.contains("S3cr3t"), "{stderr}");
+    let log = stdout(&output);
+    assert!(log.contains("7 config errors"), "{log}");
+    assert!(!log.contains("S3cr3t"), "{log}");
 }
 
 #[test]

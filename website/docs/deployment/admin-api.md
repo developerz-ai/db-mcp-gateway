@@ -54,7 +54,7 @@ Every admin response, success or error, carries `Cache-Control: no-store`: the b
 
 ## Errors
 
-Every error body has one shape, and carries the gateway-minted request id. Correlate an error by that id in the gateway's logs: a failed write rolls back with its audit row, so a `permissions_audit.request_id` match exists only for a mutation that committed (and an audited read's `audit_calls` row for the read endpoints).
+Every error the admin API answers has one shape, and carries the gateway-minted request id. Correlate an error by that id in the gateway's logs: a failed write rolls back with its audit row, so a `permissions_audit.request_id` match exists only for a mutation that committed (and an audited read's `audit_calls` row for the read endpoints).
 
 ```json
 { "error": { "code": "conflict", "message": "row changed since expected_updated_at; re-read and retry", "request_id": "…" } }
@@ -63,18 +63,31 @@ Every error body has one shape, and carries the gateway-minted request id. Corre
 | HTTP | `code` | When |
 |---|---|---|
 | 400 | `invalid_request` | Malformed body, path id or query string; validation failure; FK/CHECK violation |
-| 401 | `unauthorized` | No or invalid gateway session token |
 | 403 | `forbidden` | Caller not in `admin.group` |
 | 403 | `session_too_old` | Session older than `admin.session_max_age_secs` |
 | 404 | `not_found` | Missing or soft-deleted row. (With the admin API off, every `/admin/*` path is a plain `404` with no body.) |
 | 409 | `conflict` | `expected_updated_at` mismatch, or the database aborted the write to break a deadlock / serialization conflict. Re-read and retry |
 | 413 | `payload_too_large` | Body past the route's byte bound: 1 MiB for `grants/batch`, 16 MiB for `permissions/diff`, 64 KiB for every other route |
-| 503 | `audit_unavailable` | An audited read (`explain`, `permissions/export`, `permissions/diff`, `audit/calls`) could not write its `audit_calls` row; nothing was returned. Retry once the state DB recovers |
+| 503 | `audit_unavailable` | An audited read (`explain`, `permissions/export`, `permissions/diff`, `audit/calls`) could not write its `audit_calls` row; nothing was returned. Retry after `Retry-After` seconds |
+| 504 | `timeout` | The request ran past 30 s and was dropped. A write cut off during its commit may have landed: read the row before repeating it |
 | 500 | `internal` | Anything else, including a failed audit write; the body never carries the cause |
+
+A request refused before it reaches the admin API — by the bearer check or a [concurrency budget](../initial-idea/03-mcp-tools.md#resource-safety), both shared with `/mcp` — carries the gateway's own shape instead, `category` for the kind of failure and `code` for the reason:
+
+```json
+{ "error": { "category": "unauthenticated", "code": "expired_session" }, "login_url": "/auth/login", "request_id": "…" }
+```
+
+| HTTP | `category` | When |
+|---|---|---|
+| 401 | `unauthenticated` | No session token, or one that is invalid, expired or revoked (`code` says which). Sign in again at `login_url` |
+| 429 | `rate_limited` | Too many of your requests in flight. `Retry-After: 1` |
+| 503 | `overloaded` | The gateway is at its concurrency cap. `Retry-After: 1` |
+| 503 | `unavailable` | The state DB could not say whether the session is valid. `Retry-After: 5`; signing in again does not help |
 
 ## Pagination
 
-`GET` on `/users`, `/databases` and `/grants` takes `?limit=&offset=`. `limit` defaults to `100` and is clamped to `1..=1000`; `offset` defaults to `0`. The body is a bare JSON array — no total, no cursor. Advance `offset` by the number of rows received, and stop when a page comes back shorter than the **clamped** limit (`min(limit, 1000)`): a `limit=2000` request returns at most 1000 rows, and a full 1000-row page is not the end. Order is stable: users and grants by `(created_at, id)`, databases by `(server, db_name)`.
+`GET` on `/users`, `/databases` and `/grants` takes `?limit=&offset=`. `limit` defaults to `100` and is clamped to `1..=1000`; `offset` defaults to `0`. The body is a bare JSON array — no total, no cursor. Advance `offset` by the number of rows received, and stop when a page comes back shorter than the **clamped** limit (`min(limit, 1000)`): a `limit=2000` request returns at most 1000 rows, and a full 1000-row page is not the end. On `/users` and `/databases` an unknown query parameter is ignored, with a `WARN` log line that names it, so watch for a misspelt `offset`: it returns the first page for ever. 3.0 will refuse it. On `/grants` and `/audit/calls`, where a misspelt filter would answer everyone's rows, it is `400 invalid_request` already. Order is stable: users and grants by `(created_at, id)`, databases by `(server, db_name)`.
 
 ## Optimistic concurrency
 
@@ -118,7 +131,7 @@ SELECT ts, actor_email, action, before, after
 
 ## Endpoints
 
-All paths are under `/admin/v1`. Request and response bodies are JSON (except the NDJSON audit stream). `Content-Type: application/json` is required on POST/PATCH. The machine-readable contract is `GET /admin/v1/openapi.json` (OpenAPI 3.1, admin-gated like every other route); a test holds it equal to the mounted routes.
+All paths are under `/admin/v1`. Request and response bodies are JSON (except the NDJSON audit stream). `Content-Type: application/json` is required on POST/PATCH. The machine-readable contract is `GET /admin/v1/openapi.json` (OpenAPI 3.1, admin-gated like every other route); tests hold it equal to the mounted routes, the fields each body and query reads, the rows answered and the error codes. Every request body is closed: an unknown field is `400 invalid_request`, so a misspelt `groups` or `expected_updated_at` never turns into a write without it. The fields `GET` answers are known, so its answer can be edited and sent back with `PATCH`; those nobody may set (`id`, `created_at`, `updated_at`, `expired`, a user's `user_sub`) are ignored. `updated_at` is not a precondition: `expected_updated_at` is.
 
 ### Users
 
@@ -211,7 +224,7 @@ Foreign-key violations (`user_id` or `database_id` not in the tables) and CHECK 
 
 `GET /admin/v1/grants/:id` — by id.
 
-`PATCH /admin/v1/grants/:id` — partial update of `action` / `constraints` / `expires_at`. **The target is the grant's identity and is NOT mutable** — re-target via DELETE + POST. Bodies that carry `database_id` / `server` / `db_name_wildcard` are rejected at parse time.
+`PATCH /admin/v1/grants/:id` — partial update of `action` / `constraints` / `expires_at`. **The target is the grant's identity and is NOT mutable** — re-target via DELETE + POST. A body may repeat `user_id`, `database_id`, `server` and `db_name_wildcard` as `GET` answers them; one that names another value is `400 invalid_request` and changes nothing.
 
 **Expiry.** `POST` (and `PATCH`) take an optional `"expires_at": "2026-12-31T00:00:00Z"`, which must be in the future; `PATCH` with `"expires_at": null` removes it. From that instant on the grant no longer authorizes anything, but it stays a live row: `GET` responses keep showing it with `"expired": true` (and `expires_at`) until you `DELETE` it. YAML grants never expire.
 
@@ -237,13 +250,13 @@ An `upsert` carries the `POST /admin/v1/grants` fields and is keyed by `(user_id
 { "user": "okta|00u123", "server": "prod", "database": "app", "action": "query_read" }
 ```
 
-Exactly one of `user` (SSO subject) or `group`. With `user`, `groups` (optional) overrides the group claims assumed; by default the groups cached on the user's `permissions_users` row are used. Response: `decision` (`allow` / `deny`), merged `constraints` (or `null`), `matched` (each grant with `source: yaml` + its `subject`, or `source: db` + `grant_id`), `expired` (DB grants that would match but for their expiry), `groups`, `groups_source`, and `target_declared` (whether the config declares that database at all). Explain never reads a live session, so for a `user` it is a simulation: `groups_source` is `stored` (the groups on the user's `permissions_users` row, as the [users API](#users) or an admin's first audited write last set them — not necessarily the user's current SSO claims), `none` (the user has no `permissions_users` row, so no groups) or `assumed` (the `groups` you sent), and a session whose current IdP claims differ can be decided differently; `group` for a group question.
+Exactly one of `user` (SSO subject) or `group`. With `user`, `groups` (optional) overrides the group claims assumed; by default the groups cached on the user's `permissions_users` row are used. Response: `decision` (`allow` / `deny`), merged `constraints` (or `null`), `matched` (each grant with `source: yaml` + its `subject`, or `source: db` + `grant_id`), `expired` (grants of either source that would match but for their expiry), `unusable` (see [export](#export-and-diff); any entry makes the decision `deny`, because it denies every call of that user), `groups`, `groups_source`, and `target_declared` (whether the config declares that database at all). Explain never reads a live session, so for a `user` it is a simulation: `groups_source` is `stored` (the groups on the user's `permissions_users` row, as the [users API](#users) or an admin's first audited write last set them — not necessarily the user's current SSO claims), `none` (the user has no `permissions_users` row, so no groups) or `assumed` (the `groups` you sent), and a session whose current IdP claims differ can be decided differently; `group` for a group question.
 
 ### Export and diff
 
-`GET /admin/v1/permissions/export` — every grant evaluation can use, YAML ∪ DB, as `{"generated_at", "grants": [{source, subject, server, database, action, constraints, except?, profile?, expires_at?, expired?, grant_id?}]}`. DB grants appear with `subject: {"user": "<sub>"}`. The read writes its `audit_calls` row (`admin.permissions_export`) before answering.
+`GET /admin/v1/permissions/export` — every grant evaluation can use, YAML ∪ DB, as `{"generated_at", "grants": [{source, subject, server, database, action, constraints, except?, profile?, scope?, expires_at?, expired?, grant_id?}], "unusable": [{grant_id, subject, server, database, action, problem}]}`. `unusable` lists the stored grants evaluation cannot read, such as one on a database row named `*` that other tooling wrote: until it is mended or deleted, every call of its user is refused. DB grants appear with `subject: {"user": "<sub>"}`. The read writes its `audit_calls` row (`admin.permissions_export`) before answering.
 
-`POST /admin/v1/permissions/diff` — post a desired document in the same shape (an edited export works; export-only keys are ignored) and get `{add, remove, change, unchanged}` against the effective permissions, keyed by `(subject, server, database, action)`. Read-only: no grant changes — its one write is its own `audit_calls` row (`admin.permissions_diff`), committed before the answer. Export and diff share one size contract: diff takes a body of up to 16 MiB, whatever its grant count, so an export — unedited or edited — posts back while it fits 16 MiB. A store whose export passes 16 MiB has no scoped comparison yet.
+`POST /admin/v1/permissions/diff` — post a desired document in the same shape (an edited export works; export-only keys are ignored) and get `{add, remove, change, unchanged, unusable}` against the effective permissions, keyed by `(subject, server, database, action)`; constraints, `except`, `scope` and `expires_at` are compared, and `unusable` grants are left out. Read-only: no grant changes — its one write is its own `audit_calls` row (`admin.permissions_diff`), committed before the answer. Export and diff share one size contract: diff takes a body of up to 16 MiB, whatever its grant count, so an export — unedited or edited — posts back while it fits 16 MiB. A store whose export passes 16 MiB has no scoped comparison yet.
 
 ### Audit calls
 
@@ -299,7 +312,7 @@ Alice can now `list_servers` from Claude Code and see `prod/billing`.
 
 ## Revoke a user's sessions
 
-`POST /admin/v1/users/:id/revoke-sessions` (no body) — the operator kill switch for one subject. In one audited transaction it revokes every live session of that user's `user_sub` (`sessions.revoked_at`) and deletes every refresh chain, so no client can refresh back in.
+`POST /admin/v1/users/:id/revoke-sessions` (no body) — the operator kill switch for one subject. In one audited transaction it revokes every live session of that user's `user_sub` (`sessions.revoked_at`) and deletes every refresh chain and login in progress (unanswered consents, unredeemed codes), so no client can refresh or finish a login back in. That includes a refresh, an approval or a code redemption running at that moment: it either completes first and is revoked with the rest, or is refused. A login still at the IdP names no subject here yet, so it is the IdP that decides that one.
 
 ```json
 { "revoked_sessions": 2, "revoked_refresh_tokens": 3 }

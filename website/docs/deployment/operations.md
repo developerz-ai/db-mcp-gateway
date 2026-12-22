@@ -46,6 +46,26 @@ REVOKE INSERT, UPDATE, DELETE ON _sqlx_migrations FROM gateway_app;
 
 **What this does not cover.** `gateway_app` keeps `DELETE` on the audit tables, because the retention pruner runs inside the gateway on the same `STATE_DB_URL`. Revoking it fails every hourly prune (`audit_pruner_runs_total{result="error"}`) and nothing ages the rows out. A separate pruner credential, so the runtime role can be insert-only, is not supported yet. Neither is a tamper-evident hash chain over the rows: a role holding `DELETE`, or `gateway_owner`, can still remove rows, so keep `gateway_owner`'s credential out of the gateway's environment and stream rows to an external store (`logging.stream`) if you need a copy the gateway cannot touch.
 
+## Autovacuum on the audit tables
+
+Optional, for an installation with millions of audit rows. The retention pruner deletes about a hundredth of the rows a day, and autovacuum's defaults come by once a fifth of a table has changed, so what it deleted waits two to three weeks to be reclaimed. Run this once, as the tables' owner, at a quiet time:
+
+```sql
+SET lock_timeout = '3s';
+ALTER TABLE audit_calls SET (
+    autovacuum_vacuum_scale_factor        = 0.02,
+    autovacuum_vacuum_insert_scale_factor = 0.02,
+    autovacuum_analyze_scale_factor       = 0.02
+);
+ALTER TABLE audit_call_intents SET (
+    autovacuum_vacuum_scale_factor        = 0.02,
+    autovacuum_vacuum_insert_scale_factor = 0.02,
+    autovacuum_analyze_scale_factor       = 0.02
+);
+```
+
+It is not a migration because the lock it needs is refused while a vacuum or a `CREATE INDEX CONCURRENTLY` runs on the table, and a tuning step must not keep a gateway from booting. If it stops at `lock timeout`, run it again later. `ALTER TABLE … RESET (…)` with the same names undoes it.
+
 ## Credentials for the tools below
 
 Never put a password on a command line: a `postgres://user:password@…` URL or `mysql -pSECRET` is readable by every local user through `ps` and `/proc`, and lands in shell history. `$STATE_DB_URL` carries the gateway's password, so do not pass it to `pg_dump` either. Give each client a protected password file and pass only non-secret connection arguments:
@@ -124,16 +144,18 @@ The audit rows written between the backup and the failure are gone; if you strea
 
 ## Upgrade
 
-1. Read the release notes and, across a major version, the upgrade guide ([2.0](upgrading-to-2.md)). Config keys are never silently ignored: an unknown or renamed key aborts boot with a `line:column` pointer, so a bad config fails the first replica, not production traffic. Catch it before the rollout instead: run the new image's `db-mcp-gateway --config config.yml --check --no-secrets` in CI ([operator CLI](cli.md)) — every error at once, plus the connection budget to compare with each target's `max_connections`.
+1. Read the release notes and, across a major version, the upgrade guide ([2.0](upgrading-to-2.md)). Config keys are never silently ignored: an unknown or renamed key aborts boot with a `line:column` pointer, so a bad config fails the first replica, not production traffic. Catch it before the rollout instead: run the new image's `--check --no-secrets` in CI ([operator CLI](cli.md#in-ci-against-the-image-you-deploy)) — every error at once, plus the connection budget to compare with each target's `max_connections`. **Image first, then config**: a config that uses a new key or value crash-loops on the old image, so ship the two in one change, or the image in an earlier one.
 2. Back up the state DB, and the MySQL permissions store with its grants if you run one ([Backup](#backup)).
 3. **Migrate.** Migrations are expand/contract, so old replicas keep working on the new schema while the rollout runs.
    - **One role** (`STATE_DB_URL` owns the schema): nothing to do here — the first new replica applies the migrations at boot.
    - **[Split roles](#state-db-roles)**: `gateway_app` cannot migrate, so migrate as `gateway_owner` before any new replica starts — a one-off job running the **new** image with `STATE_DB_URL` pointing at `gateway_owner`, stopped once `/readyz` answers (or `sqlx migrate run` from the release tag's checkout), then re-run the grants block as `gateway_owner`. A new replica started earlier exits at boot on the pending migration, and its restarts keep failing until the job has run; nothing is half-applied.
 4. Bump the pinned image tag (`ghcr.io/developerz-ai/db-mcp-gateway:X.Y.Z`; avoid `:latest` and `:main` in production) and roll replicas one at a time.
-5. Give each old replica a full drain: `terminationGracePeriodSeconds` ≥ 120 (80 s request drain + 20 s detached audit writes + pool close).
+5. Give each old replica a full drain: `terminationGracePeriodSeconds` ≥ 120 (80 s request drain + 20 s detached audit writes + 10 s pool close, and 10 s to spare).
 6. Watch `/readyz`, `tool_calls{outcome="audit_unavailable"}` and `config_reloads_total{result="error"}` after the rollout.
 
 Login flows in progress during the rollout (a browser between `/authorize` and `/token`) can fail, because that state is per process; users simply retry.
+
+A replica that does not come up says why in one log line, `gateway failed to start`, with a `code`, the `cause` and a `remedy` ([logging](logging.md#boot-failures)).
 
 ## Rollback
 

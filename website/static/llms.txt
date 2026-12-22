@@ -1,39 +1,62 @@
 # db-mcp-gateway
 
-> db-mcp-gateway is a self-hosted MCP gateway that gives AI agents SSO-gated, audited, read-only database access without ever handing a database URL out to a client. A team deploys it once (single Docker image + one YAML config + one Postgres for state), and every agent talks to it over MCP/HTTPS. The gateway resolves the caller's SSO identity, evaluates the YAML-defined grant for `(user × group × server × database × action)`, opens a per-database read-only pool with statement timeouts and row caps, and writes an append-only audit row synchronously before the response leaves the wire. Writes are opt-in per grant (`query_write`, never schema changes), never the default. Targets today: PostgreSQL, YugabyteDB YSQL (as a Postgres target, CI-tested), MongoDB (read-only) and Redis-protocol servers — Redis, Dragonfly, Valkey, KeyDB (read-only, deny-by-default command allowlist). Written in Rust (tokio + axum + sqlx), distributed as a multi-arch OCI image on GHCR, MIT-licensed.
+> A self-hosted MCP gateway that gives AI agents audited, SSO-gated database access without handing out a database URL. A team deploys it once: one container, one YAML file, one Postgres for its own state. People sign in through their OIDC provider, unattended agents use a service token. Every call is checked against a grant (group × server × database × action) and committed to an audit log before its answer leaves. Read-only by default; a `query_write` grant plus a separate write role allows single INSERT, UPDATE or DELETE statements on Postgres, never schema changes. Targets: PostgreSQL, YugabyteDB, and read-only MongoDB and Redis-protocol servers (Redis, Dragonfly, Valkey, KeyDB). Kubernetes reads, a listed CronJob and short-lived cluster tokens under grants of their own. Rust, MIT, multi-arch image `ghcr.io/developerz-ai/db-mcp-gateway`.
 
-## Three pillars
+## MCP tools
 
-- **Credentials never leave the gateway.** No DB URL on a laptop, ever. No tool returns one. No log line contains one. Not in responses, not in errors, not in admin endpoints.
-- **Identity end-to-end.** Every query traces SSO user → group → grant → audit row. OIDC (Okta, Google Workspace, Entra, Authentik, Keycloak) drives who; YAML drives what; audit records both.
-- **Config-as-code.** Permissions live in YAML, reviewed by PR. Optional SSO-gated admin API for dynamic grants, writes audited to `permissions_audit`. No in-band admin UI, by design.
+- Any grant: `list_servers`, `list_databases`, `whoami`
+- `schema_read`: `describe_schema`, `table_stats`, `db_activity`
+- `query_read`: `run_query`, `sample_table`, `explain`, `cancel_query`
+- `query_write`: writes through `run_query`, `advance_fence`
+- `history_read`: `get_query_history`
+- `cluster_read`: `k8s_get`, `k8s_logs`, `k8s_events`, `k8s_top`, `rollout_status`, `logs_query`, `metrics_query`
+- `cluster_act`: `job_run`
+- `mint`: `mint_kube_token`, `mint_secret`
 
-## MCP tool surface
+If you are an agent using the gateway: call `list_servers` first, use only the names and tools it returns, call `describe_schema` before the first query on a table, and send a failed call again only when its `retryable` is true. The `sql` argument of `run_query` is SQL for `postgres`, a JSON command document for `mongo` and a JSON array such as `["HGETALL","user:1"]` for `redis`.
 
-`list_servers`, `list_databases`, `describe_schema`, `sample_table`, `run_query`, `explain`, `get_query_history`, `table_stats`, `db_activity`, `cancel_query`. Read-only by default; `query_write` grant unlocks INSERT / UPDATE / DELETE (never DDL) on Postgres-protocol targets when both YAML *and* the target-DB role permit it — never on MongoDB or Redis. `run_query`'s `sql` argument carries SQL (PostgreSQL, YugabyteDB), a JSON command document (MongoDB) or a JSON argv array such as `["HGETALL","user:1"]` (Redis). On Redis only `run_query` is offered; the other per-database tools answer `unsupported_backend`.
+## Use it
 
-## Docs
+- [First query](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/first-query.md): from `claude mcp add` to a result and its audit row
+- [Headless agents](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/headless-agents.md): service tokens, rules for the agent's prompt, error codes and what to do next, write semantics, cluster tools
+- [Claude Code](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/claude-code.md): client reference
+- [Other clients](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/other-agents.md): Cursor, VS Code, Codex, Continue, Claude Desktop
+- [Multi-DB targets](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/multi-db.md): what differs on YugabyteDB, MongoDB and Redis
+- [MCP tool surface](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/03-mcp-tools.md): every tool, argument, limit and error code
 
-- [README](https://github.com/developerz-ai/db-mcp-gateway/blob/main/README.md): overview, three pillars, install, quick links.
-- [Overview](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/initial-idea/01-overview.md): what this is and what it isn't.
-- [Non-goals](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/initial-idea/10-non-goals.md): things db-mcp-gateway explicitly won't do.
-- [Roadmap](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/initial-idea/11-roadmap.md): what's built vs planned.
-- [Features](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/features.md): full feature reference.
-- [Use cases](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/use-cases.md): who this is for, what problems it solves.
-- [Comparison](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/comparison.md): db-mcp-gateway vs alternatives.
-- [Benchmarks](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/benchmarks.md): performance numbers.
+## Deploy it
 
-## Deployment
+- [Quickstart](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/quickstart.md): one-command demo, environment variables, production setup, metrics
+- [Config reference](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/config-reference.md): every YAML key
+- [Config JSON Schema](https://developerz-ai.github.io/db-mcp-gateway/config.schema.json): for editors and generators
+- [Target roles](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/target-roles.md): the SQL for least-privilege database roles
+- [Okta](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/idp/okta.md): identity provider setup, and what every provider must send
+- [Entra ID](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/idp/entra.md): identity provider setup
+- [Google Workspace](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/idp/google.md): through a broker
+- [Keycloak](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/idp/keycloak.md): identity provider setup
+- [Zitadel](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/idp/zitadel.md): identity provider setup
+- [Kubernetes](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/kubernetes.md): Helm chart, kustomize base, alerts, cluster access
+- [Operations](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/operations.md): backup, restore, upgrade, rollback
+- [Operator CLI](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/cli.md): `--check`, `roles`, `doctor`, admin commands
+- [Admin API](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/admin-api.md): audited dynamic grants, session revocation
+- [Logging](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/logging.md): log fields, audit streams
+- [Pooler contract](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/pooler-contract.md): running behind PgBouncer, pgcat and others
+- [Upgrading to 2.0](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/upgrading-to-2.md): from 1.x
+- [Releasing](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/releasing.md): versions, tags, signature check
 
-- [Quickstart](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/deployment/quickstart.md): stand up the gateway against a target Postgres.
-- [Config reference](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/deployment/config-reference.md): every YAML field, validated at boot.
-- [Admin API](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/deployment/admin-api.md): SSO-gated dynamic grants, audited to `permissions_audit`.
-- [Logging](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/deployment/logging.md): tracing spans, audit sinks (stdout, syslog); object-storage archive and OTLP streaming are roadmap, not shipped.
-- [Releasing](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/deployment/releasing.md): tagging, image build, multi-arch (linux/amd64 + linux/arm64), compatibility policy.
+## Understand it
 
-## Usage
-
-- [First query](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/usage/first-query.md): 5-minute walkthrough from `claude mcp add` to a returned result.
-- [Claude Code reference](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/usage/claude-code.md): full client-side reference.
-- [Other agents](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/usage/other-agents.md): non-Claude MCP clients (Cursor, Windsurf, etc.).
-- [Multi-DB](https://github.com/developerz-ai/db-mcp-gateway/blob/main/website/docs/usage/multi-db.md): querying PostgreSQL, YugabyteDB, MongoDB and Redis/Dragonfly with one grant surface.
+- [README](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/README.md): summary
+- [Features](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/features.md): what it does today
+- [Use cases](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/use-cases.md): the grants for common situations
+- [Comparison](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/comparison.md): against connection strings, MCP database servers and access gateways
+- [Benchmarks](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/benchmarks.md): measured overhead
+- [Overview](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/01-overview.md): the problem and the shape of the fix
+- [Architecture](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/02-architecture.md): components, request path, protocol
+- [Auth and SSO](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/04-auth-sso.md): login flow, sessions, OAuth endpoints
+- [Credentials](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/05-credentials.md): how target passwords are handled
+- [Permissions](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/06-permissions.md): actions, constraints, evaluation
+- [Service tokens](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/14-service-tokens.md): headless authentication, rotation
+- [Clusters and minting](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/15-clusters-and-minting.md): Kubernetes tools and minted credentials
+- [Non-goals](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/10-non-goals.md): what it will not become
+- [Roadmap](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/initial-idea/11-roadmap.md): built and planned

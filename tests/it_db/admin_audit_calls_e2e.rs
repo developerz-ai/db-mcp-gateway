@@ -6,6 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
+use axum::Extension;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use db_mcp_gateway::transport::admin::ReadState;
+use db_mcp_gateway::transport::admin::audit_calls::{self, AuditCallsQuery};
+use db_mcp_gateway::transport::admin::middleware::AdminActor;
+use futures::TryStreamExt as _;
 use reqwest::StatusCode;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
@@ -13,9 +21,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
-use crate::admin_o10_support::{O10, unique};
+use crate::admin_o10_support::{ADMIN_GROUP, O10, YAML, unique};
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::{state_db_url, state_pool};
+use crate::common::gateway::config_file;
 
 fn row(sub: &str, tool: &str, outcome: OutcomeCode) -> AuditRow {
     AuditRow {
@@ -291,46 +300,31 @@ async fn wide_rows_page_by_bytes_without_refetching() {
 /// `BATCH_BYTES` in `src/transport/admin/audit_calls.rs`.
 const BATCH_BYTES: usize = 1 << 20;
 
-/// The body of a raw HTTP/1.1 GET, one entry per chunk: the export sends each
-/// batch as one chunk, so this is what each batch buffered.
-async fn body_chunks(url: &str, path_and_query: &str, bearer: &str) -> Vec<Vec<u8>> {
-    let url = url::Url::parse(url).expect("gateway URL");
-    let host = format!(
-        "{}:{}",
-        url.host_str().expect("host"),
-        url.port().expect("port")
-    );
-    let mut conn = TcpStream::connect(&host).await.expect("gateway");
-    let request = format!(
-        "GET {path_and_query} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer}\r\n\
-         Connection: close\r\n\r\n"
-    );
-    conn.write_all(request.as_bytes()).await.expect("request");
-    let mut raw = Vec::new();
-    conn.read_to_end(&mut raw).await.expect("response");
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("end of headers");
-    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert!(head.contains("transfer-encoding: chunked"), "{head}");
-    let mut rest = &raw[split + 4..];
-    let mut chunks = Vec::new();
-    loop {
-        let eol = rest
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .expect("chunk size line");
-        let size = std::str::from_utf8(&rest[..eol]).expect("ascii size");
-        let size = usize::from_str_radix(size.split(';').next().expect("size"), 16).expect("hex");
-        rest = &rest[eol + 2..];
-        if size == 0 {
-            return chunks;
-        }
-        chunks.push(rest[..size].to_vec());
-        rest = &rest[size + 2..];
-    }
+/// The export of `caller`, statements included, batch by batch: asked of the
+/// handler itself, which passes each on as one frame. On the wire a batch has
+/// no border of its own.
+async fn batches(h: &O10, caller: &str) -> Vec<String> {
+    let state = ReadState {
+        repo: h.repo.clone(),
+        state_db: h.pool.clone(),
+        config: Arc::new(ArcSwap::from_pointee(config_file(YAML))),
+    };
+    let actor = AdminActor {
+        sub: h.admin_sub.clone(),
+        email: "caller@example.com".into(),
+        groups: vec![ADMIN_GROUP.into()],
+        request_id: unique("req"),
+    };
+    let query = AuditCallsQuery {
+        user: Some(caller.into()),
+        include_sql: true,
+        ..AuditCallsQuery::default()
+    };
+    let answer = audit_calls::stream(State(state), Extension(actor), Ok(Query(query)));
+    let body = answer.await.expect("audited").into_body();
+    let frames: Vec<_> = body.into_data_stream().try_collect().await.expect("body");
+    let text = |frame: Bytes| String::from_utf8(frame.into()).expect("UTF-8 batch");
+    frames.into_iter().map(text).collect()
 }
 
 /// Rows whose stored size says little about their JSON line — `params` that
@@ -364,22 +358,17 @@ async fn compressible_and_escaped_rows_keep_batches_within_the_byte_target() {
     .expect("seeded ids");
     let h = O10::spawn().await;
 
-    let chunks = body_chunks(
-        &h.url,
-        &format!("/admin/v1/audit/calls?user={caller}&include_sql=true"),
-        &h.admin,
-    )
-    .await;
+    let batches = batches(&h, &caller).await;
     let mut ids = Vec::new();
-    for chunk in &chunks {
-        let text = std::str::from_utf8(chunk).expect("UTF-8 batch");
-        let widest = text.lines().map(|l| l.len() + 1).max().expect("a line");
+    for batch in &batches {
+        assert!(batch.ends_with('\n'), "whole lines");
+        let widest = batch.lines().map(|l| l.len() + 1).max().expect("a line");
         assert!(
-            chunk.len() <= BATCH_BYTES + widest,
+            batch.len() <= BATCH_BYTES + widest,
             "a {}-byte batch past {BATCH_BYTES} + one {widest}-byte row",
-            chunk.len()
+            batch.len()
         );
-        for line in text.lines() {
+        for line in batch.lines() {
             let line: Value = serde_json::from_str(line).expect("each line is JSON");
             ids.push(
                 line["id"]
@@ -391,7 +380,8 @@ async fn compressible_and_escaped_rows_keep_batches_within_the_byte_target() {
         }
     }
     assert_eq!(ids, expected, "every row exactly once, newest first");
-    assert!(chunks.len() > 1, "the rows span several batches");
+    assert!(batches.len() > 1, "the rows span several batches");
+    assert_eq!(h.admin_reads("admin.audit_calls").await, 1);
     delete_audit_calls(&seed_pool, &caller).await;
     h.cleanup().await;
 }

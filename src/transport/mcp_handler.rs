@@ -19,11 +19,14 @@ use serde_json::Value;
 use super::app_state::McpState;
 use super::client_ip::ClientIp;
 use super::dispatch;
+use super::limit;
 use super::mcp_headers;
 use super::request_id::{ClientRequestId, GatewayRequestId};
 use super::upstream;
+use crate::audit::prefix_at_char_boundary;
 use crate::auth::{Identity, ServicePolicy};
-use crate::mcp::jsonrpc::{self, ErrorObject, Request, RequestId};
+use crate::exec::answer_memory::AnswerMemory;
+use crate::mcp::jsonrpc::{self, ErrorObject, Request, RequestId, SERVER_OVERLOADED};
 use crate::mcp::protocol::PROTOCOL_VERSION;
 use crate::tools;
 
@@ -31,6 +34,8 @@ const TOOLS_CALL: &str = "tools/call";
 const TOOLS_LIST: &str = "tools/list";
 const INITIALIZE: &str = "initialize";
 const MCP_CLIENT_HEADER: HeaderName = HeaderName::from_static("x-mcp-client");
+/// Bytes of the caller's `method` a log line keeps; the body may hold 1 MiB.
+const LOGGED_METHOD_BYTES: usize = 64;
 
 /// Who `bearer_auth` authenticated: the `Identity` (absent only on the
 /// auth-less `test_router`) and, for a service token, its account policy.
@@ -108,8 +113,9 @@ pub(super) async fn post_handler(
     let user_sub = identity
         .as_ref()
         .map_or("anonymous", |i| i.user_sub.as_str());
+    let method = prefix_at_char_boundary(&request.method, LOGGED_METHOD_BYTES);
     tracing::debug!(
-        method = %request.method,
+        method,
         %user_sub,
         %request_id,
         client_request_id = client_request_id.as_ref().map(|c| c.as_str()),
@@ -129,7 +135,7 @@ pub(super) async fn post_handler(
             return StatusCode::ACCEPTED.into_response();
         }
         Err(response) => {
-            tracing::warn!(%user_sub, %request_id, method = %request.method, "rejected request id");
+            tracing::warn!(%user_sub, %request_id, method, "rejected request id");
             return Json(response).into_response();
         }
     };
@@ -137,7 +143,7 @@ pub(super) async fn post_handler(
     if request.method == TOOLS_LIST {
         let config = state.config.load();
         let list = tools::advertised_extra(identity.as_ref(), &config);
-        return Json(jsonrpc::Response::result(id, &list)).into_response();
+        return answer(jsonrpc::Response::result(id, &list), None);
     }
     if request.method != TOOLS_CALL {
         return Json(dispatch::dispatch(id, &request.method)).into_response();
@@ -172,7 +178,17 @@ pub(super) async fn post_handler(
         detached: &state.detached,
         request: &request_ctx,
     };
-    Json(tools::dispatch_call(id, ctx, request.params).await).into_response()
+    let mut response = tools::dispatch_call(id, ctx, request.params).await;
+    let memory = AnswerMemory::current();
+    if let Some(error) = &mut response.error {
+        if error.code == SERVER_OVERLOADED
+            && let Some(full) = memory.as_ref().and_then(AnswerMemory::refused)
+        {
+            return limit::no_memory(full, &response, request_id);
+        }
+        complete_refusal(error, request_id);
+    }
+    answer(response, memory)
 }
 
 /// `GET <mcp_path>`: the gateway never initiates server→client messages, so
@@ -244,6 +260,10 @@ fn checked_id(id: &RequestId) -> Result<Option<Value>, Box<jsonrpc::Response>> {
 fn rejection(id: Value, error: ErrorObject) -> Box<jsonrpc::Response> {
     Box::new(jsonrpc::Response::error(id, error))
 }
+
+#[path = "mcp_answer.rs"]
+mod answer;
+use answer::{answer, complete_refusal};
 
 #[cfg(test)]
 #[path = "mcp_handler_tests.rs"]
