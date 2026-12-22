@@ -22,12 +22,9 @@ disk_idle_slots() {
   done
 }
 
-# Delete the gateway's own builds in a build directory, of every profile and
-# target triple. The compiled dependencies stay: the next build, and every new
-# slot, start from them.
-disk_own_builds() { rm -rf "${1:?}"/{*,*/*}/{incremental,build/db-mcp-gateway}; }
-
-# bin/dev clean [--all]
+# bin/dev clean [--all]. The compiled dependencies in target/debug stay: the next
+# build, and every new slot, start from them. Cargo deletes there itself, since a
+# build outside the queue holds only cargo's own lock.
 disk_clean() {
   local before free left minutes=60 volumes
   case ${1:-} in
@@ -38,15 +35,14 @@ disk_clean() {
   mkdir -p target
   before=$(disk_free_gb target)
   disk_idle_slots "$minutes"
-  (
-    exec 6>>"$(git rev-parse --git-common-dir)/dbmcp-heavy.lock"
-    if flock -n 6; then
-      disk_own_builds target
-      echo "deleted the gateway's own builds in target, kept its dependencies"
+  if [[ -d target/debug ]]; then
+    if flock -n "$(git rev-parse --git-common-dir)/dbmcp-heavy.lock" \
+      cargo clean --quiet --offline -p db-mcp-gateway --profile dev --target-dir target; then
+      echo "deleted the gateway's own builds in target/debug, kept its dependencies"
     else
-      echo "kept the gateway's own builds in target: one is running"
+      echo 'kept target/debug: a build is running there, or cargo said why not'
     fi
-  )
+  fi
   # Not this script's to judge: scratch builds, and volumes of any project.
   for left in target/*/; do
     left=${left%/}

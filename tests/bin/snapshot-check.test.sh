@@ -194,6 +194,7 @@ snap --slot seeded src/new.rs -- true || fail "seeding failed: $(<"$work/out")"
 grep -qF 'taking 2 compiled dependencies from target' "$work/out" || fail "seed not announced: $(<"$work/out")"
 seeded=$repo/target/snapshot/seeded/target/debug/build
 [[ $(cd "$seeded" && echo */*) == 'serde/aaa serde/run' ]] || fail 'wrong units seeded'
+diff -r "$donor/serde" "$seeded/serde" || fail 'what was seeded is not what the donor has'
 for f in lib.rlib lib.rmeta; do
   [[ $seeded/serde/aaa/out/$f -ef $donor/serde/aaa/out/$f ]] || fail "$f was copied, not linked"
 done
@@ -222,6 +223,9 @@ seeded_run; goes 'the first record'; stays 'the first record'
 echo new > "$repo/Cargo.lock"; seeded_run; goes 'new dependencies'; stays 'new dependencies'
 echo new > "$repo/.cargo/config.toml"; seeded_run; goes 'a new cargo configuration'; stays 'a new cargo configuration'
 COMPILER='rustc 2' seeded_run; goes 'another compiler'; seeded_run; goes 'the first compiler again'
+printf '#!/usr/bin/env bash\necho mine\n' > "$work/tools/my-rustc"
+chmod +x "$work/tools/my-rustc"
+RUSTC=my-rustc seeded_run; goes 'the compiler RUSTC names'; seeded_run; goes 'the default compiler again'
 CARGO_PROFILE_DEV_DEBUG=full seeded_run; goes 'another debug setting'
 [[ $(tail -1 "$work/out") == debug=full ]] || fail "the caller's debug setting is ignored: $(tail -1 "$work/out")"
 seeded_run; stays 'the default debug setting again'

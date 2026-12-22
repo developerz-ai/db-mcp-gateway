@@ -238,14 +238,14 @@ seed_dependencies() {
 export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-false}
 # Another profile, dependency set or compiler gives every target of the gateway a
 # new name, and cargo never deletes what it built under the old one: 2.4 GB each
-# time.
+# time. The directory is this run's alone, so nothing builds there now.
 generation=$(
   slot_git index "$tree" ls-files -s -- Cargo.toml Cargo.lock rust-toolchain.toml .cargo
-  (cd "$tree" && rustc -vV 2>/dev/null) || true
+  (cd "$tree" && "${RUSTC:-rustc}" -vV 2>/dev/null) || true
   env | grep -E '^(CARGO_PROFILE_[A-Z_]*|CARGO_BUILD_RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTFLAGS)=' | sort
 )
 if [[ $(cat "$base/generation" 2>/dev/null) != "$generation" ]]; then
-  disk_own_builds "$base/target"
+  rm -rf "${base:?}"/target/{*,*/*}/{incremental,build/db-mcp-gateway}
   echo "$generation" > "$base/generation"
 fi
 touch "$base/lock"
