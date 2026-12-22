@@ -9,11 +9,13 @@ or a timeout is the environment, never the agent's fault, so it only ever says s
 already happened, so this hook cannot block anything. DBMCP_HOOKS_OFF=1 turns it off. Stdlib only.
 """
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 
 TOOL_SECONDS = 20
 MAX_LOC = 300
@@ -23,6 +25,7 @@ SECURITY_PATHS = (
 )
 SPEC_PATHS = ("src/tools/", "src/config/", "src/transport/")
 MIGRATION_DIRS = ("migrations/", "migrations-mysql/")
+COLLISION_SECONDS = 2 * 3600
 
 
 def relative(file_path, root):
@@ -63,6 +66,31 @@ def advice(path, root):
         lint_note(path, root),
     ]
     return [note for note in notes if note]
+
+
+def collision_note(path, root, event):
+    """Two agents on one file: each edit leaves its agent's id under .git/dbmcp-edits/, so the next
+    editor hears about another one. Nothing to claim or release, and never a refusal."""
+    me = event.get("agent_id") or event.get("session_id")
+    git_dir = os.path.join(root, ".git")
+    if not me or not os.path.isdir(git_dir):
+        return None
+    record = os.path.join(git_dir, "dbmcp-edits", hashlib.sha256(path.encode()).hexdigest()[:24])
+    try:
+        with open(record, encoding="utf-8") as before:
+            other, kind = before.read().split("\n")[:2]
+        age = time.time() - os.path.getmtime(record)
+    except (OSError, ValueError):
+        other, kind, age = me, "", 0
+    os.makedirs(os.path.dirname(record), exist_ok=True)
+    with open(record, "w", encoding="utf-8") as mine:
+        mine.write(f"{me}\n{event.get('agent_type') or 'main'}\n")
+    if other == me or age > COLLISION_SECONDS:
+        return None
+    return (
+        f"{path} was edited {int(age // 60)} min ago by another agent ({kind} {other[:8]}). If it is not in your "
+        "file set, undo your edit by hand and report the change you need; if it is, say so in your report."
+    )
 
 
 def security_note(path):
@@ -144,16 +172,20 @@ def main():
     if os.environ.get("DBMCP_HOOKS_OFF") == "1":
         return 0
     try:
-        file_path = json.load(sys.stdin).get("tool_input", {}).get("file_path")
+        event = json.load(sys.stdin)
+        file_path = event.get("tool_input", {}).get("file_path")
         root = os.path.realpath(os.getcwd())
         path = relative(file_path, root) if isinstance(file_path, str) else None
         if not path:
             return 0
+        collision = collision_note(path, root, event)
         diff = rustfmt_diff(path, root)
         if diff:
             print("rustfmt --check:\n" + "".join(diff.splitlines(keepends=True)[:40]), file=sys.stderr)
+            if collision:
+                print(collision, file=sys.stderr)
             return 2
-        notes = advice(path, root)
+        notes = ([collision] if collision else []) + advice(path, root)
         if notes:
             output = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n".join(notes)}}
             print(json.dumps(output))

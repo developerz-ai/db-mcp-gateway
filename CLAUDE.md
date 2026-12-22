@@ -2,7 +2,7 @@
 
 Self-hosted MCP gateway. AI agents get audited, SSO-gated, read-only DB access; cluster reads, acts and short-lived credentials only by named grant (spec 15). Never holds a DB credential on the client side. Spec: `website/docs/initial-idea/`. Behavior change → update spec in the same PR.
 
-Scoped rules load with their directory and bind like this file: [`src/CLAUDE.md`](src/CLAUDE.md) (layers, conventions), [`tests/CLAUDE.md`](tests/CLAUDE.md) (testing), [`bin/CLAUDE.md`](bin/CLAUDE.md) (every other command), [`.github/CLAUDE.md`](.github/CLAUDE.md) (CI), [`third_party/CLAUDE.md`](third_party/CLAUDE.md) (dependency graph).
+Scoped `CLAUDE.md` files (linked below, plus [`bin/CLAUDE.md`](bin/CLAUDE.md) for every other command) load with their directory and bind like this file.
 
 ## Non-negotiables (MUST)
 
@@ -14,45 +14,51 @@ Scoped rules load with their directory and bind like this file: [`src/CLAUDE.md`
 
 ## Response Rules
 
-- **Execute.** No preamble, no "I'll start by…", no restating the task. Lead with the action or answer; reasoning after, only if non-obvious. Close with a 1–2 sentence summary, nothing else.
-- **Parallel / read first.** Batch independent tool calls. Never speculate about a file you have not read.
+- **Execute.** No preamble, no restating the task. Lead with the action or answer; reasoning only if non-obvious; close with 1–2 sentences.
+- **Read first, in parallel.** Batch independent tool calls. Never speculate about a file you have not read.
 - **Disagree.** Say when the requester is wrong; state the correction.
-- **Terse.** Fragments OK. Drop articles, filler, hedging. Code, commands and paths verbatim — only prose gets compressed.
+- **Terse.** Fragments OK. Code, commands and paths verbatim.
 
 ## Stack
 
-Rust 2024: toolchain `1.100.0` (`rust-toolchain.toml`), MSRV `1.94.1` (`Cargo.toml`); deps pinned to latest stable at implementation time. tokio + axum (axum-server, rustls). sqlx `=0.9.1` for Postgres + MySQL (YugabyteDB YSQL rides the Postgres path), mongodb 3.10, redis 1.8 (Redis/Dragonfly). MCP: hand-rolled JSON-RPC over Streamable HTTP (POST; `GET /mcp` → 405) until an SDK stabilizes. Config: serde + serde-saphyr (not serde_yaml), validated at boot. State store: co-deployed Postgres (sessions, audit log, denylist); permissions store `pg` or `mysql`. GlitchTip errors, credential-scrubbed by `src/sentry_scrub/` with the masker in `src/scrub.rs`. Prometheus `/metrics`. Images: GHCR **and** DOCR (`ghcr.io/developerz-ai/db-mcp-gateway`, `registry.digitalocean.com/developerz-ai/db-mcp-gateway`).
+Rust 2024, toolchain pinned in `rust-toolchain.toml`, MSRV in `Cargo.toml`. tokio + axum (rustls). sqlx for Postgres (YugabyteDB YSQL too) and MySQL, mongodb, redis (Redis/Dragonfly). MCP: hand-rolled JSON-RPC over Streamable HTTP, POST only (`GET /mcp` → 405). Config: serde-saphyr (not serde_yaml), validated at boot. State store: Postgres (sessions, audit log, denylist); permissions store `pg` or `mysql`. GlitchTip errors scrubbed by `src/sentry_scrub/` with the masker in `src/scrub.rs`. Prometheus `/metrics`. Images: GHCR **and** DOCR.
+
+## The loop
+
+Many agents share this checkout, the box and one dev stack. Your file set is your lock; prove it on HEAD + your paths, in a slot of your own, apart from the others' half-done edits:
+
+1. `bin/dev status <path>...` — what is missing and its fix, stack health, who holds the queue, the checks these paths need.
+2. While editing: `bin/snapshot-check --slot <you> --lib <path>...` (clippy, lib + bins).
+3. Once, when done: the same without `--lib` (clippy + unit tests). DB tests: `… <path>... -- bin/test --test it_db <module>::`.
+4. The coordinator, once, in the background: `bin/check`.
+
+The last `bin/…:` line of output is the verdict (`heavy` may add its own after it): `PASSED`, `FAILED (exit N)`, or `NOT RUN (exit 75)` (a resource is missing, not your change). After `PASSED`, `NOT RUN: …` names what was not graded. The first failure is right above it and the log it names has the rest: read that, never re-run to see more. `--verbose` first streams everything.
+
+- Compile and test only through the `bin/` wrappers: they queue (`.git/dbmcp-heavy.lock` for the shared `target/`, `.git/dbmcp-db.lock` for the dev DBs, the machine's `heavy` ledger). Never raw `cargo test` against the DB suites. `DBMCP_NO_QUEUE=1` opts out, on a box of your own.
+- The box is CPU-bound: batch edits, build rarely. A slot keeps its build, so stay in yours.
+- Never `bin/dev up`/`down`/`reset` or `docker compose up` the dev stack while others use it: `up` under different env recreates containers. Stop `target-yugabyte` only with `docker stop -t 120`; a SIGKILL wedges its tablets.
+- Never `git stash`, `git reset --hard` or discard the whole tree: other agents' uncommitted work is in it.
 
 ## Commands
 
 | Task | Command |
 |---|---|
-| One-command setup (toolchain, deps, dev stack); `--hooks` enables git hooks | `bin/setup` |
-| Dev stack up / down / reset / logs / ps; `psql state\|target`, `mongosh`, `mysql`, `ysqlsh` | `bin/dev <cmd>` |
-| Full test (unit + integration) / unit only, no Docker / one module | `bin/test` / `bin/test --unit` / `bin/test --test it_db run_query_e2e::` |
-| Format / only your changed `.rs` files | `bin/fmt` / `bin/fmt --changed` |
-| Lint (fmt-check + clippy -D warnings) / fast lib + bins pass | `bin/lint` / `bin/lint --lib` |
-| Reproduce CI locally / one-command check | `bin/ci` / `bin/check` |
-| Your files against HEAD while the shared tree is mid-edit | `bin/snapshot-check <files…>` |
+| Set up: `cp .env.example .env` first (gitignored; shell env beats it; setup saves moved ports there), then toolchain, deps, dev stack; `--hooks` enables git hooks | `bin/setup` |
+| Dev stack: `status`, `up`, `down`, `reset`, `logs`, `ps`, `psql state\|target`, `mongosh`, `mysql`, `ysqlsh` | `bin/dev <cmd>` |
+| Your paths on HEAD, in a slot of your own | `bin/snapshot-check <path>...` |
+| Tests, whole tree: all / no Docker / some modules | `bin/test` / `bin/test --unit` / `bin/test --test it_db a:: b::` |
+| Format your files / the whole tree (never while others edit) | `bin/fmt <path>...` / `bin/fmt` |
+| Lint: CI's fmt and clippy passes / lib + bins | `bin/lint` / `bin/lint --lib` |
+| The gate: preflight, then the CI jobs every change needs; it names those it leaves out | `bin/check`, `bin/ci` |
 | Run the gateway from source (`--idp` adds Dex) | `bin/run` |
-
-Secrets and local config: copy `.env.example` → `.env` (gitignored; shell env beats it).
-
-## Concurrency
-
-Many agents share one box. Build and test only through the `bin/` wrappers (`bin/test`, `bin/test-yugabyte`, `bin/test-k8s`, `bin/lint`, `bin/check`, `bin/ci`): they queue on `.git/dbmcp-heavy.lock` (plus `.git/dbmcp-db.lock` for the shared dev DBs), print `queued: waiting for …`, and run under `heavy` when it is on `PATH`. Never raw `cargo test` against the DB suites. Never `bin/dev up`/`down` or `docker compose up` the dev stack while others use it — `up` under different env recreates containers. Stop `target-yugabyte` only with a 120 s grace (`docker stop -t 120`) — a SIGKILL wedges its tablets. `DBMCP_NO_QUEUE=1` opts out.
 
 ## Conventions
 
-Idiomatic, boring, readable Rust; `clippy -D warnings` is the floor. Binding everywhere, detail in [`src/CLAUDE.md`](src/CLAUDE.md): typed errors with stable client codes; no `unwrap`/`expect` outside `src/main.rs` and tests; newtypes; derive `Debug`; borrow by default; one thing per function; `tracing`, not `println`; audit before response; per-DB pools; async end-to-end; cancellation safety; `src/` files ≤300 LOC; comment the *why*. Dependency graph: `Cargo.lock` is what ships — read [`third_party/CLAUDE.md`](third_party/CLAUDE.md) before changing a feature set or re-resolving the lock.
+Idiomatic, boring, readable Rust; `clippy -D warnings` is the floor. Binding everywhere, detail in [`src/CLAUDE.md`](src/CLAUDE.md): typed errors with stable client codes; no `unwrap`/`expect` outside `src/main.rs` and tests; newtypes; borrow by default; `tracing`, not `println`; audit before response; per-DB pools; async end-to-end; cancellation safety; `src/` files ≤300 LOC; comment the *why*. [`third_party/CLAUDE.md`](third_party/CLAUDE.md) before changing a feature set or `Cargo.lock`.
 
-## Testing
+Tests ([`tests/CLAUDE.md`](tests/CLAUDE.md)): real DBs, never a mocked target; every tool-hitting integration test asserts its audit row; every `tests/it_db/` test declares its `world` isolation; constraint merge is proptested.
 
-Real DBs, never a mocked target; every tool-hitting integration test asserts its audit row; every `tests/it_db/` test declares its `world` isolation; constraint merge is proptested. Rules: [`tests/CLAUDE.md`](tests/CLAUDE.md).
-
-## CI
-
-GitHub Actions, GitHub-hosted runners only (public repo); `bin/ci` reproduces it locally. Jobs, caches, release lane and the rules for editing workflows: [`.github/CLAUDE.md`](.github/CLAUDE.md). Claude Code hooks: [`.claude/README.md`](.claude/README.md).
+CI ([`.github/CLAUDE.md`](.github/CLAUDE.md)): GitHub-hosted runners only (public repo). Claude Code hooks: [`.claude/README.md`](.claude/README.md).
 
 ## Security review required
 
@@ -60,18 +66,11 @@ Touching any of these requires the `security review required` label on the PR: `
 
 ## Layout
 
-```
-src/                # layers: src/CLAUDE.md
-migrations/         # state-DB schema (sqlx, Postgres); migrations-mysql/ = MySQL permissions store
-tests/              # it_db/ (real DBs), it_k8s/ (real cluster), it_offline/, it_global/ (process-global installs); standalone *.rs
-benchmarks/         # load harness (feature-gated, never shipped)
-config/             # example.yaml (commented), permissions.yml (deployable), dev.yaml
-docs/               # internal notes, plans
-website/docs/       # initial-idea/ = spec, usage/ = developer (additions are public-API changes), deployment/ = operator
-bin/                # dev scripts
-```
+`src/` (layers: `src/CLAUDE.md`) · `migrations/` state DB, `migrations-mysql/` MySQL permissions store · `tests/` (`it_db/` real DBs, `it_k8s/` real cluster, `it_offline/`, `it_global/`) · `benchmarks/` load harness · `config/` (`example.yaml` commented, `permissions.yml` deployable, `dev.yaml`) · `docs/` internal notes, plans · `website/docs/` (`initial-idea/` = spec, `usage/` = developer, a public API; `deployment/` = operator)
 
 ## NEVER
+
+On top of the Non-negotiables:
 
 | Never | Because |
 |---|---|
@@ -91,4 +90,4 @@ bin/                # dev scripts
 
 - Single-tenant. Two orgs sharing one install is unsupported.
 - NOT building: BI tool, query builder, credential vault, SaaS, LLM, agent runtime.
-- No git worktrees — work directly in this checkout. A task big enough to need subagents runs them as a team in this same checkout: split the work into disjoint pieces so no two agents touch the same files.
+- No git worktrees: subagents work as a team in this checkout, on disjoint file sets.
