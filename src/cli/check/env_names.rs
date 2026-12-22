@@ -41,6 +41,7 @@ pub const KNOWN_ENV: &[&str] = &[
     "SENTRY_DSN",
     "SENTRY_ENVIRONMENT",
     "RUST_LOG",
+    "GIT_SHA",
 ];
 
 /// Prefixes only the gateway's own variables use. `RUST_` and `SENTRY_` are

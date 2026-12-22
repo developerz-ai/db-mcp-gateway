@@ -62,7 +62,7 @@ updates:
     schedule:
       interval: weekly
       day: monday
-      # After ci.yml's 04:00 UTC Monday warm run writes the week's cache.
+      # After ci.yml's Sunday warm run writes the week's cache.
       time: "06:00"
     open-pull-requests-limit: 3
     cooldown:
@@ -88,7 +88,7 @@ updates:
     schedule:
       interval: weekly
       day: monday
-      # After ci.yml's 04:00 UTC Monday warm run writes the week's cache.
+      # After ci.yml's Sunday warm run writes the week's cache.
       time: "06:00"
     open-pull-requests-limit: 3
     cooldown:

@@ -2,6 +2,7 @@
 //! TLS certificate. All held ([`super::held`]) — each changes only on boot or
 //! a reload.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use serde_json::Value;
@@ -14,15 +15,35 @@ use super::held::{held, unix_now_secs};
 /// short enough to read on a dashboard.
 const HASH_BYTES: usize = 6;
 
-/// `build_info{version,git_sha}`. `GIT_SHA` is read at compile time; a build
-/// without it says `unknown`.
+const UNKNOWN_SHA: &str = "unknown";
+
+/// The commit this process was built from. The image sets `GIT_SHA` in its
+/// runtime environment: compiled in, each commit's own value made every image
+/// build recompile the crate. A build that had the variable at compile time
+/// still answers for itself when the environment says nothing.
+pub(crate) fn git_sha() -> String {
+    let runtime = std::env::var_os("GIT_SHA");
+    let runtime = runtime.as_deref().map(OsStr::to_string_lossy);
+    commit_sha(runtime.as_deref(), option_env!("GIT_SHA")).to_owned()
+}
+
+/// The first value that is set, if it looks like a commit. It becomes a metric
+/// label and a line of output, so anything else is `unknown`, never repeated.
+fn commit_sha<'a>(runtime: Option<&'a str>, compiled: Option<&'a str>) -> &'a str {
+    runtime
+        .filter(|sha| !sha.is_empty())
+        .or(compiled)
+        .filter(|sha| (7..=40).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or(UNKNOWN_SHA)
+}
+
+/// `build_info{version,git_sha}`.
 pub(crate) fn record_build_info() {
-    let git_sha = option_env!("GIT_SHA").unwrap_or("unknown");
     held().set_info(
         "build_info",
         vec![
             ("version", env!("CARGO_PKG_VERSION").to_owned()),
-            ("git_sha", git_sha.to_owned()),
+            ("git_sha", git_sha()),
         ],
     );
 }
@@ -110,7 +131,7 @@ fn short_hash(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{credential_free_hash, short_hash};
+    use super::{UNKNOWN_SHA, commit_sha, credential_free_hash, short_hash};
 
     const YAML: &str = "servers:
   - name: prod
@@ -124,6 +145,37 @@ service_accounts:
   - { name: bot2, group: g, tokens: [dbmcp_svc_one, dbmcp_svc_two] }
 permissions: []
 ";
+
+    #[test]
+    fn the_environment_names_the_commit_before_the_build_does() {
+        let (runtime, compiled) = ("e3dccdf", "ae1e2a4ce54af2e72a20b24a5617ae1e2a4ce54a");
+        assert_eq!(commit_sha(Some(runtime), Some(compiled)), runtime);
+        assert_eq!(commit_sha(None, Some(compiled)), compiled);
+        assert_eq!(commit_sha(Some(""), Some(compiled)), compiled);
+        assert_eq!(commit_sha(None, None), UNKNOWN_SHA);
+    }
+
+    /// Junk in the environment is reported as such, not papered over with
+    /// the compiled value: the two then disagree about what is running.
+    #[test]
+    fn a_value_that_is_no_commit_is_refused() {
+        let too_long = "a".repeat(41);
+        for junk in [
+            "unknown",
+            "e3dccd",
+            "e3dccdf\"} 1",
+            "e3dccdf\n",
+            "é3dccdf",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                commit_sha(Some(junk), Some("ae1e2a4")),
+                UNKNOWN_SHA,
+                "{junk:?}"
+            );
+            assert_eq!(commit_sha(None, Some(junk)), UNKNOWN_SHA, "{junk:?}");
+        }
+    }
 
     #[test]
     fn config_hash_ignores_every_credential_field() {

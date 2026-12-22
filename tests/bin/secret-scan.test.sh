@@ -2,8 +2,8 @@
 # bin/secret-scan over the whole index (CI's secret-scan job, bin/ci): a token
 # in a tracked file's contents, its NAME or a symlink's TARGET fails the scan
 # (exit 1) and is reported by location only — `path:line` for contents, the
-# masked path otherwise. Exempt paths pass; a scanner that cannot run exits 2,
-# never 0. The --staged mode is pinned by githooks*.test.sh.
+# masked path otherwise. No path is exempt: only a plain dummy passes, and only
+# under tests/. A scanner that cannot run exits 2, never 0. The --staged mode is pinned by githooks*.test.sh.
 set -euo pipefail
 
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
@@ -16,6 +16,8 @@ trap 'rm -rf "$work"' EXIT
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 token_a="dbmcp_svc_$(printf '%064d' 1)"
 token_b="dbmcp_svc_$(printf '%064d' 2)"
+# As a generated token looks: no digit 32 times in a row.
+live="dbmcp_svc_$(printf '0123456789abcdef%.0s' {1..4})"
 
 repo=$work/repo
 git init -q "$repo"
@@ -40,6 +42,31 @@ printf 'const T: &str = "%s";\n' "$token_a" > "$repo/tests/fixture.rs"
 ln -s "/run/secrets/$token_a" "$repo/tests/fixture-link"
 git -C "$repo" add -A
 expect_rc 0
+
+# A token that could be real is a leak wherever it is tracked, tests included,
+# and a dummy beside it on the line does not hide it.
+for path in tests/leak.rs website/docs/leak.md .github/workflows/leak.yml config/example.yaml src/config/yaml/leak.rs; do
+  mkdir -p "$repo/$(dirname "$path")"
+  printf 'ok\n%s %s\n%s\n' "$token_a" "$live" "$live" > "$repo/$path"
+  git -C "$repo" add "$path"
+  expect_rc 1
+  grep -qxF "$path:2,3" "$work/output" || fail "leak in $path not located: $(<"$work/output")"
+  git -C "$repo" rm -qf "$path"
+done
+: > "$repo/tests/$live"
+ln -s "/run/secrets/$live" "$repo/tests/leak-link"
+git -C "$repo" add tests
+expect_rc 1
+for hit in 'tests/dbmcp_svc_<redacted>' tests/leak-link; do
+  grep -qxF "$hit" "$work/output" || fail "$hit not named: $(<"$work/output")"
+done
+git -C "$repo" rm -qf "tests/$live" tests/leak-link
+
+# A dummy is for tests: anywhere else even that is one token too many.
+printf 'token: %s\n' "$token_a" > "$repo/website-example.md"
+git -C "$repo" add website-example.md
+expect_rc 1
+git -C "$repo" rm -qf website-example.md
 
 # Contents: every matching line is named, the value never is.
 printf 'a: 1\ntoken: %s\nb: 2\nagain: %s\n' "$token_a" "$token_b" > "$repo/config/leak.yaml"

@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Cache warm run: every Rust cache key carries the ISO week, so the week's
-  # first entry is written here, before Dependabot's Monday 06:00 UTC PRs
-  # (dependabot.yml) restore it. Scheduled runs use the default branch, so the
-  # entries they save are readable by every PR.
+  # Cache warm run: every Rust cache key carries the ISO week, so the coming
+  # week's first entry is written here, before Dependabot's Monday 06:00 UTC
+  # PRs (dependabot.yml) restore it. On Sunday, a day ahead: GitHub starts this
+  # cron 7-16 h late, so a Monday 04:00 one ran after those PRs every week and
+  # they, and the merges behind them, compiled cold. Scheduled runs use the
+  # default branch, so the entries they save are readable by every PR.
   schedule:
-    - cron: "0 4 * * 1"
+    - cron: "0 6 * * 0"
   workflow_dispatch:
 
 concurrency:
@@ -52,10 +54,18 @@ jobs:
   #   deploy   the manifests under `deploy/`, the metric catalogue their rules
   #            and dashboard name, or the job's own script changed; every
   #            `main` push runs it.
+  #
+  # `week` is not a filter: it is the ISO week the Rust cache keys carry (cache
+  # note above `clippy`), looked up once for every job that restores one. Empty
+  # when `changes` failed, which only costs those jobs a cold compile.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # the cache lookup in `week`
     outputs:
+      week: ${{ steps.week.outputs.week }}
       code: ${{ steps.diff.outputs.code }}
       deps: ${{ steps.diff.outputs.deps }}
       image: ${{ steps.diff.outputs.image }}
@@ -136,6 +146,26 @@ jobs:
           fi
           printf '%s\n' "code=$code" "deps=$deps" "image=$image" "msrv=$msrv" "website=$website" "deploy=$deploy" \
             | tee -a "$GITHUB_OUTPUT"
+      # The current week, but for two cases. The Sunday warm run writes the
+      # coming week's entries. Off `main`, until this week's entry exists, last
+      # week's is restored instead of compiling cold (an exact-key hit, so
+      # nothing is pruned); `main` keeps the current week, because its save is
+      # what creates the entry. Never fails: a failed `changes` is a red gate.
+      - id: week
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          week=$(date -u +%G-W%V)
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            week=$(date -u -d tomorrow +%G-W%V)
+          elif [ "$GITHUB_REF" != refs/heads/main ]; then
+            if ! found=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=v0-rust-ci-$week-&per_page=1" --jq .total_count); then
+              echo "::warning::cache lookup failed; keeping $week"
+            elif [ "$found" = 0 ]; then
+              week=$(date -u -d '7 days ago' +%G-W%V)
+            fi
+          fi
+          echo "week=$week" | tee -a "$GITHUB_OUTPUT"
 
   fmt:
     # GitHub-hosted runner: this repository is public.
@@ -181,14 +211,14 @@ jobs:
   # newest entry and then deletes artifacts older than seven days
   # (cleanTargetDir's timestamp check), so an entry from an older week came
   # back nearly empty and dependency PRs compiled cold. A weekly key keeps
-  # every restorable entry younger than the week; the Monday warm run (`on:
+  # every restorable entry younger than the week; the Sunday warm run (`on:
   # schedule`) writes it first. Saved from `main` only (pushes and the warm
-  # run).
+  # run). The week is `changes`' output.
   #
-  # `clippy` keeps its own key (check artifacts); `test` and `yugabyte` share
-  # `ci-<week>` (yugabyte's graph is a subset of test's) and only `test` saves
-  # it — two savers raced for one entry and the loser restored the other's
-  # artifacts.
+  # `clippy` keeps its own key (check artifacts); `test`, `yugabyte` and `k8s`
+  # share `ci-<week>` (the others' graphs are subsets of test's) and only
+  # `test`'s first shard saves it — two savers raced for one entry and the
+  # loser restored the other's artifacts.
   #
   # No `cargo clean -p db-mcp-gateway`: restored local-crate artifacts can't go
   # stale (rust-cache drops workspace crates before saving, and checkout mtimes
@@ -214,11 +244,9 @@ jobs:
           if rustup toolchain list | grep -q '^stable'; then
             rustup toolchain uninstall stable
           fi
-      - id: week
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
-          key: ${{ steps.week.outputs.week }}
+          key: ${{ needs.changes.outputs.week }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --profile ci --all-targets --all-features -- -D warnings
       # --all-targets enables cfg(test), which makes imports used only by
@@ -243,10 +271,19 @@ jobs:
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read # the cache lookup in `week`
-    # ~2x the measured p95 (cold, Cargo.lock-changing run: 471 s).
+    # Four shards, each with its own runner and dev stack. The integration
+    # tests run one at a time against one stack (.config/nextest.toml,
+    # `shared-db`), 263 of the job's 280 s of testing, so only more stacks make
+    # them faster; inside a shard that config holds unchanged, and a
+    # `serial(world)` test still has its databases to itself. Every shard
+    # compiles: an archive built once would put a job, an upload and a download
+    # in front of the same 45 s compile, and leave the stack boot nothing to
+    # overlap.
+    strategy:
+      fail-fast: false # a failure in one shard does not hide the others'
+      matrix:
+        shard: [1, 2, 3, 4]
+    # ~2x a cold shard: a 397 s compile, then ~90 s of tests.
     timeout-minutes: 20
     # The dev stack (docker-compose.dev.yml) instead of `services:`. Service
     # containers block the job until every image is pulled and healthy —
@@ -261,40 +298,25 @@ jobs:
           persist-credentials: false
       - name: start the dev stack in the background
         # `|| rc=$?`, not a bare `$?`: the step shell runs with `-e`, which
-        # would end the subshell before a failure status was recorded.
+        # would end the subshell before a failure status was recorded. The
+        # subshell's own output is redirected, not just compose's: the runner
+        # waits 5 s for a finished step's stdout to close, and a background
+        # subshell that inherited it holds it open.
         run: |
           (rc=0
-            docker compose -f docker-compose.dev.yml up -d --wait \
-              > "$RUNNER_TEMP/stack.log" 2>&1 || rc=$?
-            echo "$rc" > "$RUNNER_TEMP/stack.rc") &
+            docker compose -f docker-compose.dev.yml up -d --wait || rc=$?
+            echo "$rc" > "$RUNNER_TEMP/stack.rc") \
+            > "$RUNNER_TEMP/stack.log" 2>&1 < /dev/null &
       - name: install pinned toolchain (rust-toolchain.toml)
         run: |
           rustup toolchain install --no-self-update
           if rustup toolchain list | grep -q '^stable'; then
             rustup toolchain uninstall stable
           fi
-      # ISO-week rollover: until this week's entry exists (`main`'s `test` or the
-      # Monday warm run writes it), restore last week's — an exact-key hit, so
-      # nothing is pruned — instead of compiling cold. `main` itself keys on
-      # the current week: its save is what creates the entry.
-      - id: week
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FALLBACK: ${{ github.ref != 'refs/heads/main' }}
-        run: |
-          week=$(date -u +%G-W%V)
-          if [ "$FALLBACK" = true ]; then
-            if ! found=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=v0-rust-ci-$week-&per_page=1" --jq .total_count); then
-              echo "::warning::cache lookup failed; keeping ci-$week"
-            elif [ "$found" = 0 ]; then
-              week=$(date -u -d '7 days ago' +%G-W%V)
-            fi
-          fi
-          echo "week=$week" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
-          shared-key: ci-${{ steps.week.outputs.week }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-${{ needs.changes.outputs.week }}
+          save-if: ${{ github.ref == 'refs/heads/main' && strategy.job-index == 0 }}
       - name: install cargo-nextest
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
         with:
@@ -321,12 +343,20 @@ jobs:
           fi
       # promtool is the `deploy` job's (bin/check-deploy): run here it pulled
       # the Prometheus image into every Rust PR. Locally bin/test still runs it.
-      - run: cargo nextest run --profile ci --cargo-profile ci --all-targets --all-features -E 'not (binary(deploy_catalogue) & test(=promtool_accepts_the_rules))'
+      #
+      # `slice` deals the filtered test list round-robin, so the shards together
+      # are exactly the unsharded run, and a slow module (its tests are
+      # neighbours in the list) spreads over all of them. The total is the
+      # matrix's own size: adding a shard cannot leave a slice nobody runs.
+      - run: >-
+          cargo nextest run --profile ci --cargo-profile ci --all-targets --all-features
+          --partition slice:${{ matrix.shard }}/${{ strategy.job-total }}
+          -E 'not (binary(deploy_catalogue) & test(=promtool_accepts_the_rules))'
       - name: upload JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: junit
+          name: junit-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
 
@@ -339,9 +369,6 @@ jobs:
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read # the cache lookup in `week`
     # ~2x a cold run: `test`'s cold compile (471 s p95) bounds it; the
     # Yugabyte pull and boot (~25 s) overlap the compile.
     timeout-minutes: 20
@@ -353,31 +380,19 @@ jobs:
         run: |
           (rc=0
             docker compose -f docker-compose.dev.yml --profile yugabyte \
-              up -d --wait state-db target-yugabyte \
-              > "$RUNNER_TEMP/stack.log" 2>&1 || rc=$?
-            echo "$rc" > "$RUNNER_TEMP/stack.rc") &
+              up -d --wait state-db target-yugabyte || rc=$?
+            echo "$rc" > "$RUNNER_TEMP/stack.rc") \
+            > "$RUNNER_TEMP/stack.log" 2>&1 < /dev/null &
       - name: install pinned toolchain (rust-toolchain.toml)
         run: |
           rustup toolchain install --no-self-update
           if rustup toolchain list | grep -q '^stable'; then
             rustup toolchain uninstall stable
           fi
-      # Never saves, so it may always fall back to last week's entry (see `test`).
-      - id: week
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          week=$(date -u +%G-W%V)
-          if ! found=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=v0-rust-ci-$week-&per_page=1" --jq .total_count); then
-            echo "::warning::cache lookup failed; keeping ci-$week"
-          elif [ "$found" = 0 ]; then
-            week=$(date -u -d '7 days ago' +%G-W%V)
-          fi
-          echo "week=$week" >> "$GITHUB_OUTPUT"
       # Restores `test`'s entry; never saves (see the cache note above clippy).
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
-          shared-key: ci-${{ steps.week.outputs.week }}
+          shared-key: ci-${{ needs.changes.outputs.week }}
           save-if: false
       - name: install cargo-nextest
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
@@ -417,9 +432,6 @@ jobs:
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read # the cache lookup in `week`
     # As `yugabyte`: the cold compile bounds it, the cluster boots meanwhile.
     timeout-minutes: 20
     steps:
@@ -430,31 +442,19 @@ jobs:
         run: |
           (rc=0
             docker compose -f docker-compose.dev.yml --profile k8s \
-              up -d --wait state-db target-k3s \
-              > "$RUNNER_TEMP/stack.log" 2>&1 || rc=$?
-            echo "$rc" > "$RUNNER_TEMP/stack.rc") &
+              up -d --wait state-db target-k3s || rc=$?
+            echo "$rc" > "$RUNNER_TEMP/stack.rc") \
+            > "$RUNNER_TEMP/stack.log" 2>&1 < /dev/null &
       - name: install pinned toolchain (rust-toolchain.toml)
         run: |
           rustup toolchain install --no-self-update
           if rustup toolchain list | grep -q '^stable'; then
             rustup toolchain uninstall stable
           fi
-      # Never saves, so it may always fall back to last week's entry (see `test`).
-      - id: week
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          week=$(date -u +%G-W%V)
-          if ! found=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=v0-rust-ci-$week-&per_page=1" --jq .total_count); then
-            echo "::warning::cache lookup failed; keeping ci-$week"
-          elif [ "$found" = 0 ]; then
-            week=$(date -u -d '7 days ago' +%G-W%V)
-          fi
-          echo "week=$week" >> "$GITHUB_OUTPUT"
       # Restores `test`'s entry; never saves (see the cache note above clippy).
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
-          shared-key: ci-${{ steps.week.outputs.week }}
+          shared-key: ci-${{ needs.changes.outputs.week }}
           save-if: false
       - name: install cargo-nextest
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
@@ -553,9 +553,10 @@ jobs:
             *) echo "::error::secret scan tooling failure (rc=$rc) — cannot read as clean (fail-closed, #190)"; exit 1 ;;
           esac
 
-  # The gate's own regression scripts: every tests/bin/*.test.sh (a glob, so a
-  # new script is never left out — a red pages guard once merged because
-  # nothing in CI ran it) and every .github/scripts/test_*.py. stdlib python.
+  # The gate's own regression scripts: every tests/bin/*.test.sh and
+  # benchmarks/*.test.sh (globs, so a new script is never left out — a red
+  # pages guard once merged because nothing in CI ran it) and every
+  # .github/scripts/test_*.py. stdlib python.
   scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -563,16 +564,41 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # One per CPU at a time: each works in its own temp dir and on ephemeral
+      # ports (demo.test.sh alone uses fixed ones). Run in turn, the demo (38 s
+      # of container starts) held up the rest. The logs are printed afterwards
+      # so two scripts never interleave; a script that left no exit status
+      # failed.
       - name: shell regression scripts
+        id: shell-tests
         run: |
           shopt -s nullglob
-          scripts=(tests/bin/*.test.sh)
-          (( ${#scripts[@]} > 0 )) || { echo '::error::no tests/bin/*.test.sh found'; exit 1; }
+          scripts=()
+          for dir in tests/bin benchmarks; do
+            found=("$dir"/*.test.sh)
+            (( ${#found[@]} > 0 )) || { echo "::error::no $dir/*.test.sh found"; exit 1; }
+            scripts+=("${found[@]}")
+          done
+          # Results are kept under the whole path: two directories may hold a
+          # script of the same name.
+          results=$(mktemp -d)
+          run() {
+            local rc=0 result=$results/${1//\//_}
+            bash "$1" > "$result.log" 2>&1 < /dev/null || rc=$?
+            echo "$rc" > "$result.rc"
+          }
+          for script in "${scripts[@]}"; do
+            while (( $(jobs -rp | wc -l) >= $(nproc) )); do wait -n || true; done
+            run "$script" &
+          done
+          wait
           failed=0
           for script in "${scripts[@]}"; do
             echo "::group::$script"
-            bash "$script" || { echo "::error::$script failed"; failed=1; }
+            cat "$results/${script//\//_}.log" || true
             echo '::endgroup::'
+            rc=$(cat "$results/${script//\//_}.rc") || rc='no exit status'
+            [ "$rc" = 0 ] || { echo "::error::$script failed ($rc)"; failed=1; }
           done
           exit "$failed"
       - name: python script tests
@@ -654,11 +680,9 @@ jobs:
             rustup toolchain uninstall stable
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - id: week
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
-          key: ${{ steps.week.outputs.week }}
+          key: ${{ needs.changes.outputs.week }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # `+<version>` overrides rust-toolchain.toml.
       - run: cargo "+${{ steps.msrv.outputs.version }}" check --locked
@@ -837,7 +861,8 @@ jobs:
         id: sha
         # Mirror the build job's derive so both read the same per-arch tag.
         run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # No setup-buildx: `imagetools` only talks to the registries, so the
+      # runner's own buildx does, without booting a BuildKit container (6-11 s).
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
       - name: log in to ghcr
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -871,9 +896,16 @@ jobs:
               "$1:linux-amd64-$SHORT" "$1:linux-arm64-$SHORT" >&2 || return 1
             docker buildx imagetools inspect "$1:index-$SHORT" --format '{{json .Manifest}}' | jq -er .digest
           }
-          # Assigned first: a failure inside `echo "…$(…)"` would not stop the step.
-          ghcr=$(stage "$GHCR_IMAGE")
+          # Both registries at once: they share nothing, and each takes 5-9 s of
+          # round trips. `wait` on the pid carries the background failure;
+          # assigned first, because one inside `echo "…$(…)"` would not stop
+          # the step.
+          ghcr_out=$(mktemp)
+          stage "$GHCR_IMAGE" > "$ghcr_out" &
+          ghcr_pid=$!
           docr=$(stage "$DOCR_IMAGE")
+          wait "$ghcr_pid"
+          ghcr=$(< "$ghcr_out")
           printf '%s\n' "ghcr=$ghcr" "docr=$docr" >> "$GITHUB_OUTPUT"
       # Keyless: the signature binds the digest to this run's OIDC identity
       # (`cosign verify --certificate-identity-regexp
@@ -943,6 +975,8 @@ jobs:
             mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$1")
             docker buildx imagetools create "${tags[@]}" "$2"
           }
+          # One after the other, unlike staging: production follows DOCR, so its
+          # tags move only once the public image is out.
           publish "$GHCR_JSON" "$GHCR_REF"
           publish "$DOCR_JSON" "$DOCR_REF"
       - name: inspect

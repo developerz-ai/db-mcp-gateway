@@ -4,10 +4,20 @@ name: codeql
 # extracts from source, so no compile and no cache). Advisory: findings land
 # in the Security tab; nothing here is a required check or in ci.yml's `gate`.
 # Runs on `main` pushes and weekly, not on PRs: it gates nothing, so a PR run
-# only added ~8 min of runner time per push to every PR touching `src/`.
+# only added ~8 min of runner time per push to every PR touching `src/`. A push
+# that changes nothing it reads would repeat the last analysis (8-10 min) line
+# for line; the weekly run is what picks up new queries.
 on:
   push:
     branches: [main]
+    paths:
+      - "src/**"
+      - "third_party/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/codeql.yml"
   schedule:
     - cron: "17 5 * * 3"
   workflow_dispatch:

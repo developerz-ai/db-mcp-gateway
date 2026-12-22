@@ -21,6 +21,10 @@
 //! 4. **MySQL rejection** — the verification that a MySQL query target is
 //!    refused at boot. It is not a latency measurement and is reported in its
 //!    own section.
+//!
+//! `--reference-gateway-url` replaces all of them with **paired mode**: two
+//! gateway builds compared on this host, interleaved, for the load gate. See
+//! [`paired`].
 
 mod direct;
 mod driver;
@@ -28,9 +32,11 @@ mod env;
 mod gateway;
 mod mongo;
 mod mysql_reject;
+mod paired;
 mod report;
 mod scaling;
 mod stats;
+mod verdict;
 mod workload;
 
 use std::str::FromStr;
@@ -160,6 +166,27 @@ struct Cli {
     /// milliseconds. `0` disables resource sampling.
     #[arg(long, default_value_t = 100)]
     resource_sample_ms: u64,
+
+    /// Base URL of a second gateway, built from the reference commit. Selects
+    /// paired mode: `--gateway-url` is the candidate, compared with this one.
+    #[arg(long, requires = "reference")]
+    reference_gateway_url: Option<String>,
+
+    /// What the reference gateway was built from, for the result file.
+    #[arg(long)]
+    reference: Option<String>,
+
+    /// Why the candidate gateway did not come up although the reference did.
+    /// Nothing is measured then: the result says so and is a regression.
+    #[arg(long, requires = "reference_gateway_url")]
+    candidate_down: Option<String>,
+
+    /// Paired mode: how many rounds the lone caller's `--queries` are spread
+    /// over, rounded up so that every round is full. Many short rounds beat few
+    /// long ones: a burst of host noise then ruins a few rounds, not a tenth of
+    /// the run.
+    #[arg(long, default_value_t = 100)]
+    rounds: u32,
 }
 
 /// Clap value parser for `--backend`.
@@ -273,6 +300,10 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("WARNING: working tree is dirty; the recorded commit does not identify this run");
     }
 
+    if let Some(url) = &cli.reference_gateway_url {
+        return run_paired(&cli, plan, url, &baseline, gw, environment).await;
+    }
+
     let mut measurements = Vec::new();
 
     for shape in Shape::for_backend(cli.backend) {
@@ -379,6 +410,68 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Compare the candidate gateway with the one at `reference_url` and write
+/// the verdict to `--out`. The exit code says only that the comparison ran:
+/// `load_gate.sh` decides over the results of several hosts.
+async fn run_paired(
+    cli: &Cli,
+    plan: Plan,
+    reference_url: &str,
+    baseline: &Arc<Baseline>,
+    candidate: Arc<gateway::GatewayClient>,
+    environment: env::Environment,
+) -> anyhow::Result<()> {
+    paired::check_rounds(cli.rounds).map_err(|e| anyhow::anyhow!(e))?;
+    let plan = Plan {
+        requests: paired::whole_rounds(plan.requests, cli.rounds),
+        ..plan
+    };
+    let pids = paired::Pids {
+        reference: pid_from_env("BENCH_REFERENCE_PID")?,
+        candidate: pid_from_env("BENCH_GATEWAY_PIDS")?,
+    };
+    let reference = gateway::GatewayClient::new(
+        reference_url,
+        &cli.mcp_path,
+        cli.service_token.expose().to_string(),
+        cli.server.clone(),
+        cli.database.clone(),
+    )?;
+    let paths = paired::Paths {
+        direct: Arc::clone(baseline) as Arc<dyn Path>,
+        reference: Arc::new(reference),
+        candidate,
+    };
+    let shapes = Shape::for_backend(cli.backend);
+    let compared = match cli.candidate_down {
+        Some(_) => Vec::new(),
+        None => paired::measure(&paths, &shapes, plan, cli.rounds, paired::PATIENCE)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?,
+    };
+    let peak_rss = paired::PeakRss::of(pids);
+    close_baseline(baseline, cli.backend).await?;
+
+    let report = paired::PairedReport::new(
+        environment,
+        cli.reference.clone().unwrap_or_default(),
+        effective_config(cli, plan),
+        cli.candidate_down.clone(),
+        compared,
+        peak_rss,
+    );
+    report::write_json(&report, &cli.out)?;
+    eprintln!("verdict: {:?} → {}", report.verdict, cli.out.display());
+    Ok(())
+}
+
+fn pid_from_env(key: &str) -> anyhow::Result<u32> {
+    let raw = std::env::var(key).map_err(|_| anyhow::anyhow!("paired mode needs {key}"))?;
+    raw.trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{key} is not one pid: {raw:?}"))
 }
 
 /// Open the direct baseline for the selected backend.
@@ -776,6 +869,43 @@ mod tests {
         ];
         argv.extend_from_slice(args);
         Cli::parse_from(argv)
+    }
+
+    /// The runner measures nothing then, and the result still has to exist.
+    #[test]
+    fn a_candidate_that_never_served_is_a_regression() {
+        let cli = cli_with(&[
+            "--reference",
+            "abc",
+            "--reference-gateway-url",
+            "http://127.0.0.1:9002",
+            "--candidate-down",
+            "exited during boot",
+        ]);
+        let plan = Plan {
+            concurrency: 8,
+            requests: 2000,
+            warmup: 200,
+        };
+        let report = |down: Option<String>| {
+            let own = std::process::id();
+            paired::PairedReport::new(
+                env::Environment::capture(),
+                "abc".into(),
+                effective_config(&cli, plan),
+                down,
+                Vec::new(),
+                paired::PeakRss::of(paired::Pids {
+                    reference: own,
+                    candidate: own,
+                }),
+            )
+        };
+        assert_eq!(report(None).verdict, verdict::Verdict::Pass);
+        let down = report(cli.candidate_down.clone());
+        assert_eq!(down.verdict, verdict::Verdict::Regressed);
+        let written = serde_json::to_value(&down).expect("serializes");
+        assert_eq!(written["candidate_down"], "exited during boot");
     }
 
     /// The effective configuration must name the target the run measured —
