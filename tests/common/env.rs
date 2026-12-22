@@ -74,7 +74,8 @@ pub fn parse_slot(value: Option<OsString>) -> u32 {
 }
 
 /// The URL `slot` uses in place of `configured`, and the database to create
-/// for it: `<name>_slot<n>`, or none for slot 0.
+/// for it, or none for slot 0. Its name owes nothing to the configured one,
+/// which may be as long as Postgres allows, or need escaping in a URL.
 pub fn slot_database(configured: &str, slot: u32) -> (String, Option<String>) {
     if slot == 0 {
         return (configured.to_owned(), None);
@@ -82,7 +83,7 @@ pub fn slot_database(configured: &str, slot: u32) -> (String, Option<String>) {
     // The parse error only: the URL holds the password.
     let mut url =
         url::Url::parse(configured).unwrap_or_else(|err| panic!("the state DB URL: {err}"));
-    let database = format!("{}_slot{slot}", url.path().trim_start_matches('/'));
+    let database = format!("gateway_slot{slot}");
     url.set_path(&database);
     (url.into(), Some(database))
 }

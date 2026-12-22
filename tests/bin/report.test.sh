@@ -133,6 +133,43 @@ DBMCP_VERBOSE=1 job 7 other-red
 [[ $rc == 7 && $(tail -1 out) == 'bin/x: FAILED (exit 7)'* ]] && grep -qx 50 out || fail 'DBMCP_VERBOSE does not stream'
 job 0 other-red --nocapture
 grep -qx 50 out || fail '--nocapture does not stream'
+# A log that could not be written whole is no proof of a pass, and the command's
+# own failure still wins.
+mkdir tools
+cat > tools/tee <<'TEE'
+#!/usr/bin/env bash
+text=$(cat)
+echo "$text"
+[[ $text != *100* ]] || exit 3
+TEE
+chmod +x tools/tee
+PATH=$PWD/tools:$PATH DBMCP_VERBOSE=1 job 0 other-red
+[[ $rc == 3 ]] || fail "streaming: a failed tee passes (rc=$rc)"
+PATH=$PWD/tools:$PATH DBMCP_VERBOSE=1 job 7 other-red
+[[ $rc == 7 ]] || fail "streaming: tee's status hides the command's (rc=$rc)"
+
+# cargo's --config may carry a registry token: neither the terminal nor the log
+# repeats its value, and the log is its owner's alone.
+cat > secret <<'SECRET'
+#!/usr/bin/env bash
+set -euo pipefail
+. "$LIB"
+report_begin bin/x
+report_run true --config 'registry.token="s3cret"' --config=env.PASSWORD=s3cret --lib
+SECRET
+for verbose in '' 1; do
+  LIB=$lib DBMCP_VERBOSE=$verbose bash secret > out 2>&1
+  log=$(sed -nE 's/.*\(log ([^)]*)\)$/\1/p' out)
+  ! grep -qF s3cret out "$log" || fail "a --config value was printed (verbose=$verbose)"
+  grep -qxF '→ true --config …' "$log" || fail 'the command is not in the log'
+  [[ $(stat -c %a "$log") == 600 ]] || fail "the log is $(stat -c %a "$log"), not 600"
+done
+
+# The diagnosis of a huge log keeps the lines it prints, not the log.
+awk 'BEGIN { for (i = 1; i <= 700000; i++) print i, "a line of about a hundred characters, as a chatty test would print it, over and over again" }' > huge
+# shellcheck source=bin/lib/report.sh
+(ulimit -v 100000; . "$lib"; report_first_failure huge) > out 2>&1 || fail 'a huge log exhausts the memory'
+[[ $(wc -l < out) == 24 && $(tail -1 out) == '700000 '* && $(head -1 out) == '699977 '* ]] || fail 'not the last 24 lines'
 
 # A stopped run is not a pass, and takes down everything it started: `cargo test`
 # dies of a TERM without passing it on, and a hung test binary, which inherited

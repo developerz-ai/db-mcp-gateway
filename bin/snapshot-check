@@ -17,10 +17,11 @@
 # Other agents' uncommitted edits stay out (the scripts in bin/ are HEAD's too:
 # list bin to run a wrapper you changed), their lines in the shared
 # tests/it_*/main.rs included: a new test module there needs only its own file
-# listed. A listed .rs file no target compiled fails the default run. A rerun rewrites only the files
-# whose content changed, so cargo rebuilds just those; a new slot starts with
-# the dependencies another build here already compiled. One run per slot at a
-# time (flock): pass --slot to run beside another agent (default: default).
+# listed. A listed .rs file no target compiled fails the default run. A rerun
+# rewrites only the files whose content changed, so cargo rebuilds just those; a
+# new slot starts with the dependencies another build here already compiled. One
+# run per slot at a time (flock): pass --slot to run beside another agent
+# (default: default).
 # A slot unused for two days, or for an hour when less than 20 GB of disk is
 # free, is deleted by the next run of any slot.
 set -euo pipefail
@@ -151,25 +152,29 @@ slot_git overlay "$root" read-tree HEAD
 # directory.
 slot_git overlay "$root" -c advice.addIgnoredFile=false add --all -- "${files[@]}" || exit 2
 
-# tests/it_*/main.rs is everyone's: each agent adds its `mod` line. In the
-# snapshot it declares HEAD's modules and the ones whose file is here, so
-# neither another agent's line nor a missing own one decides the verdict.
+# tests/it_*/main.rs is everyone's: each agent adds its `mod` line. Listed with
+# changes, it is the submitted one, less the lines of other agents: those HEAD
+# does not have and whose file is not here. Otherwise it is HEAD's, plus a line
+# for each module that is here without one.
 declared_modules() { sed -nE 's/^(pub )?mod ([a-z0-9_]+);.*/\2/p' | sort -u; }
 fit_test_root() {
-  local group=$1 main=tests/$1/main.rs here head_modules declared module text blob
+  local group=$1 main=tests/$1/main.rs here head_text declared module text blob
   text=$(slot_git overlay "$root" cat-file blob ":$main" 2>/dev/null) || return 0
+  head_text=$(git cat-file blob "HEAD:$main" 2>/dev/null) || head_text=''
   here=$(slot_git overlay "$root" ls-files "tests/$group" | sed -nE "s,^tests/$group/([a-z0-9_]+)(/mod)?\\.rs\$,\\1,p" | sort -u)
   declared=$(declared_modules <<< "$text")
-  head_modules=$(git cat-file blob "HEAD:$main" 2>/dev/null | declared_modules) || true
-  for module in $(comm -23 <(echo "$declared") <(sort -u <<< "$here"$'\n'"$head_modules")); do
-    text=$(sed -E "/^(pub )?mod $module;/d" <<< "$text")
-  done
-  for module in $(comm -13 <(echo "$declared") <(echo "$here")); do
-    [[ $module != main ]] || continue
-    text+=$'\n'"mod $module;"
-    grep -qE "^(pub )?mod $module;" "$root/$main" \
-      || echo "snapshot-check: add 'mod $module;' to $main, without it tests/$group/$module.rs never runs"
-  done
+  if [[ $text != "$head_text" ]]; then
+    for module in $(comm -23 <(echo "$declared") <(sort -u <<< "$here"$'\n'"$(declared_modules <<< "$head_text")")); do
+      text=$(sed -E "/^(pub )?mod $module;/d" <<< "$text")
+    done
+  else
+    for module in $(comm -13 <(echo "$declared") <(echo "$here")); do
+      [[ $module != main ]] || continue
+      text+=$'\n'"mod $module;"
+      grep -qE "^(pub )?mod $module;" "$root/$main" \
+        || echo "snapshot-check: add 'mod $module;' to $main, without it tests/$group/$module.rs never runs"
+    done
+  fi
   blob=$(slot_git overlay "$root" hash-object -w --stdin <<< "$text")
   slot_git overlay "$root" update-index --cacheinfo "100644,$blob,$main"
 }
@@ -273,14 +278,23 @@ default_checks() {
 unrun_groups() {
   printf '%s\n' "${files[@]}" | sed -nE 's,^tests/(it_[a-z0-9]+)(/.*)?$,\1,p' | grep -vxF it_offline | sort -u | tr '\n' ' ' || true
 }
-# The listed .rs files no target read, from cargo's dep-info: a new file without
-# its `mod` line builds green and proves nothing.
+# The files the builds of this snapshot read, from cargo's dep-info. One that is
+# older than a file it names, or names one that is gone, is an earlier
+# snapshot's, left by a build of another profile or feature set.
+compiled_files() {
+  local info
+  local -a read_files
+  while IFS= read -r info; do
+    mapfile -t read_files < <(sed -n 's/:$//p' "$info")
+    if [[ -z $(find "${read_files[@]}" -newer "$info" -print -quit 2>&1) ]]; then printf '%s\n' "${read_files[@]}"; fi
+  done < <(grep -rlE --include='*.d' '^[^/#].*:$' "$CARGO_TARGET_DIR")
+}
+# The listed .rs files no target read: a new file without its `mod` line builds
+# green and proves nothing.
 uncompiled_paths() {
   local file read_files
   # A `#[path]` module is spelled through its includer: tests/it_db/../common/x.rs.
-  read_files=$(find "$CARGO_TARGET_DIR" -name '*.d' -path '*/db-mcp-gateway/*' -exec cat {} + 2>/dev/null \
-    | tr ' ' '\n' | sed -E 's,[^/]+/\.\./,,g' | sort -u)
-  [[ -n $read_files ]] || return 0
+  read_files=$(compiled_files | sed -E 's,[^/]+/\.\./,,g' | sort -u)
   for file in "${files[@]}"; do
     if [[ $file == *.rs && -f $file ]] && ! grep -qxF "$file" <<< "$read_files"; then echo "$file"; fi
   done

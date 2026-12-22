@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::driver::{self, Block, Path, Plan};
 use crate::env::Environment;
@@ -134,15 +135,14 @@ struct Load {
 
 #[derive(Debug, Serialize)]
 pub struct PairedReport {
+    /// This run and no other, so that a copy of its result is known for one.
+    pub run_id: Uuid,
     pub environment: Environment,
     /// What the reference gateway was built from, as the runner named it.
     pub reference: String,
     pub effective_config: EffectiveConfig,
     /// Rounds the lone caller's requests were to be spread over.
     pub rounds: u32,
-    /// Why the candidate never served, when the reference beside it did. There
-    /// are no `shapes` then.
-    pub candidate_down: Option<String>,
     /// The thresholds this verdict was reached with ([`crate::verdict`]).
     pub noise_floor: f64,
     pub limit: f64,
@@ -318,7 +318,7 @@ async fn compare_shape(
         candidate_errors: 0,
         first_error: None,
         planned_rounds: load.rounds,
-        rounds: Vec::with_capacity(load.rounds as usize),
+        rounds: Vec::new(),
     };
     let mut warm_up_error = None;
     for (name, path, errors) in [
@@ -521,7 +521,6 @@ impl PairedReport {
         reference: String,
         effective_config: EffectiveConfig,
         rounds: u32,
-        candidate_down: Option<String>,
         shapes: Vec<ShapeComparison>,
         peak_rss: PeakRss,
     ) -> Self {
@@ -529,15 +528,14 @@ impl PairedReport {
             shapes
                 .iter()
                 .map(ShapeComparison::verdict)
-                .chain([peak_rss.verdict])
-                .chain(candidate_down.iter().map(|_| Verdict::Regressed)),
+                .chain([peak_rss.verdict]),
         );
         PairedReport {
+            run_id: Uuid::new_v4(),
             environment,
             reference,
             effective_config,
             rounds,
-            candidate_down,
             noise_floor: NOISE_FLOOR,
             limit: LIMIT,
             shapes,

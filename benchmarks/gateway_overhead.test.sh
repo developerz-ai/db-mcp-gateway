@@ -27,7 +27,7 @@ export STATE_DB_USER='bench:user' STATE_DB_PASSWORD='must#not@be/logged?100%25'
 seed="$tmp/seed"
 mkdir -p "$seed/benchmarks" "$seed/bin/lib"
 cp benchmarks/gateway_overhead.sh "$seed/benchmarks/"
-cp bin/lib/queue.sh "$seed/bin/lib/"
+cp bin/lib/{queue,report}.sh "$seed/bin/lib/"
 cat > "$seed/bin/dev" <<'STUB'
 #!/bin/sh
 echo "DEV $*" >> "$STUB_LOG"
@@ -51,12 +51,12 @@ mkdir "$tmp/stubs"
 export STUB_LOG="$tmp/log"
 # What the stubs do unless a run says otherwise. STUB_STACK_UP: 1, 0 or
 # `unknown`; STUB_CREATE_FAILS: the side whose database exists already;
-# STUB_DEAD, STUB_HUNG, STUB_TAKEN: ports; STUB_SLOW: both gateways serve only
-# 100 s after the start, on a clock that moves 30 s each time it is read;
-# STUB_INTERRUPT: the step at which the script's whole process group gets SIGINT,
-# as from a terminal's Ctrl-C.
+# STUB_DEAD, STUB_HUNG, STUB_TAKEN: ports; STUB_SLOW: ports that serve only
+# STUB_BOOT seconds after the start, on a clock that moves 30 s each time it is
+# read; STUB_INTERRUPT: the step at which the script's whole process group gets
+# SIGINT, as from a terminal's Ctrl-C.
 export STUB_STACK_UP=1 STUB_CREATE_FAILS='' STUB_DEAD='' STUB_HUNG='' STUB_TAKEN='' \
-  STUB_SLOW='' STUB_INTERRUPT='' STUB_HARNESS=''
+  STUB_SLOW='' STUB_BOOT=100 STUB_INTERRUPT='' STUB_HARNESS=''
 export STUB_CLOCK="$tmp/clock"
 cat > "$tmp/stubs/docker" <<'STUB'
 #!/usr/bin/env bash
@@ -82,7 +82,8 @@ esac
 STUB
 # A build leaves programs that log what they were started with; of the state
 # database's URL the name and whether its login is the right one, never the
-# password. With their pid, so `run` can tell whether one was left behind.
+# password. With their pid, so `run` can tell whether one was left behind. The
+# harness logs whether the candidate is there to be measured.
 cat > "$tmp/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
 out="${CARGO_TARGET_DIR:-target}/release"
@@ -100,7 +101,8 @@ exec sleep 60
 GATEWAY
 cat > "$out/bench-harness" <<'HARNESS'
 #!/usr/bin/env bash
-echo "HARNESS $*" >> "$STUB_LOG"
+kill -0 "$BENCH_GATEWAY_PIDS" 2>/dev/null && candidate=up || candidate=down
+echo "HARNESS candidate-$candidate $*" >> "$STUB_LOG"
 [[ $STUB_INTERRUPT != harness ]] || kill -INT -- "-$STUB_GROUP"
 exit "${STUB_HARNESS:-0}"
 HARNESS
@@ -114,7 +116,7 @@ cat > "$tmp/stubs/curl" <<'STUB'
 port=$(grep -oE '127\.0\.0\.1:[0-9]+' <<<"$*")
 [[ ${port##*:} != "$STUB_TAKEN" ]] || exit 0
 [[ $* == */healthz ]] || exit 7
-[[ -z $STUB_SLOW || $(<"$STUB_CLOCK") -ge 100 ]] || exit 7
+[[ " $STUB_SLOW " != *" ${port##*:} "* || $(<"$STUB_CLOCK") -ge $STUB_BOOT ]] || exit 7
 for _ in $(seq 10); do
   ! grep -q "^GATEWAY $port " "$STUB_LOG" || exit 0
   sleep 0.05
@@ -215,24 +217,30 @@ only_its_own 'a stack of its own'
 STUB_STACK_UP=unknown run "$base_commit"
 [[ $status -ne 0 && ! -s $STUB_LOG ]] || fail "an unknown stack: exit $status: $(cat "$STUB_LOG")"
 
+# measured LABEL up|down — the run went on to measure, with the candidate so.
+measured() {
+  [[ $status -eq 0 ]] || fail "$1: exit $status: $(cat "$tmp/out")"
+  [[ -n $(logged "^HARNESS candidate-$2 ") ]] || fail "$1: candidate not $2: $(cat "$STUB_LOG")"
+  only_its_own "$1"
+}
 # A candidate (8899) that does not start beside a reference (8898) that does is
-# a result. Without that reference it could be the host, and there is none.
+# measured all the same: its failed requests are the regression. Without that
+# reference it could be the host, and there is nothing to compare.
 STUB_DEAD=8899 run "$base_commit"
-[[ $status -eq 0 ]] || fail "a dead candidate: exit $status: $(cat "$tmp/out")"
-logged 'HARNESS .*--candidate-down gateway on port 8899 exited during boot' | grep -q . \
-  || fail "a dead candidate is not reported: $(cat "$STUB_LOG")"
-only_its_own 'a dead candidate'
+measured 'a dead candidate' down
+STUB_SLOW=8899 STUB_BOOT=1000 run "$base_commit"
+measured 'a candidate that never serves' down
 for dead in 8898 '8898 8899'; do
   STUB_DEAD=$dead run "$base_commit"
   [[ $status -eq 1 ]] || fail "dead on $dead: exit $status"
   [[ -z $(logged '^HARNESS') ]] || fail "dead on $dead still measured"
   only_its_own "dead on $dead"
 done
-# Both get the same minute: when neither is ready in time, it is the host.
-STUB_SLOW=1 run "$base_commit"
-[[ $status -eq 1 ]] || fail "two slow gateways: exit $status: $(cat "$tmp/out")"
-[[ $(grep -c 'did not become ready in 60s' "$tmp/out") -eq 2 ]] || fail "two slow gateways: $(cat "$tmp/out")"
-[[ -z $(logged '^HARNESS') ]] || fail 'two slow gateways were still measured'
+# Starting later than the reference is no regression, on a slow host least of all.
+STUB_SLOW=8899 run "$base_commit"
+measured 'a candidate that starts later' up
+STUB_SLOW='8898 8899' run "$base_commit"
+[[ $status -eq 1 && -z $(logged '^HARNESS') ]] || fail "two slow gateways: exit $status: $(cat "$tmp/out")"
 # One that hangs, deaf to SIGTERM too, does not keep the run from ending.
 started=$SECONDS
 STUB_HUNG=8899 run "$base_commit"

@@ -50,6 +50,38 @@ wait "$b"
 [[ $(<"$work/log") == $'start A\nend A\nstart B\nend B' ]] || fail "not serialized: $(<"$work/log")"
 wait
 
+# A signal ends the wait at once, not when the holder lets go, and nobody is
+# left behind to take the lock.
+cat > "$work/reporting" <<'JOB'
+#!/usr/bin/env bash
+set -euo pipefail
+. "$LIB"
+report_begin bin/x
+queue_lock heavy 'a run to stop'
+echo 'got the lock' >> "$LOG"
+JOB
+: > "$work/log"; touch "$work/hold"
+HOLD="$work/hold" job ./job A &
+wait_for 'start A' "$work/log"
+(cd "$work" && LIB="$lib" LOG="$work/log" CARGO_TARGET_DIR="$work/build" exec bash reporting) > "$work/stop.out" 2>&1 &
+waiter=$!
+for _ in $(seq 100); do grep -q '^queued: ' "$work/stop.out" && break; sleep 0.05; done
+sleep 0.2
+kill -TERM "$waiter"
+for _ in $(seq 20); do kill -0 "$waiter" 2>/dev/null || break; sleep 0.05; done
+if kill -0 "$waiter" 2>/dev/null; then rm "$work/hold"; fail 'a TERM waits for the lock'; fi
+rc=0; wait "$waiter" || rc=$?
+[[ $rc == 143 && $(tail -1 "$work/stop.out") == 'bin/x: INTERRUPTED (exit 143) in '* ]] || fail "stopped while queued: rc=$rc"
+# shellcheck source=bin/lib/queue.sh
+[[ $(cd "$work" && . "$lib" && queue_waiters .git/dbmcp-heavy.lock) == 0 ]] || fail 'the stopped run still waits for the lock'
+rm "$work/hold"; wait
+flock -n "$work/.git/dbmcp-heavy.lock" true || fail 'the lock stayed with a stopped run'
+! grep -qF 'got the lock' "$work/log" || fail 'a stopped run went on'
+
+# Who holds the lock is shown to every waiter, but for what may be a secret.
+job ./job 'C --config registry.token=s3cret'
+[[ $(<"$work/.git/dbmcp-heavy.lock.holder") == *': job C --config …' ]] || fail "holder: $(<"$work/.git/dbmcp-heavy.lock.holder")"
+
 # The db lock is independent of the heavy one.
 : > "$work/log"; touch "$work/hold"
 HOLD="$work/hold" job ./job A &

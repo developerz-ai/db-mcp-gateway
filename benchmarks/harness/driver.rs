@@ -121,7 +121,8 @@ pub async fn run_phase(
 }
 
 /// Run the plan's warmup requests, iterations `0..plan.warmup`. Their latencies
-/// belong in no measurement; what their failures mean is the caller's to say.
+/// belong in no measurement and are not kept; what their failures mean is the
+/// caller's to say.
 pub async fn warm_up(
     path: Arc<dyn Path>,
     shape: Shape,
@@ -132,7 +133,7 @@ pub async fn warm_up(
         requests: plan.warmup,
         ..plan
     };
-    run_block(path, shape, warmup, 0, until).await
+    drive(path, shape, warmup, 0, until, false).await
 }
 
 /// What one block of requests came to. It may hold no sample at all: whether
@@ -165,6 +166,17 @@ pub async fn run_block(
     first: u64,
     until: Option<Instant>,
 ) -> Result<Block, String> {
+    drive(path, shape, plan, first, until, true).await
+}
+
+async fn drive(
+    path: Arc<dyn Path>,
+    shape: Shape,
+    plan: Plan,
+    first: u64,
+    until: Option<Instant>,
+    keep_samples: bool,
+) -> Result<Block, String> {
     let counter = Arc::new(AtomicU64::new(0));
     // Global completion sequence: each completed request claims the next
     // value, and the samples are merged on it afterwards. Without the stamp,
@@ -188,10 +200,11 @@ pub async fn run_block(
                     break;
                 }
                 match path.run(shape, first + i).await {
-                    Ok(ms) => {
+                    Ok(ms) if keep_samples => {
                         let order = completion.fetch_add(1, Ordering::Relaxed);
                         samples.push((order, ms));
                     }
+                    Ok(_) => {}
                     Err(e) => {
                         errors += 1;
                         if first_error.is_none() {
@@ -208,7 +221,8 @@ pub async fn run_block(
     // first request can be issued. `Instant::now()` here, not at spawn time.
     let started = Instant::now();
 
-    let mut stamped = Vec::with_capacity(plan.requests as usize);
+    // Not reserved for the whole plan: the time may be up long before that.
+    let mut stamped = Vec::new();
     let mut errors = 0u64;
     let mut first_error = None;
     for worker in workers {
@@ -576,6 +590,26 @@ mod tests {
         assert!(block.samples_ms.is_empty());
         assert_eq!(block.errors, 10);
         assert!(block.first_error.is_some());
+    }
+
+    /// Room for all of them was once reserved before the first was sent.
+    #[tokio::test]
+    async fn a_plan_the_time_never_reaches_the_end_of_costs_no_memory() {
+        let plan = Plan {
+            concurrency: 2,
+            requests: u64::MAX,
+            warmup: u64::MAX,
+        };
+        let until = Some(Instant::now() + Duration::from_millis(20));
+        let path = || Arc::new(Fixed(1.0));
+        let warm = warm_up(path(), Shape::Aggregate, plan, until)
+            .await
+            .expect("ends when the time is up");
+        assert!(warm.samples_ms.is_empty(), "nobody reads them");
+        assert_eq!(warm.errors, 0);
+        run_block(path(), Shape::Aggregate, plan, 0, until)
+            .await
+            .expect("ends when the time is up");
     }
 
     #[tokio::test]

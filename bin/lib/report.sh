@@ -33,7 +33,7 @@ report_begin() {
   mkdir -p "$dir"
   find "$dir" -name '*.log' -mtime +2 -delete
   report_log=$dir/${name##*/}-$$.log
-  : > "$report_log"
+  (umask 077 && : > "$report_log")
   trap 'report_verdict $?' EXIT
   # Without these a killed run reaches the EXIT trap with the last status, 0,
   # and reads as passed, while its cargo lives on and keeps the queue's lock.
@@ -71,7 +71,10 @@ report_spawn() {
 # Redirected in the job, not around report_spawn: a trap that ends the wait
 # would print the verdict into the log.
 report_quiet() { "$@" >> "$report_log" 2>&1; }
-report_tee() { "$@" 2>&1 | tee -a "$report_log" || exit "${PIPESTATUS[0]}"; }
+# The command's own failure first, then tee's: half a log proves no pass.
+report_tee() {
+  "$@" 2>&1 | tee -a "$report_log" || exit "$((PIPESTATUS[0] ? PIPESTATUS[0] : PIPESTATUS[1]))"
+}
 
 report_verdict() {
   local rc=$1 state="FAILED (exit $1)" queued='' log=''
@@ -92,17 +95,19 @@ report_verdict() {
 report_streams() { [[ ${DBMCP_VERBOSE:-} == 1 || -n ${GITHUB_ACTIONS:-} ]]; }
 
 report_run() {
-  local rc=0 arg stream=false
+  # cargo's --config may carry a registry token: shown up to there.
+  local rc=0 arg shown="→ $*" stream=false
+  shown=${shown/--config*/--config …}
   if report_streams; then stream=true; fi
   for arg in "$@"; do
     case $arg in --nocapture | --no-capture | --show-output) stream=true ;; esac
   done
-  echo "→ $*" >> "$report_log"
+  echo "$shown" >> "$report_log"
   if [[ $stream == true ]]; then
-    echo "→ $*"
+    echo "$shown"
     report_spawn report_tee "$@" || rc=$?
   else
-    echo "→ $* > $report_log"
+    echo "$shown > $report_log"
     report_spawn report_quiet "$@" || rc=$?
   fi
   report_detail=$(report_totals "$report_log")
@@ -163,7 +168,7 @@ report_first_failure() {
   report_awk '
     function keep(line) { if (n < 24) block[++n] = line }
     /^→ / { n = lines = 0; kind = who = ""; next }
-    { last[++lines] = $0 }
+    { last[++lines % 24] = $0 }
     is_error() && kind != "error" { kind = "error"; n = 0; open = 1 }
     kind == "error" { if ($0 == "") open = 0; if (open) keep($0); next }
     /^Diff in / { if (kind == "diff") open = 0; else { kind = "diff"; open = 1 } }
@@ -180,6 +185,6 @@ report_first_failure() {
     }
     END {
       if (n) for (i = 1; i <= n; i++) print block[i]
-      else for (i = (lines > 24 ? lines - 23 : 1); i <= lines; i++) print last[i]
+      else for (i = (lines > 24 ? lines - 23 : 1); i <= lines; i++) print last[i % 24]
     }' "$1"
 }

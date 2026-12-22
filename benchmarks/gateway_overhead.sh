@@ -340,7 +340,8 @@ cleanup() {
   # A second Ctrl-C would cut the cleanup short.
   trap '' INT TERM
   # The gateways still running, by the shell's own list: the pid of one that died
-  # long ago may be somebody else's process by now.
+  # long ago may be somebody else's process by now. A stopped one is in it too:
+  # without job control the shell does not notice.
   for pid in $(jobs -pr); do
     kill "$pid" 2>/dev/null || continue
     # One that hangs may not even stop when asked, and waiting for it would
@@ -513,8 +514,8 @@ if [[ -n "$REFERENCE" ]]; then
   GATEWAY_PIDS+=($!)
 fi
 
-# Wait until every gateway serves. They share one minute: waited for one after
-# the other, the reference would get more time to start than the candidate.
+# await_gateway INDEX — wait until that gateway serves. One that does not in a
+# minute is stopped, and the status is 1.
 #
 # PID check first — an /healthz reply from a stale process on port 8899 must
 # not satisfy readiness for a gateway that already exited.
@@ -523,39 +524,36 @@ fi
 # hang on a stalled socket for far longer than one iteration, blowing past the
 # advertised 60 s bound. `--connect-timeout` caps the TCP handshake, `--max-time`
 # caps the whole request; a single stalled probe can no longer wedge the loop.
-#
-# BOOT_FAILURES says of each gateway that does not serve why.
-BOOT_FAILURES=()
-for i in "${!GATEWAY_PIDS[@]}"; do
-  BOOT_FAILURES[i]="gateway on port ${GATEWAY_PORTS[i]} did not become ready in 60s"
-done
-waiting=("${!GATEWAY_PIDS[@]}")
-deadline=$(( $(date +%s) + 60 ))
-while (( ${#waiting[@]} > 0 && $(date +%s) < deadline )); do
-  still_waiting=()
-  for i in "${waiting[@]}"; do
-    if ! kill -0 "${GATEWAY_PIDS[i]}" 2>/dev/null; then
-      BOOT_FAILURES[i]="gateway on port ${GATEWAY_PORTS[i]} exited during boot"
-    elif curl -fsS --connect-timeout 2 --max-time 5 \
-           "http://127.0.0.1:${GATEWAY_PORTS[i]}/healthz" >/dev/null 2>&1; then
-      unset 'BOOT_FAILURES[i]'
-    else
-      still_waiting+=("$i")
+await_gateway() {
+  local pid="${GATEWAY_PIDS[$1]}" port="${GATEWAY_PORTS[$1]}"
+  local deadline=$(( $(date +%s) + 60 ))
+  while (( $(date +%s) < deadline )); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "gateway on port ${port} exited during boot" >&2
+      return 1
     fi
+    if curl -fsS --connect-timeout 2 --max-time 5 \
+         "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
   done
-  waiting=(${still_waiting[@]+"${still_waiting[@]}"})
-  (( ${#waiting[@]} == 0 )) || sleep 1
-done
+  echo "gateway on port ${port} did not become ready in 60s" >&2
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  return 1
+}
 
-CANDIDATE_DOWN=""
-if (( ${#BOOT_FAILURES[@]} > 0 )); then
-  printf '%s\n' "${BOOT_FAILURES[@]}" >&2
-  # In a paired run the candidate comes first and the reference decides what
-  # its failure means: served by the same stack on the same host, a reference
-  # that starts makes it the candidate's own, a regression the harness records.
-  [[ -n "$REFERENCE" && "${!BOOT_FAILURES[*]}" == 0 ]] || exit 1
-  CANDIDATE_DOWN="${BOOT_FAILURES[0]}"
+# The reference first. Both were started together, so the candidate then gets a
+# minute more than the reference took, and one that still does not serve is not
+# just on a slow host. It is measured like any other: all its requests fail, and
+# that is a regression. Without a reference there is nothing to compare.
+if [[ -n "$REFERENCE" ]]; then
+  await_gateway "$INSTANCES" || exit 1
 fi
+for i in $(seq 0 $((INSTANCES - 1))); do
+  await_gateway "$i" || [[ -n "$REFERENCE" ]] || exit 1
+done
 
 # Best-effort channel for the harness's resource sampler: the PIDs of the
 # gateway processes this run started. The harness may also discover them from
@@ -602,7 +600,6 @@ if [[ -n "$REFERENCE" ]]; then
     --reference-gateway-url "http://127.0.0.1:${REFERENCE_PORT}"
     --rounds "$ROUNDS"
   )
-  [[ -z "$CANDIDATE_DOWN" ]] || HARNESS_ARGS+=(--candidate-down "$CANDIDATE_DOWN")
 fi
 
 echo "-- measuring (backend=$BACKEND queries=$QUERIES concurrent=$CONCURRENT warmup=$WARMUP instances=$INSTANCES)"

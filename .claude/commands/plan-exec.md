@@ -19,13 +19,13 @@ $ARGUMENTS
 ## 2. Run a wave
 - One wave = one branch off fresh `main` = one PR. Create the branch yourself before any agent starts; agents never switch it.
 - Cut file sets along the `CLAUDE.md` layer table (`src/transport/`, `auth/`, `authz/`, `tools/`, `exec/`, `audit/`, `config/`, `state/`). A shared primitive (error variant, newtype, state-DB migration) lands in the wave before its consumers.
-- Brief each agent with: its plan rows by ID, its **exclusive file set**, every other live agent's file set, "no git, no spawning, no worktrees", "checks through your own `bin/snapshot-check` slot as in `CLAUDE.md`'s loop, never the full `bin/test`, `bin/check` or `bin/ci`", "finish the slice; a blocker is a report", and a **"DX friction"** section in its report.
+- Brief each agent with: its plan rows by ID, its **exclusive file set**, every other live agent's file set, "no git, no spawning, no worktrees", "checks narrowed to your own files and tests (`cargo test --test <name>`), never `bin/test` or `bin/ci`", "finish the slice; a blocker is a report", and a **"DX friction"** section in its report. At most one agent runs DB-backed tests at a time: they share one `state-db`.
 - Agents never edit `CLAUDE.md`, `.claude/`, `.dz/` or `.github/workflows/`: they report proposed text and you apply it. Spec edits under `website/docs/initial-idea/` ride with the code that changes the behaviour.
 - Read-only surveys (perf ideas, inventories) can run while a wave builds: they feed later waves, never the current PR.
 
 ## 3. Before the PR
 - An agent's change that contradicts an earlier recorded decision (a brief under `.dz/`, a `CLAUDE.md` rule, a dated `status.yml` decision) is reverted, not merged: the earlier human call wins until a human changes it.
-- Apply the agents' patches for files they did not own, sweep their leftovers (scratch files, `dbg!`, temp configs), then `bin/check` once, in the background. Stage by path, ≤100 files.
+- Apply the agents' patches for files they did not own, sweep their leftovers (scratch files, `dbg!`, temp configs), then `bin/ci` once, in the background. Stage by path, ≤100 files.
 - A wave touching a `CLAUDE.md` security-review path gets the `security review required` label and merges only once the review's mandatory security pass has nothing open.
 - PR body claims only what the diff does; evidence you lack is listed as missing.
 

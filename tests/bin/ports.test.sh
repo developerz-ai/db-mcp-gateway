@@ -200,6 +200,33 @@ out=$(./resolve.sh reserve 2>&1 >/dev/null | tail -1)
 grep -qx 'STATE_DB_PORT=5436' .env && grep -qx 'STATE_DB_URL=postgres://gateway:p@localhost:5436/gateway' .env \
   && ok 'STATE_DB_URL follows the state port' || bad "state port and URL disagree: $(<.env)"
 grep -qx 'PERMISSIONS_DB_DSN=mysql://p:p@localhost:5433/x' .env && ok 'other URLs untouched' || bad 'another URL was rewritten'
+# So do the other two URLs the tests read before the port.
+rm -rf occupied; mkdir -p occupied
+occ 5434; occ 3307
+cat > .env <<'ENV'
+TARGET_DB_URL=postgres://app:p@127.0.0.1:5434/app?sslmode=disable
+PERMISSIONS_DB_DSN=mysql://p:p@localhost:3307/permissions
+# PERMISSIONS_DB_DSN=mysql://p:p@localhost:3307/commented
+ENV
+./resolve.sh reserve >/dev/null 2>&1
+grep -qx 'TARGET_DB_URL=postgres://app:p@127.0.0.1:5436/app?sslmode=disable' .env \
+  && ok 'TARGET_DB_URL follows the target port' || bad "target port and URL disagree: $(<.env)"
+grep -qx 'PERMISSIONS_DB_DSN=mysql://p:p@localhost:3308/permissions' .env \
+  && ok 'PERMISSIONS_DB_DSN follows the MySQL port' || bad "MySQL port and DSN disagree: $(<.env)"
+printf 'PERMISSIONS_DB_DSN=mysql://p:p@db.example.invalid:3307/x\n' > .env
+./resolve.sh reserve >/dev/null 2>&1
+grep -qx 'PERMISSIONS_DB_DSN=mysql://p:p@db.example.invalid:3307/x' .env \
+  && ok 'remote PERMISSIONS_DB_DSN untouched' || bad 'remote PERMISSIONS_DB_DSN rewritten'
+
+# A free port goes to one service only: nothing listens yet when the next one is
+# asked for. A port that merely starts with a default's digits stays reserved.
+rm -rf occupied; mkdir -p occupied
+printf 'STATE_DB_PORT=5434\n' > .env
+out=$(./resolve.sh reserve 2>/dev/null)
+[[ $out == 'EXPORTED=5436' ]] && grep -qx 'STATE_DB_PORT=5434' .env && ok 'one port, one service' || bad "two services on one port: $out"
+printf 'STATE_DB_PORT=7000\nTARGET_DB_PORT=7000\n' > .env
+out=$(./resolve.sh reserve 2>/dev/null)
+[[ $out == 'EXPORTED=5434' ]] && ok 'two configured alike are told apart' || bad "both configured on 7000: $out"
 printf 'STATE_DB_URL=postgres://g:p@db.example.invalid:5433/gateway\n' > .env
 ./resolve.sh reserve >/dev/null 2>&1
 grep -qx 'STATE_DB_URL=postgres://g:p@db.example.invalid:5433/gateway' .env \

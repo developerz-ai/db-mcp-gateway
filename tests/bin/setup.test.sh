@@ -41,7 +41,7 @@ fi
 case "$name $*" in
   'docker compose '*' ps --status running --services') [[ -z ${PUBLISHED_PORT:-} ]] || echo target-db ;;
   'docker compose '*' port target-db 5432') echo "0.0.0.0:$PUBLISHED_PORT" ;;
-  'docker compose version --short') echo "${COMPOSE_VERSION-v2.30.0}" ;;
+  'docker compose version --short') echo "${COMPOSE_VERSION-v2.24.0}" ;;
   'docker version --format {{.Server.Version}}') echo "${ENGINE_VERSION-29.1.0}" ;;
   'uname -s') echo Linux ;;
   'uname -m') echo x86_64 ;;
@@ -220,8 +220,8 @@ grep -qF 'checking dev stack ports' "$work/output" || fail 'port selection was n
 not_called 'docker compose -f docker-compose.dev.yml up'
 
 # A Docker too old for docker-compose.dev.yml is named before anything starts.
-for old in 'COMPOSE_VERSION=2.29.7|Docker Compose 2.30' 'ENGINE_VERSION=24.0.9|Docker Engine 25.0' \
-  'COMPOSE_VERSION=|Docker Compose 2.30'; do
+for old in 'COMPOSE_VERSION=2.23.0|Docker Compose 2.24' 'ENGINE_VERSION=24.0.9|Docker Engine 25.0' \
+  'COMPOSE_VERSION=|Docker Compose 2.24'; do
   fixture
   env=("${old%%|*}")
   if setup; then fail "accepted ${old%%|*}"; fi

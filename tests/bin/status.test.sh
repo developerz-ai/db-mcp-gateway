@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # bin/dev status: read-only, names what is missing with its remedy, the holder
 # of a busy lock, and the checks a changed path needs. A path no rule knows
-# must fall back to the full gate, never to nothing; one whose CI job the gate
-# leaves out must get that job's own command.
+# must fall back to the full gate, never to nothing; one that only a CI job
+# outside the gate can check must get that job's own command.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
@@ -34,6 +34,9 @@ plan src/exec/k8s/client.rs && planned 'bin/test-k8s'
 plan bin/lint && planned 'bash tests/bin/lint.test.sh' && planned 'shellcheck -x -S warning bin/lint'
 not_planned 'snapshot-check'
 plan CLAUDE.md && planned 'bin/snapshot-check --slot <you> CLAUDE.md'
+# A page a database test reads needs that test, as in ci.yml.
+plan website/docs/deployment/operations.md && planned 'bin/snapshot-check --slot <you> website/docs/deployment/operations.md -- bin/test --test it_db audit_role_split_real_db::'
+plan website/docs/deployment/kubernetes.md && not_planned 'it_db'
 plan src/exec/pg/advice/mod.rs && planned 'bin/test-yugabyte'
 plan tests/doc_drift.rs && planned 'bin/snapshot-check --slot <you> tests/doc_drift.rs'
 plan tests/it_global/json_logging.rs && planned 'bin/test --test it_global'
@@ -73,6 +76,7 @@ case "$*" in
 esac
 STUB
 printf '#!/usr/bin/env bash\nexit 1\n' > "$work/tools/rustc"
+printf '#!/usr/bin/env bash\necho header\necho "/dev/x 100 90 1048576 90%% /"\n' > "$work/tools/df"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$work/tools/cargo"
 chmod +x "$work/tools/"*
 (cd "$repo" && . bin/lib/queue.sh && unset DBMCP_QUEUE_HELD DBMCP_NO_QUEUE && queue_lock heavy 'bin/test --unit' && touch "$work/held" && sleep 30) &
@@ -84,6 +88,8 @@ for want in 'missing   rustc: ' 'missing   a state DB on port 5999' 'stack     n
   "s by pid $$: bin/test --unit, 0 waiting" 'db        free' 'bin/snapshot-check --slot <you> src/x.rs'; do
   grep -qF -- "$want" "$work/out" || fail "status lacks '$want': $(<"$work/out")"
 done
+# Its remedies are safe beside a running check: a slot in use is not deleted.
+grep -qF 'missing   disk: 1 GB free' "$work/out" && ! grep -qF 'rm -rf' "$work/out" || fail "the remedy for a full disk: $(<"$work/out")"
 ! grep -qF 'postgres://' "$work/out" || fail 'status printed a connection string'
 [[ $(git -C "$repo" status --porcelain) == "$before" ]] || fail 'status changed the checkout'
 

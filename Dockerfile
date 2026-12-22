@@ -75,14 +75,24 @@ COPY . .
 # commit recompiled the crate to write its own SHA into the binary.
 RUN cargo build --release --locked
 
+# ---- libgcc ----
+# The one library the binary links that the runtime base below lacks.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS cc
+
 # ---- runtime ----
-# Distroless Debian 13 (nonroot, glibc). The previous pin (sha256:29ee7076...) shipped
-# libc6 2.41-12+deb13u5 and libssl3t64 3.5.9-1~deb13u1, whose HIGH CVE-2026-136270,
-# CVE-2026-107494 and CVE-2026-124709 fail the pinned weekly Trivy scan (weekly.yml).
-# If these CVEs appear in a scan of `:latest` and its published index is confirmed
-# to predate this pin, a release is needed: `:latest` only moves on a v* tag
-# (release.yml). Other scan findings need their own investigation.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
+# Distroless Debian 13 (nonroot, glibc) without OpenSSL: the binary links glibc
+# and libgcc_s, and its TLS is aws-lc, compiled in. The `cc` variant also ships
+# libssl, libstdc++, libgomp, zlib and zstd, which nothing here loads and the
+# weekly Trivy scan (weekly.yml) reports on: an earlier pin of it failed on
+# libssl3t64 3.5.9-1~deb13u1 and libc6 2.41-12+deb13u5 (HIGH CVE-2026-136270,
+# CVE-2026-107494, CVE-2026-124709). Bump both digests together, so that
+# libgcc_s matches its glibc. A finding on `:latest` that this pin already
+# fixes needs a release: `:latest` only moves on a v* tag (release.yml).
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
+# To /usr/lib, which the loader searches on every architecture, and with its
+# package record, or a scanner would not know the library is there.
+COPY --from=cc /usr/lib/*-linux-gnu/libgcc_s.so.1 /usr/lib/
+COPY --from=cc /var/lib/dpkg/status.d/libgcc-s1* /var/lib/dpkg/status.d/
 WORKDIR /app
 
 COPY --from=builder /src/target/release/db-mcp-gateway /usr/local/bin/db-mcp-gateway

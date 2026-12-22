@@ -11,8 +11,8 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 # result NAME VERDICT MEDIAN LOW — the fields of a paired result load_gate.sh
 # reads, with one figure of that ratio.
 result() {
-  jq -n --arg verdict "$2" --argjson median "$3" --argjson low "$4" '{
-    environment: {cpu_model: "test cpu", git_commit: "aaaaaaaaaa"},
+  jq -n --arg run "$1" --arg verdict "$2" --argjson median "$3" --argjson low "$4" '{
+    run_id: $run, environment: {cpu_model: "test cpu", git_commit: "aaaaaaaaaa", git_dirty: false},
     reference: "bbbbbbbbbb", verdict: $verdict, rounds: 100, noise_floor: 1.05, limit: 1.15,
     effective_config: {backend: "postgres", concurrency: 8, requests_per_phase: 2000, warmup: 200,
       row_limit_per_shape: [{shape: "point_lookup", limit: 10}], direct_target_host: "localhost:5434"},
@@ -32,14 +32,12 @@ result creeping1 pass 1.04 1.02
 result creeping2 pass 1.03 1.01
 result slow1 regressed 1.5 1.4
 result slow2 regressed 1.6 1.5
-# amend NAME FROM FILTER — a result that differs from FROM only as FILTER says.
-amend() { jq "$3" "$tmp/$2.json" > "$tmp/$1.json"; }
+# amend NAME FROM FILTER — another run, which differs from FROM only as FILTER says.
+amend() { jq --arg run "$1" "$3 | .run_id = \$run" "$tmp/$2.json" > "$tmp/$1.json"; }
 amend memory ok1 '.verdict = "regressed" | .peak_rss.verdict = "regressed" | .peak_rss.ratio = 1.31'
 amend failing ok1 '.verdict = "regressed" | .shapes[0] |= (.candidate_errors = 3 | .first_error = "candidate: refused")'
 amend dead ok1 '.verdict = "regressed" | .shapes[0] |= (.candidate_errors = 200 | .rounds = []
   | .comparisons[] |= (.reference_ms = null | .candidate_ms = null | .ratio = null | .verdict = "inconclusive"))
-  | .peak_rss |= (.candidate_bytes = null | .ratio = null | .verdict = "regressed")'
-amend not_started ok1 '.verdict = "regressed" | .shapes = [] | .candidate_down = "exited during boot"
   | .peak_rss |= (.candidate_bytes = null | .ratio = null | .verdict = "regressed")'
 amend cut_off ok1 '.verdict = "inconclusive" | .shapes[0] |= (.planned_rounds = 100 | .rounds = [1, 2]
   | .comparisons[].verdict = "inconclusive")'
@@ -70,7 +68,6 @@ expect 1 'load gate: REGRESSION*' slow1 slow2 ok1
 expect 1 'load gate: REGRESSION*' slow1 slow2 gone
 expect 1 'load gate: REGRESSION*' slow1
 expect 1 'load gate: REGRESSION*' dead failing ok1
-expect 1 'load gate: REGRESSION*' not_started slow1 ok1
 expect 1 'load gate: NO VERDICT*' ok1 noisy1 noisy2
 expect 1 'load gate: NO VERDICT*' ok1 slow1 noisy1
 expect 1 'load gate: NO VERDICT*' ok1 no_baseline1 no_baseline2
@@ -93,7 +90,6 @@ names 'more memory on 1 of 3 runner(s): peak RSS: 1.31x' ok1 ok2 memory
 names 'failed requests on 1 of 3 runner(s): point_lookup, 1 caller(s): 3' ok1 ok2 failing
 names 'failed requests on 1 of 3 runner(s): point_lookup, 1 caller(s): 200
 more memory on 1 of 3 runner(s): peak RSS: process gone' ok1 ok2 dead
-names 'did not start on 1 of 3 runner(s): exited during boot' ok1 ok2 not_started
 # Without a baseline a ratio is no slowdown, however large.
 expect 0 "$plain" ok1 ok2 no_baseline1
 expect 0 "$plain" ok1 cut_off elsewhere
@@ -119,10 +115,16 @@ for other in '.environment.git_commit = "c"' '.reference = "c"' '.rounds = 50' '
   amend other2 ok2 "$other"
   refused 'do not compare the same commits under the same load' other1 other2 slow1
 done
-# Nor does one pass that is given twice, by its name or as a copy.
-cp "$tmp/ok1.json" "$tmp/copy.json"
-refused 'are the same run' ok1 ok1 slow1
-refused 'are the same run' ok1 slow1 copy
+# Nor does one pass that is given twice, by its name or as a copy, reformatted.
+jq -c . "$tmp/ok1.json" > "$tmp/copy.json"
+refused 'the same run is given more than once: ok1' ok1 ok1 slow1
+refused 'the same run is given more than once: ok1' ok1 slow1 copy
+# Nor do two passes of something that was never committed, or may not have been.
+for dirty in '.environment.git_dirty = true' 'del(.environment.git_dirty)'; do
+  amend dirty1 ok1 "$dirty"
+  amend dirty2 ok2 "$dirty"
+  refused 'did not call clean' dirty1 dirty2 slow1
+done
 
 # A result without a verdict (an overhead run, a format change) is refused.
 echo '{"environment":{"cpu_model":"x","git_commit":"a"},"reference":"b","shapes":[],"peak_rss":{"reference_bytes":1,"candidate_bytes":1}}' > "$tmp/odd.json"

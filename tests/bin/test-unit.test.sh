@@ -107,16 +107,28 @@ db() {
   (cd "$work/repo" && env -i PATH="$work/tools" CALLS="$work/calls" "${slot[@]}" bash bin/test "$@") > "$work/output" 2>&1
 }
 # The containers a slot run reaches are the checkout's, so its compose file is
-# too: HEAD's copy in the slot would recreate them, and the checkout again.
+# too, and none that exists is recreated: not for another port in this shell,
+# nor for an edit of that file.
 slot=(DBMCP_SNAPSHOT_SLOT=me DBMCP_COMPOSE_FILE=/checkout/docker-compose.dev.yml)
 db --test it_db a:: b:: --no-fail-fast -- --nocapture || fail "bin/test in a slot failed: $(<"$work/output")"
 [[ $(grep -vE '^docker (info|compose -f /checkout/docker-compose.dev.yml version)' "$work/calls") == "cargo nextest run --no-run --all-features --test it_db
-docker compose -f /checkout/docker-compose.dev.yml up -d --wait
+docker compose -f /checkout/docker-compose.dev.yml up -d --wait --no-recreate
 cargo nextest run --all-features --test it_db a:: b:: --no-fail-fast -- --nocapture" ]] || fail "slot calls: $(<"$work/calls")"
+# Whatever changes the build is in both, or the second compiles under the lock.
+selectors='--target t --config c=1 --target-dir d -p db-mcp-gateway'
+# shellcheck disable=SC2086
+db --test it_db a:: $selectors --retries 2 || fail 'bin/test with build selectors failed'
+[[ $(grep '^cargo' "$work/calls") == "cargo nextest run --no-run --all-features --test it_db $selectors
+cargo nextest run --all-features --test it_db a:: $selectors --retries 2" ]] || fail "build selectors: $(<"$work/calls")"
+rm "$work/tools/cargo-nextest"
+db --test it_db a:: b:: --profile p || fail 'bin/test in a slot without nextest failed'
+[[ $(grep '^cargo' "$work/calls") == 'cargo test --no-run --all-features --test it_db --profile p -- a:: b::
+cargo test --all-features --test it_db --profile p -- a:: b::' ]] || fail "cargo test build: $(<"$work/calls")"
+ln -s cargo "$work/tools/cargo-nextest"
 slot=(A=b)
 db --test it_db a:: || fail 'bin/test failed'
 ! grep -q -- --no-run "$work/calls" || fail 'the shared checkout builds twice'
-grep -qxF 'docker compose -f docker-compose.dev.yml up -d --wait' "$work/calls" || fail "the checkout's stack: $(<"$work/calls")"
+grep -qxF 'docker compose -f docker-compose.dev.yml up -d --wait --no-recreate' "$work/calls" || fail "the checkout's stack: $(<"$work/calls")"
 [[ $(tail -1 "$work/output") == 'bin/test: PASSED in '* ]] || fail "no verdict: $(<"$work/output")"
 
 echo 'ok: bin/test'

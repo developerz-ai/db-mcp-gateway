@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 
 use crate::audit_assertion_guard::{Item, closure, items, test_sources};
 use crate::common::env::{parse_slot, slot_database};
-use crate::common::pg_target::{TARGET_DB, TARGET_USER, read_role_sql};
 
 const SERIAL: &str = "#[serial_test::serial(world)]";
 const EXCLUSIVE: &str = "threads-required = \"num-test-threads\"";
@@ -170,11 +169,6 @@ const MAX_WIDTH: i64 = 16;
 const CONNECTIONS: &str = "max_connections=300";
 const COMMAND: &str = "command: *postgres-command\n";
 
-fn dev_stack() -> String {
-    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docker-compose.dev.yml"))
-        .expect("docker-compose.dev.yml is readable")
-}
-
 /// `(group, filter)` of the tests that share something no name keeps apart:
 /// the MySQL store's tables, listed from end to end, the Redis servers, paused
 /// and counted on, and one cluster. Each group runs one test at a time, beside
@@ -244,32 +238,12 @@ fn test_groups_bound_every_integration_test() {
             .expect(".config/nextest.toml is readable");
     let faults = group_faults(&config);
     assert!(faults.is_empty(), ".config/nextest.toml: {faults:#?}");
-    let compose = dev_stack();
+    let compose =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docker-compose.dev.yml"))
+            .expect("docker-compose.dev.yml is readable");
     assert!(
         compose.contains(CONNECTIONS) && compose.matches(COMMAND).count() == 2,
         "state-db and target-db must each start with `{CONNECTIONS}`: {MAX_WIDTH} tests at a time need it"
-    );
-}
-
-/// The role is granted before any test runs, or a test on a fresh target
-/// grants it while others drop what the grant rewrites.
-#[test]
-fn the_target_has_the_read_role_before_any_test() {
-    let compose = dev_stack()
-        .replace("$$", "$")
-        .replace("${TARGET_DB_NAME:-app}", TARGET_DB)
-        .replace("${TARGET_DB_USER:-app}", TARGET_USER);
-    let missing: Vec<String> = read_role_sql()
-        .into_iter()
-        .filter(|sql| !compose.contains(&format!("{sql};\n")))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "docker-compose.dev.yml, `target-roles`: {missing:#?}"
-    );
-    assert!(
-        compose.contains("configs: [{source: target-roles, target: /roles.sql}]"),
-        "target-db does not run `target-roles`"
     );
 }
 
@@ -375,6 +349,19 @@ fn each_slot_but_the_first_has_its_own_database() {
             Some("gateway_slot3".into())
         )
     );
+}
+
+/// Postgres cuts a name at 63 bytes, and a URL escapes what an identifier does
+/// not: a name made from the configured one was then another database's.
+#[test]
+fn a_slots_database_does_not_depend_on_the_configured_name() {
+    for name in ["n".repeat(63), "my%20state".into()] {
+        let configured = format!("postgres://gateway:s3cret@localhost:5433/{name}");
+        assert_eq!(
+            slot_database(&configured, 15).1.as_deref(),
+            Some("gateway_slot15")
+        );
+    }
 }
 
 #[test]

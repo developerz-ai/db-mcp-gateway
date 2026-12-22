@@ -23,6 +23,9 @@
 # DBMCP_NO_QUEUE=1 turns all of it off. `queue_waited` is the seconds this
 # process spent waiting, unset when it never did (bin/lib/report.sh prints it).
 
+# shellcheck source=bin/lib/report.sh
+. "${BASH_SOURCE[0]%/*}/report.sh"
+
 queue_heavy_reexec() {
   [[ ${DBMCP_NO_QUEUE:-} == 1 || -n ${DBMCP_IN_HEAVY:-} ]] && return 0
   command -v heavy >/dev/null 2>&1 || return 0
@@ -67,9 +70,11 @@ queue_lock() {
     printf 'queued: waiting for %.160s, running for %ss, %s more waiting before you (lock %s)\n' \
       "$holder" "$(queue_held_seconds "$lock")" "$(queue_waiters "$lock")" "$lock" >&2
     from=$SECONDS
-    flock "$fd"
+    # Not in the foreground: bash would act on a signal only once it has the lock.
+    report_spawn flock "$fd"
     queue_waited=$((${queue_waited:-0} + SECONDS - from))
   fi
-  printf 'pid %s: %s\n' "$$" "$what" > "$lock.holder"
+  # Every waiter prints it, and cargo's --config may carry a registry token.
+  printf 'pid %s: %s\n' "$$" "${what/--config*/--config …}" > "$lock.holder"
   export DBMCP_QUEUE_HELD="${DBMCP_QUEUE_HELD:-} $name"
 }

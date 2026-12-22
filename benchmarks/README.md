@@ -249,10 +249,10 @@ sign-test interval:
 | entirely below 1.15, the slowdown it must catch | `pass` |
 | anything else | `inconclusive`: too noisy to rule a 15% slowdown out |
 
-- A candidate that does not start although the reference does within the same
-  minute, or dies, a failed candidate request, or a peak RSS more than 20% up is
-  a regression whatever the latencies say. A request that fails in the warm-up
-  counts as well; only its latencies are left out.
+- A failed candidate request, or a peak RSS more than 20% up is a regression
+  whatever the latencies say. A request that fails in the warm-up counts as well.
+  A candidate that is not up a minute after the reference is measured all the
+  same, and fails every request. How long it takes to start is not judged.
 - A path whose failed requests have cost 60 s is not asked again, and measuring
   ends after 30 minutes: a gateway that hangs or answers seconds late ends in a
   verdict, not at the job's time limit. What is complete by then is judged. It
@@ -265,14 +265,14 @@ sign-test interval:
 - An open question at p95 is reported and does not block: the tail of one
   round is a single request. A proven p95 regression counts.
 - Three runners measure, all of them the same two commits under the same load;
-  `load_gate.sh` refuses results that differ in that, and the same result twice.
+  `load_gate.sh` refuses results that differ in that, the same run twice, and a
+  candidate built from a checkout with uncommitted changes or untracked files.
   The gate is green only when two of the three pass.
   `REGRESSION` and `NO VERDICT` are both red and say so: the second means
   measure again, not find the slow commit.
 - A green gate still says `PASS, BUT WORSE` and names what got worse when one
-  runner called a regression (latency, memory, failed requests or a gateway that
-  did not start), or two measured the same figure as slower by less than the
-  gate acts on.
+  runner called a regression (latency, memory or failed requests), or two
+  measured the same figure as slower by less than the gate acts on.
 
 **What it said about real binaries**, one run each on a shared 8-CPU host at
 load 7 to 12, `e3dccdf` against builds of the same commit that wait or lock

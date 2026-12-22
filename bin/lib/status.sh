@@ -8,7 +8,7 @@ dev_status() {
   status_stack
   status_queue
   if (( $# > 0 )); then
-    printf '\nrun, for %s path(s):\n' "$#"
+    printf '\nrun, for %s path(s), before CI runs all of its jobs on the PR:\n' "$#"
     plan_checks "$@" | sed 's/^/  /'
   else
     printf '\n%s files changed in this checkout, other agents'"'"' included. The checks for yours: bin/dev status <path>...\n' \
@@ -36,7 +36,7 @@ status_missing() {
     absent "a state DB on port ${BASH_REMATCH[2]}: STATE_DB_URL names it, STATE_DB_PORT is ${STATE_DB_PORT:-5433}. Make them agree in .env"
   fi
   free=$(df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }')
-  if (( free < 15 )); then absent "disk: ${free} GB free, a cold build needs about 5. rm -rf target/snapshot"; fi
+  if (( free < 15 )); then absent "disk: ${free} GB free, a cold build needs about 5. The next bin/snapshot-check deletes every slot unused for an hour"; fi
   if [[ $found == false ]]; then line 'missing' 'nothing'; fi
 }
 
@@ -92,9 +92,16 @@ naming_tests() {
     | sed -E 's/^(.*\.sh)$/bash \1/; s/^(.*\.py)$/python3 -I \1/' || true
 }
 
-# The checks these paths can affect, one command a line, cheapest first. A CI
-# job that bin/check leaves out (`left_out` in bin/ci) is named by its own
-# command here. A path no rule knows gets the full gate.
+# The modules of tests/it_db that name file <path> in a string: what ci.yml's
+# `changes` looks for, so that a page they read gets them there too.
+reading_modules() {
+  git grep -lF -e "$1\"" -- tests/it_db | sed -E 's,^tests/it_db/([a-z0-9_]+).*,\1::,' || true
+}
+
+# The checks worth running here for these paths, one command a line, cheapest
+# first; a path no rule knows gets the full gate. Not a copy of ci.yml's path
+# rules: CI also builds the image and checks the MSRV for any change in src/,
+# which costs many minutes and seldom says more than clippy did.
 plan_checks() {
   local path files rust=false db=false k8s=false yugabyte=false image=false manifest=false guards=false unknown=''
   local -a modules=() first=() last=()
@@ -102,6 +109,7 @@ plan_checks() {
   if (( $# > 6 )); then files='<the same paths> '; fi
   for path in "$@"; do
     path=${path#"$PWD"/}
+    mapfile -t -O "${#modules[@]}" modules < <(reading_modules "$path")
     case $path in
       tests/it_db/main.rs | tests/common/*) rust=true db=true ;;
       tests/it_db/*.rs) rust=true path=${path#tests/it_db/}; modules+=("${path%%[./]*}::") ;;

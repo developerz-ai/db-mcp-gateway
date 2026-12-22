@@ -13,47 +13,31 @@ x-check-times: &check-times
   start_interval: 1s
 
 # Both Postgres servers. nextest runs 16 tests at a time, and one that races
-# callers opens dozens of connections. Every login costs its client the password
-# hash's iterations, 4096 by default: 25 ms in a test build, more than a short
-# test's own work, and the suite logs in some thousands of times. The passwords
-# here are public, so one iteration will do.
-x-postgres-command: &postgres-command
-  ["postgres", "-c", "max_connections=300", "-c", "scram_iterations=1"]
+# callers opens dozens of connections: more than the default 100 in all.
+x-postgres-command: &postgres-command ["postgres", "-c", "max_connections=300"]
 
-# What each server runs, over TCP, once it is up and before `up` returns, on
-# every container created: a password set under an older setting is set again,
-# the same, for the cheap hash. `post_start` needs Docker Compose 2.30.
+# What Postgres runs once, as the owner, on a new volume.
 configs:
-  state-roles:
+  # A login costs its client the password hash's iterations, 4096 by default:
+  # 20 ms in a test build, a quarter of the suite's time. The passwords below
+  # are public, so one will do. Any other password keeps the hash it has.
+  cheap-login:
     content: |
-      ALTER ROLE CURRENT_USER PASSWORD :'password';
-  target-roles:
-    # The tests' read-only role too, there before the first test: a `GRANT` made
-    # while they run fails what others are dropping. Its statements are
-    # `read_role_sql` in tests/common/pg_target.rs; `$$$$` is `$$` to Postgres.
+      \getenv password POSTGRES_PASSWORD
+      SELECT 'SET scram_iterations = 1', format('ALTER ROLE CURRENT_USER PASSWORD %L', :'password')
+        WHERE :'password' IN ('gateway-dev-only', 'app-dev-only') \gexec
+  # The tests' read-only role (tests/common/pg_target.rs), there before the
+  # first test: a `GRANT` made while they run fails what others are dropping.
+  read-role:
     content: |
-      ALTER ROLE CURRENT_USER PASSWORD :'password';
-      DO $$$$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'dbmcp_test_ro') THEN CREATE ROLE dbmcp_test_ro LOGIN PASSWORD 'ro-dev-only'; END IF; END $$$$;
-      GRANT CONNECT ON DATABASE ${TARGET_DB_NAME:-app} TO dbmcp_test_ro;
-      GRANT USAGE ON SCHEMA public TO dbmcp_test_ro;
-      ALTER DEFAULT PRIVILEGES FOR ROLE ${TARGET_DB_USER:-app} IN SCHEMA public GRANT SELECT ON TABLES TO dbmcp_test_ro;
-      GRANT SELECT ON ALL TABLES IN SCHEMA public TO dbmcp_test_ro;
-      ALTER ROLE dbmcp_test_ro PASSWORD 'ro-dev-only';
-
-x-set-up-roles: &set-up-roles
-  - command:
-      - sh
-      - -euc
-      - |
-        until pg_isready -q -h 127.0.0.1 -U "$$POSTGRES_USER"; do sleep 0.2; done
-        psql -q -v ON_ERROR_STOP=1 -v password="$$POSTGRES_PASSWORD" -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f /roles.sql
+      CREATE ROLE dbmcp_test_ro LOGIN PASSWORD 'ro-dev-only';
+      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO dbmcp_test_ro;
 
 services:
   state-db:
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     command: *postgres-command
-    post_start: *set-up-roles
-    configs: [{source: state-roles, target: /roles.sql}]
+    configs: [{source: cheap-login, target: /docker-entrypoint-initdb.d/cheap-login.sql}]
     environment:
       POSTGRES_USER: ${STATE_DB_USER:-gateway}
       POSTGRES_PASSWORD: ${STATE_DB_PASSWORD:-gateway-dev-only}
@@ -68,14 +52,15 @@ services:
       - state-db-data:/var/lib/postgresql/data
     healthcheck:
       # Over TCP: while `initdb` runs, a server answers on the socket only.
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${STATE_DB_USER:-gateway}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\""]
       <<: *check-times
 
   target-db:
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     command: *postgres-command
-    post_start: *set-up-roles
-    configs: [{source: target-roles, target: /roles.sql}]
+    configs:
+      - {source: cheap-login, target: /docker-entrypoint-initdb.d/cheap-login.sql}
+      - {source: read-role, target: /docker-entrypoint-initdb.d/read-role.sql}
     environment:
       POSTGRES_USER: ${TARGET_DB_USER:-app}
       POSTGRES_PASSWORD: ${TARGET_DB_PASSWORD:-app-dev-only}
@@ -86,7 +71,7 @@ services:
     volumes:
       - target-db-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${TARGET_DB_USER:-app}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\""]
       <<: *check-times
 
   # Mysql permissions store for #59. Optional — only opened when
@@ -217,8 +202,10 @@ services:
           kill -0 "$$yb" 2>/dev/null || exit 1
           sleep 1
         done
-        bin/ysqlsh -h "$$addr" -U yugabyte -d yugabyte -v ON_ERROR_STOP=1 \
-          -v user="$$YB_APP_USER" -v pass="$$YB_APP_PASSWORD" -v db="$$YB_APP_DB" <<'SQL'
+        bin/ysqlsh -h "$$addr" -U yugabyte -d yugabyte -v ON_ERROR_STOP=1 <<'SQL'
+        \getenv user YB_APP_USER
+        \getenv pass YB_APP_PASSWORD
+        \getenv db YB_APP_DB
         SELECT format('CREATE ROLE %I SUPERUSER LOGIN PASSWORD %L', :'user', :'pass')
           WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'user') \gexec
         SELECT format('CREATE DATABASE %I OWNER %I', :'db', :'user')
@@ -242,7 +229,7 @@ services:
   # Privileged because it runs its own containerd; no volume, so every new
   # container is a fresh cluster.
   target-k3s:
-    image: rancher/k3s:v1.34.3-k3s1@sha256:71abd3a56f57884c62732e0e0d87606052cb5f8555b7db7e8e33c04570b8175c
+    image: rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956
     profiles: ["k8s"]
     privileged: true
     command: ["server", "--disable=traefik,servicelb,local-storage", "--disable-network-policy", "--disable-helm-controller", "--tls-san=127.0.0.1"]

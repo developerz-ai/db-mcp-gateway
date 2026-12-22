@@ -10,15 +10,15 @@
 # that died; it counts against the gate like any result that is not a pass.
 # All of them have to compare the same two commits under the same load, and each
 # is one run: votes on different questions, or one vote cast twice, are not a
-# majority.
+# majority. A candidate with uncommitted changes is refused: its commit does not
+# say what was measured.
 #
 # Exit 0: a majority passed. Exit 1: a majority regressed, or no majority —
 # the two print different messages, because the second means "measure again",
 # not "find the slow commit". Exit 2: the results cannot be judged together. A
-# pass still names what got worse: a gateway that did not start, failed
-# requests, memory or a figure that one runner calls a regression, or a figure
-# that at least two measured as slower by less than the gate acts on. Requires
-# jq.
+# pass still names what got worse: failed requests, memory or a figure that one
+# runner calls a regression, or a figure that at least two measured as slower by
+# less than the gate acts on. Requires jq.
 set -euo pipefail
 
 [[ $# -gt 0 ]] || { echo 'usage: load_gate.sh RESULT.json...' >&2; exit 2; }
@@ -40,13 +40,10 @@ for result in "$@"; do
     inconclusive) ;;
     *) echo "load gate: $result has no verdict" >&2; exit 2 ;;
   esac
-  # By content: no two runs measure the same samples.
-  for other in ${results[@]+"${results[@]}"}; do
-    if cmp -s "$other" "$result"; then
-      echo "load gate: $other and $result are the same run" >&2
-      exit 2
-    fi
-  done
+  if [[ $(jq .environment.git_dirty "$result") != false ]]; then
+    echo "load gate: $result measured a checkout that \`git status\` did not call clean" >&2
+    exit 2
+  fi
   results+=("$result")
   jq -r '
     def x: if . == null then "?" else (. * 100 | round / 100 | tostring) end;
@@ -55,7 +52,6 @@ for result in "$@"; do
     "",
     "| shape | callers | figure | reference | candidate | ratio | 95% interval | verdict |",
     "|---|---|---|---|---|---|---|---|",
-    (.candidate_down // empty | "| all | | start | served | \(.) | | | regressed |"),
     (.shapes[] | "| \(.shape) | \(.callers) |" as $row
       | (.comparisons[]
           | "\($row) \(.metric) | \(.reference_ms | x) ms | \(.candidate_ms | x) ms | \(.ratio.median | x) | \(.ratio.low | x) – \(.ratio.high | x) | \(.verdict)\(if .must_conclude then "" else " (advisory unless regressed)" end) |"),
@@ -68,9 +64,14 @@ for result in "$@"; do
   ' "$result"
 done
 
-# What was compared, under which load and by which thresholds; the database's
-# address is no part of that.
 if ((${#results[@]} > 0)); then
+  twice=$(jq -r .run_id "${results[@]}" | sort | uniq -d)
+  if [[ -n $twice ]]; then
+    echo "load gate: the same run is given more than once: $twice" >&2
+    exit 2
+  fi
+  # What was compared, under which load and by which thresholds; the database's
+  # address is no part of that.
   compared=$(jq -cS '{candidate: .environment.git_commit, reference, rounds, noise_floor, limit}
     + (.effective_config | del(.direct_target_host))' "${results[@]}" | sort -u)
   if [[ $compared == *$'\n'* ]]; then
@@ -89,13 +90,10 @@ if ((${#results[@]} > 0)); then
     def list(f): map(f | tostring) | join(", ");
     def ratios: list(if . == null then "process gone" else "\(. * 100 | round / 100)x" end);
     def at: "\(.shape), \(.callers) caller(s)";
-    ([.[] | .candidate_down // empty]
-      | select(length > 0)
-      | "did not start \(on): \(list(.))"),
     ([.[] | .shapes[] | select(.candidate_errors > 0) | {at: at, n: .candidate_errors}]
       | group_by(.at)[]
       | "failed requests \(on): \(.[0].at): \(list(.n))"),
-    ([.[] | select(.candidate_down == null) | .peak_rss | select(.verdict == "regressed")]
+    ([.[] | .peak_rss | select(.verdict == "regressed")]
       | select(length > 0)
       | "more memory \(on): peak RSS: \(map(.ratio) | ratios)"),
     ([.[] | .shapes[] | select(.direct_errors + .reference_errors == 0) | at as $at

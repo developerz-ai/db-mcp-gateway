@@ -130,13 +130,13 @@ pub async fn writable_adapter() -> PgAdapter {
 /// Make sure [`READ_ROLE`] is there, as the operator would create it: LOGIN,
 /// SELECT on every current and future table in `public`.
 ///
-/// `target-db` has it before any test runs ([`read_role_sql`], in
-/// docker-compose.dev.yml), because granting it later fails whatever other
+/// `target-db` has it before any test runs (docker-compose.dev.yml, checked by
+/// tests/bin/dev-postgres.test.sh), because granting it later fails whatever other
 /// tests drop or grant meanwhile ("tuple concurrently updated"). So this only
-/// looks, unless the target is another server, or YugabyteDB, whose suite runs
-/// one test at a time. There one test provisions, under an advisory lock
-/// (YugabyteDB refuses those: `0A000`, preview flag off as in production), and
-/// the others find it done.
+/// looks, unless the target is another server, an older volume, or YugabyteDB,
+/// whose suite runs one test at a time. There one test provisions, under an
+/// advisory lock (YugabyteDB refuses those: `0A000`, preview flag off as in
+/// production), and the others find it done.
 pub async fn ensure_read_role() {
     static READY: OnceCell<()> = OnceCell::const_new();
     READY
@@ -197,18 +197,7 @@ async fn provision_read_role(owner: &mut PgConnection) -> Result<(), sqlx::Error
             return Ok(());
         }
     }
-    for sql in read_role_sql() {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await
-}
-
-/// What provisions [`READ_ROLE`]. docker-compose.dev.yml runs the same
-/// statements; `it_offline::isolation_guard` fails when they differ.
-pub fn read_role_sql() -> [String; 5] {
-    [
+    for sql in [
         format!(
             "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{READ_ROLE}') \
              THEN CREATE ROLE {READ_ROLE} LOGIN PASSWORD '{READ_ROLE_PASSWORD}'; END IF; END $$"
@@ -222,7 +211,12 @@ pub fn read_role_sql() -> [String; 5] {
         // Last: from here to the commit, another test's DROP of a table this
         // rewrote fails.
         format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {READ_ROLE}"),
-    ]
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
 }
 
 /// Wait until the target runs a statement containing `marker` — read off

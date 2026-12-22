@@ -18,7 +18,7 @@ Host prerequisites — `bin/setup` checks these before it installs anything:
 
 - **Bash** and Git. On a Debian/Ubuntu host `bin/setup` installs `build-essential`, `openssl` and `curl` when missing (needs root or non-interactive `sudo`, or have an administrator install them first). On any other host it only checks that `cc`, `make`, `openssl` and `curl` are on `PATH` — install them with your package manager.
 - **Rust**, including Cargo and rustc, with the pinned toolchain and the `rustfmt` and `clippy` components from `rust-toolchain.toml`. Install through your trusted toolchain manager before setup; setup does not bootstrap Rust.
-- **Docker Engine 25+ or Docker Desktop** with **Docker Compose 2.30+** (`docker compose`). Start the daemon and ensure your user can access it without sudo before setup; setup does not install Docker.
+- **Docker Engine 25+ or Docker Desktop** with **Docker Compose 2.24+** (`docker compose`). Start the daemon and ensure your user can access it without sudo before setup; setup does not install Docker.
 - **Network access** to host package repositories, Rust dependency registries and container image registries; available local ports listed below.
 - **cargo-nextest** and **cargo-audit** — `bin/setup` installs CI's pinned versions as prebuilt binaries (`cargo binstall` when present, else nextest's release tarball; `cargo install` as the last resort). `bin/test` falls back to `cargo test` without nextest.
 - **mise** is optional: setup runs `mise install` when available and otherwise uses host tools. A failed mise install stops setup.
@@ -55,7 +55,7 @@ cp .env.example .env
 ./bin/mcp-call run_query '{"server":"local","database":"shop","sql":"select * from orders"}'
 ```
 
-`bin/setup` checks Cargo and Docker before installing missing host packages and tools, fetches Rust dependencies with `cargo fetch --locked`, and starts all six dependency services, waiting for health. Tool output goes to `target/setup.log`; a failed stage prints its message and the log's last 20 lines. The log stays local — it can hold environment values, so never paste it publicly. A service whose port is taken moves to the next free one: setup writes the new `*_PORT` to `.env` (and moves a local `STATE_DB_URL` along), which compose, the `bin/` scripts and the tests all read. A port you configured yourself stays while it is free, and no listener is stopped. Without `--hooks` it leaves your git config alone and prints how to opt in.
+`bin/setup` checks Cargo and Docker before installing missing host packages and tools, fetches Rust dependencies with `cargo fetch --locked`, and starts all six dependency services, waiting for health. Tool output goes to `target/setup.log`; a failed stage prints its message and the log's last 20 lines. The log stays local — it can hold environment values, so never paste it publicly. A service whose port is taken moves to the next free one: setup writes the new `*_PORT` to `.env` (and moves a local `STATE_DB_URL`, `TARGET_DB_URL` or `PERMISSIONS_DB_DSN` along), which compose, the `bin/` scripts and the tests all read. A port you configured yourself stays while it is free, and no listener is stopped. Without `--hooks` it leaves your git config alone and prints how to opt in.
 
 Just want to try the gateway, no Rust toolchain? `cd examples/demo && docker compose up -d --wait` runs the published image with a seeded database and a dev-only service token, then `docker compose run --rm ready` prints the `claude mcp add` line.
 
@@ -102,7 +102,7 @@ Neither is the Kubernetes cluster (k3s, ~0.7 GiB RAM), behind the profile `k8s`:
 | `pre-commit` | `cargo fmt --check`, `bin/secret-scan --staged` (CI's scan, on what you stage; no path is exempt), shellcheck on staged scripts when installed | seconds |
 | `pre-push` | `cargo clippy --all-targets --all-features -D warnings`, `bin/test --unit` | minutes |
 
-The full gate — integration tests against the dev stack, audit, docs — is `bin/check`, run on demand. CI runs those jobs and more on every PR ([matrix](#local-quality-gate-matrix)). Fix a failing hook rather than skipping it.
+The full gate — integration tests against the dev stack, audit, docs — is `bin/check`, run on demand. CI runs those jobs and more ([matrix](#local-quality-gate-matrix)), except on a docs-only PR: that gets the Rust tests that need no database, and the full suite only when a database test reads a changed page. `bin/dev status <path>...` names the checks your files need. Fix a failing hook rather than skipping it.
 
 **bacon** (`cargo install --locked bacon`): `bacon` re-runs clippy on save; `bacon unit` the Docker-free tests, `bacon test` the full suite (dev stack up), `bacon run` the gateway via `bin/run`. Jobs live in [`bacon.toml`](bacon.toml). bacon calls cargo directly, outside the queue: use it on a box of your own.
 

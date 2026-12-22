@@ -3,10 +3,11 @@
 # bin/setup only: every other script keeps the ports .env names.
 
 # The services bin/setup starts: compose service, container port, the .env
-# variable docker-compose.dev.yml reads its host port from, that file's default.
-DBMCP_STACK_PORTS='state-db 5432 STATE_DB_PORT 5433
-target-db 5432 TARGET_DB_PORT 5434
-permissions-mysql 3306 PERMISSIONS_MYSQL_PORT 3307
+# variable docker-compose.dev.yml reads its host port from, that file's default,
+# and the URL the tests or bin/run read before that variable.
+DBMCP_STACK_PORTS='state-db 5432 STATE_DB_PORT 5433 STATE_DB_URL
+target-db 5432 TARGET_DB_PORT 5434 TARGET_DB_URL
+permissions-mysql 3306 PERMISSIONS_MYSQL_PORT 3307 PERMISSIONS_DB_DSN
 target-mongo 27017 TARGET_MONGO_PORT 27018
 target-redis 6379 TARGET_REDIS_PORT 6380
 target-dragonfly 6379 TARGET_DRAGONFLY_PORT 6381'
@@ -83,10 +84,10 @@ __dbmcp_persisted_port() {
   [[ -z $value ]] || printf '%s\n' "$value"
 }
 
-# Set variable $1 to $2 in .env. A STATE_DB_URL on this host at the state DB's
-# previous port $3 moves with it: the tests and bin/run read the URL first.
+# Set variable $1 to $2 in .env. A URL in variable $4 that names this host at the
+# service's previous port $3 moves with it.
 __dbmcp_write_env_port() {
-  local name=$1 port=$2 previous=$3 env_tmp env_mode='' line found=0
+  local name=$1 port=$2 previous=$3 url=$4 env_tmp env_mode='' line found=0
   [[ ! -L .env ]] || { echo 'refusing symlinked .env' >&2; return 1; }
   env_tmp=$(mktemp ".env.tmp.XXXXXX") || return 1
   if [[ -e .env ]]; then
@@ -99,7 +100,7 @@ __dbmcp_write_env_port() {
         (( ! found )) || continue
         line=$name=$port
         found=1
-      elif [[ $name == STATE_DB_PORT && $line =~ ^(STATE_DB_URL=.*@(localhost|127\.0\.0\.1):)$previous(/.*)?$ ]]; then
+      elif [[ -n $url && $line =~ ^($url=.*@(localhost|127\.0\.0\.1):)$previous(/.*)?$ ]]; then
         line=${BASH_REMATCH[1]}$port${BASH_REMATCH[3]}
       fi
       if [[ -n $line || -n $contents ]]; then
@@ -123,18 +124,21 @@ __dbmcp_write_env_port() {
 # stopped and no container recreated.
 reserve_ports() {
   local compose=(docker compose -f "${DBMCP_COMPOSE_FILE:-docker-compose.dev.yml}")
-  local running service inner name default persisted wanted port status reserved=$DBMCP_PROFILE_PORTS
+  local running service inner name default url persisted wanted port status
+  # Space-separated, with a space at both ends. `assigned`: settled below, though
+  # nothing listens there until compose starts.
+  local reserved=" $DBMCP_PROFILE_PORTS " assigned=' '
   running=$("${compose[@]}" ps --status running --services) || return 1
-  while read -r service inner name default; do
+  while read -r service inner name default url; do
     [[ -z ${!name:-} ]] || __dbmcp_validate_port "${!name}" >/dev/null || {
       echo "  $name is not a port number" >&2
       return 1
     }
     persisted=$(__dbmcp_persisted_port "$name") || return 1
-    reserved+=" $default $persisted"
+    reserved+="$default $persisted "
   done <<< "$DBMCP_STACK_PORTS"
   # fd 3: docker must not eat the list from stdin.
-  while read -r service inner name default <&3; do
+  while read -r service inner name default url <&3; do
     persisted=$(__dbmcp_persisted_port "$name") || return 1
     wanted=${!name:-${persisted:-$default}}
     if grep -qx "$service" <<< "$running"; then
@@ -144,19 +148,22 @@ reserve_ports() {
       [[ $port == "$default" ]] || echo "  keeping $service port $port (held by the running dev stack)" >&2
     else
       port=$wanted
-      status=0
-      check_port_available "$port" || status=$?
+      status=1
+      if [[ $assigned != *" $port "* ]]; then
+        status=0
+        check_port_available "$port" || status=$?
+      fi
       case $status in
         0) ;;
         1) echo "  $service: port $port occupied, finding alternative..." >&2
-           port=$(find_free_port "$default" "${reserved/" $default"/}") || return 1
+           port=$(find_free_port "$default" "${reserved/" $default "/ }$assigned") || return 1
            echo "  $service: using port $port ($name in .env)" >&2 ;;
         *) return "$status" ;;
       esac
     fi
-    reserved+=" $port"
+    assigned+="$port "
     if [[ $port != "$persisted" ]]; then
-      __dbmcp_write_env_port "$name" "$port" "${persisted:-$default}" || return 1
+      __dbmcp_write_env_port "$name" "$port" "${persisted:-$default}" "$url" || return 1
     fi
     export "$name=$port"
   done 3<<< "$DBMCP_STACK_PORTS"

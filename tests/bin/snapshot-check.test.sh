@@ -17,8 +17,15 @@ repo=$work/repo
 mkdir -p "$repo/bin" "$repo/src/sub" "$work/tools"
 cp bin/snapshot-check "$repo/bin/"
 cp -r bin/lib "$repo/bin/"
-printf '#!/usr/bin/env bash\n{ printf "%%s %%s\\n" "${0##*/}" "$*"; echo "cwd=$PWD target=$CARGO_TARGET_DIR"; } >> "$CALLS"\n' \
-  > "$work/tools/cargo"
+# Like cargo, it leaves a dep-info file naming what it compiled: every .rs file
+# but $UNCOMPILED.
+cat > "$work/tools/cargo" <<'CARGO'
+#!/usr/bin/env bash
+{ printf '%s %s\n' "${0##*/}" "$*"; echo "cwd=$PWD target=$CARGO_TARGET_DIR"; } >> "$CALLS"
+out=$CARGO_TARGET_DIR/debug/build/db-mcp-gateway/x/out
+mkdir -p "$out"
+find src tests -name '*.rs' 2> /dev/null | grep -vxF "${UNCOMPILED:-none}" | sed 's/$/:/' > "$out/lib.d"
+CARGO
 chmod +x "$work/tools/cargo"
 
 git_() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid "$@"; }
@@ -101,21 +108,39 @@ for paths in tests/it_db/mine.rs 'tests/it_db/mine.rs tests/it_db/main.rs'; do
   [[ $(modules) == 'common;mine;old;' ]] || fail "main.rs for '$paths': $(modules)"
   ! grep -qF "add 'mod" "$work/out" || fail 'asked for a mod line that is there'
 done
+# Listed with a change of its own, the root is what is graded: a module whose
+# line is gone stays out though its file is still there.
+sed -i '/^mod old;/d' "$repo/tests/it_db/main.rs"
+snap --slot n tests/it_db/main.rs -- true || fail "a listed root failed: $(<"$work/out")"
+[[ $(modules) == 'common;' ]] || fail "the removed line came back: $(modules)"
+! grep -qF "add 'mod" "$work/out" || fail 'asked for the line that was removed'
 echo new > "$repo/tests/it_db/orphan.rs"
 snap --slot n tests/it_db/orphan.rs -- true || fail 'orphan module failed'
 grep -qF "add 'mod orphan;' to tests/it_db/main.rs" "$work/out" || fail "missing mod line not reported: $(<"$work/out")"
 snap --slot n src/new.rs -- true && [[ $(modules) == 'common;old;' ]] || fail 'main.rs changed for a run that lists no test'
 
 # A listed file no target compiled is not a pass.
-deps=$repo/target/snapshot/n/target/debug/build/db-mcp-gateway/x/out
-mkdir -p "$deps"; echo 'lib.rmeta: src/mine.rs src/theirs.rs' > "$deps/lib.d"
 snap --slot n src/mine.rs || fail "a compiled file was refused: $(<"$work/out")"
-mkdir -p "$repo/tests/common"; echo shared > "$repo/tests/common/shared.rs"
-echo 'it_db: tests/it_db/../common/shared.rs' > "$deps/it_db.d"
-snap --slot n tests/common/shared.rs || fail "a file compiled through its includer was refused: $(<"$work/out")"
+export UNCOMPILED=src/new.rs
 rc=0; snap --slot n src/mine.rs src/new.rs || rc=$?
 [[ $rc == 1 ]] && grep -qxF 'not compiled, so not checked: src/new.rs' "$work/out" || fail "uncompiled file passed (rc=$rc)"
 snap --slot n --lib src/new.rs || fail '--lib must only note a file it does not compile'
+# Another profile's build of the same slot proves it only while nothing it read
+# has changed since: here lib.rs, which then loses the module's line.
+other=$repo/target/snapshot/n/target/ci/build/db-mcp-gateway/y/out
+mkdir -p "$other" "$repo/tests/common"
+echo shared > "$repo/tests/common/shared.rs"; echo 'mod new;' > "$repo/src/lib.rs"
+snap --slot n src/new.rs src/lib.rs tests -- true || fail "$(<"$work/out")"
+printf 'lib.rmeta: src/lib.rs src/new.rs\n\nsrc/lib.rs:\nsrc/new.rs:\n' > "$other/lib.d"
+snap --slot n src/new.rs src/lib.rs tests || fail "a file another profile compiled was refused: $(<"$work/out")"
+sleep 0.05; : > "$repo/src/lib.rs"
+rc=0; snap --slot n src/new.rs src/lib.rs tests || rc=$?
+[[ $rc == 1 ]] && grep -qxF 'not compiled, so not checked: src/new.rs' "$work/out" || fail "an old build proved a file nothing compiles now (rc=$rc)"
+# A `#[path]` module is spelled through its includer.
+export UNCOMPILED=tests/common/shared.rs
+printf 'it_db: tests/it_db/../common/shared.rs\n\ntests/it_db/../common/shared.rs:\n' > "$other/it_db.d"
+snap --slot n tests/common/shared.rs tests/it_db || fail "a file compiled through its includer was refused: $(<"$work/out")"
+unset UNCOMPILED; rm "$repo/src/lib.rs"
 git_ rm -rq --cached tests && git_ commit -qm no-tests && rm -r "$repo/tests"
 
 # A new slot takes finished dependency units from another build directory, and

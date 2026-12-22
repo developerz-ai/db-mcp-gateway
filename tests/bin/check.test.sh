@@ -7,6 +7,8 @@
 #                grading the rest and still reaches a verdict (exit 0).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# Logs go where the caller's own setting says; here they belong in the fixture.
+unset CARGO_TARGET_DIR
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -87,7 +89,7 @@ case "$name $*" in
   'docker compose '*config*)
     # A malformed compose file is a configuration fault, not an environment one.
     exit "${COMPOSE_CONFIG_RC:-0}" ;;
-  'docker compose -f docker-compose.dev.yml up -d --wait')
+  'docker compose -f docker-compose.dev.yml up -d --wait --no-recreate')
     [[ "$name $*" != "${FAIL_AT:-}" ]] || exit 42
     touch "$CALLS.ready" ;;
   'cargo test '*|'cargo nextest '*)
@@ -179,7 +181,7 @@ for call in \
   'cargo clippy --profile ci --all-targets --all-features -- -D warnings' \
   'cargo clippy --profile ci --all-features -- -D warnings -C debug-assertions=off' \
   'cargo tree -e features -i regex-syntax -e no-dev' \
-  'docker compose -f docker-compose.dev.yml up -d --wait' \
+  'docker compose -f docker-compose.dev.yml up -d --wait --no-recreate' \
   'cargo test --all-targets --all-features' \
   'cargo audit' \
   'bin/secret-scan ' \
@@ -273,7 +275,7 @@ rc=0; wait "$gate" || rc=$?
 ! kill -0 "$(<"$work/calls.lint")" 2>/dev/null || { kill -KILL "$(<"$work/calls.lint")"; echo 'FAIL: the job outlived the stopped gate'; exit 1; }
 # An unavailable resource keeps 75 and says the change was not graded.
 fixture
-run_gate 75 DBMCP_VERBOSE= FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait'
+run_gate 75 DBMCP_VERBOSE= FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait --no-recreate'
 assert_output 'Required prerequisite unavailable: dev stack'
 [[ $(tail -1 "$work/output") == 'bin/ci: NOT RUN (exit 75) in '* ]] || { echo 'FAIL: 75 reported as red'; exit 1; }
 
@@ -354,7 +356,7 @@ fixture
 run_gate 1 SECRET_SCAN_RC=2
 assert_output 'secret scan tooling failure (rc=2) — cannot read as clean (fail-closed, #190)'
 fixture
-run_gate 75 FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait'
+run_gate 75 FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait --no-recreate'
 not_called 'cargo test --all-targets --all-features'
 not_called 'cargo audit'
 # The 75 names the unreachable resource instead of one generic message.
@@ -368,7 +370,7 @@ not_output 'target-db'
 fixture
 rc=0
 (cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" \
-  FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait' COMPOSE_CONFIG_RC=1 \
+  FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait --no-recreate' COMPOSE_CONFIG_RC=1 \
   bash bin/test) > "$work/output" 2>&1 || rc=$?
 [[ $rc == 1 ]] || { echo "FAIL: a malformed compose file must keep its own status, got $rc"; exit 1; }
 assert_output 'docker compose configuration is invalid'

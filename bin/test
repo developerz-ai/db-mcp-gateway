@@ -78,26 +78,27 @@ run_tests() {
   report_run cargo test "${test_args[@]}"
 }
 
-# Compile what `run_tests "$@"` will run. Only options that choose what is built
-# pass; a filter or a runner option may not go with --no-run, and one left out
-# costs a rebuild in the run, never a wrong result.
+# Compile what `run_tests "$@"` will run. `cargo test --no-run` takes it as it
+# is. nextest refuses its runner options there, so only those that choose what
+# is built pass; one left out costs a rebuild in the run, never a wrong result.
 build_tests() {
+  if ! command -v cargo-nextest >/dev/null 2>&1; then
+    cargo_test_args "$@"
+    report_run cargo test --no-run "${test_args[@]}"
+    return
+  fi
   local -a build=()
   while (( $# > 0 )); do
     case "$1" in
       --) break ;;
-      --test|--bin|--example|--bench|-F|--features|--cargo-profile)
+      --test|--bin|--example|--bench|-F|--features|--cargo-profile|--target|--target-dir|--config|-p|--package)
         build+=("$1" "${@:2:1}"); shift ;;
-      --test=*|--bin=*|--example=*|--bench=*|--features=*|--cargo-profile=*|--all-targets|--all-features|--lib|--bins|--tests|--examples|--benches|--release)
+      --test=*|--bin=*|--example=*|--bench=*|--features=*|--cargo-profile=*|--target=*|--target-dir=*|--config=*|--package=*|--all-targets|--all-features|--lib|--bins|--tests|--examples|--benches|--release)
         build+=("$1") ;;
     esac
     shift || true
   done
-  if command -v cargo-nextest >/dev/null 2>&1; then
-    report_run cargo nextest run --no-run "${build[@]}"
-  else
-    report_run cargo test --no-run "${build[@]}"
-  fi
+  report_run cargo nextest run --no-run "${build[@]}"
 }
 
 if [[ ${1:-} == --unit ]]; then
@@ -116,7 +117,7 @@ report_begin bin/test
 queue_lock heavy "bin/test $*"
 
 # In a snapshot slot, the checkout's file (bin/snapshot-check): the containers
-# are shared, and another version of it would recreate them.
+# are shared, so one that is missing starts as the checkout has it.
 compose=(docker compose -f "${DBMCP_COMPOSE_FILE:-docker-compose.dev.yml}")
 
 unavailable() { echo "Required prerequisite unavailable: $*" >&2; exit 75; }
@@ -173,10 +174,12 @@ if [[ -n ${DBMCP_SNAPSHOT_SLOT:-} ]]; then
 fi
 queue_lock db "bin/test $*"
 
-# A running state DB alone does not imply the other integration stores are ready.
-# Compose up is idempotent and waits for every service's healthcheck.
+# A running state DB alone does not imply the other integration stores are ready:
+# start what is missing and wait for every service's healthcheck. What exists is
+# left as it is. Someone may be on it, and this environment's ports, or a newer
+# compose file, would replace it: that is for `bin/dev up`.
 up_rc=0
-report_run "${compose[@]}" up -d --wait || up_rc=$?
+report_run "${compose[@]}" up -d --wait --no-recreate || up_rc=$?
 if (( up_rc != 0 )); then
   # The daemon may have died while the stack came up: that is a resource fault.
   if ! docker info >/dev/null 2>&1; then
@@ -203,16 +206,6 @@ if (( up_rc != 0 )); then
   # own status instead of calling it an environment fault.
   echo "docker compose up -d --wait failed (rc=$up_rc) without an unhealthy service" >&2
   exit "$up_rc"
-fi
-
-# An interrupted run leaves its scratch objects behind. With the lock held
-# nobody else's test is running, so they are all dead; without it, leave them.
-if [[ " ${DBMCP_QUEUE_HELD:-} " == *' db '* ]]; then
-  for service in state-db target-db; do
-    swept=$("${compose[@]}" exec -T "$service" sh < bin/lib/sweep-scratch.sh) \
-      || { echo "could not drop what earlier test runs left in $service" >&2; exit 75; }
-    [[ -z $swept ]] || echo "→ dropped $(wc -l <<<"$swept") leftovers of interrupted test runs from $service"
-  done
 fi
 
 run_tests "${targets[@]}" --all-features "$@"

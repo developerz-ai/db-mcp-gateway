@@ -40,7 +40,7 @@ command -v cargo-nextest >/dev/null 2>&1 || unavailable 'cargo-nextest'
 # volume, and with it a dead node whose pods still read "Running". Asked for k3s
 # alone: with that flag compose recreates every service named, the shared state
 # DB included.
-if ! report_run "${compose[@]}" up -d --wait state-db \
+if ! report_run "${compose[@]}" up -d --wait --no-recreate state-db \
     || ! report_run "${compose[@]}" up -d --wait --renew-anon-volumes target-k3s; then
   "${compose[@]}" config --quiet >/dev/null || {
     echo 'docker compose configuration is invalid; not an environment fault' >&2
