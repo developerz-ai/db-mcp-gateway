@@ -4,14 +4,16 @@
 //! [`StoreError::Backend`], never with its `sqlx::Error` (the DSN rule).
 
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use super::pending_flows::{
     CONSENT_TTL, FLOW_TTL, PENDING_CONSENTS_MAX_SIZE, PENDING_CONSENTS_PER_SUBJECT,
     PENDING_FLOWS_MAX_SIZE, PendingConsent,
 };
 use super::{ClientName, GrantIdentity, OAuthBridge, StoreError};
+use crate::auth::state_deadline::{bounded, bounded_sweep};
 use crate::state::oauth::{self as db, ConsentCaps, ConsentRow, NewConsent};
+use crate::state::ping;
 
 /// The `bridge` column. Its own type so the stored shape is explicit and
 /// `OAuthBridge` carries no serde surface.
@@ -63,13 +65,13 @@ pub(super) async fn insert(
     bridge: Option<&OAuthBridge>,
 ) -> Result<(), StoreError> {
     let bridge = bridge.map(bridge_to_json).transpose()?;
-    db::insert_flow(
+    bounded(db::insert_flow(
         pool,
         state_hash,
         bridge.as_ref(),
         FLOW_TTL,
         PENDING_FLOWS_MAX_SIZE as i64,
-    )
+    ))
     .await
     .map_err(|_| backend_error("insert flow"))
 }
@@ -78,7 +80,7 @@ pub(super) async fn take(
     pool: &PgPool,
     state_hash: &[u8; 32],
 ) -> Result<Option<Option<OAuthBridge>>, StoreError> {
-    let taken = db::take_flow(pool, state_hash)
+    let taken = bounded(db::take_flow(pool, state_hash))
         .await
         .map_err(|_| backend_error("take flow"))?;
     match taken {
@@ -111,14 +113,61 @@ pub(super) async fn insert_consent(
         db::insert_consent(&mut tx, &row, CONSENT_TTL, caps).await?;
         tx.commit().await
     };
-    write.await.map_err(|_| backend_error("insert consent"))
+    bounded(write)
+        .await
+        .map_err(|_| backend_error("insert consent"))
+}
+
+pub(super) async fn find_consent(
+    pool: &PgPool,
+    consent_hash: &[u8; 32],
+) -> Result<Option<PendingConsent>, StoreError> {
+    let read = async {
+        let mut conn = pool.acquire().await?;
+        // A consent that a standby has not heard of yet is not an answered one.
+        ping(&mut conn).await?;
+        sqlx::query_as::<_, ConsentRow>(
+            "SELECT csrf_hash, user_sub, email, groups, bridge FROM oauth_pending_consents \
+             WHERE consent_hash = $1 AND expires_at > now()",
+        )
+        .bind(consent_hash.as_slice())
+        .fetch_optional(&mut *conn)
+        .await
+    };
+    let found = bounded(read)
+        .await
+        .map_err(|_: sqlx::Error| backend_error("read consent"))?;
+    found.map(consent_from_row).transpose()
+}
+
+/// Under the subject lock a revoke of `sub` takes, so it has either deleted
+/// the consent by now, or finds the code of `code_hash` when this has ended.
+pub(super) async fn spend_consent(
+    pool: &PgPool,
+    sub: &str,
+    consent_hash: &[u8; 32],
+    code_hash: &[u8; 32],
+) -> Result<bool, StoreError> {
+    let spend = async {
+        let mut tx = pool.begin().await?;
+        db::lock_subject(&mut *tx, sub).await?;
+        let held = db::take_consent(&mut *tx, consent_hash).await?.is_some();
+        if !held {
+            db::take_auth_code(&mut *tx, code_hash).await?;
+        }
+        tx.commit().await?;
+        Ok(held)
+    };
+    bounded(spend)
+        .await
+        .map_err(|_: sqlx::Error| backend_error("spend consent"))
 }
 
 pub(super) async fn take_consent(
     pool: &PgPool,
     consent_hash: &[u8; 32],
 ) -> Result<Option<PendingConsent>, StoreError> {
-    let taken = db::take_consent(pool, consent_hash)
+    let taken = bounded(db::take_consent(pool, consent_hash))
         .await
         .map_err(|_| backend_error("take consent"))?;
     let Some(row) = taken else {
@@ -142,12 +191,29 @@ fn consent_from_row(row: ConsentRow) -> Result<PendingConsent, StoreError> {
 }
 
 pub(super) async fn gc_expired(pool: &PgPool) -> u64 {
-    db::delete_expired_login_flows(pool)
+    bounded_sweep(db::delete_expired_login_flows(pool))
         .await
         .unwrap_or_else(|_| {
             backend_error("GC");
             0
         })
+}
+
+/// Drop every login of `sub` that is past its IdP leg but holds no session
+/// yet: consents awaiting a decision and authorization codes not redeemed. A
+/// login still at the IdP names no subject; the IdP decides that one.
+pub(in crate::auth) async fn delete_logins_in_progress(
+    conn: &mut PgConnection,
+    sub: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH consents AS (DELETE FROM oauth_pending_consents WHERE user_sub = $1) \
+         DELETE FROM oauth_auth_codes WHERE user_sub = $1",
+    )
+    .bind(sub)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Logs the failed operation and yields [`StoreError::Backend`]. Deliberately

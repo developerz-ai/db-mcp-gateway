@@ -6,6 +6,7 @@ use serde_json::Value as JsonValue;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use super::super::super::stall;
 use super::super::{GrantAction, GrantTarget, LiveGrant, Page, PermissionsGrant, RepoError};
 use super::rows::{GRANT_COLUMNS, grant_from_row, live_grant_from_row};
 
@@ -54,18 +55,20 @@ pub(super) async fn live_grants_for_sub(
     pool: &PgPool,
     user_sub: &str,
 ) -> Result<Vec<LiveGrant>, RepoError> {
-    let rows = sqlx::query(
-        "SELECT g.id, COALESCE(g.server, d.server) AS server, d.db_name, g.action, \
-                g.constraints, g.expires_at \
-         FROM permissions_grants g \
-         JOIN permissions_users u ON u.id = g.user_id \
-         LEFT JOIN permissions_databases d ON d.id = g.database_id AND d.deleted_at IS NULL \
-         WHERE u.user_sub = $1 AND u.deleted_at IS NULL AND g.revoked_at IS NULL \
-           AND (g.db_name_wildcard OR d.id IS NOT NULL) \
-         ORDER BY g.created_at, g.id",
-    )
-    .bind(user_sub)
-    .fetch_all(pool)
+    let rows = stall::read(pool, || {
+        sqlx::query(
+            "SELECT g.id, COALESCE(g.server, d.server) AS server, d.db_name, g.action, \
+                    g.constraints, g.expires_at \
+             FROM permissions_grants g \
+             JOIN permissions_users u ON u.id = g.user_id \
+             LEFT JOIN permissions_databases d ON d.id = g.database_id AND d.deleted_at IS NULL \
+             WHERE u.user_sub = $1 AND u.deleted_at IS NULL AND g.revoked_at IS NULL \
+               AND (g.db_name_wildcard OR d.id IS NOT NULL) \
+             ORDER BY g.created_at, g.id",
+        )
+        .bind(user_sub)
+        .fetch_all(pool)
+    })
     .await?;
     rows.iter().map(live_grant_from_row).collect()
 }

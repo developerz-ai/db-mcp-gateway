@@ -13,7 +13,7 @@ use super::super::app_state::OAuthState;
 use super::helpers::{form_rejected, oauth_error, random_token};
 use super::resource;
 use super::urls::MCP_SCOPE;
-use crate::auth::oauth::{AuthCode, AuthFacade, IssuedTokens, MintError, Refreshed, StoreError};
+use crate::auth::oauth::{AuthCode, AuthFacade, IssuedTokens, Refreshed, StoreError};
 
 #[derive(Deserialize)]
 pub struct TokenForm {
@@ -86,57 +86,17 @@ async fn token_authorization_code(state: &OAuthState, form: TokenForm) -> Respon
         );
     };
 
-    // One-time: take() removes the code so a replay finds nothing, and every
-    // refusal below for what the client sent leaves it consumed.
-    let entry = match auth.codes.take(code).await {
+    let entry = match auth.codes.find(code).await {
         Ok(Some(entry)) => entry,
-        Ok(None) => {
-            return oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_grant",
-                "authorization code is invalid or expired",
-            );
-        }
+        Ok(None) => return code_refused(),
         Err(_) => return state_unavailable(),
     };
-
-    // client_id, when sent, must match the registrant (RFC 6749 §3.2.1).
-    // Public clients aren't authenticated by secret, but binding the code to
-    // its originating client_id prevents cross-client code-injection.
-    if let Some(sent) = form.client_id.as_deref()
-        && sent != entry.client_id
-    {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "client_id mismatch",
-        );
-    }
-
-    // redirect_uri is required on code redemption and must exactly match the
-    // authorize-time value (OAuth 2.1 §4.1.3): `/authorize` always binds a
-    // redirect_uri to the code, so omitting it here can't be legitimate.
-    let Some(sent) = form.redirect_uri.as_deref() else {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "redirect_uri is required",
-        );
-    };
-    if sent != entry.redirect_uri {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "redirect_uri mismatch",
-        );
-    }
-
-    if !pkce::verify(verifier, &entry.code_challenge) {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "PKCE verification failed",
-        );
+    if let Some(refusal) = mismatch(&form, verifier, &entry) {
+        // Spent all the same, so a stolen code is no use for guessing the rest.
+        return match auth.codes.take(code).await {
+            Ok(_) => refusal,
+            Err(_) => state_unavailable(),
+        };
     }
 
     // A redeemed code proves a verified IdP login used this client: only now
@@ -144,39 +104,59 @@ async fn token_authorization_code(state: &OAuthState, form: TokenForm) -> Respon
     // never leaves a session behind an error response. A registration that
     // lapsed mid-login has nothing to promote; the login still stands.
     if let Err(err) = state.client_registry.promote(&entry.client_id).await {
-        let retry = match err {
+        return match err {
             StoreError::StoreFull => issue_failed(),
             StoreError::Backend => state_unavailable(),
         };
-        return restore_code(auth, code, entry, retry).await;
     }
 
-    // Fresh authorization → fresh session + refresh-token chain. The identity
-    // is cloned so a failed mint can hand the code back.
-    match auth
-        .issue_tokens(entry.identity.clone(), random_token())
-        .await
-    {
-        Ok(issued) => token_response(Ok(issued)),
-        Err(MintError::NotMinted(err)) => {
-            // A retryable 503 with provably nothing issued, so the code —
-            // proven by PKCE to be this client's — is put back for it.
-            restore_code(auth, code, entry, token_response(Err(err))).await
-        }
-        Err(MintError::Unconfirmed) => {
-            // The grant may exist: handing the code back would let the retry
-            // mint a second one. The code stays spent; the client starts over.
-            tracing::warn!("token issuance unconfirmed; authorization code not restored");
-            oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_grant",
-                "token issuance could not be confirmed; restart authorization",
-            )
-        }
+    // The code is spent only if the grant exists, so after any failure here
+    // the retry the client is asked for finds it.
+    match auth.redeem_code(&entry, random_token()).await {
+        Ok(Some(issued)) => token_response(Ok(issued)),
+        Ok(None) => code_refused(),
+        Err(err) => token_response(Err(err)),
     }
 }
 
-/// Nothing was issued and the code is unchanged (or back): retry the request.
+fn code_refused() -> Response {
+    oauth_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_grant",
+        "authorization code is invalid or expired",
+    )
+}
+
+/// What in the request does not match the code it presents, as a refusal.
+fn mismatch(form: &TokenForm, verifier: &str, entry: &AuthCode) -> Option<Response> {
+    let refuse =
+        |error, description| Some(oauth_error(StatusCode::BAD_REQUEST, error, description));
+    // client_id, when sent, must match the registrant (RFC 6749 §3.2.1).
+    // Public clients aren't authenticated by secret, but binding the code to
+    // its originating client_id prevents cross-client code-injection.
+    if form
+        .client_id
+        .as_deref()
+        .is_some_and(|sent| sent != entry.client_id)
+    {
+        return refuse("invalid_grant", "client_id mismatch");
+    }
+    // redirect_uri is required on code redemption and must exactly match the
+    // authorize-time value (OAuth 2.1 §4.1.3): `/authorize` always binds a
+    // redirect_uri to the code, so omitting it here can't be legitimate.
+    let Some(sent) = form.redirect_uri.as_deref() else {
+        return refuse("invalid_request", "redirect_uri is required");
+    };
+    if sent != entry.redirect_uri {
+        return refuse("invalid_grant", "redirect_uri mismatch");
+    }
+    if !pkce::verify(verifier, &entry.code_challenge) {
+        return refuse("invalid_grant", "PKCE verification failed");
+    }
+    None
+}
+
+/// Nothing was issued and the code is unchanged: retry the request.
 fn issue_failed() -> Response {
     oauth_error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -194,20 +174,6 @@ fn state_unavailable() -> Response {
         "temporarily_unavailable",
         "could not reach the gateway's state database; try again",
     )
-}
-
-/// Put a provably unused code back and answer `retry`. A code that could not
-/// be put back is spent: a "try again" would only meet `invalid_grant`, so
-/// the client is told to start over instead.
-async fn restore_code(auth: &AuthFacade, code: &str, entry: AuthCode, retry: Response) -> Response {
-    match auth.codes.restore(code, entry).await {
-        Ok(()) => retry,
-        Err(_) => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "could not issue tokens; restart authorization",
-        ),
-    }
 }
 
 async fn token_refresh(auth: &AuthFacade, form: TokenForm) -> Response {

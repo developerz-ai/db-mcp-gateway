@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use super::super::stall::{READ_DEADLINE, within};
 use crate::audit::{HistoryCursor, HistoryEntry, HistoryPage, HistoryQuery, cap_history_sql};
 
 /// One history page's SQL; `$digest` is either nothing or the digest
@@ -96,7 +97,7 @@ pub async fn select_user_history(
     if let Some(digest) = digest {
         statement = statement.bind(digest);
     }
-    let rows = statement.fetch_all(pool).await?;
+    let rows = within(READ_DEADLINE, statement.fetch_all(pool)).await?;
 
     let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
     let has_more = rows.len() > limit;

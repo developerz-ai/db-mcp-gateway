@@ -32,22 +32,24 @@
 //! Neither connection comes from a shared pool. A silently dead one cannot be
 //! closed in an orderly way: handed back to a pool it would keep its slot
 //! until TCP gives up, minutes later, and a few drops would leave the
-//! replacement or its ping without a connection.
+//! replacement or its ping without a connection. For the same reason a lost
+//! listener is cut off ([`abandon`]), never asked to `UNLISTEN` first.
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::time::Duration;
 
-use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification};
 use sqlx::{ConnectOptions as _, Executor as _, PgConnection, Postgres, Transaction};
 use tokio::time::{Instant, Interval, MissedTickBehavior, timeout};
 
 use super::super::{PermissionsChange, RepoError};
+use super::subscription::{abandon, subscribe};
 
-const CHANNEL: &str = "dbmcp_permissions";
+pub(super) const CHANNEL: &str = "dbmcp_permissions";
 /// Separate from [`CHANNEL`] so a replica that predates the ping never
 /// decodes one as a change and flushes its cache on every beat.
-const PING_CHANNEL: &str = "dbmcp_permissions_ping";
+pub(super) const PING_CHANNEL: &str = "dbmcp_permissions_ping";
 const RECONNECT_MIN: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
@@ -120,6 +122,7 @@ where
             () = drain(&mut listener, liveness, &on_change) => {}
             never = ping(&options, liveness.ping_every) => match never {},
         }
+        abandon(listener);
         lost = true;
     }
 }
@@ -164,33 +167,6 @@ where
     loop {
         ticker.tick().await;
         on_change(PermissionsChange::All).await;
-    }
-}
-
-/// Bounded by `deadline`: a connect can hang like the connection it
-/// replaces. [`PgListener`] only connects through a pool, so each gets its
-/// own, which goes away with it.
-async fn subscribe(
-    options: &PgConnectOptions,
-    deadline: Duration,
-) -> Result<PgListener, &'static str> {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .max_lifetime(None)
-        .idle_timeout(None)
-        .connect_lazy_with(options.clone());
-    let connect = async {
-        let mut listener = PgListener::connect_with(&pool).await?;
-        // The caller resubscribes on a fresh listener; one that reconnects by
-        // itself would lose notifications before the caller could flush.
-        listener.eager_reconnect(false);
-        listener.listen_all([CHANNEL, PING_CHANNEL]).await?;
-        Ok::<_, sqlx::Error>(listener)
-    };
-    match timeout(deadline, connect).await {
-        Ok(Ok(listener)) => Ok(listener),
-        Ok(Err(err)) => Err(error_kind(&err)),
-        Err(_) => Err("timeout"),
     }
 }
 
@@ -293,7 +269,7 @@ async fn send_ping(
 }
 
 /// Error class only — a sqlx `Display` can quote connection detail.
-fn error_kind(err: &sqlx::Error) -> &'static str {
+pub(super) fn error_kind(err: &sqlx::Error) -> &'static str {
     match err {
         sqlx::Error::Io(_) => "io",
         sqlx::Error::Tls(_) => "tls",

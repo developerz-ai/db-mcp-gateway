@@ -27,6 +27,7 @@ use sqlx::postgres::PgRow;
 use tokio::sync::mpsc;
 
 use crate::audit::OutcomeCode;
+use crate::state::stall::READ_DEADLINE;
 
 use super::ReadState;
 use super::error::AdminError;
@@ -146,7 +147,10 @@ async fn produce(
     let mut window = MIN_WINDOW;
     while remaining > 0 {
         let asked = remaining.min(window);
-        let batch = match fetch_batch(&pool, &q, after, asked).await {
+        // Detached: nothing else ends a read the state DB does not answer.
+        let read = fetch_batch(&pool, &q, after, asked);
+        let read = tokio::time::timeout(READ_DEADLINE, read).await;
+        let batch = match read.unwrap_or(Err(())) {
             Ok(batch) => batch,
             Err(()) => {
                 // The cause can carry row text; only the stage is logged.

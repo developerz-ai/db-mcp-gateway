@@ -60,47 +60,6 @@ pub async fn insert_auth_code_capped(
     Ok(result.rows_affected() > 0)
 }
 
-/// Put back a taken code with the deadline it was taken with, under the same
-/// lock and `cap` as [`insert_auth_code_capped`]: the slot it held was freed
-/// by the take and may since have gone to a new code. `false` when the cap
-/// refused it. A code already back (or never gone) is left as it is and
-/// counts as restored.
-pub async fn restore_auth_code(
-    pool: &PgPool,
-    code: &NewAuthCode<'_>,
-    expires_at: DateTime<Utc>,
-    cap: i64,
-) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    lock_auth_codes(&mut *tx).await?;
-    sqlx::query(
-        "INSERT INTO oauth_auth_codes \
-           (code_hash, user_sub, email, groups, code_challenge, redirect_uri, client_id, \
-            expires_at) \
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
-         WHERE (SELECT count(*) FROM oauth_auth_codes WHERE expires_at > now()) < $9 \
-         ON CONFLICT (code_hash) DO NOTHING",
-    )
-    .bind(code.code_hash)
-    .bind(code.user_sub)
-    .bind(code.email)
-    .bind(Json(code.groups))
-    .bind(code.code_challenge)
-    .bind(code.redirect_uri)
-    .bind(code.client_id)
-    .bind(expires_at)
-    .bind(cap)
-    .execute(&mut *tx)
-    .await?;
-    let present: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM oauth_auth_codes WHERE code_hash = $1)")
-            .bind(code.code_hash)
-            .fetch_one(&mut *tx)
-            .await?;
-    tx.commit().await?;
-    Ok(present)
-}
-
 /// Serialises every admission to `oauth_auth_codes` across replicas until
 /// the transaction ends.
 async fn lock_auth_codes(conn: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {

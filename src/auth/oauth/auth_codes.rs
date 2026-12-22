@@ -12,7 +12,9 @@ use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use super::{GrantIdentity, StoreError, hash_secret};
+use crate::auth::state_deadline::{bounded, bounded_sweep};
 use crate::state::oauth::{self as db, AuthCodeRow, NewAuthCode};
+use crate::state::ping;
 
 /// Cap on live authorization codes. Each code is one-time and redeemed
 /// immediately; this cap bounds storage from unused/leaked codes.
@@ -58,10 +60,12 @@ pub struct AuthCode {
     /// matches the registrant (OAuth 2.1 §4.1.3 for public clients).
     pub client_id: String,
     expires_at: DateTime<Utc>,
+    /// The store's key: the digest of the code, never the code.
+    hash: [u8; 32],
 }
 
-impl From<AuthCodeRow> for AuthCode {
-    fn from(row: AuthCodeRow) -> Self {
+impl AuthCode {
+    fn from_row(hash: [u8; 32], row: AuthCodeRow) -> Self {
         Self {
             identity: GrantIdentity {
                 sub: row.user_sub,
@@ -72,14 +76,17 @@ impl From<AuthCodeRow> for AuthCode {
             redirect_uri: row.redirect_uri,
             client_id: row.client_id,
             expires_at: row.expires_at,
+            hash,
         }
     }
-}
 
-impl AuthCode {
-    fn row<'a>(&'a self, code_hash: &'a [u8; 32]) -> NewAuthCode<'a> {
+    pub(super) fn hash(&self) -> &[u8; 32] {
+        &self.hash
+    }
+
+    fn row(&self) -> NewAuthCode<'_> {
         NewAuthCode {
-            code_hash,
+            code_hash: &self.hash,
             user_sub: &self.identity.sub,
             email: &self.identity.email,
             groups: &self.identity.groups,
@@ -107,24 +114,24 @@ impl AuthCodes {
         redirect_uri: String,
         client_id: String,
     ) -> Result<(), StoreError> {
-        let code_hash = hash_secret(code);
         let entry = AuthCode {
             identity,
             code_challenge,
             redirect_uri,
             client_id,
             expires_at: Utc::now() + CODE_TTL,
+            hash: hash_secret(code),
         };
         let inserted = match &self.backend {
-            Backend::Db(pool) => db::insert_auth_code_capped(
+            Backend::Db(pool) => bounded(db::insert_auth_code_capped(
                 pool,
-                &entry.row(&code_hash),
+                &entry.row(),
                 CODE_TTL,
                 AUTH_CODES_MAX_SIZE as i64,
-            )
+            ))
             .await
             .map_err(|_| backend_error("insert"))?,
-            Backend::Memory(map) => insert_mem(&mut *map.lock().await, code_hash, entry),
+            Backend::Memory(map) => insert_mem(&mut *map.lock().await, entry),
         };
         if inserted {
             Ok(())
@@ -133,46 +140,58 @@ impl AuthCodes {
         }
     }
 
+    /// Read a live code without spending it: a redemption checks the client's
+    /// request against it, then spends it with
+    /// [`RefreshTokens::redeem`](super::RefreshTokens::redeem) or, when it
+    /// refuses the request, with [`Self::take`].
+    pub async fn find(&self, code: &str) -> Result<Option<AuthCode>, StoreError> {
+        let hash = hash_secret(code);
+        match &self.backend {
+            Backend::Db(pool) => bounded(read_code(pool, &hash))
+                .await
+                .map(|row| row.map(|row| AuthCode::from_row(hash, row)))
+                .map_err(|_| backend_error("read")),
+            Backend::Memory(map) => {
+                let found = map.lock().await.get(&hash).cloned();
+                Ok(found.filter(|code| code.expires_at > Utc::now()))
+            }
+        }
+    }
+
     /// Remove and return a live code (one-time use). Of two concurrent takes
     /// of one code, at most one gets it.
     pub async fn take(&self, code: &str) -> Result<Option<AuthCode>, StoreError> {
-        let code_hash = hash_secret(code);
+        self.take_hash(hash_secret(code)).await
+    }
+
+    async fn take_hash(&self, hash: [u8; 32]) -> Result<Option<AuthCode>, StoreError> {
         match &self.backend {
-            Backend::Db(pool) => db::take_auth_code(pool, &code_hash)
+            Backend::Db(pool) => bounded(db::take_auth_code(pool, &hash))
                 .await
-                .map(|row| row.map(AuthCode::from))
+                .map(|row| row.map(|row| AuthCode::from_row(hash, row)))
                 .map_err(|_| backend_error("take")),
             Backend::Memory(map) => {
-                let taken = map.lock().await.remove(&code_hash);
+                let taken = map.lock().await.remove(&hash);
                 Ok(taken.filter(|code| code.expires_at > Utc::now()))
             }
         }
     }
 
-    /// Put back a code [`Self::take`] removed, with its original deadline.
-    /// Only for a redemption that failed on the gateway's side provably before
-    /// anything was issued: the client is told to retry, so the retry must
-    /// find the code. Never after a mint whose COMMIT was sent. `Err` means the
-    /// code is gone for good: the caller must not tell the client to retry.
-    /// The cap applies as on insert: the take freed the code's slot, and a
-    /// new code may have taken it since.
-    pub async fn restore(&self, code: &str, entry: AuthCode) -> Result<(), StoreError> {
-        let code_hash = hash_secret(code);
-        let restored = match &self.backend {
-            Backend::Db(pool) => db::restore_auth_code(
-                pool,
-                &entry.row(&code_hash),
-                entry.expires_at,
-                AUTH_CODES_MAX_SIZE as i64,
-            )
-            .await
-            .map_err(|_| backend_error("restore"))?,
-            Backend::Memory(map) => insert_mem(&mut *map.lock().await, code_hash, entry),
-        };
-        if restored {
-            Ok(())
-        } else {
-            Err(StoreError::StoreFull)
+    /// Whether a redemption can spend a code inside the mint's transaction.
+    pub(super) fn in_state_db(&self) -> bool {
+        matches!(self.backend, Backend::Db(_))
+    }
+
+    /// Spend `code`, read earlier; `false` when it is gone.
+    pub(super) async fn take_entry(&self, code: &AuthCode) -> Result<bool, StoreError> {
+        Ok(self.take_hash(code.hash).await?.is_some())
+    }
+
+    /// Undo [`Self::take_entry`] in memory (tests only). The state DB needs no
+    /// such thing: there the failed mint's own transaction rolls it back.
+    pub(super) async fn put_back(&self, code: &AuthCode) {
+        if let Backend::Memory(map) = &self.backend {
+            map.lock().await.insert(code.hash, code.clone());
         }
     }
 
@@ -180,7 +199,7 @@ impl AuthCodes {
     /// auth GC loop; logs its own DB failure.
     pub async fn gc_expired(&self) -> u64 {
         match &self.backend {
-            Backend::Db(pool) => db::delete_expired_auth_codes(pool)
+            Backend::Db(pool) => bounded_sweep(db::delete_expired_auth_codes(pool))
                 .await
                 .unwrap_or_else(|_| {
                     backend_error("GC");
@@ -199,7 +218,7 @@ impl AuthCodes {
 
 /// Memory twin of `db::insert_auth_code_capped`: lapsed codes do not count
 /// against the cap, so a burst that has since expired never wedges logins.
-fn insert_mem(map: &mut HashMap<[u8; 32], AuthCode>, code_hash: [u8; 32], entry: AuthCode) -> bool {
+fn insert_mem(map: &mut HashMap<[u8; 32], AuthCode>, entry: AuthCode) -> bool {
     if map.len() >= AUTH_CODES_MAX_SIZE {
         let now = Utc::now();
         map.retain(|_, code| code.expires_at > now);
@@ -207,8 +226,21 @@ fn insert_mem(map: &mut HashMap<[u8; 32], AuthCode>, code_hash: [u8; 32], entry:
     if map.len() >= AUTH_CODES_MAX_SIZE {
         return false;
     }
-    map.insert(code_hash, entry);
+    map.insert(entry.hash, entry);
     true
+}
+
+async fn read_code(pool: &PgPool, hash: &[u8]) -> Result<Option<AuthCodeRow>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    // A code that a standby has not heard of yet is not a spent one.
+    ping(&mut conn).await?;
+    sqlx::query_as(
+        "SELECT user_sub, email, groups, code_challenge, redirect_uri, client_id, expires_at \
+         FROM oauth_auth_codes WHERE code_hash = $1 AND expires_at > now()",
+    )
+    .bind(hash)
+    .fetch_optional(&mut *conn)
+    .await
 }
 
 /// Logs the failed operation and yields [`StoreError::Backend`]. Deliberately

@@ -3,14 +3,17 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use sqlx::{Postgres, Transaction};
 
+use super::commit::commit_pair;
 use super::grants::new_session;
 use super::refresh_chain::chain_expired;
 use super::refresh_db::{revoke_paired, revoke_reused_chain};
 use super::refresh_tokens::RefreshBackend;
 use super::{Minted, RefreshToken, RefreshTokens, hash_secret};
 use crate::auth::session::is_service_subject;
-use crate::auth::{AuthError, SessionStore};
+use crate::auth::state_deadline::bounded;
+use crate::auth::{AuthError, SessionId, SessionStore};
 use crate::state::oauth as db;
 
 /// What redeeming a refresh token came to.
@@ -22,6 +25,18 @@ pub enum Rotation {
     /// The chain's login is older than `GROUPS_MAX_AGE`. Its token is spent
     /// and its session revoked; only a fresh login re-reads the groups.
     ReloginRequired,
+}
+
+/// What a rotation has written once all but its last COMMIT is done.
+enum Written<'t> {
+    /// No new pair: the presented token was refused or its login too old, and
+    /// what follows from that is committed.
+    Settled(Rotation),
+    NewPair {
+        tx: Transaction<'t, Postgres>,
+        minted: Minted,
+        revoked: Vec<SessionId>,
+    },
 }
 
 /// How long a session minted now may run on the groups read at `chain_born`:
@@ -97,8 +112,42 @@ impl RefreshTokens {
                 .await?;
             return Ok(Rotation::Rotated(minted));
         };
+        let written = bounded(async {
+            let tx = pool.begin().await?;
+            self.write_rotation(
+                sessions,
+                tx,
+                presented,
+                refresh_token,
+                session_ttl,
+                groups_max_age,
+            )
+            .await
+        })
+        .await?;
+        match written {
+            Written::Settled(rotation) => Ok(rotation),
+            Written::NewPair {
+                tx,
+                minted,
+                revoked,
+            } => {
+                commit_pair(pool, sessions, tx, &minted, &revoked).await?;
+                Ok(Rotation::Rotated(minted))
+            }
+        }
+    }
 
-        let mut tx = pool.begin().await?;
+    /// The DB half of [`Self::rotate_within`], run in `tx`.
+    async fn write_rotation<'t>(
+        &self,
+        sessions: &SessionStore,
+        mut tx: Transaction<'t, Postgres>,
+        presented: &str,
+        refresh_token: String,
+        session_ttl: Duration,
+        groups_max_age: Option<Duration>,
+    ) -> Result<Written<'t>, AuthError> {
         let presented_hash = hash_secret(presented);
         // Lock before consuming, so a concurrent logout of this subject or
         // reuse-revocation of this chain sees either none or all of this
@@ -111,7 +160,7 @@ impl RefreshTokens {
             let revoked = revoke_reused_chain(&mut tx, &presented_hash).await?;
             tx.commit().await?;
             sessions.committed(None, &revoked).await;
-            return Ok(Rotation::Refused);
+            return Ok(Written::Settled(Rotation::Refused));
         };
         let chain_id = row.chain_id;
         let old = RefreshToken::from(row);
@@ -121,7 +170,7 @@ impl RefreshTokens {
         {
             // Commit the delete: a lapsed chain is dead either way.
             tx.commit().await?;
-            return Ok(Rotation::Refused);
+            return Ok(Written::Settled(Rotation::Refused));
         }
         let revoked = revoke_paired(&mut tx, old.session_id).await?;
         let Some(ttl) = session_ttl_left(session_ttl, groups_max_age, old.issued_at) else {
@@ -130,7 +179,7 @@ impl RefreshTokens {
             tx.commit().await?;
             sessions.committed(None, &revoked).await;
             tracing::info!(%chain_id, "refresh refused: login older than GROUPS_MAX_AGE");
-            return Ok(Rotation::ReloginRequired);
+            return Ok(Written::Settled(Rotation::ReloginRequired));
         };
         let session = new_session(&old.identity, ttl, Some(old.issued_at));
         SessionStore::insert_in(&mut tx, &session).await?;
@@ -143,13 +192,16 @@ impl RefreshTokens {
             session.id,
         )
         .await?;
-        tx.commit().await?;
-        sessions.committed(Some(&session), &revoked).await;
-        Ok(Rotation::Rotated(Minted {
+        let minted = Minted {
             session,
             session_ttl: ttl,
             refresh_token,
-        }))
+        };
+        Ok(Written::NewPair {
+            tx,
+            minted,
+            revoked,
+        })
     }
 }
 

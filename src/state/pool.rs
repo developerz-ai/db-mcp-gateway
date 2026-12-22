@@ -1,0 +1,180 @@
+//! The state-DB pools: the session every connection starts with, and the proof
+//! of life each one gives before and after it serves a caller.
+
+use std::io::ErrorKind;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use sqlx::pool::PoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{Database, Executor, PgConnection, PgPool};
+
+use super::{StateDbError, connect_error_class, stall};
+
+/// Session settings `SET` on every new state-DB connection. The request pool
+/// (session lookup, authz read, audit insert) gets a 10 s statement ceiling,
+/// bounding how long a wedged statement holds a connection a caller waits on;
+/// the background pool runs batched prunes and reaper sweeps and gets 60 s.
+/// Both end a session left idle inside a transaction after 30 s, so it cannot
+/// hold row locks against the next writer.
+pub(super) const REQUEST_SESSION_SQL: &str =
+    "SET statement_timeout = '10s'; SET idle_in_transaction_session_timeout = '30s'";
+const BACKGROUND_SESSION_SQL: &str =
+    "SET statement_timeout = '60s'; SET idle_in_transaction_session_timeout = '30s'";
+/// Background work (pruner, fence sweep, reaper) is sequential and low-rate;
+/// two connections keep it off the request pool without competing with it.
+const BACKGROUND_POOL_SIZE: u32 = 2;
+/// How long a state-DB caller waits for a pooled connection.
+pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A connection that answered this recently is handed out without asking
+/// again: the ping is a round trip of its own, and it doubled what each of a
+/// call's audit writes cost. Far below any NAT or firewall idle timeout, so
+/// what it can miss is a server that went away seconds ago — which the
+/// statement itself then finds.
+const TRUSTED_FOR: Duration = Duration::from_secs(5);
+
+/// How long a connection has to answer a ping. The driver's own pings have no
+/// bound: on a connection that died silently the one before a statement ate
+/// the caller's whole acquire timeout, and the one after it kept the pool slot
+/// until TCP gave up, minutes later.
+const PING_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The timeouts are `SET` per connection in `after_connect`, not sent as the
+/// startup `options` parameter: a deployment may reach the state DB through
+/// pgcat, which does not forward `options`. In a session-mode pool a session
+/// `SET` stays with this client's server connection.
+///
+/// `Err` once `timeout` has passed without a first connection.
+pub(super) async fn open_pg(
+    url: &str,
+    max_connections: u32,
+    session_sql: &'static str,
+    timeout: Duration,
+) -> Result<PgPool, StateDbError> {
+    let options = PgConnectOptions::from_str(url).map_err(StateDbError::Connect)?;
+    let met_standby = Arc::default();
+    let opening =
+        pg_options(max_connections, session_sql, Arc::clone(&met_standby)).connect_with(options);
+    let err = match tokio::time::timeout(timeout, opening).await {
+        Ok(Ok(pool)) => return Ok(pool),
+        Ok(Err(err)) => err,
+        Err(_) => sqlx::Error::PoolTimedOut,
+    };
+    // The driver replaces a refused connection until the time is up, and then
+    // says no more than that.
+    let only_a_standby =
+        matches!(err, sqlx::Error::PoolTimedOut) && met_standby.load(Ordering::Relaxed);
+    Err(StateDbError::Connect(if only_a_standby {
+        read_only()
+    } else {
+        err
+    }))
+}
+
+/// Connect the small **background** pool (pruner, fence sweep, reaper).
+/// Call after [`super::connect`]: it does not migrate.
+pub async fn connect_background(url: &str) -> Result<PgPool, StateDbError> {
+    let (size, session_sql) = (BACKGROUND_POOL_SIZE, BACKGROUND_SESSION_SQL);
+    open_pg(url, size, session_sql, ACQUIRE_TIMEOUT).await
+}
+
+/// `met_standby`: whether the last new connection to answer was turned away
+/// for reaching a server that takes no writes.
+fn pg_options(
+    max_connections: u32,
+    session_sql: &'static str,
+    met_standby: Arc<AtomicBool>,
+) -> PgPoolOptions {
+    bounded_checks(PgPoolOptions::new(), |conn| Box::pin(ping(conn)))
+        .max_connections(max_connections)
+        .acquire_timeout(ACQUIRE_TIMEOUT)
+        .after_connect(move |conn, _meta| {
+            let met_standby = Arc::clone(&met_standby);
+            Box::pin(async move {
+                conn.execute(session_sql).await?;
+                admit(conn, &met_standby).await
+            })
+        })
+}
+
+/// The check of [`bounded_checks`] for a new connection, which the driver
+/// hands out without it. While a failover lasts the name can lead to a
+/// standby, and that one must serve nobody: a session it has not heard of is
+/// not unknown, one it still knows may be revoked. On an `Err` the driver
+/// connects again until the caller's acquire timeout, so a short failover
+/// costs a wait, and a longer one an answer: unavailable.
+async fn admit(conn: &mut PgConnection, met_standby: &AtomicBool) -> Result<(), sqlx::Error> {
+    let answer = ping(conn).await;
+    match &answer {
+        Ok(()) => met_standby.store(false, Ordering::Relaxed),
+        // The first of many: one line for each pool and failover.
+        Err(err) if is_read_only(err) && !met_standby.swap(true, Ordering::Relaxed) => {
+            tracing::warn!(
+                error_class = %connect_error_class(err),
+                "the state DB's address leads to a server that takes no writes; trying again until \
+                 it leads to one that does"
+            );
+        }
+        Err(_) => {}
+    }
+    answer
+}
+
+fn read_only() -> sqlx::Error {
+    sqlx::Error::Io(ErrorKind::ReadOnlyFilesystem.into())
+}
+
+fn is_read_only(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Io(io) if io.kind() == ErrorKind::ReadOnlyFilesystem)
+}
+
+/// One round trip on an already-acquired state-DB connection. `Err` too when
+/// the server takes no writes: no call is served without its audit row, and a
+/// connection made to a standby right after a failover would otherwise stay in
+/// the pool, answering every read. The caller owns acquisition policy.
+pub async fn ping(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let refuses_writes: bool =
+        sqlx::query_scalar("SELECT current_setting('transaction_read_only')::bool")
+            .fetch_one(conn)
+            .await?;
+    if refuses_writes {
+        return Err(read_only());
+    }
+    Ok(())
+}
+
+type Check<DB> =
+    for<'c> fn(&'c mut <DB as Database>::Connection) -> BoxFuture<'c, Result<(), sqlx::Error>>;
+
+/// Replace the driver's unbounded ping on every acquire with a `check` that is
+/// skipped while [`TRUSTED_FOR`] holds and gives up after [`PING_DEADLINE`],
+/// and put the same check in front of the driver's ping on release.
+pub(super) fn bounded_checks<DB: Database>(
+    options: PoolOptions<DB>,
+    check: Check<DB>,
+) -> PoolOptions<DB> {
+    options
+        .test_before_acquire(false)
+        .before_acquire(move |conn, meta| {
+            Box::pin(async move { Ok(meta.idle_for < TRUSTED_FOR || passes(check(conn)).await) })
+        })
+        .after_release(move |conn, _meta| Box::pin(async move { Ok(passes(check(conn)).await) }))
+}
+
+/// `false` makes the pool close the connection and open another in its place.
+async fn passes(check: BoxFuture<'_, Result<(), sqlx::Error>>) -> bool {
+    match stall::within(PING_DEADLINE, check).await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::info!(
+                class = %connect_error_class(&err),
+                "state DB connection is dead or read-only; replacing it"
+            );
+            false
+        }
+    }
+}

@@ -12,6 +12,10 @@
 //! out. The TTL caps that window: after `ttl`, A's next lookup re-reads the
 //! state DB and honors `revoked_at`.
 //!
+//! An entry is as old as the *start* of the read that produced it, not its
+//! answer: the row may have been read any time in between, and a state DB that
+//! answers slowly would otherwise add that wait to the window.
+//!
 //! Tombstones: a revoke (or a DB read that finds the session inactive) leaves a
 //! negative entry that [`SessionCache::insert`] refuses to overwrite. That
 //! closes the race where a lookup reads the row just before a concurrent revoke
@@ -72,8 +76,8 @@ enum Entry {
     Live {
         identity: Arc<Identity>,
         expires_at: DateTime<Utc>,
-        /// Monotonic stamp of when this entry was last validated against the DB.
-        cached_at: Instant,
+        /// When the DB read behind this entry started.
+        read_at: Instant,
     },
     Tombstone {
         until: Instant,
@@ -126,6 +130,25 @@ impl SessionCache {
     }
 
     pub async fn get(&self, id: SessionId, now: DateTime<Utc>) -> Cached {
+        self.find(id, now, |read_at| read_at.elapsed() < self.ttl)
+            .await
+    }
+
+    /// [`Self::get`] for a caller that has been waiting since `since`: a read
+    /// started after that is as good as its own, whatever the TTL.
+    pub async fn get_since(&self, id: SessionId, now: DateTime<Utc>, since: Instant) -> Cached {
+        self.find(id, now, |read_at| {
+            read_at >= since || read_at.elapsed() < self.ttl
+        })
+        .await
+    }
+
+    async fn find(
+        &self,
+        id: SessionId,
+        now: DateTime<Utc>,
+        fresh: impl Fn(Instant) -> bool,
+    ) -> Cached {
         let map = self.inner.read().await;
         match map.get(&id) {
             None => Cached::Miss,
@@ -137,17 +160,15 @@ impl SessionCache {
                 Cached::Gone(Inactive::Expired)
             }
             Some(Entry::Live {
-                identity,
-                cached_at,
-                ..
-            }) if cached_at.elapsed() < self.ttl => Cached::Live(Arc::clone(identity)),
+                identity, read_at, ..
+            }) if fresh(*read_at) => Cached::Live(Arc::clone(identity)),
             Some(Entry::Live { .. }) => Cached::Miss,
         }
     }
 
-    /// Cache an active session. Refused when a live tombstone holds the id (a
+    /// Cache an active session whose DB read started at `read_at`. Refused when a live tombstone holds the id (a
     /// revoke raced this lookup) or when the cache is full of other entries.
-    pub async fn insert(&self, identity: Identity, expires_at: DateTime<Utc>) {
+    pub async fn insert(&self, identity: Identity, expires_at: DateTime<Utc>, read_at: Instant) {
         let id = identity.session_id;
         let mut map = self.inner.write().await;
         match map.get(&id) {
@@ -164,7 +185,7 @@ impl SessionCache {
             Entry::Live {
                 identity: Arc::new(identity),
                 expires_at,
-                cached_at: Instant::now(),
+                read_at,
             },
         );
     }
@@ -179,14 +200,17 @@ impl SessionCache {
             .insert(id, Entry::Tombstone { until, reason });
     }
 
-    /// Drop stale live entries and lapsed tombstones. Called by the GC task.
+    /// Drop stale live entries, lapsed tombstones and the flights of lookups
+    /// that were dropped before they could end them. Called by the GC task.
     pub async fn sweep(&self) {
         let now = Instant::now();
         let ttl = self.ttl;
         self.inner.write().await.retain(|_, entry| match entry {
-            Entry::Live { cached_at, .. } => cached_at.elapsed() < ttl,
+            Entry::Live { read_at, .. } => read_at.elapsed() < ttl,
             Entry::Tombstone { until, .. } => now < *until,
         });
+        let mut flights = self.flights.lock().await;
+        flights.retain(|_, flight| Arc::strong_count(flight) > 1);
     }
 
     /// The per-id lock a DB read holds, so concurrent misses for one session
@@ -196,10 +220,16 @@ impl SessionCache {
         Arc::clone(self.flights.lock().await.entry(id).or_default())
     }
 
-    /// Forget the flight lock for `id`. Waiters still holding a clone proceed
-    /// and find the cache filled; a newcomer starts a fresh flight.
-    pub async fn end_flight(&self, id: SessionId) {
-        self.flights.lock().await.remove(&id);
+    /// Let go of `flight`. The last to do so forgets it: while anyone still
+    /// waits, a newcomer has to join them, or a caller giving up on a stalled
+    /// state DB would let one more query for the same session through.
+    pub async fn end_flight(&self, id: SessionId, flight: Arc<Mutex<()>>) {
+        // Clones are only made under this lock, so the count cannot grow here.
+        let mut flights = self.flights.lock().await;
+        drop(flight);
+        if flights.get(&id).is_some_and(|f| Arc::strong_count(f) == 1) {
+            flights.remove(&id);
+        }
     }
 
     #[cfg(test)]

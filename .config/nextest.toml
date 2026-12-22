@@ -67,7 +67,7 @@ test-group = "shared-db"
 # SQL guard's unit tests at the length cap, up to 23 s of CPU in one test.
 [[profile.default.overrides]]
 filter = """
-binary(it_db) & test(/redis|^(boot_shutdown_metrics|boot_state_retry|metrics_pool_real_db|mongo_exec_correctness_real_db|oauth_grant_races_real_db|permissions_listener_pooler_real_db|run_scoped_activity_e2e|secret_refs|sql_guard_bounds_e2e|tool_error_codes_e2e)::/)
+binary(it_db) & test(/redis|^(auth_state_db_stall|boot_shutdown_metrics|boot_state_retry|metrics_pool_real_db|mongo_exec_correctness_real_db|oauth_grant_races_real_db|permissions_listener_pooler_real_db|run_scoped_activity_e2e|secret_refs|sql_guard_bounds_e2e|tool_error_codes_e2e)::/)
   | test(/^exec::sql_guard::tests::(bounds|budget)::/)
 """
 priority = 50

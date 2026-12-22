@@ -5,6 +5,7 @@ use jsonwebtoken::Validation;
 
 use super::helpers::claim_is_true;
 use super::jwks::{self, JwksCache, Probe};
+use super::refetch::Refetch;
 use super::{OidcClient, VerifiedIdentity, discovery::get_json, groups};
 use crate::auth::errors::AuthError;
 use crate::auth::session::is_service_subject;
@@ -52,18 +53,7 @@ impl OidcClient {
             return Err(AuthError::IdToken);
         }
 
-        let sub = claims
-            .get("sub")
-            .and_then(|v| v.as_str())
-            .ok_or(AuthError::IdToken)?
-            .to_string();
-        if is_service_subject(&sub) {
-            // The subject itself stays out of the log: it is IdP-controlled.
-            tracing::warn!(
-                "ID token subject uses the reserved service-account prefix; login refused"
-            );
-            return Err(AuthError::IdToken);
-        }
+        let sub = subject(&claims)?;
         // Email is the audit/admin identity: persisted to `permissions_users`
         // and stamped on every audit row. Many IdPs let a user set an arbitrary
         // address that stays `email_verified: false`, so trusting an unverified
@@ -79,10 +69,9 @@ impl OidcClient {
         if !claim_is_true(claims.get("email_verified")) {
             return Err(AuthError::EmailUnverified);
         }
-        let groups_claim = self.config.groups_claim.as_str();
-        let groups = groups::from_claim(
-            groups_claim,
-            claims.get(groups_claim),
+        let groups = groups::read(
+            &claims,
+            &self.config.groups_claim,
             self.options.groups_prefix.as_ref(),
         );
 
@@ -96,12 +85,17 @@ impl OidcClient {
         if let Some(key) = self.probe_jwks(kid).await? {
             return Ok(key);
         }
-        let _refresh = self.jwks_refresh.lock().await;
+        let mut refetch = Refetch::queue(&self.jwks_refresh).await;
         if let Some(key) = self.probe_jwks(kid).await? {
             return Ok(key);
         }
-        let discovery = self.discover().await?;
-        let cache = JwksCache::new(get_json(&self.http, &discovery.jwks_uri).await?);
+        let jwks = refetch
+            .run(async {
+                let discovery = self.discover().await?;
+                get_json(&self.http, &discovery.jwks_uri).await
+            })
+            .await?;
+        let cache = JwksCache::new(jwks);
         let key = cache.get(kid);
         *self.jwks.write().await = Some(cache);
         key.ok_or(AuthError::IdToken)
@@ -114,5 +108,50 @@ impl OidcClient {
             Probe::Fetch => Ok(None),
             Probe::Unknown => Err(AuthError::IdToken),
         }
+    }
+}
+
+/// The `sub` claim: the id sessions, revocation and the audit log know a user
+/// by. An empty one (an IdP mapping `sub` from an unset attribute) would make
+/// every user it is minted for one and the same.
+fn subject(claims: &serde_json::Value) -> Result<String, AuthError> {
+    let sub = claims
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .ok_or(AuthError::IdToken)?;
+    // The subject itself stays out of the log: it is IdP-controlled.
+    if sub.trim().is_empty() {
+        tracing::warn!("ID token subject is empty; login refused");
+        return Err(AuthError::IdToken);
+    }
+    if is_service_subject(sub) {
+        tracing::warn!("ID token subject uses the reserved service-account prefix; login refused");
+        return Err(AuthError::IdToken);
+    }
+    Ok(sub.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_subject_that_names_nobody_is_refused() {
+        for claims in [
+            json!({}),
+            json!({"sub": ""}),
+            json!({"sub": "  "}),
+            json!({"sub": 7}),
+            json!({"sub": "Service:ci"}),
+        ] {
+            assert!(
+                matches!(subject(&claims), Err(AuthError::IdToken)),
+                "{claims}"
+            );
+        }
+        let named = subject(&json!({"sub": "00u1a2b3"}));
+        assert!(matches!(named.as_deref(), Ok("00u1a2b3")));
     }
 }

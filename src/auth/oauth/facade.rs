@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 
-use super::{AuthCodes, GrantIdentity, MintError, Minted, PendingFlows, RefreshTokens, Rotation};
+use super::{
+    AuthCode, AuthCodes, Minted, PendingConsent, PendingFlows, RefreshTokens, Rotation, StoreError,
+};
 use crate::auth::{
     AuthConfig, AuthError, Identity, OidcClient, ServiceTokenStore, SessionId, SessionStore,
     jwt::SessionJwt,
@@ -63,25 +65,53 @@ impl std::fmt::Debug for IssuedTokens {
 }
 
 impl AuthFacade {
-    /// Fresh authorization: a new session, its access JWT, and a refresh token
-    /// starting a new chain paired with that session.
-    pub async fn issue_tokens(
+    /// Fresh authorization: spend `code` for a new session, its access JWT, and
+    /// a refresh token starting a new chain paired with that session. `None`
+    /// when the code is no longer there: spent, lapsed, or revoked with its
+    /// subject since it was read.
+    pub async fn redeem_code(
         &self,
-        identity: GrantIdentity,
+        code: &AuthCode,
         refresh_token: String,
-    ) -> Result<IssuedTokens, MintError> {
+    ) -> Result<Option<IssuedTokens>, AuthError> {
+        let session_ttl = self.login_session_ttl();
         let minted = self
             .refresh
-            .mint(
+            .redeem(
                 &self.sessions,
-                identity,
+                &self.codes,
+                code,
                 refresh_token,
-                self.login_session_ttl(),
+                session_ttl,
             )
             .await?;
-        // The grant is committed: failing to sign its bearer is not a
-        // failure a retry of the same authorization may repeat the mint for.
-        self.bearer_pair(minted).map_err(|_| MintError::Unconfirmed)
+        minted.map(|minted| self.bearer_pair(minted)).transpose()
+    }
+
+    /// The user approved `consent`: store `code` for its login, then spend it.
+    /// `false`, with the code withdrawn, when the consent is no longer there:
+    /// answered elsewhere, lapsed, or revoked with its subject since it was
+    /// read. The code may be handed out only on `true`. Stored first, so that
+    /// a revoke before that point finds the consent, and one after it the code.
+    pub async fn approve_consent(
+        &self,
+        consent_id: &str,
+        consent: &PendingConsent,
+        code: &str,
+    ) -> Result<bool, StoreError> {
+        let bridge = &consent.bridge;
+        self.codes
+            .insert(
+                code,
+                consent.identity.clone(),
+                bridge.code_challenge.clone(),
+                bridge.client_redirect_uri.clone(),
+                bridge.client_id.clone(),
+            )
+            .await?;
+        self.flows
+            .spend_consent(consent_id, &consent.identity.sub, &self.codes, code)
+            .await
     }
 
     /// Refresh grant: rotate `presented` into `refresh_token`, revoking the

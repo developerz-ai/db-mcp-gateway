@@ -6,9 +6,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 
 use super::consent::request_consent;
-use super::helpers::{
-    build_redirect, error_redirect, oauth_error, random_token, redirect_with_error,
-};
+use super::helpers::{client_redirect, oauth_error, random_token, redirect_with_error};
 use super::pages::{PageContext, email_unverified};
 use super::register::is_loopback_redirect_uri;
 use crate::auth::AuthError;
@@ -58,9 +56,10 @@ pub async fn complete_bridge_login(
             metrics::counter!("login_failures_total", "code" => code).increment(1);
             return match err {
                 AuthError::EmailUnverified => {
-                    email_unverified(page, error_redirect(&bridge, "access_denied").as_deref())
+                    let back = client_redirect(auth, &bridge, ("error", "access_denied"));
+                    email_unverified(page, back.as_deref())
                 }
-                _ => redirect_with_error(&bridge, "access_denied"),
+                _ => redirect_with_error(auth, &bridge, "access_denied"),
             };
         }
     };
@@ -114,16 +113,10 @@ pub(super) async fn issue_code(
         // instead. `temporarily_unavailable` (RFC 6749 §4.1.2.1) is the
         // overload signal.
         metrics::counter!("login_failures_total", "code" => "state_unavailable").increment(1);
-        return redirect_with_error(bridge, "temporarily_unavailable");
+        return redirect_with_error(auth, bridge, "temporarily_unavailable");
     }
 
-    match build_redirect(
-        &bridge.client_redirect_uri,
-        &[
-            ("code", auth_code.as_str()),
-            ("state", bridge.client_state.as_str()),
-        ],
-    ) {
+    match client_redirect(auth, bridge, ("code", &auth_code)) {
         Some(url) => Redirect::to(&url).into_response(),
         // The 302 target is the registry-matched URI stashed at /authorize, so
         // this is unreachable in practice; fail closed with a 400 rather than an

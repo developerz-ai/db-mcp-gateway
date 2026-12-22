@@ -1,6 +1,6 @@
 //! The login stores' caps hold under concurrency, across replicas: inserts
 //! racing for the last slot on separate connections admit exactly what the
-//! cap leaves room for, and a restored code counts against it too.
+//! cap leaves room for.
 //!
 //! The global-cap tests are `#[serial_test::serial(world)]`: they size the cap
 //! from the table's live count, and the consent and flow ones evict others' rows.
@@ -100,15 +100,6 @@ async fn racing_code_inserts_fill_the_last_slot_once() {
     .await;
 
     assert_eq!(admitted.iter().filter(|ok| **ok).count(), 1, "{admitted:?}");
-
-    // The store is full: a restore cannot push it past the cap either.
-    let restored_hash = digest(&format!("{sub}-restored"));
-    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(60);
-    let restored =
-        db::restore_auth_code(&pool, &code(&restored_hash, &sub, &groups), expires_at, cap)
-            .await
-            .expect("restore runs");
-    assert!(!restored, "a restore past the cap is refused");
     assert!(live_count(&pool, "oauth_auth_codes").await <= cap);
 
     delete_codes(&pool, &sub).await;

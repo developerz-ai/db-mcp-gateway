@@ -1,8 +1,7 @@
-//! `/token`'s code-restore contract on the state-DB code store: a redemption
-//! that failed provably before anything was issued puts the code back in
-//! `oauth_auth_codes`, so the client's retry — on any replica — redeems it.
-//! (A mint whose COMMIT errored keeps it spent:
-//! `oauth_client_ttl_e2e::a_mint_whose_commit_errored_keeps_the_code_spent`.)
+//! `/token` on the state-DB code store: a code is spent only together with the
+//! grant it buys, so after a redemption that failed the client's retry — on any
+//! replica — redeems it. (A failure at the COMMIT itself:
+//! `oauth_client_ttl_e2e::a_mint_whose_commit_was_refused_leaves_the_code_redeemable`.)
 //!
 //! A code from an old replica's in-memory store is `invalid_grant` on a new one.
 //!
@@ -73,7 +72,7 @@ fn refresh(pool: &PgPool) -> RefreshTokens {
 /// the retry, on another replica whose registry is up, finds the code.
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_failed_promotion_puts_the_code_back_for_any_replica() {
+async fn a_failed_promotion_leaves_the_code_for_any_replica() {
     let pool = state_pool().await;
     let down = PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(200))
@@ -103,11 +102,11 @@ async fn a_failed_promotion_puts_the_code_back_for_any_replica() {
     delete_grants(&pool, &sub).await;
 }
 
-/// The mint's own statements fail before COMMIT: nothing exists, so the code
-/// is put back and the retry, once the fault clears, redeems it.
+/// The mint's own statements fail before COMMIT: nothing exists, the code
+/// included in the rollback, and the retry, once the fault clears, redeems it.
 #[tokio::test]
 #[serial_test::serial(world, state)]
-async fn a_mint_failing_before_commit_puts_the_code_back() {
+async fn a_mint_failing_before_commit_leaves_the_code() {
     let pool = state_pool().await;
     let codes = AuthCodes::with_db(pool.clone());
     let gateway = spawn_gateway_with(

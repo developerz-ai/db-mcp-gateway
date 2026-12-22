@@ -1,23 +1,28 @@
 # Gateway configuration
 #
-# Servers and permissions only — gateway / auth / logging come from environment variables
-# until issue #10 lands YAML-based unified config. See docs/deployment/quickstart.md.
+# Listener, TLS, state DB and OIDC settings are environment variables, not keys here:
+# website/docs/deployment/quickstart.md#the-environment-variables-the-gateway-reads
 #
 # Passwords accept:
 #   - ${ENV:VAR_NAME} — resolved from process environment at boot
 #   - ${FILE:/path/to/secret} — read from file at boot
-#   - vault:/path, aws-sm:path, gcp-sm:path — not yet implemented
+#   - vault:/path, aws-sm:path, gcp-sm:path — recognised, not implemented: they abort boot
 #
-# Unknown keys abort boot with line:column pointer (see issue #16).
-# Full schema: docs/deployment/config-reference.md
+# Unknown keys abort boot with a line:column pointer. Check an edit before you deploy it:
+#   db-mcp-gateway --config config.yml --check --no-secrets
+# Full schema: website/docs/deployment/config-reference.md
+
+gateway:
+  env: production                     # a password written out in this file aborts boot
 
 # Servers are the databases your org uses.
 servers:
   - name: prod
-    kind: postgres                    # postgres or mongo
+    kind: postgres                    # postgres (also YugabyteDB), mongo, redis, kubernetes
     host: prod-db.internal            # hostname or IP
-    port: 5432                        # default 5432 for postgres, 27017 for mongo
-    tls: required                     # required | insecure (never in prod)
+    port: 5432                        # the default; set it for mongo (27017), redis defaults to 6379
+    tls: verify_full                  # verify_full | required (Postgres: encrypts, checks no certificate) | insecure
+    # tls_ca_file: /etc/gateway/ca.pem   # when the server's CA is not in the system roots
     databases:
       # Each database needs a read-only role (created by your DBA).
       # Example SQL for Postgres:
@@ -34,7 +39,7 @@ servers:
     kind: postgres
     host: staging-db.internal
     port: 5432
-    tls: required
+    tls: verify_full
     databases:
       - name: app
         role: mcp_gateway_staging_app_ro
@@ -43,13 +48,14 @@ servers:
 # Permissions tie (group from IdP) × (server × database) × (action) + optional constraints.
 #
 # Actions form a hierarchy:
-#   - schema_read: describe_schema (metadata only)
-#   - query_read: everything in schema_read + run_query, explain, sample_table
-#   - query_write: everything in query_read + write capability (if target DB role grants it)
-#   - history_read: standalone grant (query_read does NOT imply it) for
-#     get_query_history — reads the caller's own queries from the audit
-#     table. Scoping is on the SSO-verified identity, never a
-#     client-supplied user field. See issue #169.
+#   - schema_read: describe_schema, table_stats, db_activity (no row data)
+#   - query_read: everything in schema_read + run_query, explain, sample_table, cancel_query
+#   - query_write: everything in query_read + single INSERT/UPDATE/DELETE, run as the
+#     database's `write_role` (boot refuses the grant without one). Postgres only
+#   - history_read: standalone (query_read does NOT imply it): get_query_history,
+#     the caller's own queries from the audit log
+# Clusters have actions of their own (cluster_read, cluster_act, mint), never covered
+# by "*": website/docs/initial-idea/15-clusters-and-minting.md
 #
 # Most restrictive value wins when multiple grants match a request.
 # See website/docs/initial-idea/06-permissions.md for constraint-merge rules.
@@ -58,11 +64,12 @@ permissions:
   - group: backend-engineers
     grants:
       - server: prod
-        database: "*"                 # all databases on this server
+        database: "*"                 # every database configured on this server
         action: query_read
         constraints:
           statement_timeout_ms: 5000  # query must complete in 5s
           row_limit: 10000            # truncate results beyond 10k rows
+      - { server: prod, database: "*", action: history_read }
 
       - server: staging
         database: "*"

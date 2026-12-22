@@ -120,6 +120,16 @@ impl Harness {
         self.http.get(location(&idp)).send().await.unwrap()
     }
 
+    /// RFC 9207: the client drops a sign-in whose `iss` is not, byte for byte,
+    /// the `issuer` it read from the metadata.
+    async fn assert_issuer(&self, back: &str) {
+        let url = format!("{}/.well-known/oauth-authorization-server", self.gw);
+        let metadata = self.http.get(url).send().await.unwrap();
+        let metadata: serde_json::Value = metadata.json().await.unwrap();
+        let issuer = metadata["issuer"].as_str().expect("issuer");
+        assert_eq!(query_param(back, "iss").as_deref(), Some(issuer));
+    }
+
     async fn submit(&self, consent_id: &str, csrf: &str, decision: &str) -> reqwest::Response {
         self.http
             .post(format!("{}/authorize/consent", self.gw))
@@ -197,6 +207,7 @@ async fn https_redirect_requires_consent_with_valid_csrf() {
     let back = location(&approved);
     assert!(back.starts_with(HTTPS_REDIRECT), "{back}");
     assert_eq!(query_param(&back, "state").as_deref(), Some("client-state"));
+    h.assert_issuer(&back).await;
     let code = query_param(&back, "code").expect("code released on approve");
     assert_eq!(
         h.redeem(&code, HTTPS_REDIRECT).await,
@@ -235,6 +246,7 @@ async fn deny_returns_access_denied_to_the_client() {
         Some("access_denied")
     );
     assert_eq!(query_param(&back, "state").as_deref(), Some("client-state"));
+    h.assert_issuer(&back).await;
     assert_eq!(query_param(&back, "code"), None);
 }
 
@@ -248,6 +260,7 @@ async fn loopback_redirect_skips_consent() {
     let back = location(&callback);
     assert!(back.starts_with(LOOPBACK_REDIRECT), "{back}");
     let code = query_param(&back, "code").expect("code issued directly");
+    h.assert_issuer(&back).await;
     assert_eq!(
         h.redeem(&code, LOOPBACK_REDIRECT).await,
         reqwest::StatusCode::OK

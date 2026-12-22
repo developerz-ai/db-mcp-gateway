@@ -6,18 +6,17 @@
 mod history;
 mod intents;
 mod permissions;
+mod reap;
 mod retention;
 
 #[cfg(any(test, debug_assertions))]
 pub use history::HISTORY_BY_DIGEST_SQL;
 pub use history::select_user_history;
-pub use intents::{
-    IntentKey, ReapBatch, insert_intent, reap_abandoned_batch, select_intent_access,
-    select_owned_request_ids,
-};
+pub use intents::{insert_intent, select_intent_access, select_owned_request_ids};
 pub use permissions::insert_permissions_change;
 #[cfg(any(test, debug_assertions))]
 pub use permissions::latest_permissions_change;
+pub use reap::{IntentKey, ReapBatch, Unanswered, reap_abandoned_batch};
 pub use retention::{
     RetentionTable, delete_expired_batch, referenced_expired_parents, retention_cutoff,
 };
@@ -26,6 +25,7 @@ use sqlx::PgPool;
 #[cfg(any(test, debug_assertions))]
 use sqlx::Row;
 
+use super::stall::execute_or_drop;
 use crate::audit::AuditRow;
 #[cfg(any(test, debug_assertions))]
 use crate::audit::OutcomeCode;
@@ -38,7 +38,7 @@ use crate::audit::OutcomeCode;
 /// Append-only semantics are preserved — never UPDATE, only skip inserting.
 pub async fn insert_call(pool: &PgPool, row: &AuditRow) -> Result<(), sqlx::Error> {
     let groups_json = serde_json::to_value(&row.groups).unwrap_or(serde_json::Value::Array(vec![]));
-    sqlx::query(
+    let insert = sqlx::query(
         "INSERT INTO audit_calls \
          (id, request_id, user_sub, user_email, groups, tool, server_name, database_name, \
           sql, reason, outcome, elapsed_ms, row_count, truncated, error_message, \
@@ -70,10 +70,8 @@ pub async fn insert_call(pool: &PgPool, row: &AuditRow) -> Result<(), sqlx::Erro
     .bind(&row.upstream_run_id)
     .bind(row.rows_affected)
     .bind(row.sql_truncated)
-    .bind(&row.params)
-    .execute(pool)
-    .await?;
-    Ok(())
+    .bind(&row.params);
+    execute_or_drop(pool, insert).await
 }
 
 /// Most recent `audit_calls` row for `(user_sub, tool)`. Test-only read.

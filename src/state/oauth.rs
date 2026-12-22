@@ -19,8 +19,7 @@ mod clients;
 mod login_flows;
 
 pub use auth_codes::{
-    AuthCodeRow, NewAuthCode, delete_expired_auth_codes, insert_auth_code_capped,
-    restore_auth_code, take_auth_code,
+    AuthCodeRow, NewAuthCode, delete_expired_auth_codes, insert_auth_code_capped, take_auth_code,
 };
 pub use clients::{
     ClientRow, LiveClient, delete_expired_clients, find_client, insert_client_capped,

@@ -21,9 +21,11 @@ use crate::permissions_listener_liveness_real_db::{
 };
 use db_mcp_gateway::state::permissions::pg::notify::Liveness;
 
+/// Far shorter than production's, because these tests wait out several
+/// deadlines, and still eight pings to each: one slow ping is not a miss.
 const LIVENESS: Liveness = Liveness {
-    ping_every: Duration::from_millis(250),
-    deadline: Duration::from_secs(2),
+    ping_every: Duration::from_millis(125),
+    deadline: Duration::from_secs(1),
 };
 
 /// Splits one direction of the plaintext protocol into message types.
@@ -157,7 +159,9 @@ async fn each_silent_drop_costs_one_reconnect(drops: usize, freeze: impl Fn(&Pro
             logs.count(RECOVERED) == drop
         })
         .await;
-        tokio::time::sleep(LIVENESS.deadline * 2).await;
+        // A replacement that heard no ping of its own would miss the next
+        // deadline too.
+        tokio::time::sleep(LIVENESS.deadline * 3 / 2).await;
         assert_eq!(logs.count(HEARD_NO_PING), drop, "after drop {drop}");
     }
 

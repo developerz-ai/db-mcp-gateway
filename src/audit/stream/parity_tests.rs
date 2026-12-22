@@ -3,40 +3,18 @@
 //! fails here until each sink carries it (or the exclusion below names why
 //! it does not).
 
-use std::sync::{Arc, Mutex};
-
 use serde_json::Value;
-use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
 use super::syslog::format_rfc5424;
 use super::*;
 use crate::audit::OutcomeCode;
+use crate::log_capture::BufWriter;
 
 /// Sink spellings that differ from the `AuditRow` field name. stdout says
 /// `audit_id` because `id` is ambiguous beside the gateway's other log
 /// fields.
 const STDOUT_RENAMES: &[(&str, &str)] = &[("id", "audit_id")];
-
-#[derive(Clone, Default)]
-struct BufWriter(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for BufWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for BufWriter {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
 
 /// Every optional field set, so a sink that leaves `None` out still has to
 /// show the field.
@@ -88,7 +66,7 @@ fn stdout_event(row: &AuditRow) -> Value {
             .expect("stdout sink")
             .send(row, &DetachedTasks::new());
     });
-    let raw = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let raw = buf.contents();
     serde_json::from_str(raw.lines().next().expect("one event")).unwrap()
 }
 

@@ -3,8 +3,8 @@
 //! the row on the short unused TTL (evictable at the cap); only a code
 //! redeemed at `/token` — proof of a verified IdP login — promotes it.
 //!
-//! Also the one redemption `/token` must not offer again: a mint whose
-//! COMMIT errored may have minted, so its code stays spent.
+//! Also a redemption whose COMMIT the state DB refused: nothing was minted,
+//! so the code is still there for the retry.
 //!
 //! The cap test is `#[serial_test::serial(world)]` (it fills the shared
 //! `oauth_clients` table), as is the commit-failure test (it adds a trigger
@@ -260,7 +260,7 @@ async fn resolving_every_unused_client_does_not_block_registration() {
 
 /// Make every COMMIT that inserted a refresh token of `sub` fail: the
 /// statements succeed, and the caller learns of the failure only from the
-/// COMMIT's reply — all it ever knows of a commit whose reply was lost.
+/// COMMIT's reply.
 pub(crate) async fn fail_commits_minting_for(pool: &PgPool, trigger: &str, sub: &str) {
     for ddl in [
         format!(
@@ -280,15 +280,14 @@ pub(crate) async fn fail_commits_minting_for(pool: &PgPool, trigger: &str, sub: 
     }
 }
 
-/// `/token` cannot tell a COMMIT that failed from one whose reply was lost,
-/// so after either it must not hand the code back: a retry would mint a
-/// second grant for one authorization. The client is told to start over.
+/// An errored COMMIT says nothing about its outcome, so `/token` looks: this
+/// one minted nothing, and the client is asked to retry with a code that still
+/// works. (A COMMIT that landed unheard: `auth_commit_outcome_real_db`.)
 #[tokio::test]
 #[serial_test::serial(world, state)]
-async fn a_mint_whose_commit_errored_keeps_the_code_spent() {
+async fn a_mint_whose_commit_was_refused_leaves_the_code_redeemable() {
     let pool = state_pool().await;
     let sub = format!("commit-lost-{}", Uuid::new_v4().simple());
-    // The production code store: the spent code must stay spent in the table.
     let codes = AuthCodes::with_db(pool.clone());
     let refresh = RefreshTokens::with_db(pool.clone(), std::time::Duration::from_secs(3600));
     let gateway =
@@ -321,6 +320,11 @@ async fn a_mint_whose_commit_errored_keeps_the_code_spent() {
     let status = resp.status();
     let body: Value = resp.json().await.unwrap();
     let code_left = codes.take(&code).await.expect("state DB up");
+    let minted: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_sub = $1")
+        .bind(&sub)
+        .fetch_one(&pool)
+        .await
+        .expect("count sessions");
 
     for ddl in [
         format!("DROP TRIGGER {trigger} ON oauth_refresh_tokens"),
@@ -331,12 +335,8 @@ async fn a_mint_whose_commit_errored_keeps_the_code_spent() {
             .await
             .expect("uninstall");
     }
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"], "invalid_grant", "{body}");
-    let description = body["error_description"].as_str().unwrap_or_default();
-    assert!(description.contains("restart authorization"), "{body}");
-    assert!(
-        code_left.is_none(),
-        "a mint that may have committed left its code redeemable"
-    );
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "server_error", "{body}");
+    assert_eq!(minted, 0, "a refused COMMIT left a session behind");
+    assert!(code_left.is_some(), "a retryable 503 spent the code");
 }

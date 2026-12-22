@@ -10,15 +10,21 @@ pub mod fences;
 mod migrate;
 pub mod oauth;
 pub mod permissions;
+mod pool;
 pub mod sessions;
+pub(crate) mod stall;
+
+pub use pool::{ACQUIRE_TIMEOUT, connect_background, ping};
 
 use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::time::Duration;
 
 use sqlx::mysql::MySqlPoolOptions;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{Executor, MySqlPool, PgPool};
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{Connection, MySqlPool, PgPool};
+
+use pool::{REQUEST_SESSION_SQL, bounded_checks, open_pg};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateDbError {
@@ -32,22 +38,6 @@ pub enum StateDbError {
     #[error("failed to run state DB migrations")]
     Migrate(#[source] sqlx::migrate::MigrateError),
 }
-
-/// Session settings `SET` on every new state-DB connection. The request pool
-/// (session lookup, authz read, audit insert) gets a 10 s statement ceiling,
-/// bounding how long a wedged statement holds a connection a caller waits on;
-/// the background pool runs batched prunes and history reads and gets 60 s.
-/// Both end a session left idle inside a transaction after 30 s, so it cannot
-/// hold row locks against the next writer.
-const REQUEST_SESSION_SQL: &str =
-    "SET statement_timeout = '10s'; SET idle_in_transaction_session_timeout = '30s'";
-const BACKGROUND_SESSION_SQL: &str =
-    "SET statement_timeout = '60s'; SET idle_in_transaction_session_timeout = '30s'";
-/// Background work (pruner, GC, reaper) is sequential and low-rate; two
-/// connections keep it off the request pool without competing with it.
-const BACKGROUND_POOL_SIZE: u32 = 2;
-/// How long a state-DB caller waits for a pooled connection.
-pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Connect the **request** pool to the state DB and run pending migrations.
 /// Sessions, authz and the audit insert share it; background jobs use
@@ -65,9 +55,7 @@ pub async fn connect_with_timeout(
     pool_size: NonZeroU32,
     timeout: Duration,
 ) -> Result<PgPool, StateDbError> {
-    let pool = tokio::time::timeout(timeout, open_pg(url, pool_size.get(), REQUEST_SESSION_SQL))
-        .await
-        .map_err(|_| StateDbError::Connect(sqlx::Error::PoolTimedOut))??;
+    let pool = open_pg(url, pool_size.get(), REQUEST_SESSION_SQL, timeout).await?;
 
     migrate::state_db(&pool)
         .await
@@ -76,39 +64,12 @@ pub async fn connect_with_timeout(
     Ok(pool)
 }
 
-/// Connect the small **background** pool (pruner, GC, reaper, history reads).
-/// Call after [`connect`]: it does not migrate.
-pub async fn connect_background(url: &str) -> Result<PgPool, StateDbError> {
-    open_pg(url, BACKGROUND_POOL_SIZE, BACKGROUND_SESSION_SQL).await
-}
-
 /// How the permissions listener connects: it opens its own `LISTEN` and ping
 /// connections, never one of the request pool's. The `LISTEN` connection is
 /// held for the life of the process, and on the request pool it deadlocked
 /// every request at `STATE_DB_POOL_SIZE=1`.
 pub fn listener_options(url: &str) -> Result<PgConnectOptions, StateDbError> {
     PgConnectOptions::from_str(url).map_err(StateDbError::Connect)
-}
-
-/// The timeouts are `SET` per connection in `after_connect`, not sent as the
-/// startup `options` parameter: a deployment may reach the state DB through
-/// pgcat, which does not forward `options`. In a session-mode pool a session
-/// `SET` stays with this client's server connection.
-async fn open_pg(
-    url: &str,
-    max_connections: u32,
-    session_sql: &'static str,
-) -> Result<PgPool, StateDbError> {
-    let options = PgConnectOptions::from_str(url).map_err(StateDbError::Connect)?;
-    PgPoolOptions::new()
-        .max_connections(max_connections)
-        .acquire_timeout(ACQUIRE_TIMEOUT)
-        .after_connect(move |conn, _meta| {
-            Box::pin(async move { conn.execute(session_sql).await.map(|_| ()) })
-        })
-        .connect_with(options)
-        .await
-        .map_err(StateDbError::Connect)
 }
 
 /// Connect to a MySQL permissions store and run the mysql migrations.
@@ -121,7 +82,7 @@ pub async fn connect_permissions_mysql(
     url: &str,
     pool_size: NonZeroU32,
 ) -> Result<MySqlPool, StateDbError> {
-    let pool = MySqlPoolOptions::new()
+    let pool = bounded_checks(MySqlPoolOptions::new(), |conn| Box::pin(conn.ping()))
         .max_connections(pool_size.get())
         .acquire_timeout(ACQUIRE_TIMEOUT)
         .connect(url)
@@ -133,15 +94,6 @@ pub async fn connect_permissions_mysql(
         .map_err(StateDbError::Migrate)?;
 
     Ok(pool)
-}
-
-/// Round-trip `SELECT 1` on an already-acquired state-DB connection
-/// (readiness probe). The caller owns acquisition policy.
-pub async fn ping(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
-    sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(conn)
-        .await
-        .map(drop)
 }
 
 /// Classify a connect-time [`sqlx::Error`] into a short, **credential-free**
@@ -167,14 +119,23 @@ pub async fn ping(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
 /// boot a server that is down, unroutable or not yet listening arrives as
 /// **`pool_timed_out`**, never as `io/ConnectionRefused`. `io/*` is reached
 /// only by the io kinds that bubble immediately, and a rejected password —
-/// which is not transient — arrives promptly as `database/28P01`. So the pair
-/// this classifier really separates is *cannot reach it* (`pool_timed_out`)
-/// from *reached it and was refused* (`database/<sqlstate>`), which is the
-/// distinction the old constant `"sqlx_core::error::Error"` destroyed.
+/// which is not transient — arrives promptly as `database/28P01`. So it really
+/// separates *cannot reach it* (`pool_timed_out`) from *reached it and was
+/// refused* (`database/<sqlstate>`). A server that answers and takes no writes
+/// is `io/ReadOnlyFilesystem`; that one is the pool's own check.
 pub fn connect_error_class(err: &sqlx::Error) -> String {
     match err {
         // The message is `error with configuration: <the URL>` — class only.
         sqlx::Error::Configuration(_) => "configuration".to_owned(),
+        // A certificate the gateway refuses comes out of the socket's own I/O,
+        // so the driver does not report it as `Tls`.
+        sqlx::Error::Io(io)
+            if io
+                .get_ref()
+                .is_some_and(|source| source.is::<rustls::Error>()) =>
+        {
+            "tls".to_owned()
+        }
         sqlx::Error::Io(io) => format!("io/{:?}", io.kind()),
         sqlx::Error::Tls(_) => "tls".to_owned(),
         sqlx::Error::Protocol(_) => "protocol".to_owned(),
@@ -275,6 +236,10 @@ mod tests {
             ))),
             "io/HostUnreachable"
         );
+        // What rustls hands back for a certificate it refuses.
+        let refused = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        let refused = std::io::Error::new(std::io::ErrorKind::InvalidData, refused);
+        assert_eq!(connect_error_class(&sqlx::Error::Io(refused)), "tls");
         // The class a down/unroutable server actually reaches the operator as.
         assert_eq!(
             connect_error_class(&sqlx::Error::PoolTimedOut),

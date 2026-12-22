@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{AuthError, Identity};
 
 use super::app_state::OAuthState;
+use super::errors::retry_later;
 use super::oauth::{self, PageContext, random_token};
 use super::request_id::GatewayRequestId;
 
@@ -114,7 +115,7 @@ pub async fn callback(
                 "IdP returned no authorization code at /auth/callback"
             );
             return match flow.bridge {
-                Some(bridge) => oauth::redirect_with_error(&bridge, error),
+                Some(bridge) => oauth::redirect_with_error(auth, &bridge, error),
                 None => oauth::login_not_completed(&page),
             };
         }
@@ -221,7 +222,11 @@ impl IntoResponse for AuthError {
         if status == StatusCode::UNAUTHORIZED {
             body["login_url"] = serde_json::Value::String(LOGIN_URL.to_string());
         }
-        (status, Json(body)).into_response()
+        let response = (status, Json(body)).into_response();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            return retry_later(response);
+        }
+        response
     }
 }
 

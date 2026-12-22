@@ -106,6 +106,12 @@ pub(crate) const CATALOGUE: &[Metric] = &[
         "Unix seconds of the last completed abandoned-call reaper sweep.",
     ),
     metric(
+        "audit_reaper_last_progress_timestamp",
+        Gauge,
+        &[],
+        "Unix seconds of the last committed batch of an abandoned-call reaper sweep, finished or not.",
+    ),
+    metric(
         "login_failures_total",
         Counter,
         &["code"],

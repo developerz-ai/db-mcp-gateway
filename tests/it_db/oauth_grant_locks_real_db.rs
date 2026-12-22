@@ -99,8 +99,7 @@ pub(crate) struct Chain {
 impl Chain {
     /// A chain for a fresh subject. `rotated`: its first token has already
     /// been rotated out, long enough ago to count as reuse.
-    pub(crate) async fn mint(tag: &str, rotated: bool) -> Self {
-        let pool = state_pool().await;
+    pub(crate) async fn mint(pool: PgPool, tag: &str, rotated: bool) -> Self {
         let sub = format!("{tag}-{}", Uuid::new_v4().simple());
         let store = RefreshTokens::with_db(pool.clone(), CHAIN_TTL);
         let first = mint_chain(&pool, &sub).await.refresh_token;
@@ -137,7 +136,7 @@ impl Chain {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn rotation_waits_for_the_subject_lock() {
-    let chain = Chain::mint("lock-rotate", false).await;
+    let chain = Chain::mint(state_pool().await, "lock-rotate", false).await;
     let held = HeldSubjectLock::take(&chain.pool, &chain.sub).await;
     let (store, sessions, first) = (
         chain.store.clone(),
@@ -160,7 +159,7 @@ async fn rotation_waits_for_the_subject_lock() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_replayed_token_waits_for_the_subject_lock() {
-    let chain = Chain::mint("lock-replay", true).await;
+    let chain = Chain::mint(state_pool().await, "lock-replay", true).await;
     let held = HeldSubjectLock::take(&chain.pool, &chain.sub).await;
     let (store, sessions, first) = (
         chain.store.clone(),
@@ -180,7 +179,7 @@ async fn a_replayed_token_waits_for_the_subject_lock() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn revoke_waits_for_the_subject_lock() {
-    let chain = Chain::mint("lock-revoke", false).await;
+    let chain = Chain::mint(state_pool().await, "lock-revoke", false).await;
     let held = HeldSubjectLock::take(&chain.pool, &chain.sub).await;
     let (store, sessions, first) = (
         chain.store.clone(),
@@ -232,7 +231,7 @@ async fn revoke_during_an_in_flight_rotation_ends_the_new_pair() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn revoking_a_just_rotated_token_ends_its_chain() {
-    let chain = Chain::mint("revoke-fresh", false).await;
+    let chain = Chain::mint(state_pool().await, "revoke-fresh", false).await;
     let sessions = session_store(&chain.pool);
     chain
         .store
@@ -258,7 +257,7 @@ async fn revoking_a_just_rotated_token_ends_its_chain() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_revoke_begun_before_the_rotation_still_ends_the_chain() {
-    let chain = Chain::mint("revoke-early", false).await;
+    let chain = Chain::mint(state_pool().await, "revoke-early", false).await;
     let sessions = session_store(&chain.pool);
     let mut revoke = chain.pool.begin().await.expect("begin");
     sqlx::query("SELECT 1")
@@ -288,7 +287,7 @@ async fn a_revoke_begun_before_the_rotation_still_ends_the_chain() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn revoking_a_rotated_out_token_ends_its_chain() {
-    let chain = Chain::mint("revoke-rotated", true).await;
+    let chain = Chain::mint(state_pool().await, "revoke-rotated", true).await;
     let sessions = session_store(&chain.pool);
 
     assert!(

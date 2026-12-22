@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::exec::sql_guard::Access;
 
-use super::{AUDIT_WRITE_TIMEOUT, AuditError};
+use super::AuditError;
 
 /// What the dispatch is about to do, recorded before it does it.
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +35,9 @@ pub struct CallIntent<'a> {
 }
 
 /// Commit the intent row, under the same deadline as the completion write.
-/// Callers MUST refuse the target call on `Err`.
+/// Callers MUST refuse the target call on `Err`. Nothing has run yet, so only
+/// a lost connection is tried again; when the state DB has none to give, the
+/// caller learns it after one wait for the pool.
 pub async fn record(pool: &PgPool, intent: &CallIntent<'_>) -> Result<(), AuditError> {
     record_with_params(pool, intent, None).await
 }
@@ -48,11 +50,10 @@ pub async fn record_with_params(
     params: Option<&[serde_json::Value]>,
 ) -> Result<(), AuditError> {
     let params = params.map(super::cap_stored_params);
-    let write = crate::state::audit::insert_intent(pool, intent, params.as_ref());
-    match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, write).await {
-        Ok(result) => result.map_err(AuditError::Write),
-        Err(_) => Err(AuditError::Timeout(AUDIT_WRITE_TIMEOUT)),
-    }
+    super::write::commit_intent(|| {
+        crate::state::audit::insert_intent(pool, intent, params.as_ref())
+    })
+    .await
 }
 
 /// Appended to the `error_message` of a write-access call whose outcome is
@@ -63,13 +64,17 @@ pub async fn record_with_params(
 /// access, so `access: write` there signals the same uncertainty.
 pub const WRITE_MAY_HAVE_COMMITTED: &str = "access: write; the statement may have committed";
 
-/// The access the intent of `request_id` recorded, under the audit write
-/// deadline. `None` when no intent was committed: the call never reached the
-/// target.
+/// Appended instead when the intent could not be read: silence would say that
+/// nothing was written.
+pub const ACCESS_NOT_KNOWN: &str =
+    "access: not known; if it was a write, the statement may have committed";
+
+/// The access the intent of `request_id` recorded, asked for as patiently as
+/// a completion is written. `None` when no intent was committed: the call
+/// never reached the target.
 pub async fn access_of(pool: &PgPool, request_id: &str) -> Result<Option<Access>, AuditError> {
-    let read = crate::state::audit::select_intent_access(pool, request_id);
-    match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, read).await {
-        Ok(result) => result.map_err(AuditError::Write),
-        Err(_) => Err(AuditError::Timeout(AUDIT_WRITE_TIMEOUT)),
-    }
+    super::write::persist("intent_access", || {
+        crate::state::audit::select_intent_access(pool, request_id)
+    })
+    .await
 }

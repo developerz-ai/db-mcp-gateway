@@ -28,29 +28,31 @@ pub enum RetentionTable {
 impl RetentionTable {
     // `ORDER BY <timestamp> LIMIT` walks the table's timestamp index
     // (`*_occurred_at_idx`, `permissions_audit_ts_idx`, the 0020 dead-row
-    // indexes), oldest first, so each batch is an index range plus key
-    // lookups, never a full scan. A parent still referenced by any grant is
-    // skipped rather than deleted: the FK would refuse it, and such a row is
-    // an anomaly `referenced_expired_parents` reports.
+    // indexes), oldest first, so each batch is an index range plus the rows
+    // it names, never a full scan. The audit tables are append-only, so a row
+    // the subselect found cannot move and is deleted at its `ctid`: a third of
+    // the work of finding it again by key. A parent still referenced by any
+    // grant is skipped rather than deleted: the FK would refuse it, and such a
+    // row is an anomaly `referenced_expired_parents` reports.
     fn delete_batch_sql(self) -> &'static str {
         match self {
             Self::Calls => {
-                "DELETE FROM audit_calls WHERE id IN ( \
-                   SELECT id FROM audit_calls \
+                "DELETE FROM audit_calls WHERE ctid = ANY (ARRAY( \
+                   SELECT ctid FROM audit_calls \
                    WHERE occurred_at < $1 \
-                   ORDER BY occurred_at LIMIT $2)"
+                   ORDER BY occurred_at LIMIT $2))"
             }
             Self::Intents => {
-                "DELETE FROM audit_call_intents WHERE request_id IN ( \
-                   SELECT request_id FROM audit_call_intents \
+                "DELETE FROM audit_call_intents WHERE ctid = ANY (ARRAY( \
+                   SELECT ctid FROM audit_call_intents \
                    WHERE occurred_at < $1 \
-                   ORDER BY occurred_at LIMIT $2)"
+                   ORDER BY occurred_at LIMIT $2))"
             }
             Self::PermissionsChanges => {
-                "DELETE FROM permissions_audit WHERE id IN ( \
-                   SELECT id FROM permissions_audit \
+                "DELETE FROM permissions_audit WHERE ctid = ANY (ARRAY( \
+                   SELECT ctid FROM permissions_audit \
                    WHERE ts < $1 \
-                   ORDER BY ts LIMIT $2)"
+                   ORDER BY ts LIMIT $2))"
             }
             Self::RevokedGrants => {
                 "DELETE FROM permissions_grants WHERE id IN ( \

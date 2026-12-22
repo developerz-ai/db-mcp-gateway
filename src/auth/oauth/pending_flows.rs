@@ -17,7 +17,9 @@ use sqlx::PgPool;
 
 use super::login_secrets::{FlowKey, LoginSecrets};
 use super::pending_flows_mem::MemoryFlows;
-use super::{ClientName, GrantIdentity, StoreError, hash_secret, pending_flows_db as db};
+use super::{
+    AuthCodes, ClientName, GrantIdentity, StoreError, hash_secret, pending_flows_db as db,
+};
 use crate::auth::pkce::ct_eq;
 
 /// Cap on pending flows. A login produces one pending flow; this cap bounds
@@ -95,6 +97,7 @@ impl Default for PendingFlows {
 /// A verified login whose authorization code is held back until the user
 /// approves the client on the gateway's consent page (the MCP "confused
 /// deputy" mitigation for dynamically registered, non-loopback clients).
+#[derive(Clone)]
 pub struct PendingConsent {
     pub identity: GrantIdentity,
     pub bridge: OAuthBridge,
@@ -209,8 +212,42 @@ impl PendingFlows {
         }
     }
 
-    /// Remove and return a live consent. Single-use: taken before the CSRF
-    /// check, so a wrong token burns the entry instead of allowing guesses.
+    /// Read a live consent without spending it, to check the answer against.
+    pub async fn find_consent(
+        &self,
+        consent_id: &str,
+    ) -> Result<Option<PendingConsent>, StoreError> {
+        let consent_hash = hash_secret(consent_id);
+        match &self.backend {
+            Backend::Db(pool) => db::find_consent(pool, &consent_hash).await,
+            Backend::Memory(memory) => Ok(memory.find_consent(&consent_hash).await),
+        }
+    }
+
+    /// Spend the consent of `sub` for which `code` is already in `codes`.
+    /// `false`, with the code withdrawn, when the consent is gone.
+    pub(super) async fn spend_consent(
+        &self,
+        consent_id: &str,
+        sub: &str,
+        codes: &AuthCodes,
+        code: &str,
+    ) -> Result<bool, StoreError> {
+        let consent_hash = hash_secret(consent_id);
+        let memory = match &self.backend {
+            Backend::Db(pool) => {
+                return db::spend_consent(pool, sub, &consent_hash, &hash_secret(code)).await;
+            }
+            Backend::Memory(memory) => memory,
+        };
+        let held = memory.take_consent(&consent_hash).await.is_some();
+        if !held {
+            codes.take(code).await?;
+        }
+        Ok(held)
+    }
+
+    /// Remove and return a live consent (single-use).
     pub async fn take_consent(
         &self,
         consent_id: &str,

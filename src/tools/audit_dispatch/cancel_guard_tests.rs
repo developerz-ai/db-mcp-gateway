@@ -159,15 +159,19 @@ async fn armed_row_reads_cancelled_until_an_outcome_is_recorded() {
     guard.disarm();
 }
 
-/// A failed fallback write holds `audit_failure_recent{kind="fallback"}`. The
-/// state DB here refuses connections; nothing else in this binary marks it.
+/// A pool whose every call fails at once, and for good.
+async fn closed_pool() -> PgPool {
+    let pool = PgPool::connect_lazy("postgres://unused@localhost/unused").expect("lazy pool");
+    pool.close().await;
+    pool
+}
+
+/// A failed fallback write holds `audit_failure_recent{kind="fallback"}`.
+/// Nothing else in this binary marks it.
 #[tokio::test]
 async fn a_failed_fallback_write_starts_the_fallback_hold() {
     let recent = || audit_failures().is_recent(FailedAuditWrite::Fallback);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_millis(100))
-        .connect_lazy("postgres://nobody@127.0.0.1:1/none")
-        .expect("lazy pool");
+    let pool = closed_pool().await;
     let tasks = DetachedTasks::new();
     let mut guard = unarmed_guard();
     guard.completed = true;

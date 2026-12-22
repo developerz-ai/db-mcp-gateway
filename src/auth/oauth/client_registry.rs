@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 
 use super::client_registry_mem::{RegisteredClient, insert_mem};
 use super::{ClientName, StoreError};
+use crate::auth::state_deadline::{bounded, bounded_sweep};
 use crate::state::oauth::{self as db, LiveClient};
 
 /// Lifetime of a client a verified login has used (a code redeemed at
@@ -170,7 +171,7 @@ impl ClientRegistry {
         live: LiveClient,
     ) -> Result<bool, StoreError> {
         match &self.backend {
-            Backend::Db(pool) => db::insert_client_capped(
+            Backend::Db(pool) => bounded(db::insert_client_capped(
                 pool,
                 &client_id,
                 &record.redirect_uris,
@@ -178,7 +179,7 @@ impl ClientRegistry {
                 CLIENT_CAP,
                 UNAUTHORISED_CLIENT_TTL,
                 live,
-            )
+            ))
             .await
             .map_err(|_| backend_error("insert")),
             Backend::Memory(map) => Ok(insert_mem(&mut *map.lock().await, client_id, record, live)),
@@ -195,7 +196,7 @@ impl ClientRegistry {
     /// outage must not read as an unknown client the caller may then adopt.
     pub async fn lookup(&self, client_id: &str) -> Result<Option<ClientRecord>, StoreError> {
         match &self.backend {
-            Backend::Db(pool) => db::find_client(pool, client_id)
+            Backend::Db(pool) => bounded(db::find_client(pool, client_id))
                 .await
                 .map(|row| row.map(record_from_row))
                 .map_err(|_| backend_error("lookup")),
@@ -212,7 +213,7 @@ impl ClientRegistry {
     /// the registration is gone.
     pub async fn promote(&self, client_id: &str) -> Result<bool, StoreError> {
         match &self.backend {
-            Backend::Db(pool) => db::promote_client(pool, client_id, CLIENT_TTL)
+            Backend::Db(pool) => bounded(db::promote_client(pool, client_id, CLIENT_TTL))
                 .await
                 .map_err(|_| backend_error("promotion")),
             Backend::Memory(map) => {
@@ -231,10 +232,12 @@ impl ClientRegistry {
     /// — the request path never sweeps. A DB failure is logged and counts 0.
     pub async fn gc_expired(&self) -> u64 {
         match &self.backend {
-            Backend::Db(pool) => db::delete_expired_clients(pool).await.unwrap_or_else(|_| {
-                backend_error("GC");
-                0
-            }),
+            Backend::Db(pool) => bounded_sweep(db::delete_expired_clients(pool))
+                .await
+                .unwrap_or_else(|_| {
+                    backend_error("GC");
+                    0
+                }),
             Backend::Memory(map) => {
                 let now = Utc::now();
                 let mut map = map.lock().await;

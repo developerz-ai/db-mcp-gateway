@@ -1,54 +1,33 @@
 # Examples
 
-Starter templates for deploying and using the db-mcp-gateway.
-
-## Files
-
 | File | Purpose |
 |---|---|
-| `demo/` | One-command local demo: `cd demo && docker compose up -d --wait`, then `docker compose run --rm ready` prints the `claude mcp add` line. Gateway + state DB + seeded Postgres + a dev-only service token; `--profile sso` adds Dex for the SSO path. Loopback, plain HTTP — never a deployment |
-| `.mcp.json` | Claude Code MCP server configuration — add to your repo for team-wide access |
-| `docker-compose.yml` | Production-like deployment with gateway + state DB (customize secrets per your env; every required variable is listed in its header) |
-| `gateway.yaml` | Minimal gateway config — servers + permissions. Extend per [website/docs/deployment/config-reference.md](../website/docs/deployment/config-reference.md) |
+| [`demo/`](demo/) | A gateway, its state DB, a seeded Postgres and a demo token, on `127.0.0.1` only. Never a deployment |
+| [`docker-compose.yml`](docker-compose.yml) | A deployment: gateway with TLS and its state DB. Every variable it needs is listed at the top |
+| [`gateway.yaml`](gateway.yaml) | The config that goes with it: servers and permissions, commented |
+| [`.mcp.json`](.mcp.json) | What to commit to a repository so that everybody's Claude Code finds your gateway |
 
-## Quick start
-
-### For developers (add gateway to Claude Code)
+## Try it
 
 ```bash
-# Copy the example MCP config to your project
-cp examples/.mcp.json .mcp.json
-
-# Commit to repo — teammates pick it up automatically
-git add .mcp.json && git commit -m "add: db-gateway MCP config"
-
-# In Claude Code, run /mcp to authenticate
+cd examples/demo
+docker compose up -d --wait
+docker compose run --rm ready   # prints the `claude mcp add` line to paste
 ```
 
-Full walkthrough: [`website/docs/usage/first-query.md`](../website/docs/usage/first-query.md)
+What to do next, the browser login, and how to add a database of your own: [quickstart](../website/docs/deployment/quickstart.md#run-it-locally).
 
-### For operators (deploy the gateway)
+## Deploy it
+
+From an empty directory, with `<repo>` a checkout of this repository:
 
 ```bash
-# Copy the example config and compose file
-cp examples/gateway.yaml ./config.yml
-cp examples/docker-compose.yml ./docker-compose.yml
-
-# Edit both:
-# - gateway.yaml: add your servers, permissions, IdP settings
-# - docker-compose.yml: set STATE_DB_PW, OIDC secrets, target DB passwords
-
-# For production: inject secrets from your orchestrator's vault/SM
-# (not .env) — see docs/deployment/quickstart.md#3-configure-the-gateway
-
-docker compose up -d
-docker compose logs -f gateway
+cp <repo>/examples/docker-compose.yml .
+cp <repo>/examples/gateway.yaml ./config.yml
 ```
 
-Detailed guide: [`website/docs/deployment/quickstart.md`](../website/docs/deployment/quickstart.md)
+Edit `config.yml`, put the certificate in `tls/`, export the variables the compose file lists, then `docker compose up -d --wait`. The roles, the OIDC application and every setting, step by step: [quickstart](../website/docs/deployment/quickstart.md#prerequisites). On Kubernetes use the [Helm chart](../website/docs/deployment/kubernetes.md).
 
-## Next steps
+## Connect a team
 
-- **Gateway admins:** [`website/docs/deployment/config-reference.md`](../website/docs/deployment/config-reference.md) for the full config schema, [`website/docs/deployment/logging.md`](../website/docs/deployment/logging.md) for audit retention and sinks.
-- **Developers:** [`website/docs/usage/claude-code.md`](../website/docs/usage/claude-code.md) for scope flags, troubleshooting, and multi-DB access patterns.
-- **Architecture:** [`website/docs/initial-idea/`](../website/docs/initial-idea/) for design docs.
+Copy `.mcp.json` into your project, put your gateway's address in it and commit it. Each teammate starts `claude` there, approves the server once and signs in with `/mcp` ([first query](../website/docs/usage/first-query.md)).

@@ -12,6 +12,7 @@ use super::refresh_chain::{DEFAULT_REFRESH_TTL, chain_expired};
 use super::refresh_db::{NewDbToken, REFRESH_TOKENS_MAX_SIZE, store_db};
 use super::{GrantIdentity, StoreError, hash_secret};
 use crate::auth::SessionId;
+use crate::auth::state_deadline::bounded_sweep;
 use crate::state::oauth::{self as db, RefreshTokenRow};
 
 /// Refresh-token store: hashed token → the verified identity it renews. Rotated
@@ -242,7 +243,7 @@ impl RefreshTokens {
     /// periodically by a background task. A DB failure is logged and counts 0.
     pub async fn gc_expired(&self) -> u64 {
         match &self.backend {
-            RefreshBackend::Db(pool) => db::delete_expired_refresh_tokens(pool)
+            RefreshBackend::Db(pool) => bounded_sweep(db::delete_expired_refresh_tokens(pool))
                 .await
                 .unwrap_or_else(|_| {
                     // No error source — see the DSN-leak note on `store`.

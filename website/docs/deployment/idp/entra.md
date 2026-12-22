@@ -15,7 +15,7 @@ Wiring the gateway's SSO to Microsoft Entra ID (formerly Azure AD). Read [what t
    - *sAMAccountName* emits names, but only for groups synced from on-premises AD.
    - *Cloud-only group display names* is available only with *Groups assigned to the application*.
 
-   Users in more than about 200 groups get an overage claim instead of a list — the gateway then sees no groups. Assigning groups to the app avoids it.
+   Users in more than about 200 groups get an overage claim instead of a list — the gateway then sees no groups, and logs a warning that the IdP left them out of the ID token. Assigning groups to the app avoids it.
 
 App roles are an alternative: define roles on the registration, assign groups to them, and they arrive as an array in the `roles` claim. Set `OIDC_GROUPS_CLAIM=roles` and use the role values as `permissions[].group`.
 

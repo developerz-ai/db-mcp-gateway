@@ -1,0 +1,385 @@
+//! What the audit path and `/readyz` do after the state DB has failed over or
+//! restarted: connections made to a server that takes no writes are not kept,
+//! and a pool full of broken ones costs no call its answer.
+
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use crate::audit_state_support::{Fault, ScratchDatabase, StallProxy, close_all};
+use crate::boot_binary::BinaryGateway;
+use crate::common::audit::{calls_for_request, find_intent};
+use crate::common::cleanup::delete_audit_calls;
+use crate::common::env::{state_db_url, state_pool};
+use crate::common::gateway::{EMPTY_YAML, GatewayBuilder};
+use crate::permissions_listener_liveness_real_db::{capture_logs, eventually};
+use db_mcp_gateway::audit::{self, AuditRow, CallIntent, OutcomeCode};
+use db_mcp_gateway::auth::{SessionStore, jwt};
+use db_mcp_gateway::exec::Access;
+use db_mcp_gateway::state;
+use db_mcp_gateway::state::permissions::PermissionsRepo;
+use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
+use sqlx::PgPool;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+/// One more than the tries an audit write gets.
+const FOUR: NonZeroU32 = NonZeroU32::new(4).expect("4 is non-zero");
+
+/// Far above what a call takes that meets no silence, far below the driver's
+/// 30 minute connection lifetime.
+const SOON: Duration = Duration::from_secs(10);
+
+/// `READ_DEADLINE` (15 s) plus room for a loaded machine.
+const READ_ENDS_BY: Duration = Duration::from_secs(25);
+
+async fn write_intent(pool: &PgPool, request_id: Uuid, user_sub: &str) -> Result<(), String> {
+    let intent = CallIntent {
+        request_id,
+        user_sub,
+        user_email: "failover@example.com",
+        tool: "run_query",
+        server: "prod",
+        database: "app",
+        db_type: Some("postgres"),
+        access: Access::ReadOnly,
+        sql: Some("SELECT 1"),
+        reason: None,
+        upstream_actor: None,
+        upstream_run_id: None,
+    };
+    timeout(SOON, audit::intent::record(pool, &intent))
+        .await
+        .expect("bounded")
+        .map_err(|err| err.class())
+}
+
+async fn write_completion(pool: &PgPool, request_id: Uuid, user_sub: &str) -> Result<(), String> {
+    let row = AuditRow {
+        id: Uuid::new_v4(),
+        request_id: request_id.to_string(),
+        user_sub: user_sub.to_owned(),
+        user_email: "failover@example.com".into(),
+        groups: vec!["test".into()],
+        tool: "run_query".into(),
+        server: Some("prod".into()),
+        database: Some("app".into()),
+        sql: Some("SELECT 1".into()),
+        reason: None,
+        outcome: OutcomeCode::Success,
+        elapsed_ms: Some(1),
+        row_count: Some(1),
+        truncated: Some(false),
+        error_message: None,
+        agent_client: None,
+        ip: None,
+        db_type: Some("postgres".into()),
+        upstream_actor: None,
+        upstream_run_id: None,
+        rows_affected: None,
+        sql_truncated: false,
+        params: None,
+    };
+    timeout(SOON, audit::log(pool, &row))
+        .await
+        .expect("bounded")
+        .map_err(|err| err.class())
+}
+
+/// A pool whose server has failed over: its connections are gone, and new
+/// ones reach a standby.
+async fn on_a_standby() -> (ScratchDatabase, PgPool) {
+    let mut scratch = ScratchDatabase::create().await;
+    let pool = state::connect(&scratch.url, FOUR).await.expect("migrates");
+    scratch.set_read_only(true).await;
+    close_all(&pool).await;
+    (scratch, pool)
+}
+
+/// After a failover the name can lead to the old primary, now a standby, for
+/// a while. An intent is refused after one wait for the pool and the log says
+/// why; the first one after the name is right again commits.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_read_only_state_db_refuses_intents_only_while_it_lasts() {
+    let (mut scratch, pool) = on_a_standby().await;
+    let (logs, _guard) = capture_logs();
+
+    let refused = write_intent(&pool, Uuid::new_v4(), "failover").await;
+    assert_eq!(refused, Err("pool_timed_out".into()));
+    assert!(logs.contains("error_class=io/ReadOnlyFilesystem"));
+
+    scratch.set_read_only(false).await;
+    let served = Uuid::new_v4();
+    assert_eq!(write_intent(&pool, served, "failover").await, Ok(()));
+    assert_eq!(write_completion(&pool, served, "failover").await, Ok(()));
+    pool.close().await;
+    scratch.drop_database().await;
+}
+
+/// How long a failover takes here.
+const FAILOVER: Duration = Duration::from_secs(2);
+
+/// The completion of a call that has run waits a failover out: its caller must
+/// not hear `audit_unavailable` about a write that is in the target.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_completion_outlasts_a_failover() {
+    let (mut scratch, pool) = on_a_standby().await;
+    let request_id = Uuid::new_v4();
+    let failover = async {
+        tokio::time::sleep(FAILOVER).await;
+        scratch.set_read_only(false).await;
+    };
+    let (written, ()) = tokio::join!(write_completion(&pool, request_id, "failover"), failover);
+    assert_eq!(written, Ok(()));
+    let rows = calls_for_request(&pool, &request_id.to_string()).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    pool.close().await;
+    scratch.drop_database().await;
+}
+
+/// So it does when each try is refused in milliseconds, which leaves the
+/// driver nothing to wait for: a proxy in front of the state DB takes the
+/// connection, finds no server and closes it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_completion_outlasts_refusals_that_come_at_once() {
+    let (proxy, direct) = (StallProxy::start().await, state_pool().await);
+    let user = format!("failover-{}", Uuid::new_v4().simple());
+    let (pool, request_id) = (just_used(&proxy).await, Uuid::new_v4());
+    proxy.refuse(true);
+    let failover = async {
+        tokio::time::sleep(FAILOVER).await;
+        proxy.refuse(false);
+    };
+    let (written, ()) = tokio::join!(write_completion(&pool, request_id, &user), failover);
+    assert_eq!(written, Ok(()));
+    let rows = calls_for_request(&direct, &request_id.to_string()).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    delete_audit_calls(&direct, &user).await;
+}
+
+/// The standby lags: it has not heard of a session opened just before the
+/// failover. That session is not an unknown one, and a replica that took it
+/// for one would go on refusing it after the failover.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_session_that_a_standby_has_not_heard_of_is_not_refused() {
+    const LASTS: Duration = Duration::from_secs(600);
+    let mut scratch = ScratchDatabase::create().await;
+    let pool = state::connect(&scratch.url, FOUR).await.expect("migrates");
+    sqlx::raw_sql(
+        "CREATE SCHEMA standby; \
+         CREATE TABLE standby.sessions (LIKE public.sessions INCLUDING ALL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Opened on another replica, so that this one has yet to look it up.
+    let session = SessionStore::new(pool.clone())
+        .create("failover", "failover@example.com", &[], LASTS, None)
+        .await
+        .expect("create session");
+    let gw = GatewayBuilder::new(EMPTY_YAML).spawn(pool.clone()).await;
+    let key = &gw.auth_config.session_signing_key;
+    let bearer = jwt::issue(key, session.id, "failover", LASTS).expect("jwt");
+    let list_tools = || async {
+        let request = reqwest::Client::new()
+            .post(format!("{}/mcp", gw.url))
+            .bearer_auth(&bearer)
+            .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        request.send().await.expect("answers").status().as_u16()
+    };
+
+    scratch.alter("SET search_path = standby").await;
+    scratch.set_read_only(true).await;
+    close_all(&pool).await;
+    assert_eq!(list_tools().await, 503);
+    scratch.set_read_only(false).await;
+    scratch.alter("RESET search_path").await;
+    assert_eq!(list_tools().await, 200, "the replica remembered an answer");
+    pool.close().await;
+    scratch.drop_database().await;
+}
+
+/// A gateway that starts in the middle of a failover says what is wrong and
+/// waits for the primary.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::parallel(world)]
+async fn boot_waits_for_a_read_only_state_db_and_names_it() {
+    let mut scratch = ScratchDatabase::create().await;
+    scratch.set_read_only(true).await;
+    let mut gateway = BinaryGateway::spawn(
+        "servers: []\npermissions: []\n",
+        &[
+            ("STATE_DB_URL", &scratch.url),
+            ("STATE_DB_CONNECT_TIMEOUT_SECONDS", "60"),
+        ],
+    );
+    let retry = gateway
+        .await_record(Duration::from_secs(30), |record| {
+            record["message"] == "state DB not reachable yet; retrying"
+        })
+        .await;
+    let class = retry.map(|record| record["error_class"].clone());
+    assert_eq!(
+        class,
+        Some("io/ReadOnlyFilesystem".into()),
+        "{:#?}",
+        gateway.lines()
+    );
+    scratch.set_read_only(false).await;
+    gateway.wait_listening().await;
+    drop(gateway);
+    scratch.drop_database().await;
+}
+
+/// A gateway that cannot write an audit row can serve nothing, whatever it can
+/// still read.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn readyz_is_not_ready_on_a_read_only_state_db() {
+    let (mut scratch, pool) = on_a_standby().await;
+    let gw = GatewayBuilder::new(EMPTY_YAML).spawn(pool).await;
+    let readyz = || async {
+        let answer = reqwest::get(format!("{}/readyz", gw.url)).await;
+        answer.expect("answers").status().as_u16()
+    };
+
+    // The first probe may still run while the first answer is given.
+    for _ in 0..5 {
+        assert_eq!(readyz().await, 503);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    scratch.set_read_only(false).await;
+    eventually("ready once the state DB takes writes", || async {
+        readyz().await == 200
+    })
+    .await;
+    gw.state_db.close().await;
+    scratch.drop_database().await;
+}
+
+/// Four pooled connections, all used a moment ago, so that the pool hands them
+/// out without asking.
+async fn just_used(proxy: &StallProxy) -> PgPool {
+    let pool = state::connect(&proxy.url(&state_db_url()), FOUR)
+        .await
+        .expect("connects through the proxy");
+    let mut in_use = Vec::new();
+    for _ in 0..FOUR.get() {
+        in_use.push(pool.acquire().await.expect("a connection"));
+    }
+    drop(in_use);
+    eventually("all four are idle", || async { pool.num_idle() == 4 }).await;
+    pool
+}
+
+/// A quick restart breaks every pooled connection at once, more of them than a
+/// call has tries. The first call of any kind after it is served.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn the_first_call_after_a_restart_is_served() {
+    let (proxy, direct) = (StallProxy::start().await, state_pool().await);
+    let user = format!("failover-{}", Uuid::new_v4().simple());
+
+    let pool = just_used(&proxy).await;
+    proxy.cut();
+    let session = state::sessions::fetch(&pool, Uuid::new_v4()).await;
+    assert!(matches!(session, Ok(None)), "{session:?}");
+
+    let pool = just_used(&proxy).await;
+    proxy.cut();
+    let grants = PgPermissionsRepo::new(pool)
+        .live_grants_for_sub(&user)
+        .await;
+    assert!(matches!(&grants, Ok(live) if live.is_empty()), "{grants:?}");
+
+    let (pool, request_id) = (just_used(&proxy).await, Uuid::new_v4());
+    proxy.cut();
+    assert_eq!(write_intent(&pool, request_id, &user).await, Ok(()));
+    assert!(
+        find_intent(&direct, &request_id.to_string())
+            .await
+            .is_some()
+    );
+
+    let pool = just_used(&proxy).await;
+    proxy.cut();
+    assert_eq!(write_completion(&pool, request_id, &user).await, Ok(()));
+    let rows = calls_for_request(&direct, &request_id.to_string()).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    delete_audit_calls(&direct, &user).await;
+}
+
+/// `whoami` reads the caller's session outside the deadline of the bearer
+/// check: on a connection gone silent it waited for the request timeout.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_session_read_ends_when_the_state_db_falls_silent() {
+    let proxy = StallProxy::start().await;
+    let pool = just_used(&proxy).await;
+    proxy.stall();
+    let session = timeout(READ_ENDS_BY, state::sessions::fetch(&pool, Uuid::new_v4()))
+        .await
+        .expect("the read gives up by itself");
+    assert!(session.is_err(), "{session:?}");
+}
+
+/// The export reads in a task of its own, which no request timeout ends.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_audit_export_ends_when_the_state_db_falls_silent() {
+    let proxy = StallProxy::start().await;
+    let h = crate::admin_o10_support::O10::spawn_with(just_used(&proxy).await).await;
+    // Only the export's own query names its page this way.
+    proxy.when_sent("framed AS (SELECT", Fault::GoSilent);
+    let export = async {
+        reqwest::Client::new()
+            .get(format!("{}/admin/v1/audit/calls?limit=1", h.url))
+            .bearer_auth(&h.admin)
+            .send()
+            .await
+            .expect("headers arrive")
+            .text()
+            .await
+            .expect("the body ends")
+    };
+    let body = timeout(READ_ENDS_BY, export)
+        .await
+        .expect("the export gives up by itself");
+    assert!(body.contains("audit stream interrupted"), "{body}");
+    assert_eq!(h.admin_reads("admin.audit_calls").await, 1, "audited");
+    h.cleanup().await;
+}
+
+/// Every connection the pool may have is still waiting to open. That is not a
+/// pool busy serving: a gateway under load would stay ready for the whole
+/// outage.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn readyz_is_not_ready_while_every_connection_waits_for_the_state_db() {
+    let (mut scratch, pool) = on_a_standby().await;
+    let gw = GatewayBuilder::new(EMPTY_YAML).spawn(pool.clone()).await;
+    let calls: Vec<_> = (0..FOUR.get())
+        .map(|_| {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire().await.is_ok() })
+        })
+        .collect();
+    eventually("the pool is at its limit", || async {
+        pool.size() == FOUR.get()
+    })
+    .await;
+    for _ in 0..3 {
+        let answer = reqwest::get(format!("{}/readyz", gw.url)).await;
+        assert_eq!(answer.expect("answers").status(), 503);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    scratch.set_read_only(false).await;
+    for call in calls {
+        assert!(call.await.expect("no panic"), "served after the failover");
+    }
+    pool.close().await;
+    scratch.drop_database().await;
+}

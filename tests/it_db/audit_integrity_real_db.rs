@@ -6,6 +6,7 @@
 //! Every test scopes its rows by a fresh `user_sub` and backdates them far
 //! enough that rows of concurrently running tests are never in play.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use db_mcp_gateway::audit::stream::StreamSinks;
 use db_mcp_gateway::audit::{self, CallIntent, pruner};
 use db_mcp_gateway::auth::{Identity, IdentityKind, SessionId};
 use db_mcp_gateway::exec::Access;
+use db_mcp_gateway::state;
 use db_mcp_gateway::tools::audit_dispatch::{
     AuditHeader, Outcome, RequestContext, Upstream, audit_dispatch,
 };
@@ -274,9 +276,13 @@ fn identity(user_sub: &str) -> Identity {
 }
 
 /// Commit an intent with `access`, then drop the dispatch mid-work (client
-/// disconnect) and drain: the `cancelled` row's message.
-async fn cancelled_message_after_drop(access: Access) -> Option<String> {
-    let p = state_pool().await;
+/// disconnect) and drain: the `cancelled` row's message. The dispatch has one
+/// state-DB connection, and another call keeps it for `busy` after the drop.
+async fn cancelled_message_after_drop(access: Access, busy: Duration) -> Option<String> {
+    let one = NonZeroU32::new(1).expect("non-zero");
+    let p = state::connect(&state_db_url(), one)
+        .await
+        .expect("state DB");
     let user = format!("integrity-drop-{}", Uuid::new_v4().simple());
     let request_id = Uuid::new_v4();
     audit::intent::record(
@@ -334,13 +340,16 @@ async fn cancelled_message_after_drop(access: Access) -> Option<String> {
         })
     };
     armed.notified().await;
+    let held = p.acquire().await.expect("the only connection");
     task.abort();
     assert!(task.await.err().is_some_and(|e| e.is_cancelled()));
-    sinks
-        .tasks
-        .drain(Duration::from_secs(10))
-        .await
-        .expect("fallback write finishes inside the bound");
+    let give_back = async {
+        tokio::time::sleep(busy).await;
+        drop(held);
+    };
+    let bound = busy + Duration::from_secs(10);
+    let (drained, ()) = tokio::join!(sinks.tasks.drain(bound), give_back);
+    drained.expect("fallback write finishes inside the bound");
 
     let row = find_audit(&p, &user, "run_query")
         .await
@@ -355,13 +364,25 @@ async fn cancelled_message_after_drop(access: Access) -> Option<String> {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn dropped_write_is_audited_as_possibly_committed() {
-    let write = cancelled_message_after_drop(Access::ReadWrite)
+    let write = cancelled_message_after_drop(Access::ReadWrite, Duration::ZERO)
         .await
         .unwrap_or_default();
     assert!(write.contains(WRITE_MAY_HAVE_COMMITTED), "{write}");
 
-    let read = cancelled_message_after_drop(Access::ReadOnly)
+    let read = cancelled_message_after_drop(Access::ReadOnly, Duration::ZERO)
         .await
         .unwrap_or_default();
     assert!(!read.contains(WRITE_MAY_HAVE_COMMITTED), "{read}");
+}
+
+/// The state DB has no connection to give just when the drop guard asks what
+/// the call's access was. It asks again rather than leave the note out.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_dropped_write_is_flagged_although_the_first_lookup_failed() {
+    let one_failed_wait = state::ACQUIRE_TIMEOUT + Duration::from_secs(1);
+    let write = cancelled_message_after_drop(Access::ReadWrite, one_failed_wait)
+        .await
+        .unwrap_or_default();
+    assert!(write.contains(WRITE_MAY_HAVE_COMMITTED), "{write}");
 }
