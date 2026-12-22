@@ -171,6 +171,7 @@ A minor is additive ([releasing](../deployment/releasing.md)): a config that a r
 | `admin.session_max_age_secs: 0` | Refuses every admin session. |
 | `admin.group` with white space around it | Matches only a claim spelled with the same white space, so usually nobody. |
 | A `tls_ca_file` that exists but is no regular file, cannot be opened, or holds no usable PEM certificate | Verifies no server certificate against it, so connections to that server fail. |
+| A `tls_ca_file` larger than 1 MiB | Reads it whole and uses it. |
 | A `password` or `write_password` that holds a reference but is not one: `"${ENV:PW} "`, `pg-${ENV:PW}`, a lost brace | Logs in with that text as a literal password. (`env: production` refuses it as the literal it is, and a service-account token written so is refused everywhere: both always were.) |
 
 `--check` has no separate severity or flag for these: they are errors, exit `1`.

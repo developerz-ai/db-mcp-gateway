@@ -69,7 +69,7 @@ impl GuardError {
                 " is not allowed: the gateway cannot tell what it runs; write it plainly".into()
             }
             Self::Locking => " is not allowed: it locks rows other sessions write; drop the \
-                 clause, a plain SELECT waits for no lock and also reads what SKIP LOCKED leaves out"
+                 clause, a plain SELECT takes no row locks and also reads what SKIP LOCKED leaves out"
                 .into(),
             Self::WriteInReadPath(_) => " is not allowed: a write must be the whole statement, \
                  not part of a WITH or a subquery; under a write grant start with INSERT, UPDATE \

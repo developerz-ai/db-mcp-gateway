@@ -72,7 +72,7 @@ pub struct ServiceAccountRef {
 }
 
 /// Far more than any cluster's CA bundle.
-const CA_MAX_BYTES: u64 = 1024 * 1024;
+pub(in crate::config) const CA_MAX_BYTES: u64 = 1024 * 1024;
 
 impl KubernetesTarget {
     /// Read `ca_file` into `ca`. A device or a pipe could block the start or

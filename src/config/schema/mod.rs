@@ -25,6 +25,7 @@ mod scope;
 mod service_account;
 mod target;
 
+pub(super) use kubernetes::CA_MAX_BYTES;
 pub use kubernetes::{ClusterSelector, CronJobRef, KubernetesTarget, ServiceAccountRef};
 pub use scope::{CLUSTER_WIDE_TARGET, GrantScope};
 pub(crate) use service_account::{ServiceAccountSpec, is_service_name};
