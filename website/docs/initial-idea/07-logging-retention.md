@@ -239,10 +239,15 @@ Sentry inits **first** in `fn main`, *before* the tokio runtime is built. The in
 
 Every outbound event passes through a `before_send` hook that redacts secrets. This is defense-in-depth on top of the typed-error discipline in the stdout contract — GlitchTip payloads cross the process boundary and must never carry a credential. The hook scrubs, replacing the secret portion with `***REDACTED***`:
 
-- URL userinfo — `scheme://user:pass@host`, password-only `scheme://:pass@host`, passwords containing `/` or `@` (the last `@` before whitespace, `?` or `#` delimits the host), and username-only `scheme://token@host`;
-- bare service tokens (`dbmcp_svc_…`, truncated ones included), JWTs (`eyJ…`), and `Bearer …` / `Basic …` credentials;
-- `key=value`, `key: value` and JSON `"key":"value"` assignments for the keywords `password`, `passwd`, `pwd`, `secret`, `token`, `dsn`, `api_key`/`apikey`, `authorization`, `cookie`, `credential`, `private_key` (plurals included, case-insensitive), with quoted values containing spaces;
+- URL userinfo — `scheme://user:pass@host`, password-only `scheme://:pass@host`, and username-only `scheme://token@host`, percent-encoded or with JSON's `\/` too. An unencoded password may hold `/`, `?`, `#` or `@`: the last `@` before whitespace delimits the host;
+- DSNs without a scheme — `user:pass@host`, `user:pass@tcp(host:3306)`;
+- bare service tokens (`dbmcp_svc_…`, truncated ones included), JWTs (`eyJ…`), PEM private keys, and `Bearer …` / `Basic …` credentials;
+- assignments (`key=value`, `key: value`, `key => value`, `key := value`, JSON `"key":"value"`, also inside a JSON string) for the keywords `password`, `passwd`, `pwd`, `pass`, `passphrase`, `secret`, `token`, `dsn`, `credential`, `cookie`, `authorization` and `api` / `private` / `signing` / `encryption` / `account` / `access` / `shared` `key`: case-insensitive, with a plural, a number, an index or a qualifier (`password1`, `password[0]`, `passwordText`). The value goes with its quotes, spaces and nested brackets, a YAML block with its empty lines, an `Authorization` header with all its parameters;
+- role DDL — `PASSWORD 'x'`, `IDENTIFIED … BY` / `AS` / `USING 'x'`, in every quoting of Postgres and MySQL, a literal continued on further lines included;
+- commands — `--password x`, Redis' `AUTH [user] x`, typed or as a list of arguments;
 - by **key**: every value under a JSON object key that names a credential (same keyword list, matched on the key lowercased with `-`/`_` dropped, so `X-Api-Key`, `access_token`, `Set-Cookie` count), whatever its shape.
+
+What reads like a credential is redacted, harmless or not: the text does not say whether `user:x@example.com` is a mail address or a login. So `sub:alice@example.com` loses the name, `app:2.9.1@sha256:…` the tag, `https://idp:8443/login?hint=alice@example.com` its host and path, and a sentence the one or two words after `AUTH` or `--password`. The one exception can be decided: the word after `Basic` stays unless it decodes to `user:password`. Where a quoted value cannot be read to its end (JSON escaped three times or more), the rest of the text goes with it.
 
 The hook serialises the whole event to JSON, walks it once, and deserialises it, so every protocol field is covered — `message`, `logentry.message/params`, `culprit`, `transaction`, `fingerprint`, exception `type`/`value`/`module`/`mechanism.data`, stack-frame `vars`, breadcrumbs, `tags`, `user`, `request` (headers, cookies, env), `extra`, `contexts` — including fields a future SDK adds. An event that cannot round-trip is **dropped**, never shipped unscrubbed.
 

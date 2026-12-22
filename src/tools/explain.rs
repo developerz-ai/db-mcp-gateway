@@ -143,7 +143,7 @@ async fn compute_outcome(
         Access::ReadOnly
     };
     let caller = &ctx.identity.user_sub;
-    let sql = match GuardedSql::parse_async_for(caller, &args.sql, grant_access).await {
+    let sql = match GuardedSql::parse_explained_for(caller, &args.sql, grant_access).await {
         Ok(sql) => sql,
         Err(err) => return guard_rejected(&err),
     };

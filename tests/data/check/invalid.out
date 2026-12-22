@@ -3,7 +3,7 @@ error: tests/data/check/invalid.yaml:11:9: invalid config: database `app` in ser
 error: tests/data/check/invalid.yaml:14:9: database `admin` in server `prod` connects as `postgres`, the stock superuser for `Postgres`. The gateway must never hold a superuser credential — create a per-database read-only role and use that instead (see https://developerz-ai.github.io/db-mcp-gateway/docs/initial-idea/credentials)
 error: tests/data/check/invalid.yaml:17:5: invalid config: duplicate server name `prod`
 error: tests/data/check/invalid.yaml:21:5: invalid config: server `old` has kind `Mysql`, which has no query adapter yet (supported kinds: postgres, mongo, redis)
-error: tests/data/check/invalid.yaml:27:9: invalid config: permission group `engineers` grants on unknown server `nowhere`
+error: tests/data/check/invalid.yaml:27:9: permissions[0].grants[0]: invalid config: permission group `engineers` grants on unknown server `nowhere`
 error: tests/data/check/invalid.yaml:32:7: logging.stream[0] syslog `host` must be non-blank — a blank host deserializes cleanly but fails DNS on every audit event inside the detached delivery task, which drops silently
 error: tests/data/check/invalid.yaml:14:9: invalid config: servers[prod].databases[admin].password is an inline literal, which `gateway.env: production` rejects — use `${ENV:NAME}` or `${FILE:/path}`
 result: invalid (7 error(s), 0 warning(s))

@@ -1,10 +1,14 @@
 //! From what the catalog answered to what the caller is told: a few names to
 //! try instead, as SQL would spell them, and a sentence or two of what is
-//! known.
+//! known. What the statement leaves open is not guessed at: a wrong name sends
+//! the caller into the next refusal.
 
-use super::lookup::{Column, Entry, Relation};
-use super::names::{MAX_LISTED, folded, list, nearest, needs_quotes, spell};
-use super::nearness::rank;
+use std::collections::HashMap;
+
+use super::lookup::{Column, Entry, Named};
+use super::names::{MAX_LISTED, folded, list, nearest, needs_quotes};
+use super::nearness::Typed;
+use super::scan::Name;
 use super::statement::{Source, Statement};
 use super::trouble::{Operands, Trouble};
 
@@ -24,7 +28,7 @@ pub(super) fn advise(trouble: &Trouble, statement: &Statement, found: &[Entry]) 
     match trouble {
         Trouble::NoRelation { schema, name } => catalog.relation(schema.as_deref(), name),
         Trouble::NotInFrom { called } => catalog.not_in_from(called),
-        Trouble::NoColumn { of, name, quoted } => catalog.column(of.as_deref(), name, *quoted),
+        Trouble::NoColumn { of, name } => catalog.column(of.as_deref(), name),
         Trouble::Ambiguous { name } => catalog.ambiguous(name),
         Trouble::NoFunction { name, arguments } => catalog.function(name, arguments),
         Trouble::Mismatch(operands) => catalog.mismatch(operands),
@@ -39,69 +43,74 @@ struct Catalog<'a> {
 
 impl Catalog<'_> {
     fn relation(&self, schema: Option<&str>, typed: &str) -> Advice {
-        let relations = || {
-            self.found.iter().filter_map(|entry| match entry {
-                Entry::Relation(relation) => Some(relation),
-                _ => None,
-            })
-        };
-        let elsewhere =
-            |relation: &Relation| schema.is_some_and(|schema| relation.schema != schema);
-        let near = relations().filter_map(|relation| {
-            let rank = rank(typed, &relation.name)?;
+        let meant = Typed::new(typed);
+        let elsewhere = |named: &Named| schema.is_some_and(|schema| named.schema != schema);
+        let near = self.named().filter_map(|relation| {
+            let rank = meant.rank(&relation.name)?;
             Some(((rank, elsewhere(relation)), relation.spelled.clone()))
         });
         let near_misses = nearest(near.collect());
         let hint = match near_misses.first() {
             Some(first) if folded(typed, first) => needs_quotes(first),
             Some(_) => String::new(),
-            None => {
-                // The schema that was asked, or all when it holds none.
-                let mut listed: Vec<&Relation> = relations().filter(|r| !elsewhere(r)).collect();
-                if listed.is_empty() {
-                    listed = relations().collect();
-                }
-                match listed.len() {
-                    0 => String::new(),
-                    1..=MAX_LISTED => {
-                        let names = listed.iter().map(|relation| relation.spelled.as_str());
-                        format!("the relations here: {}", list(names))
-                    }
-                    _ => "nothing here is named like it; describe_schema with `search` finds a \
-                          table by part of its name or of a column's"
-                        .to_owned(),
-                }
-            }
+            None => self.listed(),
         };
         Advice { near_misses, hint }
     }
 
-    fn not_in_from(&self, called: &str) -> Advice {
-        let sources = self.statement.sources.iter().map(Source::called);
-        let mut listed: Vec<&str> = sources.collect();
-        listed.extend(self.statement.derived.iter().map(String::as_str));
-        let near = listed
+    /// Every relation there is, when those are few.
+    fn listed(&self) -> String {
+        let mut listed: Vec<&str> = self
+            .found
             .iter()
-            .filter_map(|name| Some((rank(called, name)?, spell(name))))
+            .filter_map(|entry| match entry {
+                Entry::Listed(spelled) => Some(spelled.as_str()),
+                _ => None,
+            })
             .collect();
-        let names: Vec<String> = listed.iter().map(|name| spell(name)).collect();
-        let hint = match names.is_empty() {
-            true => String::new(),
-            false => format!("FROM names: {}", list(names.iter().map(String::as_str))),
-        };
-        Advice {
-            near_misses: nearest(near),
-            hint,
+        listed.sort_unstable();
+        match listed.len() {
+            1..=MAX_LISTED => format!("the relations here: {}", list(listed.into_iter())),
+            _ => String::new(),
         }
     }
 
-    fn column(&self, of: Option<&str>, typed: &str, quoted: bool) -> Advice {
+    fn not_in_from(&self, called: &str) -> Advice {
+        let sources = &self.statement.sources;
+        // It stands there, out of reach of this place: the server says so.
+        if sources.is_empty() || sources.iter().any(|source| source.called.text == called) {
+            return Advice::default();
+        }
+        let meant = Typed::new(called);
+        let near = sources
+            .iter()
+            .filter_map(|source| Some((meant.rank(&source.called.text)?, source.called.spelled())))
+            .collect();
+        let names: Vec<String> = sources.iter().map(|s| s.called.spelled()).collect();
+        Advice {
+            near_misses: nearest(near),
+            hint: format!("FROM names: {}", list(names.iter().map(String::as_str))),
+        }
+    }
+
+    fn column(&self, of: Option<&str>, typed: &Name) -> Advice {
+        let sources = &self.statement.sources;
+        if of.is_some_and(|of| !sources.iter().any(|source| source.called.text == of)) {
+            // The server knows what that is, the reading of the statement
+            // does not.
+            return Advice::default();
+        }
+        let mut tables: HashMap<&str, usize> = HashMap::new();
+        for (_, column) in self.columns() {
+            *tables.entry(&column.name).or_default() += 1;
+        }
+        let meant = Typed::new(&typed.text);
         let mut near = Vec::new();
-        for column in self.columns() {
-            let Some(rank) = rank(typed, &column.name) else {
+        for (source, column) in self.columns() {
+            let Some(rank) = meant.rank(&column.name) else {
                 continue;
             };
-            let here = of.is_none_or(|of| self.called(column) == of);
+            let here = source.is_meant(of);
             // The very name on another table beats a guess on this one.
             let class = match (rank, here) {
                 (0, true) => 0,
@@ -109,42 +118,41 @@ impl Catalog<'_> {
                 (_, true) => 2,
                 (_, false) => 3,
             };
-            let spelled = if here && !self.is_shared(&column.name) {
+            let shared = tables.get(column.name.as_str()).is_some_and(|of| *of > 1);
+            let spelled = if here && !shared {
                 column.spelled.clone()
             } else {
-                self.qualified(column)
+                qualified(source, column)
             };
             near.push(((class, rank), spelled));
         }
         // One letter off a word is a slip of the pen, not a guess: its table's
         // columns would only be noise.
         let certain = near.iter().any(|((class, rank), _)| {
-            *class < 2 || (*rank <= 1 && typed.chars().count() >= SLIP_LETTERS)
+            *class < 2 || (*rank <= 1 && typed.text.chars().count() >= SLIP_LETTERS)
         });
         let near_misses = nearest(near);
         let mut hints = Vec::new();
-        if let Some(first) = near_misses.first().filter(|first| folded(typed, first)) {
+        if let Some(first) = near_misses
+            .first()
+            .filter(|first| folded(&typed.text, first))
+        {
             hints.push(needs_quotes(first));
         }
-        if quoted && !certain {
+        if typed.quoted && !certain {
             hints.push(
                 "double quotes name a column; a string is written in single quotes".to_owned(),
             );
         }
-        if of.is_none() && !certain && self.statement.names_output(typed) {
+        if of.is_none() && !certain && self.statement.names_output(&typed.text) {
             hints.push(format!(
                 "{} is an output name, which WHERE and HAVING cannot use: repeat its expression \
                  there, or filter in an outer SELECT",
-                spell(typed)
+                typed.spelled()
             ));
         }
-        match of.filter(|of| self.statement.derived.iter().any(|name| name == of)) {
-            Some(of) => hints.push(format!(
-                "{} is a CTE, subquery or function: it has only the columns that returns",
-                spell(of)
-            )),
-            None if !certain => hints.extend(self.columns_listed(of)),
-            None => {}
+        if of.is_some() || !certain {
+            hints.extend(self.columns_listed(of, certain));
         }
         Advice {
             near_misses,
@@ -152,24 +160,32 @@ impl Catalog<'_> {
         }
     }
 
-    /// The columns of the table `of` names, or of each the statement reads.
-    fn columns_listed(&self, of: Option<&str>) -> Vec<String> {
+    /// What is known of the columns of the table `of` names, or of each the
+    /// query reads; of tables nothing once the answer is `certain`.
+    fn columns_listed(&self, of: Option<&str>, certain: bool) -> Vec<String> {
         let sources = self.statement.sources.iter().enumerate();
         sources
-            .filter(|(_, source)| of.is_none_or(|of| source.called() == of))
+            .filter(|(_, source)| source.is_meant(of))
             .filter_map(|(at, source)| {
-                let of_it = self.columns().filter(|column| column.source == at);
-                let names: Vec<&str> = of_it.map(|column| column.spelled.as_str()).collect();
-                (!names.is_empty())
-                    .then(|| format!("{} has {}", spell(source.called()), list(names.into_iter())))
+                let called = source.called.spelled();
+                if source.relation.is_none() {
+                    return Some(format!(
+                        "{called} is a CTE, subquery or function: it has only the columns that \
+                         returns"
+                    ));
+                }
+                let of_it = self.columns().filter(|(_, column)| column.source == at);
+                let names: Vec<&str> = of_it.map(|(_, column)| column.spelled.as_str()).collect();
+                (!certain && !names.is_empty())
+                    .then(|| format!("{called} has {}", list(names.into_iter())))
             })
             .take(MAX_FACTS)
             .collect()
     }
 
     fn ambiguous(&self, name: &str) -> Advice {
-        let named = self.columns().filter(|column| column.name == name);
-        let near = named.map(|column| (column.source, self.qualified(column)));
+        let named = self.columns().filter(|(_, column)| column.name == name);
+        let near = named.map(|(source, column)| (column.source, qualified(source, column)));
         Advice {
             near_misses: nearest(near.collect()),
             hint: String::new(),
@@ -177,18 +193,19 @@ impl Catalog<'_> {
     }
 
     fn function(&self, typed: &str, arguments: &Operands) -> Advice {
-        let functions = || {
-            self.found.iter().filter_map(|entry| match entry {
-                Entry::Function { signature, name } => Some((signature, name)),
+        let signatures: Vec<((), String)> = self
+            .found
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Signature(signature) => Some(((), signature.clone())),
                 _ => None,
             })
-        };
-        let signatures: Vec<(usize, String)> = functions()
-            .filter(|(_, name)| *name == typed)
-            .map(|(signature, _)| (0, signature.clone()))
             .collect();
         if signatures.is_empty() {
-            let near = functions().filter_map(|(_, name)| Some((rank(typed, name)?, spell(name))));
+            let meant = Typed::new(typed);
+            let near = self
+                .named()
+                .filter_map(|named| Some((meant.rank(&named.name)?, named.spelled.clone())));
             return Advice {
                 near_misses: nearest(near.collect()),
                 hint: String::new(),
@@ -200,14 +217,16 @@ impl Catalog<'_> {
         }
     }
 
+    /// What the types are is told, not which of them the placeholder needs:
+    /// that is the operator's to say.
     fn mismatch(&self, operands: &Operands) -> Advice {
         let mut hints = self.types(operands);
         if operands.param {
-            let to = self.named(operands).next();
-            let to = to.map_or("uuid", |(_, column)| column.data_type.as_str());
-            hints.push(format!(
-                "a string in `params` is bound as text: cast its placeholder, as in $1::{to}"
-            ));
+            hints.push(
+                "a string in `params` is bound as text: cast its placeholder to the type the \
+                 other side needs, as in $1::<type>"
+                    .to_owned(),
+            );
         }
         Advice {
             near_misses: Vec::new(),
@@ -216,7 +235,7 @@ impl Catalog<'_> {
     }
 
     fn bad_literal(&self, operands: &Operands) -> Advice {
-        let labels = self.named(operands).filter_map(|(called, column)| {
+        let labels = self.operands(operands).filter_map(|(called, column)| {
             let labels = column.labels.as_ref()?;
             Some(format!("{called} takes {labels}"))
         });
@@ -233,45 +252,43 @@ impl Catalog<'_> {
     }
 
     fn types(&self, operands: &Operands) -> Vec<String> {
-        self.named(operands)
+        self.operands(operands)
             .map(|(called, column)| format!("{called} is {}", column.data_type))
             .take(MAX_FACTS)
             .collect()
     }
 
     /// The columns `operands` name, each with the name it goes by there.
-    fn named(&self, operands: &Operands) -> impl Iterator<Item = (String, &Column)> {
-        operands.names.iter().filter_map(|name| {
-            let (last, of) = name.split_last()?;
-            let column = self.columns().find(|column| {
-                column.name == *last && of.last().is_none_or(|of| self.called(column) == of)
-            })?;
-            let parts: Vec<String> = name.iter().map(|part| spell(part)).collect();
+    fn operands(&self, operands: &Operands) -> impl Iterator<Item = (String, &Column)> {
+        operands.names.iter().filter_map(|chain| {
+            let (last, of) = chain.split_last()?;
+            let of = of.last().map(|of| of.text.as_str());
+            let (_, column) = self
+                .columns()
+                .find(|(source, column)| column.name == last.text && source.is_meant(of))?;
+            let parts: Vec<String> = chain.iter().map(Name::spelled).collect();
             Some((parts.join("."), column))
         })
     }
 
-    fn columns(&self) -> impl Iterator<Item = &Column> {
+    fn named(&self) -> impl Iterator<Item = &Named> {
         self.found.iter().filter_map(|entry| match entry {
-            Entry::Column(column) => Some(column),
+            Entry::Near(named) => Some(named),
             _ => None,
         })
     }
 
-    /// What the statement calls the table `column` is of.
-    fn called(&self, column: &Column) -> &str {
-        let source = self.statement.sources.get(column.source);
-        source.map_or("", Source::called)
+    /// The columns of the tables read, each with the one it is of.
+    fn columns(&self) -> impl Iterator<Item = (&Source, &Column)> {
+        self.found.iter().filter_map(|entry| match entry {
+            Entry::Column(column) => Some((self.statement.sources.get(column.source)?, column)),
+            _ => None,
+        })
     }
+}
 
-    fn qualified(&self, column: &Column) -> String {
-        format!("{}.{}", spell(self.called(column)), column.spelled)
-    }
-
-    /// Whether several of the tables read have a column `name`.
-    fn is_shared(&self, name: &str) -> bool {
-        self.columns().filter(|column| column.name == name).count() > 1
-    }
+fn qualified(source: &Source, column: &Column) -> String {
+    format!("{}.{}", source.called.spelled(), column.spelled)
 }
 
 #[cfg(test)]

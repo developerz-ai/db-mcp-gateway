@@ -36,7 +36,7 @@ status_missing() {
     absent "a state DB on port ${BASH_REMATCH[3]}: STATE_DB_URL names it, STATE_DB_PORT is ${STATE_DB_PORT:-5433}. Make them agree in .env"
   fi
   free=$(df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }')
-  if (( free < 15 )); then absent "disk: ${free} GB free, a cold build needs about 5. The next bin/snapshot-check deletes every slot unused for an hour"; fi
+  if (( free < 15 )); then absent "disk: ${free} GB free, a cold build needs about 5. bin/dev clean"; fi
   if [[ $found == false ]]; then line 'missing' 'nothing'; fi
 }
 

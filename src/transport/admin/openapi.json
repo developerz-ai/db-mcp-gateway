@@ -1832,6 +1832,13 @@
             "items": {
               "$ref": "#/components/schemas/DocumentGrant"
             }
+          },
+          "unusable": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnusableGrant"
+            },
+            "description": "any entry makes the decision deny"
           }
         }
       },
@@ -1850,6 +1857,13 @@
             "items": {
               "$ref": "#/components/schemas/DocumentGrant"
             }
+          },
+          "unusable": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnusableGrant"
+            },
+            "description": "answered by export; ignored in a posted document"
           }
         }
       },
@@ -1876,6 +1890,44 @@
           },
           "unchanged": {
             "type": "integer"
+          },
+          "unusable": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnusableGrant"
+            },
+            "description": "stored grants left out of the comparison"
+          }
+        }
+      },
+      "UnusableGrant": {
+        "type": "object",
+        "description": "A stored grant evaluation cannot read. Until it is mended or deleted, every call of its user is refused.",
+        "properties": {
+          "grant_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/Subject"
+          },
+          "server": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "schema_read",
+              "query_read",
+              "query_write",
+              "history_read"
+            ]
+          },
+          "problem": {
+            "type": "string"
           }
         }
       }

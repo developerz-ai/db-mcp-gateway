@@ -3,6 +3,7 @@
 //! unknown name rejected — at parse time, `schema::apply_constraint_profile`.)
 
 use crate::config::schema::{Database, Grant, Server, ServerKind, Subject};
+use crate::config::shown::Name;
 
 use super::ConfigFileError;
 
@@ -31,8 +32,9 @@ pub(super) fn validate_except(
             .any(|s| s.databases.iter().any(|d| d.name == *name));
         if !declared {
             return Err(invalid(format!(
-                "permission {subject} grant on `{}` excepts unknown database `{name}`",
-                grant.server
+                "permission {subject} grant on `{}` excepts unknown database {}",
+                grant.server,
+                Name(name)
             )));
         }
     }

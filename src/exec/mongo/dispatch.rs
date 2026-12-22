@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use mongodb::bson::{Bson, Document, RawDocument, RawDocumentBuf, doc};
+use mongodb::bson::{Bson, Document, RawBson, RawDocument, doc};
 use mongodb::error::{Error as MongoError, ErrorKind};
 use serde_json::Value;
 
@@ -182,28 +182,34 @@ impl MongoAdapter {
         })
     }
 
-    /// `distinct` answers with every value in one array; the budget applies
-    /// to it value by value.
     async fn distinct(&self, cmd: Document, query: &ExecQuery<'_>) -> Result<Rows, ExecError> {
-        let response = self.reply(cmd, query).await?;
-        let response = RawDocumentBuf::try_from(&response).map_err(|_| ExecError::Decode)?;
-        let values = response
-            .get_array("values")
-            .map_err(|_| ExecError::Decode)?;
-        let mut budget = ResultBudget::new(query.row_limit);
-        let mut truncated = false;
-        for value in values {
-            let value = value.map_err(|_| ExecError::Decode)?;
-            truncated = !keep(&mut budget, |weight| raw_value_to_json(value, weight))?;
-            if truncated {
-                break;
-            }
-        }
-        Ok(Rows {
-            rows: budget.into_rows(),
-            truncated,
-        })
+        distinct_rows(self.reply(cmd, query).await?, query.row_limit)
     }
+}
+
+/// `distinct` answers with every value in one array; the budget applies to it
+/// value by value. The driver has decoded the reply (it gives the bytes of one
+/// to a cursor only), so it is used up here and not written out again whole.
+fn distinct_rows(mut reply: Document, row_limit: u32) -> Result<Rows, ExecError> {
+    let Some(Bson::Array(values)) = reply.remove("values") else {
+        return Err(ExecError::Decode);
+    };
+    let mut budget = ResultBudget::new(row_limit);
+    let mut truncated = false;
+    for value in values {
+        truncated = !budget.has_row_left() || {
+            let value = RawBson::try_from(value).map_err(|_| ExecError::Decode)?;
+            let value = value.as_raw_bson_ref();
+            !keep(&mut budget, |weight| raw_value_to_json(value, weight))?
+        };
+        if truncated {
+            break;
+        }
+    }
+    Ok(Rows {
+        rows: budget.into_rows(),
+        truncated,
+    })
 }
 
 /// Whether the pooled connection was gone — closed by the server or something

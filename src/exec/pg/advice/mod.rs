@@ -6,28 +6,34 @@
 //! once, for what the refusal is about: the tables or columns named like the
 //! one that does not exist, the signatures a function does have, the types on
 //! the two sides of an operator, the labels of an enum. The columns are those
-//! of the tables the statement reads: a like-named column of any other table
-//! would send the caller to the same error again.
+//! of the tables that can be named at the place of the error: a like-named
+//! column of any other table would send the caller to the same error again.
 //!
-//! Split by responsibility: `scan` and `sources` read the statement,
-//! `trouble` says what is wrong with it, `lookup` asks the catalog, `suggest`
-//! words the answer, `nearness` compares names and `names` spells them.
+//! Split by responsibility: `scan` and `sources` read the statement by its
+//! `keywords`, `trouble` says what is wrong with it, `lookup` and `nearby` ask
+//! the catalog, `suggest` words the answer, `nearness` compares names and
+//! `names` lists them.
 //!
 //! The lookup is best-effort under its own small budget: a slow or failed one
 //! leaves the advice that needs no catalog, never an error. It runs on the
 //! connection the statement failed on, which is open, and holds no other: a
 //! pool where every caller mistypes is no fuller for it.
+//!
+//! Everything else is done where the refusal is answered, with no thread of
+//! its own and no deadline: a statement is read once from end to end, and the
+//! target sends no more names than can be compared at once. So nothing is
+//! left at work when the caller is gone.
 
+mod keywords;
 mod lookup;
 mod names;
+mod nearby;
 mod nearness;
 mod scan;
 mod sources;
 mod statement;
 mod suggest;
 mod trouble;
-
-use std::time::Duration;
 
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::Postgres;
@@ -42,14 +48,6 @@ use statement::Statement;
 use suggest::advise;
 use trouble::Trouble;
 
-/// A longer statement is read off the async worker, as the SQL guard parses
-/// one: a caller can have several refused at once.
-const MAX_BYTES_ON_WORKER: usize = 2 * 1024;
-
-/// Bound on each piece of work off the worker: reading a long statement, and
-/// comparing the names and wording the answer.
-const THINKING_BUDGET: Duration = Duration::from_millis(100);
-
 impl PgAdapter {
     /// `rejection` of `sql`, the statement the target saw, with what is known
     /// to help. `conn` is a connection of the read tier, when the statement
@@ -61,14 +59,14 @@ impl PgAdapter {
         sql: &str,
         request_id: Uuid,
     ) -> DbRejection {
-        let Some(Case {
-            statement,
-            trouble,
-            questions,
-        }) = examine(&rejection, sql).await
-        else {
+        let Some(position) = rejection.position() else {
             return rejection;
         };
+        let statement = Statement::read(sql, position);
+        let Some(trouble) = Trouble::of(&rejection, &statement, sql) else {
+            return rejection;
+        };
+        let questions = trouble.questions(&statement);
         let found = if questions.is_empty() {
             Vec::new()
         } else {
@@ -79,10 +77,7 @@ impl PgAdapter {
                 Vec::new()
             })
         };
-        // Comparing thousands of names is work for no async worker either.
-        let advice = off_the_worker(move || advise(&trouble, &statement, &found))
-            .await
-            .unwrap_or_default();
+        let advice = advise(&trouble, &statement, &found);
         rejection
             .with_near_misses(advice.near_misses)
             .with_advice(&advice.hint, &self.read.role)
@@ -116,82 +111,5 @@ impl PgAdapter {
                 tracing::debug!(%request_id, error_kind = error_kind(err), "advice lookup failed");
             })
             .ok()
-    }
-}
-
-/// A refused statement: what is wrong with it, and the catalog queries that
-/// could tell what would be right.
-struct Case {
-    statement: Statement,
-    trouble: Trouble,
-    questions: Vec<String>,
-}
-
-impl Case {
-    /// `None` when nothing here can help with `rejection`.
-    fn of(rejection: &DbRejection, sql: &str) -> Option<Self> {
-        let statement = Statement::read(sql);
-        let trouble = Trouble::of(rejection, &statement, sql)?;
-        let questions = trouble.questions(&statement);
-        Some(Self {
-            statement,
-            trouble,
-            questions,
-        })
-    }
-}
-
-/// [`Case::of`], for a long `sql` off the async worker.
-async fn examine(rejection: &DbRejection, sql: &str) -> Option<Case> {
-    if sql.len() <= MAX_BYTES_ON_WORKER {
-        return Case::of(rejection, sql);
-    }
-    let (rejection, sql) = (rejection.clone(), sql.to_owned());
-    off_the_worker(move || Case::of(&rejection, &sql))
-        .await
-        .flatten()
-}
-
-/// `work` on the blocking pool, or nothing after [`THINKING_BUDGET`].
-async fn off_the_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    let done = tokio::task::spawn_blocking(work);
-    tokio::time::timeout(THINKING_BUDGET, done).await.ok()?.ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use super::statement::tests::at_the_cap;
-    use super::*;
-
-    /// Whether another task gets the runtime's only thread while the refusal
-    /// of `sql` is examined.
-    async fn lets_others_run(sql: &str) -> bool {
-        let ran = Arc::new(AtomicBool::new(false));
-        let other = tokio::spawn({
-            let ran = Arc::clone(&ran);
-            async move { ran.store(true, Ordering::Relaxed) }
-        });
-        let rejection = DbRejection::new("42703", "m", "app").with_position(Some(8));
-        // Not the answer: a loaded machine may take longer than the budget.
-        let _ = examine(&rejection, sql).await;
-        let meanwhile = ran.load(Ordering::Relaxed);
-        other.await.expect("the other task");
-        meanwhile
-    }
-
-    #[tokio::test]
-    async fn a_long_statement_is_examined_off_the_worker() {
-        assert!(!lets_others_run("SELECT emial FROM users").await);
-        let sql = at_the_cap("SELECT emial FROM users", "");
-        // Done before it was first awaited, it lets nobody run: try again.
-        for _ in 0..20 {
-            if lets_others_run(&sql).await {
-                return;
-            }
-        }
-        panic!("it holds the worker");
     }
 }

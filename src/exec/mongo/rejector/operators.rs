@@ -30,8 +30,9 @@ const OTHER_SESSIONS: &str =
     "it reads other sessions' operations and queries, not this database's documents";
 const OTHER_DATABASES: &str =
     "it reads the server's catalog of every database, not this database's documents";
-const NEVER_ENDS: &str =
-    "a change stream never ends; poll with `find`, a `sort` and a `filter` on `_id`";
+const NEVER_ENDS: &str = "it never ends, and nothing here stands in for it: a `find` with a `sort` \
+     and a `filter` on `_id` finds documents added since, if their `_id` only grows, never updates \
+     or deletes";
 
 /// Stages that answer with server state rather than a collection's
 /// documents — the aggregation counterpart of the `system.*` collections —

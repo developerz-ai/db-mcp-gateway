@@ -6,7 +6,9 @@
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::admin_o10_support::O10;
+use db_mcp_gateway::state::permissions::{DbType, GrantAction, GrantTarget, PermissionsSeed};
+
+use crate::admin_o10_support::{O10, unique};
 
 fn mine<'a>(doc: &'a Value, sub: &str) -> Vec<&'a Value> {
     doc["grants"]
@@ -134,4 +136,64 @@ async fn a_large_desired_document_diffs() {
     assert_eq!(status, StatusCode::OK, "{diff}");
     assert_eq!(diff["add"].as_array().map(Vec::len), Some(10_001));
     h.cleanup().await;
+}
+
+/// A grant on a database row named `*`, which the admin API never writes and
+/// evaluation never reads: export, diff and explain answer and name it. The
+/// row is gone again before anything is asserted, since other tests share the
+/// store.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_no_one_can_use_is_flagged_and_the_rest_is_answered() {
+    let mut h = O10::spawn().await;
+    let (user_id, sub) = h.user("o10-star", &["o10-eng"]).await;
+    let server = unique("o10-star-server");
+    let row = h.repo.create_database(&server, "*", DbType::Postgres).await;
+    let database_id = row.expect("seed database").id;
+    let target = GrantTarget::Specific { database_id };
+    let grant = h
+        .repo
+        .create_grant(user_id, target, GrantAction::QueryRead, json!({}))
+        .await
+        .expect("seed grant");
+
+    let (exported, doc) = h.get("/admin/v1/permissions/export").await;
+    let (diffed, diff) = h.post("/admin/v1/permissions/diff", &doc).await;
+    let question = json!({ "user": sub, "server": "prod", "database": "app",
+                           "action": "query_read" });
+    let (explained, explanation) = h.post("/admin/v1/explain", &question).await;
+    let reads = [
+        h.admin_reads("admin.permissions_export").await,
+        h.admin_reads("admin.permissions_diff").await,
+        h.admin_reads("admin.explain").await,
+    ];
+    h.cleanup().await;
+    sqlx::query("DELETE FROM permissions_databases WHERE id = $1")
+        .bind(database_id)
+        .execute(&h.pool)
+        .await
+        .expect("remove the row");
+
+    assert_eq!(reads, [1, 1, 1]);
+    for (status, answer) in [(exported, &doc), (diffed, &diff), (explained, &explanation)] {
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let flagged = answer["unusable"].as_array().expect("unusable");
+        let ours: Vec<_> = flagged
+            .iter()
+            .filter(|g| g["grant_id"] == json!(grant.id))
+            .collect();
+        let [flagged] = ours.as_slice() else {
+            panic!("flagged once: {answer}");
+        };
+        assert_eq!(flagged["subject"]["user"], sub);
+        assert_eq!(flagged["server"], server);
+        assert_eq!(flagged["database"], "*");
+        let problem = flagged["problem"].as_str().expect("problem");
+        assert!(problem.contains("reserved for wildcard"), "{problem}");
+    }
+    assert!(mine(&doc, &sub).is_empty(), "not a grant evaluation uses");
+    // The YAML grant of their group matches, and their calls still fail.
+    let matched = explanation["matched"].as_array().map(Vec::len);
+    assert_eq!(matched, Some(1), "{explanation}");
+    assert_eq!(explanation["decision"], "deny", "{explanation}");
 }

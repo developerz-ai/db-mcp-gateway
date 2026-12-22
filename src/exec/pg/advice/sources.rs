@@ -1,229 +1,291 @@
-//! Which relations a statement reads from and under which names: enough to
-//! know the tables a mistyped column could belong to. Read from the tokens,
-//! so it can be wrong; a name taken for a table that is none is dropped by
-//! the catalog, which knows no relation of that name.
+//! Which relations the query the server pointed into reads from, and under
+//! which names: the tables a mistyped column could belong to, and no other
+//! query's of the statement.
+//!
+//! Read from the tokens, so not every scope can be told. What cannot is a
+//! query of its own that reads nothing, and nothing is advised on it. A name
+//! taken for a table that is none is dropped by the catalog.
 
-use super::scan::{Kind, tokens};
+use std::collections::HashSet;
+
+use super::keywords::{ends_from, is_keyword};
+use super::scan::{Kind, Token};
 use super::statement::{Source, Statement};
 
-/// Relations looked at in one statement; more would only make the advice
+/// Relations looked at for one refusal; more would only make the advice
 /// longer.
 const MAX_SOURCES: usize = 16;
 
-/// Relations taken in, the CTEs among them included, before those are dropped,
-/// and derived names kept. A statement has room for sixteen thousand, and
-/// each relation is compared with all before it, each name with a mistyped
-/// one.
-const MAX_TAKEN_IN: usize = 4 * MAX_SOURCES;
+/// A [`Source`] of the query that starts at the token `query`, by its tokens:
+/// most are of no interest, and a statement has room for sixteen thousand.
+struct Item {
+    query: usize,
+    at: usize,
+    called: usize,
+    is_table: bool,
+}
 
-/// Bare words that cannot name the table they stand behind.
-const NOT_AN_ALIAS: &[&str] = &[
-    "cross",
-    "except",
-    "fetch",
-    "for",
-    "full",
-    "group",
-    "having",
-    "inner",
-    "intersect",
-    "join",
-    "left",
-    "limit",
-    "natural",
-    "offset",
-    "on",
-    "order",
-    "returning",
-    "right",
-    "select",
-    "set",
-    "tablesample",
-    "union",
-    "using",
-    "values",
-    "when",
-    "where",
-    "window",
-];
-
-/// Bare words after which a `FROM` list is over.
-const ENDS_FROM: &[&str] = &[
-    "except",
-    "fetch",
-    "for",
-    "group",
-    "having",
-    "intersect",
-    "limit",
-    "offset",
-    "order",
-    "returning",
-    "select",
-    "set",
-    "union",
-    "values",
-    "when",
-    "where",
-    "window",
-];
-
-/// A keyword of the clauses told apart here.
-pub(super) fn is_keyword(word: &str) -> bool {
-    let opens_from = ["from", "into", "update", "only", "lateral", "with"];
-    opens_from.contains(&word) || NOT_AN_ALIAS.contains(&word)
+/// A query whose sources can be named at one place, as far as the token
+/// `upto`: a join's condition knows no table behind it.
+struct Reach {
+    query: usize,
+    upto: usize,
 }
 
 /// One level of parentheses.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 struct Level {
     opened_at: usize,
+    /// The token its query starts at; a parenthesis that opens none is part
+    /// of the query around it.
+    query: usize,
     /// It holds a query, so a `FROM` in it is that query's — not the one in
     /// `extract(day FROM x)`.
-    query: bool,
+    reads: bool,
     in_from: bool,
     /// The next name is a relation's.
     item: bool,
     /// Opened where a relation could stand: what follows the closing
     /// parenthesis names the result.
     was_item: bool,
+    /// No query around it lends it its tables.
+    walled: bool,
+    /// The CTE it is the body of.
+    body_of: Option<String>,
+    /// The CTEs a query in it can read by now.
+    ctes: HashSet<String>,
+    recursive: bool,
+    /// Its queries are combined, so an `ORDER BY` sorts what no table has.
+    combined: bool,
+    /// Its `INSERT`, whose table `ON CONFLICT` and `RETURNING` are about.
+    insert: Option<usize>,
 }
 
-impl Statement {
-    pub(super) fn read(sql: &str) -> Self {
-        let mut read = Self {
-            tokens: tokens(sql),
-            ..Self::default()
-        };
-        let mut ctes = Vec::new();
-        let (mut outer, mut at) = (Vec::new(), 0);
-        let mut level = Level {
-            query: true,
+/// Goes through a statement's tokens once, from the first.
+pub(super) struct Reader<'s> {
+    of: &'s Statement,
+    level: Level,
+    outer: Vec<Level>,
+    items: Vec<Item>,
+    /// The CTE whose body the next parenthesis opens.
+    cte: Option<String>,
+}
+
+impl<'s> Reader<'s> {
+    pub(super) fn new(of: &'s Statement) -> Self {
+        Self {
+            of,
+            level: Level {
+                reads: true,
+                ..Level::default()
+            },
+            outer: Vec::new(),
+            items: Vec::new(),
+            cte: None,
+        }
+    }
+
+    /// The token the query around the token `refused` starts at, and what can
+    /// be named there, the nearest query's first.
+    pub(super) fn sources_at(mut self, refused: usize) -> (usize, Vec<Source>) {
+        let mut reach: Vec<Reach> = Vec::new();
+        let mut at = 0;
+        while let Some(token) = self.of.tokens.get(at) {
+            if reach.is_empty() && at >= refused {
+                reach = self.reach(at);
+            }
+            at = self.step(at, token);
+        }
+        let mut sources: Vec<Source> = Vec::new();
+        for (depth, reached) in reach.iter().enumerate() {
+            let named = self
+                .items
+                .iter()
+                .filter(|item| item.query == reached.query && item.at < reached.upto);
+            for item in named {
+                let Some(called) = self.of.tokens.get(item.called).and_then(Token::name) else {
+                    continue;
+                };
+                if sources.len() == MAX_SOURCES {
+                    break;
+                }
+                // A name nearer by hides the same one further out.
+                if sources.iter().all(|other| other.called.text != called.text) {
+                    sources.push(Source {
+                        called: called.clone(),
+                        relation: item.is_table.then(|| self.of.chain(item.at).0),
+                        outer: depth > 0,
+                    });
+                }
+            }
+        }
+        (reach.first().map_or(0, |nearest| nearest.query), sources)
+    }
+
+    fn reach(&self, at: usize) -> Vec<Reach> {
+        let mut reach: Vec<Reach> = Vec::new();
+        let mut walled = false;
+        for level in std::iter::once(&self.level).chain(self.outer.iter().rev()) {
+            let upto = if level.in_from { at } else { usize::MAX };
+            let last = walled || reach.len() == MAX_SOURCES;
+            match reach.last_mut() {
+                Some(same) if same.query == level.query => same.upto = same.upto.min(upto),
+                Some(_) if last => break,
+                _ => reach.push(Reach {
+                    query: level.query,
+                    upto,
+                }),
+            }
+            walled |= level.walled;
+        }
+        reach
+    }
+
+    /// Take in the token at `at`, or the entry of a `FROM` it starts; the
+    /// token to go on from.
+    fn step(&mut self, at: usize, token: &Token) -> usize {
+        let next = at + 1;
+        if let Some(word) = self.of.word(at).filter(|word| is_keyword(word)) {
+            self.keyword(at, word);
+            return next;
+        }
+        match &token.kind {
+            Kind::Symbol('(') => self.open(at),
+            Kind::Symbol(')') => return self.close(next),
+            Kind::Symbol(',') => self.level.item = self.level.in_from,
+            Kind::Name(name) if self.of.opens_cte(next) => self.cte = Some(name.text.clone()),
+            Kind::Name(name) if self.level.item => return self.item(at, &name.text),
+            _ => self.level.item = false,
+        }
+        next
+    }
+
+    fn open(&mut self, at: usize) {
+        let was_item = std::mem::take(&mut self.level.item);
+        // `USING (a)` lists names both sides have, and takes them bare only:
+        // what a table has is no advice there.
+        let listed = self.of.follows(at, "using");
+        // A join in parentheses, not a call or a column list.
+        let join = was_item && !listed && self.of.name_before(at).is_none();
+        let body_of = self.cte.take();
+        if self.level.recursive {
+            self.level.ctes.extend(body_of.clone());
+        }
+        let inner = Level {
+            opened_at: at,
+            query: if listed { at } else { self.level.query },
+            in_from: join,
+            item: join,
+            was_item,
+            walled: body_of.is_some() || (was_item && !self.of.follows(at, "lateral")),
+            body_of,
             ..Level::default()
         };
-        while let Some(kind) = read.tokens.get(at).map(|token| token.kind.clone()) {
-            let mut next = at + 1;
-            match kind {
-                Kind::Symbol('(') => {
-                    // A join in parentheses, not a call or a column list.
-                    let item = level.item && !read.follows_name(at) && !read.follows(at, "using");
-                    let inner = Level {
-                        opened_at: at,
-                        in_from: item,
-                        item,
-                        was_item: level.item,
-                        query: false,
-                    };
-                    level.item = false;
-                    outer.push(std::mem::replace(&mut level, inner));
-                }
-                Kind::Symbol(')') => {
-                    let closed = std::mem::replace(&mut level, outer.pop().unwrap_or_default());
-                    if closed.was_item {
-                        let (alias, after) = read.alias(next);
-                        read.derived.extend(alias);
-                        next = after;
-                    } else if read.opens_cte(next) {
-                        ctes.extend(read.name_before(closed.opened_at));
-                    }
-                }
-                Kind::Symbol(',') => level.item = level.in_from,
-                Kind::Name {
-                    text,
-                    quoted: false,
-                } if is_keyword(&text) => read.keyword_at(&mut level, at, &text),
-                Kind::Name { text, .. } if read.opens_cte(next) => ctes.push(text),
-                Kind::Name { .. } if level.item => next = read.item(&mut level, at),
-                _ => level.item = false,
-            }
-            at = next;
-        }
-        // A CTE hides a table of its name.
-        read.sources
-            .retain(|source| source.parts.len() > 1 || !ctes.contains(&source.parts[0]));
-        read.sources.truncate(MAX_SOURCES);
-        read.derived.extend(ctes);
-        read.derived.truncate(MAX_TAKEN_IN);
-        read
+        self.outer.push(std::mem::replace(&mut self.level, inner));
     }
 
-    fn keyword_at(&self, level: &mut Level, at: usize, word: &str) {
+    /// Leave a parenthesis, and the alias behind it.
+    fn close(&mut self, next: usize) -> usize {
+        let around = self.outer.pop().unwrap_or_default();
+        let closed = std::mem::replace(&mut self.level, around);
+        if closed.body_of.is_some() {
+            self.level.ctes.extend(closed.body_of);
+        } else if closed.was_item {
+            let (alias, after) = self.of.alias(next);
+            self.take_in(next, alias, false);
+            return after;
+        } else if self.of.opens_cte(next) {
+            // `name (a, b) AS (`
+            let name = self.of.name_before(closed.opened_at);
+            self.cte = name.map(|name| name.text.clone());
+        }
+        next
+    }
+
+    fn keyword(&mut self, at: usize, word: &str) {
+        let of = self.of;
+        let item = std::mem::take(&mut self.level.item);
         match word {
-            "from" => {
-                let of_query = level.query || self.follows(at, "delete");
-                level.item = of_query && !self.follows(at, "distinct");
-                level.in_from |= level.item;
+            "select" | "values" | "delete" => self.starts(at),
+            "insert" => {
+                self.starts(at);
+                self.level.insert = Some(at);
             }
-            // `FOR UPDATE` locks what is already named.
-            "update" => level.item = !self.follows(at, "for"),
-            "into" => level.item = true,
+            // `FOR UPDATE` locks what is already named, and `DO UPDATE` is
+            // about the table inserted into.
+            "update" => {
+                if !["for", "key", "do"].iter().any(|word| of.follows(at, word)) {
+                    self.starts(at);
+                    self.level.item = true;
+                }
+            }
+            "from" if self.level.reads && !of.follows(at, "distinct") => {
+                // `SET` assigns to columns of the table updated alone, what
+                // stands behind can be of any: the two are told apart.
+                if of.is_keyword_at(self.level.query, "update") {
+                    self.starts(at);
+                }
+                self.level.in_from = true;
+                self.level.item = true;
+            }
+            "into" => self.level.item = true,
             "join" => {
-                level.in_from = true;
-                level.item = true;
+                self.level.in_from = true;
+                self.level.item = true;
             }
             // `DELETE … USING t`.
-            "using" => level.item = level.in_from,
-            "only" | "lateral" => {}
-            _ => {
-                level.query |= word == "select";
-                level.item = false;
-                level.in_from &= !ENDS_FROM.contains(&word);
+            "using" => self.level.item = self.level.in_from,
+            "only" | "lateral" => self.level.item = item,
+            "with" => self.level.recursive = of.is_keyword_at(at + 1, "recursive"),
+            "order" if self.level.combined => self.starts(at),
+            "conflict" | "returning" => {
+                self.level.query = self.level.insert.unwrap_or(self.level.query);
             }
+            "union" | "intersect" | "except" => self.level.combined = true,
+            _ => {}
         }
+        self.level.in_from &= !ends_from(word);
     }
 
-    /// Take in the relation, or function call, at `at`; the token after it.
-    fn item(&mut self, level: &mut Level, at: usize) -> usize {
-        let (parts, after) = self.chain(at);
+    /// A query starts at `at`.
+    fn starts(&mut self, at: usize) {
+        self.level.query = at;
+        self.level.reads = true;
+        self.level.in_from = false;
+    }
+
+    /// Take in the relation, or function call, whose `name` starts at `at`;
+    /// the token after it.
+    fn item(&mut self, at: usize, name: &str) -> usize {
+        let (last, after) = self.of.chain_ends(at);
         // `INSERT INTO t (a, b)` lists columns, not arguments.
-        if self.symbol(after, '(') && !self.follows(at, "into") {
+        if self.of.is_symbol_at(after, '(') && !self.of.follows(at, "into") {
             // `item` stays set: what follows the arguments names the result.
             return after;
         }
-        level.item = false;
-        let (alias, after) = self.alias(after);
-        let source = Source { parts, alias };
-        if self.sources.len() < MAX_TAKEN_IN && !self.sources.contains(&source) {
-            self.sources.push(source);
+        self.level.item = false;
+        let (alias, after) = self.of.alias(after);
+        if last.is_some() {
+            let is_table = last != Some(at) || !self.is_cte(name);
+            self.take_in(at, alias.or(last), is_table);
         }
         after
     }
 
-    /// The alias at `at`, behind an optional `AS`, and the token after it.
-    fn alias(&self, at: usize) -> (Option<String>, usize) {
-        let name_at = at + usize::from(self.keyword(at, "as"));
-        match self.tokens.get(name_at).map(|token| &token.kind) {
-            Some(Kind::Name { text, quoted })
-                if *quoted || !NOT_AN_ALIAS.contains(&text.as_str()) =>
-            {
-                (Some(text.clone()), name_at + 1)
-            }
-            _ => (None, at),
-        }
+    fn take_in(&mut self, at: usize, called: Option<usize>, is_table: bool) {
+        self.items.extend(called.map(|called| Item {
+            query: self.level.query,
+            at,
+            called,
+            is_table,
+        }));
     }
 
-    /// `AS (`, `AS MATERIALIZED (`, `AS NOT MATERIALIZED (`.
-    fn opens_cte(&self, at: usize) -> bool {
-        let mut body = at + 1;
-        body += usize::from(self.keyword(body, "not"));
-        body += usize::from(self.keyword(body, "materialized"));
-        self.keyword(at, "as") && self.symbol(body, '(')
-    }
-
-    fn follows(&self, at: usize, keyword: &str) -> bool {
-        at > 0 && self.keyword(at - 1, keyword)
-    }
-
-    /// The name, not a keyword, right before `at`.
-    fn name_before(&self, at: usize) -> Option<String> {
-        match &self.tokens.get(at.checked_sub(1)?)?.kind {
-            Kind::Name { text, quoted } if *quoted || !is_keyword(text) => Some(text.clone()),
-            _ => None,
-        }
-    }
-
-    fn follows_name(&self, at: usize) -> bool {
-        self.name_before(at).is_some()
+    /// Whether `name` is a CTE here rather than a table: one written before,
+    /// for this query or one around it.
+    fn is_cte(&self, name: &str) -> bool {
+        let around = self.outer.iter().chain([&self.level]);
+        around.into_iter().any(|level| level.ctes.contains(name))
     }
 }
 

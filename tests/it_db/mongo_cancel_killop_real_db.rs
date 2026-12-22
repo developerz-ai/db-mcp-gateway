@@ -21,7 +21,7 @@
 //! cancellation lives in the tool-dispatch integration tests
 //! (see `tests/it_db/cancellation_real_db.rs`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mongodb::Client;
@@ -246,12 +246,16 @@ async fn completed_command_leaves_nothing_in_current_op() {
 
 /// The target behind a proxy that keeps its server side open after the
 /// client hung up, as a connection pooler does: the server never sees the
-/// disconnect, so only a `killOp` can stop the operation.
-async fn lingering_proxy() -> u16 {
+/// disconnect, so only a `killOp` can stop the operation. With it, all that
+/// the server answered, whether or not anyone was left to hear it.
+async fn lingering_proxy() -> (u16, Arc<Mutex<Vec<u8>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&answers);
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
+            let heard = Arc::clone(&heard);
             tokio::spawn(async move {
                 let Ok(target) = TcpStream::connect((TARGET_HOST, target_port())).await else {
                     return;
@@ -259,7 +263,11 @@ async fn lingering_proxy() -> u16 {
                 let (mut from_client, mut to_client) = client.into_split();
                 let (mut from_target, mut to_target) = target.into_split();
                 tokio::spawn(async move {
-                    let _ = tokio::io::copy(&mut from_target, &mut to_client).await;
+                    let mut answer = vec![0; 64 * 1024];
+                    while let Ok(n @ 1..) = from_target.read(&mut answer).await {
+                        heard.lock().unwrap().extend_from_slice(&answer[..n]);
+                        let _ = to_client.write_all(&answer[..n]).await;
+                    }
                 });
                 let mut request = vec![0; 64 * 1024];
                 while let Ok(n @ 1..) = from_client.read(&mut request).await {
@@ -271,7 +279,7 @@ async fn lingering_proxy() -> u16 {
             });
         }
     });
-    port
+    (port, answers)
 }
 
 /// A user may see and kill its own operations with no cluster privilege, so
@@ -292,7 +300,8 @@ async fn a_read_only_role_kills_its_own_abandoned_operation() {
 
     let mut via_proxy = server(SERVER_NAME);
     via_proxy.host = "127.0.0.1".to_owned();
-    via_proxy.port = lingering_proxy().await;
+    let (port, answers) = lingering_proxy().await;
+    via_proxy.port = port;
     let database = Database {
         role: user.clone(),
         password: Password::Literal(PASSWORD.into()),
@@ -325,9 +334,17 @@ async fn a_read_only_role_kills_its_own_abandoned_operation() {
     let started = poll_until(&monitor, &coll, true, Duration::from_secs(5)).await;
     task.abort();
     let join_result = task.await;
+    // That it stopped is not enough: it may have come to its end. The
+    // server's answer to it, which nobody waited for, tells which.
+    let interrupted = || {
+        let answers = answers.lock().unwrap();
+        answers.windows(11).any(|text| text == b"Interrupted")
+    };
     let aborted = std::time::Instant::now();
-    let still_running = poll_until(&monitor, &coll, false, Duration::from_secs(5)).await;
-    let stopped_after = aborted.elapsed();
+    while !interrupted() && aborted.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let was_interrupted = interrupted();
 
     let _ = monitor
         .database(TARGET_DB)
@@ -341,8 +358,8 @@ async fn a_read_only_role_kills_its_own_abandoned_operation() {
         "the aggregate finished before it was dropped: {join_result:?}"
     );
     assert!(
-        !still_running,
-        "still running {stopped_after:?} after the caller hung up"
+        was_interrupted,
+        "the server never answered the abandoned aggregate with `Interrupted`"
     );
 }
 

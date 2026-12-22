@@ -6,16 +6,18 @@
 //! never the tool-dispatch path that writes audit rows.
 
 use db_mcp_gateway::audit::drain::DetachedTasks;
-use db_mcp_gateway::config::{Database, Password};
+use db_mcp_gateway::config::{Database, Password, Server};
 use db_mcp_gateway::exec::{
     Access, DbAdapter, DbRejection, ExecError, ExecQuery, ExecResult, Identifier, MongoAdapter,
     PoolSizing, SampleQuery,
 };
 use mongodb::bson::doc;
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
-use crate::common::mongo_target::{database, server, side_client};
+use crate::common::mongo_target::{TARGET_HOST, database, server, side_client, target_port};
 
 const PASSWORD: &str = "unknown-dev-only";
 
@@ -81,14 +83,21 @@ impl Scratch {
     }
 
     async fn adapter_as(&self, database: Database) -> MongoAdapter {
-        MongoAdapter::open(
-            &server("mongo"),
-            &database,
-            PoolSizing::default(),
-            DetachedTasks::new(),
-        )
-        .await
-        .expect("target-mongo reachable; run `bin/dev up`")
+        open(&server("mongo"), &database).await
+    }
+
+    /// An adapter whose listing of every collection is never answered.
+    async fn adapter_without_a_listing(&self) -> MongoAdapter {
+        let via_proxy = Server {
+            host: "127.0.0.1".to_owned(),
+            port: proxy_that_swallows_the_listing().await,
+            ..server("mongo")
+        };
+        let database = Database {
+            name: self.name.clone(),
+            ..database()
+        };
+        open(&via_proxy, &database).await
     }
 
     async fn drop(self) {
@@ -101,6 +110,51 @@ impl Scratch {
             db.run_command(command).await.expect("teardown");
         }
     }
+}
+
+async fn open(server: &Server, database: &Database) -> MongoAdapter {
+    MongoAdapter::open(
+        server,
+        database,
+        PoolSizing::default(),
+        DetachedTasks::new(),
+    )
+    .await
+    .expect("target-mongo reachable; run `bin/dev up`")
+}
+
+/// The target behind a proxy that passes on everything but a listing of all
+/// collections, as a server does whose catalog is slow to read. A lookup by
+/// name goes through: its filter names a collection.
+async fn proxy_that_swallows_the_listing() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(target) = TcpStream::connect((TARGET_HOST, target_port())).await else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_target, mut to_target) = target.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_target, &mut to_client).await;
+                });
+                let mut request = vec![0; 64 * 1024];
+                while let Ok(n @ 1..) = from_client.read(&mut request).await {
+                    let request = &request[..n];
+                    let holds = |text: &[u8]| request.windows(text.len()).any(|at| at == text);
+                    if holds(b"listCollections") && !holds(b"usres") && !holds(b"empty") {
+                        continue;
+                    }
+                    if to_target.write_all(request).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
 }
 
 async fn run(a: &MongoAdapter, sql: &str) -> Result<ExecResult, ExecError> {
@@ -161,6 +215,23 @@ async fn every_read_of_a_misspelled_collection_names_the_right_one() {
     }
 }
 
+/// The names close to it are a help, not the finding: without them a read of a
+/// collection known to be missing is still an error.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_missing_collection_is_refused_without_its_near_misses_too() {
+    let scratch = Scratch::create().await;
+    let a = scratch.adapter_without_a_listing().await;
+    let missing = run(&a, r#"{"find":"usres"}"#).await;
+    let present = run(&a, r#"{"find":"empty"}"#).await;
+    scratch.drop().await;
+
+    let rejection = refusal(missing, "usres");
+    assert_eq!(rejection.sqlstate(), "26");
+    assert!(rejection.near_misses().is_empty(), "{rejection:?}");
+    assert!(present.expect("it exists").rows.is_empty());
+}
+
 /// Empty is an answer when the collection is there: an empty one, a filter
 /// nothing matches, a view over nothing.
 #[tokio::test]
@@ -176,6 +247,14 @@ async fn an_empty_answer_from_a_collection_that_exists_stays_one() {
         (r#"{"find":"nobody"}"#, json!([])),
         (
             r#"{"aggregate":1,"pipeline":[{"$documents":[]}],"cursor":{}}"#,
+            json!([]),
+        ),
+        (
+            r#"{"aggregate":{"$numberInt":"1"},"pipeline":[{"$documents":[]}],"cursor":{}}"#,
+            json!([]),
+        ),
+        (
+            r#"{"aggregate":{"$numberDouble":"1.0"},"pipeline":[{"$documents":[]}],"cursor":{}}"#,
             json!([]),
         ),
     ] {

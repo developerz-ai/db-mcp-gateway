@@ -57,7 +57,7 @@ impl ConfigFile {
             }
         }
         for (index, account) in self.service_accounts.iter().enumerate() {
-            let site = format!("service_accounts[{}].token", account.name);
+            let site = format!("service_accounts[{}].token", account.label(index));
             let place = Place::ServiceAccount(index);
             if production && account.tokens.iter().any(is_literal) {
                 faults.add(place, literal_error(&site));

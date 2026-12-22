@@ -2,10 +2,11 @@
 //! (`bin/dev up`). Against a target 15 ms away every one of them is 15 ms the
 //! caller waits, whatever the statement: the counts are exact, so a change
 //! that adds one fails here and not in production. `website/docs/deployment/
-//! pooler-contract.md` publishes them.
+//! pooler-contract.md` publishes them. The same relay makes the target a
+//! distant or a busy one, to see what a call's time limit makes of it.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use db_mcp_gateway::audit::drain::DetachedTasks;
@@ -13,6 +14,7 @@ use db_mcp_gateway::exec::{
     Access, DbAdapter, ExecError, ExecQuery, ExecResult, ExplainQuery, GuardedSql, Identifier,
     PgAdapter, PoolSizing, SampleQuery, SchemaDetail, SchemaQuery, TableStatsQuery,
 };
+use sqlx::postgres::PgListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
@@ -24,11 +26,31 @@ use crate::common::pg_target::{
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// How long the relay keeps a message before the target gets it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Delay {
+    /// The message that opens a transaction.
+    opening: Duration,
+    /// Every other.
+    other: Duration,
+}
+
+impl Delay {
+    fn of(self, message: &[u8]) -> Duration {
+        // A simple query: its kind, four bytes of length, its text.
+        match message.get(5..) {
+            Some(sql) if sql.starts_with(b"BEGIN") => self.opening,
+            _ => self.other,
+        }
+    }
+}
+
 /// A TCP forwarder to the target that counts round trips: each time the
 /// gateway speaks after the target did, on any connection.
 struct Relay {
     port: u16,
     trips: Arc<AtomicUsize>,
+    delay: Arc<Mutex<Delay>>,
 }
 
 impl Relay {
@@ -36,16 +58,22 @@ impl Relay {
         let listener = TcpListener::bind((TARGET_HOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let trips: Arc<AtomicUsize> = Arc::default();
-        let counted = trips.clone();
+        let delay: Arc<Mutex<Delay>> = Arc::default();
+        let (counted, delayed) = (trips.clone(), delay.clone());
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(Self::serve(client, counted.clone()));
+                tokio::spawn(Self::serve(client, counted.clone(), delayed.clone()));
             }
         });
-        Self { port, trips }
+        Self { port, trips, delay }
     }
 
-    async fn serve(mut client: TcpStream, trips: Arc<AtomicUsize>) {
+    /// From here on, on every connection.
+    fn delay(&self, delay: Delay) {
+        *self.delay.lock().unwrap() = delay;
+    }
+
+    async fn serve(mut client: TcpStream, trips: Arc<AtomicUsize>, delay: Arc<Mutex<Delay>>) {
         let mut server = connect_target(&client).await;
         let (mut asked, mut answered) = (vec![0u8; 65536], vec![0u8; 65536]);
         let mut waiting = false;
@@ -55,6 +83,10 @@ impl Relay {
                     let Ok(n @ 1..) = read else { return };
                     if !std::mem::replace(&mut waiting, true) {
                         trips.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let kept = delay.lock().unwrap().of(&asked[..n]);
+                    if !kept.is_zero() {
+                        tokio::time::sleep(kept).await;
                     }
                     if server.write_all(&asked[..n]).await.is_err() {
                         return;
@@ -255,11 +287,12 @@ async fn a_question_of_the_gateways_own_costs_one_less() {
     assert_eq!(cost, 5, "table_stats of nothing");
 }
 
-/// `sample` asks for one row past its cap, so its statement always ends by
-/// itself.
+/// `sample` asks for one row past its cap and no more, so when these few small
+/// rows are cut there its statement has ended. One cut at the byte cap can have
+/// more left than is worth the wait, and is then cancelled like any read.
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_sample_is_never_cancelled() {
+async fn a_sample_cut_at_its_row_cap_is_not_cancelled() {
     let relay = Relay::start().await;
     let a = relay.adapter().await;
     let owner = sqlx::PgPool::connect(&owner_url())
@@ -289,4 +322,107 @@ async fn a_sample_is_never_cancelled() {
     let sampled = sampled.expect("sample");
     assert!(sampled.truncated && sampled.rows.len() == 5, "{sampled:?}");
     assert_eq!(cost, 5, "sample");
+}
+
+/// The opening of the transaction counts against the call's time, like every
+/// round trip after it. An opening that takes all of it is `unavailable`:
+/// nothing of the caller's was sent, so nothing ran, a write included.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn the_opening_counts_against_the_calls_time() {
+    let relay = Relay::start().await;
+    let a = relay.adapter().await;
+    let ms = Duration::from_millis;
+    // 1 s for the statement, so 1.5 s for the call.
+    let call = async |delay| {
+        relay.delay(Delay::default());
+        relay.settled().await;
+        relay.delay(delay);
+        let select = ExecQuery {
+            statement_timeout_ms: Some(1_000),
+            ..query("SELECT 1", Access::ReadOnly)
+        };
+        let started = Instant::now();
+        (a.execute(select).await, started.elapsed())
+    };
+
+    // A healthy target 200 ms away: five round trips.
+    let (distant, _) = call(Delay {
+        opening: ms(200),
+        other: ms(200),
+    })
+    .await;
+    // One that is slow to open: 1.7 s in all.
+    let (slow, _) = call(Delay {
+        opening: ms(900),
+        other: ms(200),
+    })
+    .await;
+    // A pooler in transaction mode with no server connection to give.
+    let (queued, waited) = call(Delay {
+        opening: ms(10_000),
+        other: Duration::ZERO,
+    })
+    .await;
+
+    assert_eq!(distant.expect("a healthy call").rows.len(), 1);
+    assert!(matches!(slow, Err(ExecError::Timeout)), "{slow:?}");
+    assert!(matches!(queued, Err(ExecError::Unavailable)), "{queued:?}");
+    // Once in the queue on the idle connection, once on a new one.
+    assert!(waited < ms(4_500), "queued for {waited:?}");
+}
+
+/// A read cut at its cap leaves nothing behind, whether what was left of it
+/// ended in time or had to be cancelled. `NOTIFY` shows it: a read-only
+/// transaction takes one, and its end decides whether it is sent.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_cut_read_is_rolled_back_however_it_ends() {
+    let relay = Relay::start().await;
+    let a = relay.adapter().await;
+    let owner = sqlx::PgPool::connect(&owner_url())
+        .await
+        .expect("target-db reachable; run `bin/dev up`");
+    let tell = format!("dbmcp_tell_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {tell}(what text) RETURNS text LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_notify('{tell}', what); RETURN what; END $$"
+    )))
+    .execute(&owner)
+    .await
+    .expect("fixture");
+    let mut listener = PgListener::connect(&owner_url()).await.expect("listener");
+    listener.listen(&tell).await.expect("LISTEN");
+
+    let mut cut = Vec::new();
+    for sql in [
+        format!("SELECT {tell}('whole')"),
+        format!("SELECT {tell}('all but done') FROM generate_series(1, 11)"),
+        format!(
+            "SELECT CASE g WHEN 1 THEN {tell}('cancelled') END, repeat('x', 1000) \
+             FROM generate_series(1, 1000000) g"
+        ),
+    ] {
+        cut.push(a.execute(query(&sql, Access::ReadOnly)).await);
+    }
+    // Sent after them all, so it arrives after whatever they sent.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT {tell}('last'); DROP FUNCTION {tell}"
+    )))
+    .execute(&owner)
+    .await
+    .expect("the last word");
+    let mut told = Vec::new();
+    while told.last().is_none_or(|word| word != "last") {
+        let word = tokio::time::timeout(PATIENCE, listener.recv()).await;
+        let word = word.expect("the last word").expect("a notification");
+        told.push(word.payload().to_owned());
+    }
+
+    let cut: Vec<bool> = cut
+        .into_iter()
+        .map(|answer| answer.expect("a read").truncated)
+        .collect();
+    assert_eq!(cut, [false, true, true]);
+    assert_eq!(told, ["whole", "last"]);
 }

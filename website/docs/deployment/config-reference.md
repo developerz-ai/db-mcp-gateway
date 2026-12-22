@@ -16,9 +16,10 @@ Boot-time validation (issue #16):
 - Every `${ENV:…}` / `${FILE:…}` ref must resolve cleanly; an unset or empty
   env var, or a missing or empty file, aborts startup (issue #15).
 - Server and database names may not be `*` (reserved for the grant wildcard).
-- Every validation error is reported at once (one boot abort lists them all),
-  each with the `file:line:column` of the server, database, grant, account or
-  sink it is about. Every unresolved secret ref is named by its site
+- Errors are reported together, each with the `file:line:column` of the server,
+  database, grant, account or sink it is about: first every entry that cannot be
+  read by itself (a missing `ca_file`, an unknown profile, an account without a
+  token), then, once those are fixed, everything else. Every unresolved secret ref is named by its site
   (`servers[prod].databases[app].write_password (write tier)`), its path or
   variable and the cause, never its value.
 - A mistake that a released 2.x boots with is a `WARN` at boot and at each
@@ -31,8 +32,8 @@ Boot-time validation (issue #16):
   newer gateway, roll out that image first, then the config.
 
 Check a config without booting — every error, warnings (unverified TLS,
-inert constraints, mistyped env vars) and the connection budget — with
-`db-mcp-gateway --config config.yml --check [--no-secrets]`; see the
+inert constraints, expired grants, mistyped env vars) and the connection budget — with
+`db-mcp-gateway --config config.yml --check [--no-secrets] [--json]`; see the
 [operator CLI](cli.md#--check--validate-a-config-without-booting). The
 shape of this page is also published as a JSON Schema,
 [`config.schema.json`](pathname:///config.schema.json), for editor

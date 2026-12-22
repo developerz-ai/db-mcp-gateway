@@ -125,7 +125,7 @@ For a request `(user, groups, server, db, action)`:
 
 Grants are a union, constraints a per-action merge. Being in a second group can widen access: its grants add every action and target they cover — a `query_write` grant in one group gives the write the other group lacks, bound only by the constraints of the grants that match the write (step 4). What a second group cannot do is loosen a call another grant already matches: its constraints join that call's merge and the tighter value wins, so an unconstrained grant never lifts another group's `row_limit` on the same action. A `user:` grant behaves the same: it can add an action the user's groups lack, but where it and a group grant both match, the tighter value wins (`src/authz/subject_proptests.rs`). The decision depends only on the *set* of matching grants, never their order (`src/authz/resolver_proptests.rs`); the action scope of the merge is pinned by `src/authz/action_scope_proptests.rs`. `POST /admin/v1/explain` answers "why allowed / denied" from this same evaluation (`authz::matching_grants`), not a re-implementation.
 
-The whole evaluation is checked against a second, plain reading of the steps above over every grant shape, look-alike names included (`src/authz/reference_proptests.rs`). A server shows in `list_servers` exactly when some call on it could be allowed.
+The whole evaluation is checked against a second, plain reading of the steps above over every grant shape, look-alike names included (`src/authz/reference_proptests.rs`). A server shows in `list_servers` when some call on it could be allowed, and in two cases more: to an SSO caller whose only grant there is `cluster_act` or `mint`, though those calls also need the run id only a service account sends, and to a holder of `database: "*"` without `except:` on a server that declares no database yet.
 
 ### Expiry
 
@@ -134,7 +134,7 @@ The whole evaluation is checked against a second, plain reading of the steps abo
 - **Judged at every call**, against the replica's clock, so a grant ends by itself: no reload, and no cache delay, since the per-replica cache holds grants and never decisions. A call already running finishes, and a token `mint_kube_token` issued before then lives out its own few minutes.
 - **Everything that answers the caller reads `authz::live_grants`**, which judges subject and expiry in one place. An expired grant authorizes nothing, shows no server and is not named in a refusal.
 - **It never allows a call that would be refused without it** (proptested). When a grant ends, its constraints end with it, so put the tighter limit on the grant that stays.
-- **Bad and past values differ.** One that does not parse, has no offset or is empty fails boot at its line. One already past is a `WARN` at boot and at each reload, naming the subject, action, server and time: an old grant left in the file must not stop the gateway.
+- **Bad and past values differ.** One that does not parse, has no offset or is empty fails boot at its line. One already past is a `WARN` at boot and at each reload, naming its place in the file, subject, action, target and time: an old grant left in the file must not stop the gateway.
 
 ### Refusals
 

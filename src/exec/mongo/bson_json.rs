@@ -3,8 +3,11 @@
 //! into another one. What it becomes is claimed before it is built, for a
 //! null of 9 bytes becomes a value of 72.
 
-use mongodb::bson::raw::{RawBsonRef, RawJavaScriptCodeWithScopeRef};
-use mongodb::bson::{Bson, RawArray, RawDocument};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use mongodb::bson::raw::{RawBinaryRef, RawBsonRef, RawJavaScriptCodeWithScopeRef};
+use mongodb::bson::spec::BinarySubtype;
+use mongodb::bson::{RawArray, RawDocument};
 use serde_json::{Map, Value};
 
 use super::super::adapter::ExecError;
@@ -81,7 +84,7 @@ fn document_to_json(raw: &RawDocument, weight: &mut RowWeight<'_>) -> Result<Val
 fn value_to_json(raw: RawBsonRef<'_>, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
     match raw {
         RawBsonRef::Double(value) if value.is_finite() => Ok(Value::from(value)),
-        RawBsonRef::Double(value) => claimed(non_finite_double(value), weight),
+        RawBsonRef::Double(value) => claimed(non_finite_double(value), 0, weight),
         RawBsonRef::String(text) => {
             claim(weight, text.len(), 1)?;
             Ok(Value::from(text))
@@ -93,20 +96,45 @@ fn value_to_json(raw: RawBsonRef<'_>, weight: &mut RowWeight<'_>) -> Result<Valu
         RawBsonRef::Document(document) => document_to_json(document, weight),
         RawBsonRef::Array(items) => array_to_json(items, weight),
         RawBsonRef::JavaScriptCodeWithScope(code) => code_to_json(code, weight),
-        // One at a time and no larger than its bytes make it.
-        other => claimed(scalar_to_json(other)?, weight),
+        RawBsonRef::Binary(binary) => binary_to_json(binary, weight),
+        other => scalar_to_json(other, weight),
     }
 }
 
-/// `value`, small or built by something that does not ask, once it has claimed
-/// what it takes beside its place.
-fn claimed(value: Value, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
-    claim(weight, value_size(&value) - NODE, claims_of(&value))?;
+/// `value`, which is small beside the `before` bytes of it that were claimed
+/// before it was made, once it has claimed the rest of what it takes.
+fn claimed(value: Value, before: usize, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
+    claim(
+        weight,
+        value_size(&value) - NODE - before,
+        claims_of(&value),
+    )?;
     Ok(value)
 }
 
-// The three below are split out of `value_to_json` so that a nesting level
-// costs the stack only its own kind's frame.
+// The rest is split out of `value_to_json` so that a nesting level costs the
+// stack only its own kind's frame.
+
+/// As the driver's serde impl spells one: of the generic kind it lists the
+/// bytes, each a number that takes 72, and any other it encodes.
+fn binary_to_json(
+    binary: RawBinaryRef<'_>,
+    weight: &mut RowWeight<'_>,
+) -> Result<Value, Unrendered> {
+    let bytes = binary.bytes;
+    if binary.subtype == BinarySubtype::Generic {
+        claim(weight, bytes.len() * NODE, 1)?;
+        return Ok(bytes.iter().copied().map(Value::from).collect());
+    }
+    let encoded = base64::encoded_len(bytes.len(), true).ok_or(Unrendered::TooLarge)?;
+    claim(weight, encoded, 0)?;
+    let subtype = format!("{:02x}", u8::from(binary.subtype));
+    let body = object([
+        ("base64", STANDARD.encode(bytes).into()),
+        ("subType", subtype.into()),
+    ]);
+    claimed(object([("$binary", body)]), encoded, weight)
+}
 
 fn array_to_json(items: &RawArray, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
     let places = items.into_iter().count();
@@ -128,19 +156,30 @@ fn code_to_json(
     let places = 2 * (size_of::<String>() + NODE);
     claim(weight, places + keys + code.code.len(), 4)?;
     let scope = document_to_json(code.scope, weight)?;
-    Ok(Value::Object(Map::from_iter([
-        ("$code".to_owned(), Value::from(code.code)),
-        ("$scope".to_owned(), scope),
-    ])))
+    Ok(object([("$code", code.code.into()), ("$scope", scope)]))
 }
 
 /// The types with an extended JSON wrapper of their own, which the driver's
-/// serde impl spells.
-fn scalar_to_json(raw: RawBsonRef<'_>) -> Result<Value, ExecError> {
-    let value = Bson::try_from(raw).map_err(|_| ExecError::Sql)?;
-    let mut value = serde_json::to_value(&value).map_err(|_| ExecError::Decode)?;
+/// serde impl spells. Their text can be most of a document, and is claimed
+/// before it is copied; what is left are a few dozen bytes.
+fn scalar_to_json(raw: RawBsonRef<'_>, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
+    let text = match raw {
+        RawBsonRef::JavaScriptCode(text) | RawBsonRef::Symbol(text) => text.len(),
+        RawBsonRef::RegularExpression(regex) => {
+            regex.pattern.as_str().len() + regex.options.as_str().len()
+        }
+        _ => 0,
+    };
+    claim(weight, text, 0)?;
+    let mut value = serde_json::to_value(raw).map_err(|_| ExecError::Decode)?;
     all_to_measure(&mut value);
-    Ok(value)
+    claimed(value, text, weight)
+}
+
+/// An object made to measure.
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    let fields = fields.map(|(key, value)| (key.to_owned(), value));
+    Value::Object(Map::from_iter(fields))
 }
 
 /// Extended JSON's spelling of a double JSON has no number for — the same in
@@ -153,8 +192,7 @@ fn non_finite_double(value: f64) -> Value {
     } else {
         "-Infinity"
     };
-    let spelled = ("$numberDouble".to_owned(), Value::from(text));
-    Value::Object(Map::from_iter([spelled]))
+    object([("$numberDouble", text.into())])
 }
 
 #[cfg(test)]

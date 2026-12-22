@@ -1,0 +1,12 @@
+# --check fixture: every 2.x boots with it and warns, 3.0 will not, so both
+# mistakes are errors here.
+admin:
+  enabled: true
+  group: gateway-admins
+  session_max_age_secs: 0
+servers: []
+permissions: []
+logging:
+  stream:
+    - kind: stdout
+      host: syslog.example.internal

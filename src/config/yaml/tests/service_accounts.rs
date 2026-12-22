@@ -118,7 +118,8 @@ fn rejects_service_account_with_blank_group() {
 
 /// A token bound to a group with no `permissions:` block authenticates
 /// cleanly and then reaches nothing — almost always a typo. Fail at boot,
-/// same rule as grants on unknown servers.
+/// same rule as grants on unknown servers. The group is not repeated: it may
+/// be the token.
 #[test]
 fn rejects_service_account_group_without_permissions_block() {
     let yaml = SERVICE_YAML.replace("group: svc-ci\n    token", "group: svc-typo\n    token");
@@ -126,7 +127,8 @@ fn rejects_service_account_group_without_permissions_block() {
     let ConfigFileError::Invalid(msg) = err else {
         panic!("expected Invalid, got {err:?}");
     };
-    assert!(msg.contains("svc-typo"), "{msg}");
+    assert!(!msg.contains("svc-typo"), "{msg}");
+    assert!(msg.contains("`ci-bot`"), "{msg}");
     assert!(msg.contains("permissions:"), "{msg}");
 }
 
