@@ -20,6 +20,7 @@ put job/memory.max 4294967296
 [[ $(plan 1) == 4 ]] || fail 'v2 mount root and ancestor memory limit'
 put job/cpu.max '200000 100000'
 [[ $(plan 0.000001) == 2 ]] || fail 'v2 ancestor CPU limit'
+[[ $(memory_jobs 1) == 4 && $(memory_jobs 9) == 1 ]] || fail 'memory_jobs is bounded by memory alone, and at least 1'
 rm -rf "$work/root"; mkdir -p "$work/root"
 printf '4:cpu,cpuacct:/tenant/job\n5:memory:/tenant/job\n' > "$work/proc"
 printf '1 0 0:1 /tenant %s/root/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct\n2 0 0:2 /tenant %s/root/memory rw - cgroup cgroup rw,memory\n' "$work" "$work" > "$work/mountinfo"
@@ -43,7 +44,7 @@ put memory/job/memory.stat $'cache 0\nhierarchical_memory_limit 2147483648\nrss 
 put memory/job/memory.stat 'hierarchical_memory_limit invalid'
 [[ $(plan 1) == 8 ]] || fail 'invalid hierarchical memory limit ignored'
 MEMINFO_PROC="$work/missing"; export MEMINFO_PROC
-[[ -z $(plan 1) ]] || fail 'missing memory probe must leave width unset'
+[[ -z $(plan 1) && -z $(memory_jobs 1) ]] || fail 'missing memory probe must leave width unset'
 MEMINFO_PROC="$work/meminfo"; export MEMINFO_PROC
 printf '#!/usr/bin/env bash\nexit 1\n' > "$work/tools/nproc"
 [[ -z $(plan 1) ]] || fail 'failed CPU probe must leave width unset'

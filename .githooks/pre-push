@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # pre-push — clippy and the Docker-free unit tests. The full gate (bin/check:
 # integration tests against the dev stack, audit, docs) runs on demand and in
-# CI.
+# CI. Queued like the bin/ wrappers: a push must not compile beside the agents
+# working in this checkout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo '→ cargo clippy'
-cargo clippy --all-targets --all-features -- -D warnings
-echo '→ bin/test --unit'
-bin/test --unit
+# shellcheck source=bin/lib/queue.sh
+. bin/lib/queue.sh
+# shellcheck source=bin/lib/report.sh
+. bin/lib/report.sh
+report_begin pre-push
+queue_lock heavy pre-push
+report_run cargo clippy --all-targets --all-features -- -D warnings
+report_run bin/test --unit

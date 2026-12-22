@@ -43,6 +43,17 @@ command -v cargo >/dev/null 2>&1 || fail 'Cargo is required. Install Rust using 
 command -v docker >/dev/null 2>&1 || fail 'Docker is required. Install Docker Engine or Docker Desktop with Compose v2, then retry.'
 docker compose version >/dev/null 2>&1 || fail 'Docker Compose v2 is required. Install or enable the Docker Compose plugin, then retry.'
 docker info >/dev/null 2>&1 || fail 'Docker daemon is unreachable. Start Docker and grant your user daemon access, then retry.'
+# docker-compose.dev.yml runs a step once a container is up (`post_start`) and
+# checks a starting one more often (`start_interval`). Older versions ignore or
+# refuse those, and the tests then fail on a role that is not there.
+at_least() { # at_least <what> <version found> <major needed> <minor needed>
+  local major=0 minor=0
+  if [[ ${2#v} =~ ^([0-9]+)\.([0-9]+) ]]; then major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}; fi
+  (( major > $3 || (major == $3 && minor >= $4) )) \
+    || fail "$1 $3.$4 or newer is required; found ${2:-no version}. Upgrade it, then retry."
+}
+at_least 'Docker Compose' "$(docker compose version --short 2>/dev/null || true)" 2 30
+at_least 'Docker Engine' "$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)" 25 0
 
 if command -v mise >/dev/null 2>&1; then
   echo '→ installing configured mise tools'
@@ -131,13 +142,13 @@ fi
 echo '→ fetching locked Rust dependencies'
 step 'Locked dependency fetch failed. Check registry access and Cargo.lock consistency, then retry.' cargo fetch --locked
 echo '→ starting dependency services and waiting for health'
-echo '→ checking target-db port availability'
+echo '→ checking dev stack ports'
 # shellcheck source=bin/lib/port.sh
 . bin/lib/port.sh
 # Resolve before compose: the result is persisted to .env (compose reads it),
 # exported to this process, and picked up by bin/test via dotenv.sh. A repeat
-# setup keeps the persisted port even when the default is free again.
-reserve_ports || fail 'Could not resolve a free target-db port. No listener was stopped or rebound.'
+# setup keeps the persisted ports even when a default is free again.
+reserve_ports || fail 'Could not settle the dev stack ports. No listener was stopped or rebound.'
 
 step 'Dependency startup failed. Check Docker resources, image registry access, local port availability and service health.' \
   docker compose -f docker-compose.dev.yml up -d --wait

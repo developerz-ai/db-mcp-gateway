@@ -45,6 +45,9 @@ impl Path for Scripted {
             }
             return Err("refused".to_string());
         }
+        if !self.side.takes.is_zero() {
+            tokio::time::sleep(self.side.takes).await;
+        }
         // A spread, so p50 and p95 are different numbers.
         let spread = 1.0 + (iteration % 10) as f64 / 100.0;
         Ok(self.side.cost_ms.max(busy as f64 * self.side.service_ms) * spread)
@@ -65,6 +68,8 @@ struct Side {
     failures: u64,
     /// How long each of those takes to fail.
     hangs: Duration,
+    /// How long an answer takes on the clock, whatever latency it reports.
+    takes: Duration,
 }
 
 const DIRECT: Side = Side {
@@ -73,6 +78,7 @@ const DIRECT: Side = Side {
     answers: 0,
     failures: 0,
     hangs: Duration::ZERO,
+    takes: Duration::ZERO,
 };
 /// What the reference does: 5 ms for a lone caller; eight keep it saturated
 /// at 2 ms each.
@@ -82,6 +88,7 @@ const SAME: Side = Side {
     answers: 0,
     failures: 0,
     hangs: Duration::ZERO,
+    takes: Duration::ZERO,
 };
 
 impl Side {
@@ -138,7 +145,14 @@ const ALONE: Load = Load {
 };
 
 async fn measured(fleet: &Fleet, shapes: &[Shape]) -> Vec<ShapeComparison> {
-    measure(&fleet.paths, shapes, PLAN, ROUNDS, PATIENCE)
+    measure(&fleet.paths, shapes, PLAN, ROUNDS, LIMITS)
+        .await
+        .expect("measured")
+}
+
+async fn compared(fleet: &Fleet, load: Load) -> ShapeComparison {
+    let until = Instant::now() + LIMITS.budget;
+    compare_shape(&fleet.paths, Shape::PointLookup, load, until)
         .await
         .expect("measured")
 }
@@ -152,10 +166,7 @@ async fn both_loads(candidate: Side) -> [ShapeComparison; 2] {
 }
 
 async fn alone(direct: Side, reference: Side, candidate: Side) -> ShapeComparison {
-    let fleet = fleet(direct, reference, candidate);
-    compare_shape(&fleet.paths, Shape::PointLookup, ALONE)
-        .await
-        .expect("measured")
+    compared(&fleet(direct, reference, candidate), ALONE).await
 }
 
 #[tokio::test]
@@ -221,7 +232,7 @@ async fn one_caller_measures_each_shape_once() {
         ..PLAN
     };
     let shapes = [Shape::PointLookup, Shape::RangeScan];
-    let compared = measure(&fleet.paths, &shapes, plan, ROUNDS, PATIENCE)
+    let compared = measure(&fleet.paths, &shapes, plan, ROUNDS, LIMITS)
         .await
         .expect("measured");
     let loads: Vec<(Shape, u32)> = compared.iter().map(|c| (c.shape, c.callers)).collect();
@@ -240,7 +251,7 @@ async fn the_lone_caller_sends_as_many_requests_as_are_recorded() {
         requests: 50,
         warmup: 0,
     };
-    measure(&fleet.paths, &[Shape::PointLookup], plan, ROUNDS, PATIENCE)
+    measure(&fleet.paths, &[Shape::PointLookup], plan, ROUNDS, LIMITS)
         .await
         .expect("measured");
     let sent = fleet
@@ -253,18 +264,29 @@ async fn the_lone_caller_sends_as_many_requests_as_are_recorded() {
 
 /// Mirrored within a round, swapped between rounds, in every round of both
 /// loads: neither build always runs first, last, or right after the direct
-/// path.
+/// path. That one runs on both sides of them: all of it before them once let a
+/// host that slowed down meanwhile add its own share to both overheads.
 #[tokio::test]
 async fn rounds_interleave_both_builds_in_mirrored_order() {
     let fleet = fleet(DIRECT, SAME, SAME);
     let compared = measured(&fleet, &[Shape::PointLookup]).await;
     let calls = fleet.calls();
     let (crowd, lone) = calls.split_at(calls.len() - 3 * PLAN.requests as usize);
-    for (load, rounds, calls) in [("crowd", CROWD_ROUNDS, crowd), ("lone", ROUNDS, lone)] {
-        let mut order: Vec<&str> = calls.iter().map(|call| call.path).collect();
-        order.dedup();
+    let blocks = [
+        ("crowd", CROWD_ROUNDS, CROWD_REQUESTS / 2, crowd),
+        ("lone", ROUNDS, ALONE.requests / 2, lone),
+    ];
+    for (load, rounds, block, calls) in blocks {
+        let order: Vec<&str> = calls
+            .chunks(block as usize)
+            .map(|block| {
+                let path = block[0].path;
+                assert!(block.iter().all(|call| call.path == path), "{load}");
+                path
+            })
+            .collect();
         let (d, r, c) = ("direct", "reference", "candidate");
-        let expected = [d, r, c, r, d, c, r, c].repeat(rounds as usize / 2);
+        let expected = [d, r, c, c, r, d, d, c, r, r, c, d].repeat(rounds as usize / 2);
         assert_eq!(order, expected, "{load}");
     }
     for load in &compared {
@@ -286,9 +308,7 @@ async fn no_request_repeats_and_all_three_paths_ask_the_same_ones() {
             ..ALONE
         };
         let fleet = fleet(DIRECT, SAME, SAME);
-        compare_shape(&fleet.paths, Shape::PointLookup, load)
-            .await
-            .expect("measured");
+        compared(&fleet, load).await;
         let calls = fleet.calls();
         let asked = load.warmup + u64::from(load.rounds) * load.requests;
         for path in ["direct", "reference", "candidate"] {
@@ -348,8 +368,11 @@ async fn a_candidate_that_hangs_is_given_up_on_and_reported() {
     };
     let fleet = fleet(DIRECT, SAME, hangs);
     let shapes = [Shape::PointLookup, Shape::RangeScan];
-    let patience = Duration::from_millis(50);
-    let compared = measure(&fleet.paths, &shapes, plan, ROUNDS, patience)
+    let limits = Limits {
+        patience: Duration::from_millis(50),
+        ..LIMITS
+    };
+    let compared = measure(&fleet.paths, &shapes, plan, ROUNDS, limits)
         .await
         .expect("measured");
 
@@ -369,6 +392,98 @@ async fn a_candidate_that_hangs_is_given_up_on_and_reported() {
         error,
         Some("candidate: refused (not asked again after 50ms)")
     );
+}
+
+/// A lone caller on two shapes, far more rounds than `budget` has time for when
+/// each of the candidate's answers takes 5 ms.
+async fn out_of_time(candidate: Side, warmup: u64, budget: Duration) -> [ShapeComparison; 2] {
+    let candidate = Side {
+        takes: Duration::from_millis(5),
+        ..candidate
+    };
+    let rounds = 100_000;
+    let plan = Plan {
+        concurrency: 1,
+        requests: whole_rounds(1, rounds),
+        warmup,
+    };
+    let limits = Limits { budget, ..LIMITS };
+    let shapes = [Shape::PointLookup, Shape::RangeScan];
+    let fleet = fleet(DIRECT, SAME, candidate);
+    let run = measure(&fleet.paths, &shapes, plan, rounds, limits);
+    let compared = tokio::time::timeout(budget + Duration::from_secs(10), run)
+        .await
+        .expect("ends when its time is up")
+        .expect("measured");
+    for shape in &compared {
+        let errors = shape.direct_errors + shape.reference_errors + shape.candidate_errors;
+        assert_eq!(errors, 0, "a request that was not sent did not fail");
+        for round in &shape.rounds {
+            let per_path = [round.direct.n, round.reference.n, round.candidate.n];
+            assert_eq!(per_path, [2; 3], "a round that was cut off is not judged");
+        }
+    }
+    compared.try_into().expect("every shape is listed")
+}
+
+/// A candidate that answered 2 s late once ran into the end of the job, which
+/// left no verdict at all.
+#[tokio::test]
+async fn when_the_time_is_up_the_complete_rounds_are_judged() {
+    let budget = Duration::from_secs(1);
+    let slower = Side {
+        cost_ms: SAME.cost_ms * 2.0,
+        ..SAME
+    };
+    let [first, second] = out_of_time(slower, 0, budget).await;
+    assert!(first.rounds.len() >= MIN_ROUNDS && first.is_unfinished());
+    assert_eq!(first.verdict(), Verdict::Regressed);
+    assert!(second.rounds.is_empty());
+    assert_eq!(second.verdict(), Verdict::Inconclusive);
+
+    // What used the time up may be in the rounds that are missing.
+    let [first, _] = out_of_time(SAME, 0, budget).await;
+    assert!(first.rounds.len() >= MIN_ROUNDS && first.is_unfinished());
+    assert_eq!(first.verdict(), Verdict::Inconclusive);
+}
+
+#[tokio::test]
+async fn too_few_rounds_in_time_are_no_verdict() {
+    let slower = Side {
+        cost_ms: SAME.cost_ms * 2.0,
+        ..SAME
+    };
+    // Used up in the warm-up already.
+    for shape in out_of_time(slower, 100_000, Duration::from_millis(50)).await {
+        assert!(shape.rounds.is_empty());
+        assert_eq!(shape.verdict(), Verdict::Inconclusive);
+    }
+}
+
+/// They were once dropped with the warm-up's latencies.
+#[tokio::test]
+async fn a_request_that_fails_in_the_warm_up_counts_and_its_latencies_do_not() {
+    let load = Load {
+        warmup: 10,
+        ..ALONE
+    };
+    let one = SAME.failing(1);
+    let candidate = compared(&fleet(DIRECT, SAME, one), load).await;
+    assert_eq!(candidate.candidate_errors, 1);
+    let error = candidate.first_error.as_deref();
+    assert_eq!(error, Some("candidate, warm-up: refused"));
+    assert_eq!(candidate.verdict(), Verdict::Regressed);
+    assert_eq!(candidate.rounds.len(), ROUNDS as usize);
+    for round in &candidate.rounds {
+        assert_eq!(round.candidate.n as u64, load.requests);
+    }
+
+    let reference = compared(&fleet(DIRECT, one, SAME), load).await;
+    assert_eq!(reference.reference_errors, 1);
+    assert_eq!(reference.verdict(), Verdict::Inconclusive);
+    let direct = compared(&fleet(DIRECT.failing(1), SAME, SAME), load).await;
+    assert_eq!(direct.direct_errors, 1);
+    assert_eq!(direct.verdict(), Verdict::Inconclusive);
 }
 
 /// What is left of a side whose requests fail is a selection: it proves
@@ -420,6 +535,7 @@ fn verdict_of(rounds: Vec<Round>) -> Verdict {
         reference_errors: 0,
         candidate_errors: 0,
         first_error: None,
+        planned_rounds: rounds.len() as u32,
         rounds,
     };
     shape.comparisons = [Metric::AddedP50, Metric::AddedP95]
@@ -481,15 +597,13 @@ fn memory_growth_beyond_what_one_build_varies_by_is_a_regression() {
 
 #[test]
 fn a_gateway_that_died_during_the_run_is_part_of_the_verdict() {
-    let verdict = |reference, candidate| PeakRss::between(reference, candidate).verdict;
-    assert_eq!(verdict(Some(34), None), Verdict::Regressed);
-    assert_eq!(verdict(None, Some(34)), Verdict::Inconclusive);
-    // No process has the largest pid there is.
-    let candidate_gone = Pids {
-        reference: std::process::id(),
-        candidate: u32::MAX,
+    let pids = Pids {
+        reference: 1,
+        candidate: 2,
     };
-    assert_eq!(PeakRss::of(candidate_gone).verdict, Verdict::Regressed);
+    let verdict_without = |gone: u32| PeakRss::of(pids, |pid| (pid != gone).then_some(34)).verdict;
+    assert_eq!(verdict_without(pids.candidate), Verdict::Regressed);
+    assert_eq!(verdict_without(pids.reference), Verdict::Inconclusive);
 }
 
 #[test]

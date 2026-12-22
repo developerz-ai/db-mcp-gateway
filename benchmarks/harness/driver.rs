@@ -91,11 +91,14 @@ pub async fn run_phase(
     shape: Shape,
     plan: Plan,
 ) -> Result<PhaseResult, String> {
-    warm_up(Arc::clone(&path), shape, plan).await;
+    // Warmup failures are ignored on purpose here — a cold pool's first connect
+    // can legitimately fail and retry. Measured-phase failures are counted and
+    // reported.
+    warm_up(Arc::clone(&path), shape, plan, None).await?;
     let label = path.label();
     // Offset past the warmup range so measured requests do not replay the
     // exact predicates the warmup just cached.
-    let block = run_block(path, shape, plan, plan.warmup).await?;
+    let block = run_block(path, shape, plan, plan.warmup, None).await?;
     // `Summary::from_samples` sorts in place, which would destroy the
     // completion order. The summary is computed from a clone so the raw
     // samples keep the order they completed in — the order is what
@@ -117,11 +120,19 @@ pub async fn run_phase(
     })
 }
 
-/// Issue the plan's warmup requests and throw the results away.
-pub async fn warm_up(path: Arc<dyn Path>, shape: Shape, plan: Plan) {
-    if plan.warmup > 0 {
-        drain(path, shape, plan.concurrency, plan.warmup, 0).await;
-    }
+/// Run the plan's warmup requests, iterations `0..plan.warmup`. Their latencies
+/// belong in no measurement; what their failures mean is the caller's to say.
+pub async fn warm_up(
+    path: Arc<dyn Path>,
+    shape: Shape,
+    plan: Plan,
+    until: Option<Instant>,
+) -> Result<Block, String> {
+    let warmup = Plan {
+        requests: plan.warmup,
+        ..plan
+    };
+    run_block(path, shape, warmup, 0, until).await
 }
 
 /// What one block of requests came to. It may hold no sample at all: whether
@@ -135,14 +146,24 @@ pub struct Block {
     pub duration_ms: f64,
 }
 
+impl Block {
+    /// Requests that ended, one way or the other: all of the plan's, unless the
+    /// time was up first.
+    pub fn asked(&self) -> u64 {
+        self.samples_ms.len() as u64 + self.errors
+    }
+}
+
 /// Run the measured part of `plan` on a path that is already warm, as
 /// iterations `first..first + plan.requests`. An error is the driver's own; a
-/// failed request is counted in the [`Block`].
+/// failed request is counted in the [`Block`]. No request starts after `until`;
+/// one already under way is waited for.
 pub async fn run_block(
     path: Arc<dyn Path>,
     shape: Shape,
     plan: Plan,
     first: u64,
+    until: Option<Instant>,
 ) -> Result<Block, String> {
     let counter = Arc::new(AtomicU64::new(0));
     // Global completion sequence: each completed request claims the next
@@ -163,7 +184,7 @@ pub async fn run_block(
             let mut first_error = None;
             loop {
                 let i = counter.fetch_add(1, Ordering::Relaxed);
-                if i >= total {
+                if i >= total || until.is_some_and(|until| Instant::now() >= until) {
                     break;
                 }
                 match path.run(shape, first + i).await {
@@ -212,31 +233,6 @@ pub async fn run_block(
         first_error,
         duration_ms,
     })
-}
-
-/// Issue `count` requests and throw the results away.
-async fn drain(path: Arc<dyn Path>, shape: Shape, concurrency: u32, count: u64, offset: u64) {
-    let counter = Arc::new(AtomicU64::new(0));
-    let mut workers = Vec::new();
-    for _ in 0..concurrency.max(1) {
-        let path = Arc::clone(&path);
-        let counter = Arc::clone(&counter);
-        workers.push(tokio::spawn(async move {
-            loop {
-                let i = counter.fetch_add(1, Ordering::Relaxed);
-                if i >= count {
-                    break;
-                }
-                // Warmup failures are ignored on purpose — a cold pool's first
-                // connect can legitimately fail and retry. Measured-phase
-                // failures are counted and reported.
-                let _ = path.run(shape, offset + i).await;
-            }
-        }));
-    }
-    for worker in workers {
-        let _ = worker.await;
-    }
 }
 
 /// How far two runs of the *same* path drifted, as a fraction of the first.
@@ -574,7 +570,7 @@ mod tests {
             requests: 10,
             warmup: 0,
         };
-        let block = run_block(Arc::new(AlwaysFails), Shape::Aggregate, plan, 0)
+        let block = run_block(Arc::new(AlwaysFails), Shape::Aggregate, plan, 0, None)
             .await
             .expect("failed requests are a result");
         assert!(block.samples_ms.is_empty());

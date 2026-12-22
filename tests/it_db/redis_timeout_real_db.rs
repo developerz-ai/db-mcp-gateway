@@ -54,7 +54,7 @@ async fn gateway_connection_ids(side: &mut MultiplexedConnection) -> HashSet<Str
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, redis)]
 async fn a_stalled_server_times_out_and_the_connection_is_discarded() {
     for flavor in Flavor::ALL {
         let one = PoolSizing {
@@ -115,7 +115,7 @@ async fn a_stalled_server_times_out_and_the_connection_is_discarded() {
 /// from the production 5 s to [`ACQUIRE`]; the waiter's budget stays below
 /// it, so a budget that wrongly covered the wait would fire first.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, redis)]
 async fn a_saturated_pool_is_unavailable_not_timeout() {
     const HOLD_MS: u64 = 1_500;
     const ACQUIRE: Duration = Duration::from_millis(500);

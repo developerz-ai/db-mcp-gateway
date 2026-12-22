@@ -18,10 +18,12 @@ export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export DBMCP_NO_QUEUE=1
 # A caller's target directory is not where the script runs its binaries from.
 export CARGO_TARGET_DIR="$tmp/elsewhere"
-# Part of the URL each gateway gets, and nothing any output may show.
-export STATE_DB_PASSWORD=must-not-be-logged
+# Part of the URL each gateway gets, where these characters mean something else,
+# and nothing any output may show.
+export STATE_DB_USER='bench:user' STATE_DB_PASSWORD='must#not@be/logged?100%25'
 
-# An origin with a branch and a tag the checkout under test never fetched.
+# An origin with branches and a tag the checkout under test never fetched;
+# `+plus` and `plus` are different commits.
 seed="$tmp/seed"
 mkdir -p "$seed/benchmarks" "$seed/bin/lib"
 cp benchmarks/gateway_overhead.sh "$seed/benchmarks/"
@@ -40,6 +42,8 @@ git -C "$seed" add marker
 git -C "$seed" commit -qm branch
 git -C "$seed" tag only-a-tag
 branch_commit=$(git -C "$seed" rev-parse HEAD)
+git -C "$seed" update-ref refs/heads/plus main
+git -C "$seed" update-ref refs/heads/+plus "$branch_commit"
 git clone -q --depth 1 --branch main --no-tags "file://$seed" "$tmp/repo"
 base_commit=$(git -C "$tmp/repo" rev-parse HEAD)
 
@@ -47,10 +51,13 @@ mkdir "$tmp/stubs"
 export STUB_LOG="$tmp/log"
 # What the stubs do unless a run says otherwise. STUB_STACK_UP: 1, 0 or
 # `unknown`; STUB_CREATE_FAILS: the side whose database exists already;
-# STUB_DEAD, STUB_HUNG, STUB_TAKEN: ports; STUB_INTERRUPT: the step at which the
-# script's whole process group gets SIGINT, as from a terminal's Ctrl-C.
+# STUB_DEAD, STUB_HUNG, STUB_TAKEN: ports; STUB_SLOW: both gateways serve only
+# 100 s after the start, on a clock that moves 30 s each time it is read;
+# STUB_INTERRUPT: the step at which the script's whole process group gets SIGINT,
+# as from a terminal's Ctrl-C.
 export STUB_STACK_UP=1 STUB_CREATE_FAILS='' STUB_DEAD='' STUB_HUNG='' STUB_TAKEN='' \
-  STUB_INTERRUPT='' STUB_HARNESS=''
+  STUB_SLOW='' STUB_INTERRUPT='' STUB_HARNESS=''
+export STUB_CLOCK="$tmp/clock"
 cat > "$tmp/stubs/docker" <<'STUB'
 #!/usr/bin/env bash
 # Like the real one, it dies of a SIGINT its caller ignores.
@@ -74,7 +81,8 @@ case "$*" in
 esac
 STUB
 # A build leaves programs that log what they were started with; of the state
-# database's URL only the name, the rest holds the password.
+# database's URL the name and whether its login is the right one, never the
+# password. With their pid, so `run` can tell whether one was left behind.
 cat > "$tmp/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
 out="${CARGO_TARGET_DIR:-target}/release"
@@ -83,7 +91,11 @@ cat > "$out/db-mcp-gateway" <<'GATEWAY'
 #!/usr/bin/env bash
 [[ " $STUB_DEAD " != *" ${GATEWAY_BIND##*:} "* ]] || exit 1
 [[ ${GATEWAY_BIND##*:} != "$STUB_HUNG" ]] || trap '' TERM
-echo "GATEWAY $GATEWAY_BIND ${STATE_DB_URL##*/}" >> "$STUB_LOG"
+address=${STATE_DB_URL#*://}
+address=${address%%[/?#]*}
+login=$(printf '%b' "$(sed 's/%/\\x/g' <<<"${address%@*}")")
+[[ $login == "$STATE_DB_USER:$STATE_DB_PASSWORD" ]] && login=right || login=wrong
+echo "GATEWAY $GATEWAY_BIND ${STATE_DB_URL##*/} login-$login $$" >> "$STUB_LOG"
 exec sleep 60
 GATEWAY
 cat > "$out/bench-harness" <<'HARNESS'
@@ -102,11 +114,19 @@ cat > "$tmp/stubs/curl" <<'STUB'
 port=$(grep -oE '127\.0\.0\.1:[0-9]+' <<<"$*")
 [[ ${port##*:} != "$STUB_TAKEN" ]] || exit 0
 [[ $* == */healthz ]] || exit 7
+[[ -z $STUB_SLOW || $(<"$STUB_CLOCK") -ge 100 ]] || exit 7
 for _ in $(seq 10); do
   ! grep -q "^GATEWAY $port " "$STUB_LOG" || exit 0
   sleep 0.05
 done
 exit 7
+STUB
+cat > "$tmp/stubs/date" <<'STUB'
+#!/usr/bin/env bash
+[[ -n $STUB_SLOW ]] || exec /bin/date "$@"
+now=$(($(<"$STUB_CLOCK") + 30))
+echo "$now" > "$STUB_CLOCK"
+echo "$now"
 STUB
 chmod +x "$tmp"/stubs/*
 export PATH="$tmp/stubs:$PATH"
@@ -116,8 +136,9 @@ logged() { grep -oE -e "$1" "$STUB_LOG" || true; }
 # gives it a process group of its own, STUB_GROUP. CI starts this test in the
 # background, where a shell hands SIGINT down ignored: `env` undoes that.
 run() {
-  local script
+  local script pid
   : > "$STUB_LOG"
+  echo 0 > "$STUB_CLOCK"
   set -m
   # shellcheck disable=SC2016 # for the inner shell, whose pid names the group
   bash -c 'STUB_GROUP=$$ exec env --default-signal=INT "$@"' _ \
@@ -126,7 +147,11 @@ run() {
   set +m
   status=0
   wait "$script" || status=$?
-  ! grep -q "$STATE_DB_PASSWORD" "$STUB_LOG" "$tmp/out" || fail 'the state-db password was logged'
+  ! grep -qF -e "$STATE_DB_PASSWORD" -e '%6d%75%73%74' "$STUB_LOG" "$tmp/out" \
+    || fail 'the state-db password was logged'
+  for pid in $(logged '^GATEWAY .*' | awk '{print $5}'); do
+    ! kill -0 "$pid" 2>/dev/null || fail "a gateway was left running: $(logged '^GATEWAY .*')"
+  done
   [[ $STUB_STACK_UP == 0 || -z $(logged '^DEV.*') ]] \
     || fail "a stack this run did not start: $(logged '^DEV.*')"
 }
@@ -151,15 +176,19 @@ first=$(logged '^CREATE DATABASE [a-z0-9_]+')
 # Both gateways got one of the two databases each.
 used=$(logged '^GATEWAY .*' | awk '{print $3}' | sort)
 [[ $used == "$(awk '{print $3}' <<<"$first" | sort)" ]] || fail "gateways ran on: $used"
-for ref in only-on-origin only-a-tag; do
+[[ $(logged '^GATEWAY .* login-right ' | wc -l) -eq 2 ]] || fail "logins: $(logged '^GATEWAY .*')"
+for ref in only-on-origin only-a-tag refs/heads/only-on-origin +plus "$branch_commit"; do
   run "$ref"
   [[ $status -eq 0 ]] || fail "$ref: exit $status: $(cat "$tmp/out")"
   logged "HARNESS .*--reference $branch_commit " | grep -q . || fail "$ref: built another commit"
   [[ -f "$tmp/repo/target/bench-reference/tree/marker" ]] || fail "$ref: built another tree"
 done
-run no-such-ref
-[[ $status -ne 0 ]] || fail 'an unknown ref must fail'
-[[ ! -s $STUB_LOG ]] || fail "an unknown ref still did: $(cat "$STUB_LOG")"
+for ref in no-such-ref only-on-origin:refs/heads/injected --help; do
+  run "$ref"
+  [[ $status -ne 0 ]] || fail "$ref must fail"
+  [[ ! -s $STUB_LOG ]] || fail "$ref still did: $(cat "$STUB_LOG")"
+done
+! git -C "$tmp/repo" rev-parse --quiet --verify refs/heads/injected || fail 'a ref wrote a branch'
 
 # Two runs never share a name.
 run "$base_commit"
@@ -199,6 +228,11 @@ for dead in 8898 '8898 8899'; do
   [[ -z $(logged '^HARNESS') ]] || fail "dead on $dead still measured"
   only_its_own "dead on $dead"
 done
+# Both get the same minute: when neither is ready in time, it is the host.
+STUB_SLOW=1 run "$base_commit"
+[[ $status -eq 1 ]] || fail "two slow gateways: exit $status: $(cat "$tmp/out")"
+[[ $(grep -c 'did not become ready in 60s' "$tmp/out") -eq 2 ]] || fail "two slow gateways: $(cat "$tmp/out")"
+[[ -z $(logged '^HARNESS') ]] || fail 'two slow gateways were still measured'
 # One that hangs, deaf to SIGTERM too, does not keep the run from ending.
 started=$SECONDS
 STUB_HUNG=8899 run "$base_commit"

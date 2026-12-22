@@ -15,7 +15,7 @@ use crate::common::gateway::{LoggedInGateway, spawn_logged_in};
 use crate::common::idp::MockUser;
 use crate::common::pg_target::{config_yaml, owner_url};
 
-/// `target/app` under a 300 ms statement timeout and a 50-row grant cap;
+/// `target/app` under a 1 s statement timeout and a 50-row grant cap;
 /// `hidden/app` exists but the caller has no grant on it.
 const YAML: &str = r#"
 servers:
@@ -45,12 +45,13 @@ permissions:
         database: app
         action: query_read
         constraints:
-          statement_timeout_ms: 300
+          statement_timeout_ms: 1000
           row_limit: 50
 "#;
 
-/// The grant's statement timeout in `YAML`.
-pub const GRANT_TIMEOUT_MS: u64 = 300;
+/// The grant's statement timeout in `YAML`. Half of what the tests that run
+/// into it sleep; the others need the room, with 16 tests on 4 CPUs.
+pub const GRANT_TIMEOUT_MS: u64 = 1000;
 /// The grant's row limit in `YAML`.
 pub const GRANT_ROW_LIMIT: u64 = 50;
 

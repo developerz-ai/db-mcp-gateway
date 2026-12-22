@@ -33,7 +33,7 @@ def run(changes_result="success", outputs=None, **results):
     return needs
 
 
-SKIPPABLE = [job for job, output in SKIP_ONLY_WHEN.items() if output]
+SKIPPABLE = [job for job, answer in SKIP_ONLY_WHEN.items() if answer]
 
 
 class Gate(unittest.TestCase):
@@ -41,11 +41,24 @@ class Gate(unittest.TestCase):
         self.assertEqual(problems(run()), [])
 
     def test_docs_only_skips_pass(self):
-        skipped = {job: "skipped" for job in SKIPPABLE if job != "website"}
+        skipped = {job: "skipped" for job in SKIPPABLE if job not in ("website", "offline-tests")}
         needs = run(outputs=DOCS_ONLY)
         for job in skipped:
             needs[job]["result"] = "skipped"
         self.assertEqual(problems(needs), [])
+
+    def test_a_run_without_test_or_offline_tests_fails(self):
+        # Whatever `changes` answered: only one of the two may skip on it.
+        for code in ("true", "false", ""):
+            needs = run(outputs={**DOCS_ONLY, "code": code})
+            needs["test"]["result"] = needs["offline-tests"]["result"] = "skipped"
+            self.assertTrue(problems(needs), f"code={code}")
+
+    def test_offline_tests_may_skip_only_when_test_runs(self):
+        for code, found in (("true", []), ("false", ["offline-tests: skipped"])):
+            needs = run(outputs={**DOCS_ONLY, "code": code})
+            needs["offline-tests"]["result"] = "skipped"
+            self.assertEqual(problems(needs), found, f"code={code}")
 
     def test_a_failed_changes_fails_even_when_everything_skipped(self):
         needs = run(changes_result="failure")
@@ -118,7 +131,23 @@ class Workflow(unittest.TestCase):
 
     def test_every_skip_output_is_emitted_by_changes(self):
         outputs = set(re.findall(r"^      (\w+): \$\{\{ steps\.diff\.outputs\.\1 \}\}$", self.workflow, re.M))
-        self.assertEqual({o for o in SKIP_ONLY_WHEN.values() if o}, outputs)
+        self.assertEqual({answer.split("=")[0] for answer in SKIP_ONLY_WHEN.values() if answer}, outputs)
+
+    def test_each_job_skips_on_the_answer_the_table_allows(self):
+        """A job whose `if:` skips on anything else is red on a good PR, or
+        (`offline-tests`) skipped together with the job it stands in for."""
+        for job, answer in SKIP_ONLY_WHEN.items():
+            body = re.search(rf"^  {re.escape(job)}:\n((?:    .*\n)*?)    steps:", self.workflow, re.M).group(1)
+            condition = re.search(r"^    if: (.*)$", body, re.M)
+            if answer is None:
+                self.assertIsNone(condition, job)
+                continue
+            output, value = answer.split("=")
+            self.assertEqual(
+                condition.group(1),
+                f"${{{{ !cancelled() && needs.changes.outputs.{output} != '{value}' }}}}",
+                job,
+            )
 
 
 class ChangesFilter(unittest.TestCase):
@@ -142,6 +171,7 @@ class ChangesFilter(unittest.TestCase):
                 "GITHUB_OUTPUT": os.path.join(tmp, "out"),
                 "RUNNER_TEMP": tmp,
                 "BEFORE": "",
+                "STACK_SUITES": "it_db",
             }
 
             def git(*args):

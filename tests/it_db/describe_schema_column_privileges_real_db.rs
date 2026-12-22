@@ -85,11 +85,10 @@ impl Fixture {
     }
 
     async fn drop(self) {
-        self.exec(&format!(
-            "DROP SCHEMA {s}, {s}_sealed CASCADE",
-            s = self.schema
-        ))
-        .await;
+        // One at a time: YSQL drops no two objects in one statement.
+        for schema in [format!("{}_sealed", self.schema), self.schema.clone()] {
+            self.exec(&format!("DROP SCHEMA {schema} CASCADE")).await;
+        }
         self.exec(&format!("DROP OWNED BY {}", self.role)).await;
         self.exec(&format!("DROP ROLE {}", self.role)).await;
     }

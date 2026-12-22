@@ -64,7 +64,7 @@ async fn exists(p: &PgPool, table: &str, id: Uuid) -> bool {
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn pruner_hard_deletes_expired_soft_deleted_permissions_rows() {
     let p = state_pool().await;
     let tag = Uuid::new_v4().simple().to_string();

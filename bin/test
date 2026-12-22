@@ -2,6 +2,9 @@
 # bin/test — unit + integration tests. Brings up the dev stack if needed.
 #   bin/test --unit   lib + bin unit tests and tests/it_offline only: no Docker,
 #                     no database (the pre-push hook's loop)
+#   bin/test --verbose …   stream the whole output; without it the terminal gets
+#                     the first failure and a verdict line, the log the rest
+#                     (bin/lib/report.sh)
 # Runs cargo-nextest when installed (.config/nextest.toml), else `cargo test`.
 # Queued behind other heavy runs on this checkout (bin/lib/queue.sh;
 # DBMCP_NO_QUEUE=1 opts out).
@@ -16,6 +19,13 @@ cd "$(dirname "$0")/.."
 . bin/lib/dotenv.sh
 # shellcheck source=bin/lib/queue.sh
 . bin/lib/queue.sh
+# shellcheck source=bin/lib/report.sh
+. bin/lib/report.sh
+
+if [[ ${1:-} == --verbose ]]; then
+  export DBMCP_VERBOSE=1
+  shift
+fi
 
 # `cargo test` takes one positional filter; libtest after `--` takes many.
 # Sets `test_args` to "$@" with every filter moved behind `--` once there is
@@ -44,41 +54,70 @@ cargo_test_args() {
 
 run_tests() {
   if command -v cargo-nextest >/dev/null 2>&1; then
-    # nextest defaults to one test per core; a test process links the whole
-    # gateway, so size the width by memory too (bin/lib/resources.sh,
-    # cgroup-aware). An explicit NEXTEST_TEST_THREADS or -j wins. The
-    # run-alone tests in .config/nextest.toml (threads-required =
-    # "num-test-threads") and the shared-db group stay as configured.
+    # The width is .config/nextest.toml's `test-threads`, whatever the core
+    # count: it is CI's, and a race that needs it would never show at a narrower
+    # one. Only memory narrows it (bin/lib/resources.sh, cgroup-aware), a GiB a
+    # test, each of which links the whole gateway. An explicit
+    # NEXTEST_TEST_THREADS or -j wins.
     # shellcheck source=bin/lib/resources.sh
     . bin/lib/resources.sh
-    local threads=${NEXTEST_TEST_THREADS:-}
-    if [[ -z $threads ]]; then threads=$(plan_jobs 1); fi
-    if [[ -n $threads ]]; then
-      export NEXTEST_TEST_THREADS="$threads"
-      echo "bin/test: NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS" >&2
-    else
+    if [[ -z ${NEXTEST_TEST_THREADS:-} ]]; then
+      local configured affordable
+      configured=$(sed -nE '/^\[profile\.default\]$/,/^\[/ s/^test-threads = ([0-9]+)$/\1/p' .config/nextest.toml)
+      configured=${configured:-$(cpu_budget)}
+      affordable=$(memory_jobs 1)
       unset NEXTEST_TEST_THREADS
+      if [[ -n $affordable && -n $configured ]] && (( affordable < configured )); then
+        export NEXTEST_TEST_THREADS="$affordable"
+      fi
     fi
-    exec cargo nextest run "$@"
+    report_run cargo nextest run "$@"
+    return
   fi
   cargo_test_args "$@"
-  exec cargo test "${test_args[@]}"
+  report_run cargo test "${test_args[@]}"
+}
+
+# Compile what `run_tests "$@"` will run. Only options that choose what is built
+# pass; a filter or a runner option may not go with --no-run, and one left out
+# costs a rebuild in the run, never a wrong result.
+build_tests() {
+  local -a build=()
+  while (( $# > 0 )); do
+    case "$1" in
+      --) break ;;
+      --test|--bin|--example|--bench|-F|--features|--cargo-profile)
+        build+=("$1" "${@:2:1}"); shift ;;
+      --test=*|--bin=*|--example=*|--bench=*|--features=*|--cargo-profile=*|--all-targets|--all-features|--lib|--bins|--tests|--examples|--benches|--release)
+        build+=("$1") ;;
+    esac
+    shift || true
+  done
+  if command -v cargo-nextest >/dev/null 2>&1; then
+    report_run cargo nextest run --no-run "${build[@]}"
+  else
+    report_run cargo test --no-run "${build[@]}"
+  fi
 }
 
 if [[ ${1:-} == --unit ]]; then
   shift
   unit=(--lib --bins --test it_offline --all-features)
+  report_begin 'bin/test --unit'
   queue_lock heavy "bin/test --unit $*"
   run_tests "${unit[@]}" "$@"
+  exit
 fi
 
 # Full suite: the machine-wide ledger when present, then the repo's own
 # compile queue and the dev-DB lock (one suite at a time on the shared DBs).
 queue_heavy_reexec bin/test "$@"
+report_begin bin/test
 queue_lock heavy "bin/test $*"
-queue_lock db "bin/test $*"
 
-compose=(docker compose -f docker-compose.dev.yml)
+# In a snapshot slot, the checkout's file (bin/snapshot-check): the containers
+# are shared, and another version of it would recreate them.
+compose=(docker compose -f "${DBMCP_COMPOSE_FILE:-docker-compose.dev.yml}")
 
 unavailable() { echo "Required prerequisite unavailable: $*" >&2; exit 75; }
 
@@ -114,11 +153,30 @@ unhealthy_services() {
     done
 }
 
+# `--all-targets` wins over a target selector, so `--test smoke` would run
+# everything: pass it only when the caller selected no target.
+targets=(--all-targets)
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --lib|--bins|--bin|--bin=*|--tests|--test|--test=*|--examples|--example|--example=*|--benches|--bench|--bench=*|--doc)
+      targets=() ;;
+  esac
+done
+
+# In a bin/snapshot-check slot the build directory is private: compile before
+# taking the databases, so other slots test meanwhile and a compile error never
+# waits in the queue. (In the shared target/ the compile queue must stay held
+# to the end: another build would replace the test binaries under this run.)
+if [[ -n ${DBMCP_SNAPSHOT_SLOT:-} ]]; then
+  build_tests "${targets[@]}" --all-features "$@"
+fi
+queue_lock db "bin/test $*"
+
 # A running state DB alone does not imply the other integration stores are ready.
 # Compose up is idempotent and waits for every service's healthcheck.
-echo "→ ensuring dev stack is healthy for tests"
 up_rc=0
-"${compose[@]}" up -d --wait || up_rc=$?
+report_run "${compose[@]}" up -d --wait || up_rc=$?
 if (( up_rc != 0 )); then
   # The daemon may have died while the stack came up: that is a resource fault.
   if ! docker info >/dev/null 2>&1; then
@@ -147,15 +205,14 @@ if (( up_rc != 0 )); then
   exit "$up_rc"
 fi
 
-# `--all-targets` wins over a target selector, so `--test smoke` would run
-# everything: pass it only when the caller selected no target.
-targets=(--all-targets)
-for arg in "$@"; do
-  case "$arg" in
-    --) break ;;
-    --lib|--bins|--bin|--bin=*|--tests|--test|--test=*|--examples|--example|--example=*|--benches|--bench|--bench=*|--doc)
-      targets=() ;;
-  esac
-done
+# An interrupted run leaves its scratch objects behind. With the lock held
+# nobody else's test is running, so they are all dead; without it, leave them.
+if [[ " ${DBMCP_QUEUE_HELD:-} " == *' db '* ]]; then
+  for service in state-db target-db; do
+    swept=$("${compose[@]}" exec -T "$service" sh < bin/lib/sweep-scratch.sh) \
+      || { echo "could not drop what earlier test runs left in $service" >&2; exit 75; }
+    [[ -z $swept ]] || echo "→ dropped $(wc -l <<<"$swept") leftovers of interrupted test runs from $service"
+  done
+fi
 
 run_tests "${targets[@]}" --all-features "$@"

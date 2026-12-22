@@ -42,6 +42,30 @@ REFUSED = [
     "pkill -f cargo",
     "cd /x && git push --force origin main",
     "env FOO=1 git -C . push -f origin main",
+    "git push --mirror origin",
+    "git -c core.hooksPath=/dev/null commit -m x",
+    "cargo test --test it_db explain_e2e::",
+    "cargo nextest run --all-features --test it_db",
+]
+
+# Refused only while the tree holds uncommitted work.
+DISCARDS = [
+    "git stash",
+    "git stash push -m x",
+    "git stash -u",
+    "git reset --hard",
+    "git reset --hard origin/main",
+    "git checkout .",
+    "git checkout -- .",
+    "git checkout -f main",
+    "git restore .",
+    "git restore --staged --worktree .",
+    "git restore -SW .",
+    "git restore --worktree .",
+    "git switch --discard-changes main",
+    "git switch -f main",
+    "git clean -fd",
+    "cd /x && git clean -fdx .",
 ]
 
 ALLOWED = [
@@ -62,6 +86,26 @@ ALLOWED = [
     "cargo test --test public_tree",
     "bin/ci",
     "echo \"git worktree add\" | cat",
+    "git stash list",
+    "git stash show -p",
+    "git reset src/a.rs",
+    "git reset --soft HEAD~1",
+    "git checkout main",
+    "git checkout -b feat/x",
+    "git checkout -- src/a.rs",
+    "git restore src/a.rs",
+    "git restore --staged .",
+    "git restore -S .",
+    "git restore --staged --worktree src/a.rs",
+    "git switch main",
+    "git switch -c feat/x",
+    "git clean -fd src/x",
+    "git clean -n",
+    "cargo test --test it_db --no-run",
+    "cargo clippy --test it_db -- -D warnings",
+    "cargo test --lib",
+    "bin/test --test it_db explain_e2e::",
+    "bin/snapshot-check --slot a src/x.rs -- bin/test --test it_db a::",
 ]
 
 
@@ -73,6 +117,21 @@ def run_hook(script, payload, env=None):
 
 
 class GuardBashTest(unittest.TestCase):
+    def setUp(self):
+        self.dirty = guard.tree_is_dirty
+        guard.tree_is_dirty = lambda: True
+
+    def tearDown(self):
+        guard.tree_is_dirty = self.dirty
+
+    def test_discarding_the_whole_tree(self):
+        for command in DISCARDS:
+            with self.subTest(command=command):
+                guard.tree_is_dirty = lambda: True
+                self.assertIn("other agents' uncommitted work", guard.refusal(command) or "")
+                guard.tree_is_dirty = lambda: False
+                self.assertIsNone(guard.refusal(command))
+
     def test_refuses(self):
         for command in REFUSED:
             with self.subTest(command=command):
@@ -132,6 +191,23 @@ class PostEditTest(unittest.TestCase):
         subprocess.run(["git", "-C", self.root, "add", "migrations/0001_x.sql"], check=True)
         self.assertIn("committed migration", post_edit.migration_note("migrations/0001_x.sql", self.root))
         self.assertIsNone(post_edit.migration_note("migrations/0002_new.sql", self.root))
+
+    def test_two_agents_on_one_file(self):
+        def edit(agent, path="src/a.rs"):
+            return post_edit.collision_note(path, self.root, {"agent_id": agent, "agent_type": "query-exec"})
+
+        self.assertIsNone(edit("aaaaaaaaaa"))  # no .git: nothing recorded, nothing said
+        os.makedirs(os.path.join(self.root, ".git"))
+        self.assertIsNone(edit("aaaaaaaaaa"))
+        self.assertIsNone(edit("aaaaaaaaaa"))
+        self.assertIsNone(edit("bbbbbbbbbb", "src/b.rs"))
+        self.assertIn("query-exec aaaaaaaa", edit("bbbbbbbbbb"))
+        self.assertIn("query-exec bbbbbbbb", edit("aaaaaaaaaa"))
+        records = os.path.join(self.root, ".git", "dbmcp-edits")
+        for record in os.listdir(records):
+            os.utime(os.path.join(records, record), (0, 0))
+        self.assertIsNone(edit("bbbbbbbbbb"))  # hours old: the other agent is done
+        self.assertIsNone(post_edit.collision_note("src/a.rs", self.root, {}))
 
     def test_outside_root_is_ignored(self):
         self.assertIsNone(post_edit.relative("/etc/passwd", self.root))

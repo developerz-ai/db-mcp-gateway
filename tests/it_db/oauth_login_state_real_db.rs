@@ -236,7 +236,7 @@ async fn a_restored_code_keeps_its_deadline() {
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn gc_sweeps_only_lapsed_login_state() {
     let pool = state_pool().await;
     let flows = PendingFlows::with_db(pool.clone(), &key());

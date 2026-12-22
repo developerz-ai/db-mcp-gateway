@@ -1,4 +1,5 @@
-"""PreToolUse hook on Bash: refuses what CLAUDE.md's NEVER list and the release lane forbid.
+"""PreToolUse hook on Bash: refuses what CLAUDE.md's NEVER list and the release lane forbid, and
+what would throw away the other agents' uncommitted work in this shared checkout.
 
     refused        -> exit 2, reason on stderr (Claude Code feeds it back to the agent)
     anything else  -> exit 0, silent
@@ -32,6 +33,10 @@ PKILL_SAFE_PATTERN = re.compile(r"""-\w*f\w*\s+['"]?\S*\[""")
 IMAGE = "db-mcp-gateway"
 
 NO_VERIFY = "--no-verify is forbidden (CLAUDE.md): fix the hook."
+SHARED_TREE = (
+    "this checkout holds other agents' uncommitted work. Name your own paths: "
+    "git restore <path>, git checkout -- <path>, git clean -f <path>."
+)
 
 
 def refusal(command):
@@ -61,6 +66,8 @@ def check(tokens, command):
     name = os.path.basename(tokens[0])
     args = tokens[1:]
     if name == "git":
+        if any(a.lower().startswith("core.hookspath=") for a in args):
+            return NO_VERIFY
         return check_git(drop_git_options(args))
     if name == "gh":
         return check_gh(args)
@@ -68,6 +75,8 @@ def check(tokens, command):
         return check_docker(args)
     if name == "pkill":
         return check_pkill(args, command)
+    if name == "cargo":
+        return check_cargo(args)
     return None
 
 
@@ -81,6 +90,8 @@ def check_git(args):
     if not args:
         return None
     sub, rest = args[0], args[1:]
+    if discards_everything(sub, rest) and tree_is_dirty():
+        return f"git {sub}: {SHARED_TREE}"
     if sub == "commit" and any(a == "--no-verify" or COMMIT_NO_VERIFY.match(a) for a in rest):
         return NO_VERIFY
     if sub == "push":
@@ -92,9 +103,48 @@ def check_git(args):
     return None
 
 
+def discards_everything(sub, args):
+    """A stash, or a discard with no path narrower than the whole tree."""
+    if sub == "stash":
+        return args[:1] in ([], ["push"], ["save"]) or (args[0].startswith("-") and args[0] != "--help")
+    if sub == "reset":
+        return "--hard" in args or "--merge" in args
+    paths = [a for a in args if not a.startswith("-")]
+    whole = not paths or any(p in {".", "./", ":/", "*"} for p in paths)
+    if sub == "clean":
+        return whole and any(re.match(r"\A(-\w*f|--force)", a) for a in args)
+    if sub == "restore":
+        # `--staged` alone leaves the files as they are; with `--worktree` it does not.
+        unstages_only = has_flag(args, "--staged", "S") and not has_flag(args, "--worktree", "W")
+        return whole and bool(paths) and not unstages_only
+    if sub == "switch":
+        return "--discard-changes" in args or has_flag(args, "--force", "f")
+    if sub == "checkout":
+        return whole and bool(paths) or bool({"-f", "--force"} & set(args))
+    return False
+
+
+def has_flag(args, name, letter):
+    """`name`, or `letter` on its own or in a cluster such as `-SW`."""
+    return any(a == name or re.match(rf"\A-[A-Za-z]*{letter}", a) for a in args)
+
+
+def tree_is_dirty():
+    try:
+        out = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(out.stdout.strip())
+
+
 def check_push(args):
     if "--no-verify" in args:
         return NO_VERIFY
+    if "--mirror" in args:
+        return "git push --mirror force-updates and deletes every remote ref, main included."
     refspecs = [a for a in args if not a.startswith("-")][1:]
     forced = any(FORCE_FLAG.match(a) or a.startswith("+") for a in args)
     deleting = "--delete" in args or "-d" in args
@@ -136,6 +186,13 @@ def check_gh(args):
         return "--admin bypasses the main-protection ruleset: get the required checks green."
     if args[:2] == ["release", "delete"]:
         return "Deleting a GitHub Release is a maintainer's recovery step, never an agent's."
+    return None
+
+
+def check_cargo(args):
+    runs_tests = args[:1] in (["test"], ["t"]) or args[:2] == ["nextest", "run"]
+    if runs_tests and "--no-run" not in args and any(re.search(r"\bit_(db|k8s)\b", a) for a in args):
+        return "a raw cargo test skips the dev-DB lock and races other runs: bin/test --test it_db <module>::"
     return None
 
 

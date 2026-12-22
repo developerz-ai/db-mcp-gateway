@@ -86,7 +86,7 @@ fn body(response: &Value) -> Value {
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn committed_write_with_a_failed_completion_says_it_is_in() {
     crate::common::pg_target::ensure_read_role().await;
     let user = MockUser {

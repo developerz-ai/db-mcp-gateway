@@ -213,7 +213,7 @@ async fn revoke_all_for_sub_rejects_every_session_of_that_subject() {
 /// including revoked-but-unexpired ones, which are the denylist entry for a
 /// still-signed JWT.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn gc_deletes_long_expired_rows_and_keeps_the_rest() {
     let pool = state_pool().await;
     let user_sub = format!("a3-gc-{}", Uuid::new_v4().simple());

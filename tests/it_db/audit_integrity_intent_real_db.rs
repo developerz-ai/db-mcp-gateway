@@ -15,7 +15,7 @@ use uuid::Uuid;
 /// An intent carries the statement and reason, so the `abandoned` row of a
 /// write that may have committed still says what it was.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn abandoned_row_carries_the_intent_statement_and_reason() {
     let p = state_pool().await;
     let user = format!("integrity-stmt-{}", Uuid::new_v4().simple());
@@ -68,7 +68,7 @@ async fn abandoned_row_carries_the_intent_statement_and_reason() {
 /// intent carries the bound values (capped as the completion row caps them)
 /// and the `abandoned` row keeps them.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn abandoned_row_carries_the_intent_params() {
     let p = state_pool().await;
     let user = format!("integrity-params-{}", Uuid::new_v4().simple());

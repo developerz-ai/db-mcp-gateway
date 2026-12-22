@@ -15,9 +15,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
+use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep};
 
 use crate::common::env::state_db_url;
+use crate::common::ports::reserve_port;
 
 const BOOT_DEADLINE: Duration = Duration::from_secs(60);
 const LISTENING: &str = "db-mcp-gateway listening";
@@ -30,12 +32,9 @@ pub struct BinaryGateway {
     _config: NamedTempFile,
 }
 
-/// A port nothing listens on right now.
+/// A port nothing listens on, and nobody else is given ([`reserve_port`]).
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("bind an ephemeral port")
-        .port()
+    reserve_port()
 }
 
 impl BinaryGateway {
@@ -107,11 +106,12 @@ impl BinaryGateway {
         }
     }
 
-    /// Wait until the listener is up; panics with the output if the process
-    /// exits or the deadline passes first.
+    /// Wait until the listener accepts; panics with the output if the process
+    /// exits or the deadline passes first. Asked of the port itself: the log
+    /// line only says the process got that far.
     pub async fn wait_listening(&mut self) {
         let deadline = Instant::now() + BOOT_DEADLINE;
-        while !self.lines().iter().any(|line| line.contains(LISTENING)) {
+        while !self.accepts().await {
             if let Some(status) = self.child.try_wait().expect("poll child") {
                 panic!(
                     "gateway exited ({status}) before listening:\n{:#?}",
@@ -123,8 +123,14 @@ impl BinaryGateway {
                 "gateway not listening after {BOOT_DEADLINE:?}:\n{:#?}",
                 self.lines()
             );
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    async fn accepts(&self) -> bool {
+        let address = self.base_url.trim_start_matches("http://");
+        self.lines().iter().any(|line| line.contains(LISTENING))
+            && TcpStream::connect(address).await.is_ok()
     }
 
     /// Send the process `SIGTERM`, as `docker stop` and the kubelet do.

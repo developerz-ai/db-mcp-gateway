@@ -13,7 +13,9 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 result() {
   jq -n --arg verdict "$2" --argjson median "$3" --argjson low "$4" '{
     environment: {cpu_model: "test cpu", git_commit: "aaaaaaaaaa"},
-    reference: "bbbbbbbbbb", verdict: $verdict,
+    reference: "bbbbbbbbbb", verdict: $verdict, rounds: 100, noise_floor: 1.05, limit: 1.15,
+    effective_config: {backend: "postgres", concurrency: 8, requests_per_phase: 2000, warmup: 200,
+      row_limit_per_shape: [{shape: "point_lookup", limit: 10}], direct_target_host: "localhost:5434"},
     shapes: [{shape: "point_lookup", callers: 1, direct_errors: 0, reference_errors: 0, candidate_errors: 0,
       first_error: null,
       comparisons: [
@@ -39,10 +41,13 @@ amend dead ok1 '.verdict = "regressed" | .shapes[0] |= (.candidate_errors = 200 
   | .peak_rss |= (.candidate_bytes = null | .ratio = null | .verdict = "regressed")'
 amend not_started ok1 '.verdict = "regressed" | .shapes = [] | .candidate_down = "exited during boot"
   | .peak_rss |= (.candidate_bytes = null | .ratio = null | .verdict = "regressed")'
-amend other_candidate ok1 '.environment.git_commit = "cccccccccc"'
-amend other_reference ok1 '.reference = "cccccccccc"'
-amend no_baseline slow1 '.verdict = "inconclusive" | .shapes[0] |= (.direct_errors = 1
+amend cut_off ok1 '.verdict = "inconclusive" | .shapes[0] |= (.planned_rounds = 100 | .rounds = [1, 2]
   | .comparisons[].verdict = "inconclusive")'
+amend elsewhere ok2 '.effective_config.direct_target_host = "localhost:6000"'
+for n in 1 2; do
+  amend "no_baseline$n" "slow$n" '.verdict = "inconclusive" | .shapes[0] |= (.direct_errors = 1
+    | .comparisons[].verdict = "inconclusive")'
+done
 result noisy1 inconclusive 1 0.8
 result noisy2 inconclusive 1 0.7
 
@@ -68,7 +73,7 @@ expect 1 'load gate: REGRESSION*' dead failing ok1
 expect 1 'load gate: REGRESSION*' not_started slow1 ok1
 expect 1 'load gate: NO VERDICT*' ok1 noisy1 noisy2
 expect 1 'load gate: NO VERDICT*' ok1 slow1 noisy1
-expect 1 'load gate: NO VERDICT*' ok1 no_baseline no_baseline
+expect 1 'load gate: NO VERDICT*' ok1 no_baseline1 no_baseline2
 expect 1 'load gate: NO VERDICT*' gone gone gone
 
 # A pass is never plain when a runner saw a regression of any kind, or two saw
@@ -90,15 +95,34 @@ names 'failed requests on 1 of 3 runner(s): point_lookup, 1 caller(s): 200
 more memory on 1 of 3 runner(s): peak RSS: process gone' ok1 ok2 dead
 names 'did not start on 1 of 3 runner(s): exited during boot' ok1 ok2 not_started
 # Without a baseline a ratio is no slowdown, however large.
-expect 0 "$plain" ok1 ok2 no_baseline
+expect 0 "$plain" ok1 ok2 no_baseline1
+expect 0 "$plain" ok1 cut_off elsewhere
+./load_gate.sh "$tmp/cut_off.json" > "$tmp/out" || true
+grep -q '1 | complete rounds .* 2 of 100 |' "$tmp/out" || fail "cut off: $(cat "$tmp/out")"
 
-# Two passes for another pair of commits do not outvote a regression in this one.
-for other in other_candidate other_reference; do
-  status=0
-  ./load_gate.sh "$tmp"/{$other,$other,slow1}.json > "$tmp/out" 2>&1 || status=$?
-  [[ $status -eq 2 ]] || fail "$other: exit $status, want 2"
-  grep -q 'do not compare the same commits' "$tmp/out" || fail "$other: $(tail -n 1 "$tmp/out")"
+# refused WHY NAME... — these results are not votes on one question.
+refused() {
+  local why=$1 paths status=0
+  shift
+  paths=("${@/#/$tmp/}")
+  ./load_gate.sh "${paths[@]/%/.json}" > "$tmp/out" 2>&1 || status=$?
+  [[ $status -eq 2 ]] || fail "$*: exit $status, want 2"
+  grep -q "$why" "$tmp/out" || fail "$*: $(tail -n 1 "$tmp/out")"
+}
+# Two passes for other commits, another load or other thresholds do not outvote a
+# regression here.
+for other in '.environment.git_commit = "c"' '.reference = "c"' '.rounds = 50' '.limit = 2' \
+  '.effective_config.backend = "mongo"' '.effective_config.concurrency = 1' \
+  '.effective_config.requests_per_phase = 200' '.effective_config.warmup = 0' \
+  '.effective_config.row_limit_per_shape[0].shape = "aggregate"'; do
+  amend other1 ok1 "$other"
+  amend other2 ok2 "$other"
+  refused 'do not compare the same commits under the same load' other1 other2 slow1
 done
+# Nor does one pass that is given twice, by its name or as a copy.
+cp "$tmp/ok1.json" "$tmp/copy.json"
+refused 'are the same run' ok1 ok1 slow1
+refused 'are the same run' ok1 slow1 copy
 
 # A result without a verdict (an overhead run, a format change) is refused.
 echo '{"environment":{"cpu_model":"x","git_commit":"a"},"reference":"b","shapes":[],"peak_rss":{"reference_bytes":1,"candidate_bytes":1}}' > "$tmp/odd.json"

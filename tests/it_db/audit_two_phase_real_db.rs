@@ -68,7 +68,7 @@ fn intent<'a>(request_id: Uuid, user_sub: &'a str, access: Access) -> CallIntent
 /// the intent exists. The reaper must account for the call as `abandoned`,
 /// naming whether it could have written.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn intent_without_completion_is_reaped_as_abandoned() {
     let p = state_pool().await;
     let user = format!("two-phase-{}", Uuid::new_v4().simple());

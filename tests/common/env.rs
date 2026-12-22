@@ -7,9 +7,10 @@
 
 use std::ffi::OsString;
 use std::num::NonZeroU32;
+use std::sync::OnceLock;
 
 use db_mcp_gateway::state;
-use sqlx::{MySqlPool, PgPool};
+use sqlx::{Connection, MySqlPool, PgConnection, PgPool};
 
 /// Five connections: plenty for one test binary's concurrent tests.
 const TEST_POOL_SIZE: NonZeroU32 = NonZeroU32::new(5).expect("5 is non-zero");
@@ -32,14 +33,98 @@ pub fn parse_compose_port(var: &str, value: Option<OsString>, default: u16) -> u
         .unwrap_or_else(|err| panic!("{var}={port:?} is not a port: {err}"))
 }
 
-/// Gateway state DB (Postgres, :5433 or `STATE_DB_PORT`).
+/// nextest's number for the slot a test runs in: `0..width`, never shared by
+/// two tests running at the same time.
+const SLOT_VAR: &str = "NEXTEST_TEST_GLOBAL_SLOT";
+
+/// This process's gateway state DB (Postgres, :5433 or `STATE_DB_PORT`),
+/// created on first use.
+///
+/// nextest runs tests side by side in separate processes, and much of what
+/// the gateway does to its state DB is database-wide: a `NOTIFY` that flushes
+/// every listener's cache, a reaper, pruner or GC sweep, a cap on a whole
+/// table. So each slot has a database of its own, and two running tests never
+/// see each other's. Slot 0, and `cargo test`, use the configured one.
 pub fn state_db_url() -> String {
-    std::env::var("STATE_DB_URL").unwrap_or_else(|_| {
-        format!(
-            "postgres://gateway:gateway-dev-only@localhost:{}/gateway",
-            compose_port("STATE_DB_PORT", 5433)
-        )
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| {
+        let configured = std::env::var("STATE_DB_URL").unwrap_or_else(|_| {
+            format!(
+                "postgres://gateway:gateway-dev-only@localhost:{}/gateway",
+                compose_port("STATE_DB_PORT", 5433)
+            )
+        });
+        let slot = parse_slot(std::env::var_os(SLOT_VAR));
+        let (url, database) = slot_database(&configured, slot);
+        if let Some(database) = database {
+            create_database(&configured, &database, &url);
+        }
+        url
     })
+    .clone()
+}
+
+/// [`SLOT_VAR`]'s value: 0 outside nextest. Anything but a number panics:
+/// guessing a slot would share a database with the test that holds it.
+pub fn parse_slot(value: Option<OsString>) -> u32 {
+    let Some(raw) = value else { return 0 };
+    raw.to_str()
+        .and_then(|slot| slot.parse().ok())
+        .unwrap_or_else(|| panic!("{SLOT_VAR}={raw:?} is not a slot number"))
+}
+
+/// The URL `slot` uses in place of `configured`, and the database to create
+/// for it: `<name>_slot<n>`, or none for slot 0.
+pub fn slot_database(configured: &str, slot: u32) -> (String, Option<String>) {
+    if slot == 0 {
+        return (configured.to_owned(), None);
+    }
+    // The parse error only: the URL holds the password.
+    let mut url =
+        url::Url::parse(configured).unwrap_or_else(|err| panic!("the state DB URL: {err}"));
+    let database = format!("{}_slot{slot}", url.path().trim_start_matches('/'));
+    url.set_path(&database);
+    (url.into(), Some(database))
+}
+
+/// [`create_and_migrate`] on a thread of its own, so that callers need not be
+/// async.
+fn create_database(configured: &str, database: &str, url: &str) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(create_and_migrate(configured, database, url));
+        });
+    });
+}
+
+/// Create `database` on `configured`'s server and migrate it over `url`,
+/// unless it is there.
+async fn create_and_migrate(configured: &str, database: &str, url: &str) {
+    let mut admin = PgConnection::connect(configured)
+        .await
+        .expect("state DB up (run `bin/dev up`)");
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_database WHERE datname = $1)")
+            .bind(database)
+            .fetch_one(&mut admin)
+            .await
+            .expect("look the slot's database up");
+    if !exists {
+        let sql = format!("CREATE DATABASE \"{database}\"");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut admin)
+            .await
+            .expect("create the slot's database");
+        let migrated = state::connect(url, NonZeroU32::MIN)
+            .await
+            .expect("migrate the slot's database");
+        migrated.close().await;
+    }
+    admin.close().await.expect("close the admin connection");
 }
 
 /// Target Postgres (:5434, or `TARGET_DB_PORT`) as a plain DSN, for monitor

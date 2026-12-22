@@ -42,7 +42,7 @@ wait_for 'start A' "$work/log"
 job ./job B 2> "$work/b.err" &
 b=$!
 for _ in $(seq 100); do [[ -s $work/b.err ]] && break; sleep 0.05; done
-grep -qE '^queued: waiting for pid [0-9]+: job A \(lock \.git/dbmcp-heavy\.lock\)$' "$work/b.err" \
+grep -qE '^queued: waiting for pid [0-9]+: job A, running for [0-9]+s, 0 more waiting before you \(lock \.git/dbmcp-heavy\.lock\)$' "$work/b.err" \
   || fail "waiter line wrong: $(<"$work/b.err")"
 ! grep -qxF 'start B' "$work/log" || fail 'B started while A held the lock'
 rm "$work/hold"
@@ -85,7 +85,7 @@ mkdir -p "$work/tools"
 cat > "$work/tools/heavy" <<'HEAVY'
 #!/usr/bin/env bash
 echo "heavy $*" >> "$LOG"
-[[ $1 == --label ]] && shift 2
+while [[ $1 == --* ]]; do shift 2; done
 exec "$@"
 HEAVY
 chmod +x "$work/tools/heavy"
@@ -93,6 +93,7 @@ cat > "$work/outer-full" <<'FULL'
 #!/usr/bin/env bash
 set -euo pipefail
 . "$LIB"
+queue_heavy_mb=${MB:-}
 queue_heavy_reexec ./outer-full "$@"
 echo "ran $*" >> "$LOG"
 FULL
@@ -101,6 +102,10 @@ chmod +x "$work/outer-full"
 PATH="$work/tools:$PATH" job ./outer-full x
 [[ $(<"$work/log") == $'heavy --label db-mcp-gateway outer-full ./outer-full x\nran x' ]] \
   || fail "heavy wrap wrong: $(<"$work/log")"
+: > "$work/log"
+PATH="$work/tools:$PATH" MB=3072 job ./outer-full x
+[[ $(head -1 "$work/log") == 'heavy --mb 3072 --label db-mcp-gateway outer-full ./outer-full x' ]] \
+  || fail "reservation not passed: $(<"$work/log")"
 : > "$work/log"
 PATH="$work/tools:$PATH" DBMCP_NO_QUEUE=1 job ./outer-full y
 [[ $(<"$work/log") == 'ran y' ]] || fail 'opt-out still used heavy'

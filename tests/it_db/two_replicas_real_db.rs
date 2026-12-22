@@ -280,7 +280,7 @@ async fn refresh_token_raced_on_two_replicas_has_one_winner() {
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn pruners_on_two_replicas_never_fail_or_touch_retained_rows() {
     // Separate pools: two replicas, two sets of connections.
     let (replica_a, replica_b) = (state_pool().await, state_pool().await);

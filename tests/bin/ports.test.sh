@@ -7,7 +7,8 @@ set -euo pipefail
 # The caller's exported port values must not pick this fixture's ports. Every
 # case sets its own TARGET_DB_PORT (inline for the invalid-input override) and
 # the docker stub's published port is set explicitly where it is needed.
-unset TARGET_DB_PORT TEST_PUBLISHED_PORT
+unset STATE_DB_PORT TARGET_DB_PORT PERMISSIONS_MYSQL_PORT TARGET_MONGO_PORT \
+  TARGET_REDIS_PORT TARGET_DRAGONFLY_PORT TEST_PUBLISHED_PORT
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 TMP=$(mktemp -d)
@@ -60,6 +61,7 @@ case ${1:-} in
   reserve)
     reserve_ports
     printf 'EXPORTED=%s\n' "$TARGET_DB_PORT"
+    printf 'STATE=%s MYSQL=%s REDIS=%s\n' "$STATE_DB_PORT" "$PERMISSIONS_MYSQL_PORT" "$TARGET_REDIS_PORT" >&2
     ;;
   *)
     exit 2
@@ -137,7 +139,7 @@ printf 'OTHER=value\n' > .env
 chmod 444 .env
 cat > fakebin/chmod <<'STUB'
 #!/usr/bin/env bash
-grep -qx 'TARGET_DB_PORT=5434' "$2" || exit 1
+grep -q '^STATE_DB_PORT=' "$2" || exit 1
 exec /bin/chmod "$@"
 STUB
 /bin/chmod +x fakebin/chmod
@@ -175,12 +177,34 @@ out=$(./resolve.sh reserve 2>/dev/null)
 [[ $out == 'EXPORTED=5437' ]] && ok 'own-stack persisted port not churned' || bad "own-stack port churned: $out"
 unset TEST_PUBLISHED_PORT
 
-# A stale persisted port (no listener) is rewritten to the requested default.
+# A configured port is deliberate: kept while it is free, whatever the default.
 rm -f occupied/5434
 printf 'TARGET_DB_PORT=6300\nOTHER=value\n' > .env
 out=$(./resolve.sh reserve 2>/dev/null)
-[[ $out == 'EXPORTED=5434' ]] && ok 'stale persisted port replaced by free default' || bad "stale persisted port: $out"
-grep -qx 'TARGET_DB_PORT=5434' .env && ok 'stale .env port rewritten' || bad 'stale .env port not rewritten'
+[[ $out == 'EXPORTED=6300' ]] && ok 'configured free port kept' || bad "configured free port: $out"
+grep -qx 'TARGET_DB_PORT=6300' .env && ok '.env port untouched' || bad 'configured .env port rewritten'
+
+# Every service of the default stack moves off a busy port, not only target-db,
+# and never onto a port another service is meant to get: 5434 is target-db's,
+# 5435 target-yugabyte's. STATE_DB_URL, which the tests and bin/run read before
+# STATE_DB_PORT, moves along; a URL that names another server does not.
+rm -rf occupied; mkdir -p occupied
+occ 5433; occ 3307; occ 6380
+cat > .env <<'ENV'
+STATE_DB_PORT=5433
+STATE_DB_URL=postgres://gateway:p@localhost:5433/gateway
+PERMISSIONS_DB_DSN=mysql://p:p@localhost:5433/x
+ENV
+out=$(./resolve.sh reserve 2>&1 >/dev/null | tail -1)
+[[ $out == 'STATE=5436 MYSQL=3308 REDIS=6382' ]] && ok 'every busy service moved past the others' || bad "moved: $out"
+grep -qx 'STATE_DB_PORT=5436' .env && grep -qx 'STATE_DB_URL=postgres://gateway:p@localhost:5436/gateway' .env \
+  && ok 'STATE_DB_URL follows the state port' || bad "state port and URL disagree: $(<.env)"
+grep -qx 'PERMISSIONS_DB_DSN=mysql://p:p@localhost:5433/x' .env && ok 'other URLs untouched' || bad 'another URL was rewritten'
+printf 'STATE_DB_URL=postgres://g:p@db.example.invalid:5433/gateway\n' > .env
+./resolve.sh reserve >/dev/null 2>&1
+grep -qx 'STATE_DB_URL=postgres://g:p@db.example.invalid:5433/gateway' .env \
+  && ok 'remote STATE_DB_URL untouched' || bad 'remote STATE_DB_URL rewritten'
+rm -rf occupied; mkdir -p occupied; occ 5435; occ 5436; occ 5437
 
 # Invalid requested port fails closed: no .env rewrite, no export.
 printf 'TARGET_DB_PORT=5434\n' > .env
@@ -209,8 +233,7 @@ rm .env
 printf 'OTHER=preserve\n' > .env
 cat > fakebin/cat <<'STUB'
 #!/usr/bin/env bash
-if [[ -e cat-called ]]; then : > cat-failed; exit 1; fi
-: > cat-called
+if compgen -G '.env.tmp.*' >/dev/null; then : > cat-failed; exit 1; fi
 exec /bin/cat "$@"
 STUB
 chmod +x fakebin/cat
@@ -220,7 +243,7 @@ if [[ -e cat-failed && $(<.env) == 'OTHER=preserve' ]]; then
 else
   bad 'rewrite read error was not reached or replaced file'
 fi
-rm -f fakebin/cat cat-called cat-failed
+rm -f fakebin/cat cat-failed
 
 # Force the temporary file's writes to fail without changing the original.
 cat > fakebin/mktemp <<'STUB'

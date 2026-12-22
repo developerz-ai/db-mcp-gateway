@@ -1339,7 +1339,8 @@ async fn every_target_statement_is_servable_by_a_transaction_mode_pooler() {
             let activity = a
                 .db_activity(ActivityQuery {
                     statement_timeout_ms: None,
-                    row_limit: 10,
+                    // Every other test's sessions on this target count too.
+                    row_limit: 100,
                     request_id: id(),
                 })
                 .await

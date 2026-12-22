@@ -12,7 +12,8 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CI_YML = os.path.join(HERE, "..", "workflows", "ci.yml")
-DOCKERFILE = os.path.join(HERE, "..", "..", "Dockerfile")
+ROOT = os.path.join(HERE, "..", "..")
+DOCKERFILE = os.path.join(ROOT, "Dockerfile")
 
 # `date` at $NOW: the step's own `-d` words, if any, count from there.
 DATE = """#!/usr/bin/env bash
@@ -123,6 +124,32 @@ class Shards(unittest.TestCase):
             "save-if: ${{ github.ref == 'refs/heads/main' && strategy.job-index == 0 }}\n",
             job("test"),
         )
+
+
+class StackSuites(unittest.TestCase):
+    """`changes` finds the docs a stack suite reads by the path in its source.
+    `offline-tests` needs no such search: it runs every other target."""
+
+    SUITES = re.search(r"^  STACK_SUITES: (.*)$", workflow(), re.M).group(1).split()
+
+    def test_they_are_test_targets(self):
+        for suite in self.SUITES:
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, "tests", suite, "main.rs")), suite)
+
+    def test_they_spell_out_every_path_they_read(self):
+        # A walked directory or a path put together at run time is invisible to
+        # that search: the page could change with only the offline tests run.
+        hidden = re.compile(r"CARGO_MANIFEST_DIR|\bread_dir\b|\bconcat!|\bcurrent_dir\b")
+        found = []
+        for name in ("common", *self.SUITES):
+            for folder, _, files in os.walk(os.path.join(ROOT, "tests", name)):
+                for file in (f for f in files if f.endswith(".rs")):
+                    path = os.path.join(folder, file)
+                    with open(path, encoding="utf-8") as f:
+                        for number, line in enumerate(f, 1):
+                            if hidden.search(line.split("//")[0]):
+                                found.append(f"{os.path.relpath(path, ROOT)}:{number}: {line.strip()}")
+        self.assertEqual(found, [], 'name the file in one literal, as include_str!("../../<path>") does')
 
 
 class Week(Fixture):

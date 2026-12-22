@@ -10,10 +10,11 @@ trap 'rm -rf "$work"' EXIT
 
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
-mkdir -p "$work/repo/bin/lib" "$work/tools"
+mkdir -p "$work/repo/bin/lib" "$work/repo/.config" "$work/tools"
 cp bin/test "$work/repo/bin/"
-cp bin/lib/dotenv.sh bin/lib/queue.sh bin/lib/resources.sh "$work/repo/bin/lib/"
-for tool in bash dirname awk nproc sed head; do
+cp .config/nextest.toml "$work/repo/.config/"
+cp bin/lib/dotenv.sh bin/lib/queue.sh bin/lib/report.sh bin/lib/resources.sh "$work/repo/bin/lib/"
+for tool in bash dirname awk nproc sed head mkdir find rm tee; do
   ln -s "$(command -v "$tool")" "$work/tools/$tool"
 done
 printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc-stub"
@@ -61,6 +62,20 @@ unit || fail 'bin/test --unit failed with nextest'
 [[ $(<"$work/calls.threads") == 2 ]] \
   || fail "nextest ran without a planned width: $(<"$work/calls.threads")"
 
+# Only memory narrows .config/nextest.toml's width: this fixture has 8 cores and
+# room for all of it, and a race that needs CI's width must be able to show.
+configured=$(grep -m1 -oE '^test-threads = [0-9]+' .config/nextest.toml | grep -oE '[0-9]+$')
+(( configured > 8 )) || fail "this case needs a configured width above the fixture's 8 cores, got $configured"
+printf '%s\n' "$(( (configured + 1) * 1073741824 ))" > "$work/cgroup/job/memory.max"
+printf 'MemTotal: 67108864 kB\n' > "$work/meminfo"
+rm "$work/calls.threads"
+unit || fail 'bin/test --unit failed with memory to spare'
+[[ $(<"$work/calls.threads") == unset ]] || fail "the core count narrowed the width to $(<"$work/calls.threads")"
+printf '%s\n' "$(( (configured - 1) * 1073741824 ))" > "$work/cgroup/job/memory.max"
+rm "$work/calls.threads"
+unit || fail 'bin/test --unit failed with less memory'
+[[ $(<"$work/calls.threads") == $((configured - 1)) ]] || fail "memory did not narrow the width: $(<"$work/calls.threads")"
+
 unit a:: b:: || fail 'two filters failed with nextest'
 [[ $(<"$work/calls") == 'cargo nextest run --lib --bins --test it_offline --all-features a:: b::' ]] \
   || fail "nextest filters rewritten: $(<"$work/calls")"
@@ -69,4 +84,39 @@ rm "$work/calls.threads" "$work/meminfo"
 unit || fail 'missing resource probe must not prevent nextest'
 [[ $(<"$work/calls.threads") == unset ]] || fail 'missing memory probe must leave nextest width unset'
 
-echo 'ok: bin/test --unit'
+# A filter that matches nothing tested nothing. nextest exits 4; so must the
+# `cargo test` fallback, which passes.
+rm "$work/tools/cargo-nextest"
+cp "$work/tools/cargo" "$work/cargo.keep"
+printf '#!/usr/bin/env bash\necho "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s"\n' > "$work/tools/cargo"
+rc=0; unit no_such_test || rc=$?
+[[ $rc == 4 && $(tail -1 "$work/output") == 'bin/test --unit: FAILED (exit 4) in '*': no test matched '* ]] || fail "nothing matched, rc=$rc"
+cp "$work/cargo.keep" "$work/tools/cargo"
+ln -s cargo "$work/tools/cargo-nextest"
+
+# In a snapshot slot the test build comes first and names only what is built, so
+# the dev-database lock is held for the run alone; in the shared checkout
+# there is no extra build.
+cat > "$work/tools/docker" <<'STUB'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >> "$CALLS"
+STUB
+chmod +x "$work/tools/docker"
+db() {
+  : > "$work/calls"
+  (cd "$work/repo" && env -i PATH="$work/tools" CALLS="$work/calls" "${slot[@]}" bash bin/test "$@") > "$work/output" 2>&1
+}
+# The containers a slot run reaches are the checkout's, so its compose file is
+# too: HEAD's copy in the slot would recreate them, and the checkout again.
+slot=(DBMCP_SNAPSHOT_SLOT=me DBMCP_COMPOSE_FILE=/checkout/docker-compose.dev.yml)
+db --test it_db a:: b:: --no-fail-fast -- --nocapture || fail "bin/test in a slot failed: $(<"$work/output")"
+[[ $(grep -vE '^docker (info|compose -f /checkout/docker-compose.dev.yml version)' "$work/calls") == "cargo nextest run --no-run --all-features --test it_db
+docker compose -f /checkout/docker-compose.dev.yml up -d --wait
+cargo nextest run --all-features --test it_db a:: b:: --no-fail-fast -- --nocapture" ]] || fail "slot calls: $(<"$work/calls")"
+slot=(A=b)
+db --test it_db a:: || fail 'bin/test failed'
+! grep -q -- --no-run "$work/calls" || fail 'the shared checkout builds twice'
+grep -qxF 'docker compose -f docker-compose.dev.yml up -d --wait' "$work/calls" || fail "the checkout's stack: $(<"$work/calls")"
+[[ $(tail -1 "$work/output") == 'bin/test: PASSED in '* ]] || fail "no verdict: $(<"$work/output")"
+
+echo 'ok: bin/test'

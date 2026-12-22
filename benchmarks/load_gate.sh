@@ -8,8 +8,9 @@
 # (benchmarks/harness/verdict.rs holds the thresholds and why). Nothing here
 # compares milliseconds between hosts. A path that is not a file is a runner
 # that died; it counts against the gate like any result that is not a pass.
-# All of them have to compare the same two commits: votes on different
-# questions are not a majority.
+# All of them have to compare the same two commits under the same load, and each
+# is one run: votes on different questions, or one vote cast twice, are not a
+# majority.
 #
 # Exit 0: a majority passed. Exit 1: a majority regressed, or no majority —
 # the two print different messages, because the second means "measure again",
@@ -39,6 +40,13 @@ for result in "$@"; do
     inconclusive) ;;
     *) echo "load gate: $result has no verdict" >&2; exit 2 ;;
   esac
+  # By content: no two runs measure the same samples.
+  for other in ${results[@]+"${results[@]}"}; do
+    if cmp -s "$other" "$result"; then
+      echo "load gate: $other and $result are the same run" >&2
+      exit 2
+    fi
+  done
   results+=("$result")
   jq -r '
     def x: if . == null then "?" else (. * 100 | round / 100 | tostring) end;
@@ -52,16 +60,21 @@ for result in "$@"; do
       | (.comparisons[]
           | "\($row) \(.metric) | \(.reference_ms | x) ms | \(.candidate_ms | x) ms | \(.ratio.median | x) | \(.ratio.low | x) – \(.ratio.high | x) | \(.verdict)\(if .must_conclude then "" else " (advisory unless regressed)" end) |"),
         (select(.direct_errors + .reference_errors + .candidate_errors > 0)
-          | "\($row) failed requests | \(.reference_errors) (direct path: \(.direct_errors)) | \(.candidate_errors) | | | \(.first_error) |")),
+          | "\($row) failed requests | \(.reference_errors) (direct path: \(.direct_errors)) | \(.candidate_errors) | | | \(.first_error) |"),
+        (select((.rounds | length) < .planned_rounds)
+          | "\($row) complete rounds | | | | | \(.rounds | length) of \(.planned_rounds) |")),
     (.peak_rss | "| all | | peak RSS | \(.reference_bytes | mib) | \(.candidate_bytes | mib) | \(.ratio | x) | | \(.verdict) |"),
     ""
   ' "$result"
 done
 
+# What was compared, under which load and by which thresholds; the database's
+# address is no part of that.
 if ((${#results[@]} > 0)); then
-  compared=$(jq -r '"candidate \(.environment.git_commit), reference \(.reference)"' "${results[@]}" | sort -u)
+  compared=$(jq -cS '{candidate: .environment.git_commit, reference, rounds, noise_floor, limit}
+    + (.effective_config | del(.direct_target_host))' "${results[@]}" | sort -u)
   if [[ $compared == *$'\n'* ]]; then
-    printf 'load gate: the results do not compare the same commits:\n%s\n' "$compared" >&2
+    printf 'load gate: the results do not compare the same commits under the same load:\n%s\n' "$compared" >&2
     exit 2
   fi
 fi

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# bin/dev — local dev stack control.
+# bin/dev — local dev stack control, and where things stand.
+#   bin/dev status [path...]  read-only: what is missing and its fix, stack
+#                        health, who holds the queue, and which checks the
+#                        changed files (or the named ones) need
 #   bin/dev up           start the default services (state-db, target-db, target-mongo,
 #                        target-redis, target-dragonfly, permissions-mysql) and wait for health;
 #                        the profiles `yugabyte` (target-yugabyte) and `idp` (dex) stay off
@@ -39,7 +42,7 @@ if [[ ${1:-up} == up ]]; then
 fi
 [[ -n ${TARGET_DB_PORT:-} ]] && export TARGET_DB_PORT
 
-COMPOSE=(docker compose -f docker-compose.dev.yml)
+COMPOSE=(docker compose -f "${DBMCP_COMPOSE_FILE:-docker-compose.dev.yml}")
 
 case "${1:-up}" in
   up)    "${COMPOSE[@]}" up -d --wait ;;
@@ -49,6 +52,14 @@ case "${1:-up}" in
   # empty string, so bare `bin/dev logs` ran `logs -f ""` → "no such service".
   logs)  shift; "${COMPOSE[@]}" logs -f "$@" ;;
   ps)    "${COMPOSE[@]}" ps ;;
+  status)
+    shift
+    # shellcheck source=bin/lib/queue.sh
+    . bin/lib/queue.sh
+    # shellcheck source=bin/lib/status.sh
+    . bin/lib/status.sh
+    dev_status "$@"
+    ;;
   psql)
     target="${2:-state}"
     case "$target" in
@@ -79,5 +90,5 @@ case "${1:-up}" in
       -p"${PERMISSIONS_MYSQL_PASSWORD:-permissions-dev-only}" \
       "${PERMISSIONS_MYSQL_DB:-permissions}"
     ;;
-  *) echo "usage: bin/dev {up|down|reset|logs [svc]|ps|psql state|psql target|ysqlsh|mongosh|mysql}" >&2; exit 2 ;;
+  *) echo "usage: bin/dev {status [path...]|up|down|reset|logs [svc]|ps|psql state|psql target|ysqlsh|mongosh|mysql}" >&2; exit 2 ;;
 esac

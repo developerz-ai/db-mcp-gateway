@@ -29,6 +29,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The test targets (tests/<name>/) that need running databases or a cluster.
+  # `offline-tests` runs every other one, and `changes` reads these for the
+  # docs they read.
+  STACK_SUITES: it_db it_global it_k8s
 
 jobs:
   # Path filters for the jobs that may skip. The skip is per job, not a
@@ -36,10 +40,14 @@ jobs:
   # checks pending forever. Each filtered job needs an explicit `false` from
   # here, so a failed `changes` (empty outputs) runs them all, and `gate` reads
   # a skip as passed only when `changes` succeeded and ordered it.
+  # `offline-tests` is the one job filtered the other way round.
   #
   #   code     the PR or push touches more than docs. Docs = `website/`,
   #            `docs/`, `.claude/` (its hooks are tested by workflow-lint.yml)
-  #            and `*.md`, but for the RBAC example the tests read.
+  #            and `*.md`, but for a page that a stack suite reads. `false`
+  #            still runs every other Rust test (`offline-tests`): they hold
+  #            the docs to the code, and which page is read by which test is
+  #            no filter's business.
   #            PRs only: a `main` push always runs the Rust jobs, because
   #            `build` publishes this commit's image and the previous commit's
   #            run may have failed (nothing here proves it passed).
@@ -117,12 +125,26 @@ jobs:
           # source file to a docs path would read as docs-only.
           git diff --name-only -z --no-renames "$base" HEAD > "$changed" || everything
           code=true deps=false image=false msrv=false website=false deploy=true
+          # A page a stack suite reads needs that suite: it_db runs the SQL
+          # that operations.md gives an operator. Looked up in the suites'
+          # sources, as the path that ends a string literal, so there is no
+          # list to keep (test_ci_workflow.py refuses a read this cannot see).
+          # A search that fails counts as a hit.
+          stack_suite_reads_a_change() {
+            local path rc suite dirs=(tests/common)
+            for suite in ${STACK_SUITES:?}; do dirs+=("tests/$suite"); done
+            while IFS= read -r -d '' path; do
+              rc=0
+              git grep -qF -e "$path\"" -- "${dirs[@]}" || rc=$?
+              [ "$rc" = 1 ] || return 0
+            done < "$changed"
+            return 1
+          }
           # Docs-only skips on a PR alone (see `code` above). An empty diff is
-          # not docs-only: it runs everything. Nor is the RBAC an operator
-          # copies: it_offline holds it to what the cluster suite runs with.
+          # not docs-only: it runs everything.
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -s "$changed" ] \
-              && ! matches '^website/docs/deployment/kubernetes\.md$' \
-              && ! grep -qvzE '^(website/|docs/|\.claude/)|\.md$' "$changed"; then
+              && ! grep -qvzE '^(website/|docs/|\.claude/)|\.md$' "$changed" \
+              && ! stack_suite_reads_a_change; then
             code=false
           fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
@@ -215,10 +237,10 @@ jobs:
   # schedule`) writes it first. Saved from `main` only (pushes and the warm
   # run). The week is `changes`' output.
   #
-  # `clippy` keeps its own key (check artifacts); `test`, `yugabyte` and `k8s`
-  # share `ci-<week>` (the others' graphs are subsets of test's) and only
-  # `test`'s first shard saves it — two savers raced for one entry and the
-  # loser restored the other's artifacts.
+  # `clippy` keeps its own key (check artifacts); `test`, `yugabyte`, `k8s` and
+  # `offline-tests` share `ci-<week>` (the others' graphs are subsets of
+  # test's) and only `test`'s first shard saves it — two savers raced for one
+  # entry and the loser restored the other's artifacts.
   #
   # No `cargo clean -p db-mcp-gateway`: restored local-crate artifacts can't go
   # stale (rust-cache drops workspace crates before saving, and checkout mtimes
@@ -271,20 +293,23 @@ jobs:
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
-    # Four shards, each with its own runner and dev stack. The integration
-    # tests run one at a time against one stack (.config/nextest.toml,
-    # `shared-db`), 263 of the job's 280 s of testing, so only more stacks make
-    # them faster; inside a shard that config holds unchanged, and a
-    # `serial(world)` test still has its databases to itself. Every shard
-    # compiles: an archive built once would put a job, an upload and a download
-    # in front of the same 45 s compile, and leave the stack boot nothing to
-    # overlap.
+    # Each shard has its own runner and dev stack, on which the integration
+    # tests run 16 at a time and a `serial(world)` test alone
+    # (.config/nextest.toml). Every shard compiles: an archive built once would
+    # put a job, an upload and a download in front of the same 45 s compile, and
+    # leave the stack boot nothing to overlap. So a shard only ever saves its
+    # part of the test time, and costs a compile: all tests take 67-85 s on one
+    # runner, and a PR that changes `src/` waits for `image-check` anyway.
     strategy:
       fail-fast: false # a failure in one shard does not hide the others'
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     # ~2x a cold shard: a 397 s compile, then ~90 s of tests.
     timeout-minutes: 20
+    env:
+      # Not worth trying again: databases with their data in memory, without
+      # fsync and logs, took as long on the same runner (18 runs, 3 runners).
+      COMPOSE_FILE: docker-compose.dev.yml
     # The dev stack (docker-compose.dev.yml) instead of `services:`. Service
     # containers block the job until every image is pulled and healthy —
     # measured 30-38 s of "Initialize containers" before the first step.
@@ -304,7 +329,7 @@ jobs:
         # subshell that inherited it holds it open.
         run: |
           (rc=0
-            docker compose -f docker-compose.dev.yml up -d --wait || rc=$?
+            docker compose up -d --wait || rc=$?
             echo "$rc" > "$RUNNER_TEMP/stack.rc") \
             > "$RUNNER_TEMP/stack.log" 2>&1 < /dev/null &
       - name: install pinned toolchain (rust-toolchain.toml)
@@ -338,7 +363,7 @@ jobs:
           if [ "$rc" != 0 ]; then
             echo "::error::dev stack did not come up healthy (rc=$rc)"
             cat "$RUNNER_TEMP/stack.log"
-            docker compose -f docker-compose.dev.yml ps -a
+            docker compose ps -a
             exit 1
           fi
       # promtool is the `deploy` job's (bin/check-deploy): run here it pulled
@@ -364,11 +389,17 @@ jobs:
   # production runs (docker-compose.dev.yml `target-yugabyte`, profile
   # `yugabyte`). The suite filter and every Yugabyte exclusion live in
   # .config/nextest.toml (`ci-yugabyte`); `bin/test-yugabyte` is the same run
-  # locally. Same shape as `test`: the stack boots while the suite compiles.
+  # locally. Same shape as `test`: the stack boots while the suite compiles, and
+  # each shard has its own. YSQL allows one test at a time, so only a second
+  # stack makes the suite faster.
   yugabyte:
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     # ~2x a cold run: `test`'s cold compile (471 s p95) bounds it; the
     # Yugabyte pull and boot (~25 s) overlap the compile.
     timeout-minutes: 20
@@ -413,16 +444,63 @@ jobs:
             docker compose -f docker-compose.dev.yml --profile yugabyte logs --tail 100 target-yugabyte
             exit 1
           fi
-      - run: bin/test-yugabyte --cargo-profile ci
+      - run: bin/test-yugabyte --cargo-profile ci --partition slice:${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           NEXTEST_PROFILE: ci-yugabyte
       - name: upload JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: junit-yugabyte
+          name: junit-yugabyte-${{ matrix.shard }}
           path: target/nextest/ci-yugabyte/junit.xml
           if-no-files-found: ignore
+
+  # The Rust tests a docs-only PR can break: doc_drift, claude_md_drift, the
+  # published JSON Schema, the RBAC example, the quickstart's tables. All that
+  # need no stack, not a list of those that read a file: such a list goes
+  # stale, and `main` then turns red on a merge whose gate was green. Runs
+  # unless `changes` said `code=true`, which is when `test` runs them, so on
+  # every PR one of the two does.
+  offline-tests:
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'true' }}
+    runs-on: ubuntu-latest
+    # ~2x a cold compile. A docs-only PR leaves the lock alone, so it is warm.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install pinned toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install --no-self-update
+          if rustup toolchain list | grep -q '^stable'; then
+            rustup toolchain uninstall stable
+          fi
+      # Restores `test`'s entry; never saves (see the cache note above clippy).
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          shared-key: ci-${{ needs.changes.outputs.week }}
+          save-if: false
+      - name: install cargo-nextest
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
+        with:
+          tool: cargo-nextest@0.9.151
+      # Cargo names the targets, so a new one is run by default. The stack
+      # suites are left out of the build too, not only filtered: `it_db` is the
+      # longest compile of all.
+      - name: every test that needs no stack
+        id: offline
+        run: |
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          targets=$(jq -r --arg stack "$STACK_SUITES" '
+            ($stack | split(" ")) as $stack
+            | .packages[] | select(.name == "db-mcp-gateway") | .targets[]
+            | select(.kind == ["test"]) | .name
+            | select(IN($stack[]) | not) | "--test=" + .' <<< "$metadata")
+          mapfile -t targets <<< "${targets:?cargo lists no offline test target}"
+          cargo nextest run --profile ci --cargo-profile ci --all-features --lib --bins "${targets[@]}" \
+            -E 'not (binary(deploy_catalogue) & test(=promtool_accepts_the_rules))'
 
   # The cluster and minting tools against a real Kubernetes API server: k3s in
   # docker (docker-compose.dev.yml `target-k3s`, profile `k8s`), which needs
@@ -719,10 +797,10 @@ jobs:
   # The single required check (ruleset). GitHub reads a skipped
   # required job as passed, so each job above required on its own let a failed
   # `changes` merge a PR that ran nothing. `gate` always runs and passes only
-  # when every job succeeded or was skipped by a `changes` filter that said
-  # `false` (.github/scripts/ci_gate.py, pinned by test_ci_gate.py).
+  # when every job succeeded or was skipped by the one `changes` answer that
+  # lets it (.github/scripts/ci_gate.py, pinned by test_ci_gate.py).
   gate:
-    needs: [changes, fmt, clippy, test, yugabyte, k8s, deploy, audit, image-check, msrv, website, secret-scan, scripts, public-tree]
+    needs: [changes, fmt, clippy, test, offline-tests, yugabyte, k8s, deploy, audit, image-check, msrv, website, secret-scan, scripts, public-tree]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -845,7 +923,7 @@ jobs:
   # so the short-SHA + main tags are pullable from whichever Image Updater (or
   # any external client) is configured to read.
   merge:
-    needs: [build, gate, changes, fmt, clippy, test, yugabyte, deploy, audit, image-check, k8s, msrv, website, secret-scan, scripts, public-tree]
+    needs: [build, gate, changes, fmt, clippy, test, offline-tests, yugabyte, deploy, audit, image-check, k8s, msrv, website, secret-scan, scripts, public-tree]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.gate.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

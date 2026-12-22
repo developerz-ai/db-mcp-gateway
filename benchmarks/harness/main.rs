@@ -447,24 +447,25 @@ async fn run_paired(
     let shapes = Shape::for_backend(cli.backend);
     let compared = match cli.candidate_down {
         Some(_) => Vec::new(),
-        None => paired::measure(&paths, &shapes, plan, cli.rounds, paired::PATIENCE)
+        None => paired::measure(&paths, &shapes, plan, cli.rounds, paired::LIMITS)
             .await
             .map_err(|e| anyhow::anyhow!(e))?,
     };
-    let peak_rss = paired::PeakRss::of(pids);
-    close_baseline(baseline, cli.backend).await?;
+    let peak_rss = paired::PeakRss::of(pids, driver::peak_rss_bytes);
 
     let report = paired::PairedReport::new(
         environment,
         cli.reference.clone().unwrap_or_default(),
         effective_config(cli, plan),
+        cli.rounds,
         cli.candidate_down.clone(),
         compared,
         peak_rss,
     );
     report::write_json(&report, &cli.out)?;
     eprintln!("verdict: {:?} → {}", report.verdict, cli.out.display());
-    Ok(())
+    // Last: a cleanup that fails must not cost the verdict.
+    close_baseline(baseline, cli.backend).await
 }
 
 fn pid_from_env(key: &str) -> anyhow::Result<u32> {
@@ -888,17 +889,18 @@ mod tests {
             warmup: 200,
         };
         let report = |down: Option<String>| {
-            let own = std::process::id();
+            let pids = paired::Pids {
+                reference: 1,
+                candidate: 2,
+            };
             paired::PairedReport::new(
                 env::Environment::capture(),
                 "abc".into(),
                 effective_config(&cli, plan),
+                cli.rounds,
                 down,
                 Vec::new(),
-                paired::PeakRss::of(paired::Pids {
-                    reference: own,
-                    candidate: own,
-                }),
+                paired::PeakRss::of(pids, |_| Some(34)),
             )
         };
         assert_eq!(report(None).verdict, verdict::Verdict::Pass);

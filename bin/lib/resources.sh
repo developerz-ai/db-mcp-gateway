@@ -92,6 +92,14 @@ cpu_budget() {
   echo "$cpus"
 }
 
+# How many of <gib> each fit in memory, for work that waits more than it computes.
+memory_jobs() {
+  local kib
+  kib=$(memory_budget_kib)
+  [[ -n $kib ]] || return 0
+  awk -v k="$kib" -v g="$1" 'BEGIN { m = int(k / 1048576 / g); print (m < 1) ? 1 : m }'
+}
+
 plan_jobs() {
   local gib_per_job=$1 cpus kib
   cpus=$(cpu_budget)

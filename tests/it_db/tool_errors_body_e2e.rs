@@ -27,7 +27,7 @@ async fn timeout_body_names_the_budget_and_points_at_explain() {
     let elapsed = body["elapsed_ms"].as_u64().expect("elapsed_ms is a number");
     assert!(elapsed >= GRANT_TIMEOUT_MS, "{body}");
     let message = body["message"].as_str().unwrap();
-    assert!(message.contains("(300 ms)"), "{message}");
+    assert!(message.contains("(1000 ms)"), "{message}");
     assert!(message.contains("explain"), "{message}");
     // A read carries no `write`.
     assert!(body.get("write").is_none(), "{body}");

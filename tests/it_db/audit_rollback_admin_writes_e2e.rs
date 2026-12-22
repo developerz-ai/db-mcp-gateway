@@ -84,7 +84,7 @@ async fn post_json(url: String, body: Value) -> StatusCode {
         .status()
 }
 
-/// The hold is process-wide, so each test here runs alone (`serial(world)`)
+/// The hold is process-wide, so each test here runs alone in it (`serial(world, state)`)
 /// and starts from none: the failure it then sees is its own.
 fn start_without_failures() {
     audit_failures().reset();
@@ -114,7 +114,7 @@ fn repo_and_cache(pool: &PgPool) -> (Arc<dyn PermissionsRepo>, PermissionsCache)
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn audit_write_failure_rolls_back_a_database_create() {
     start_without_failures();
     let pool = state_pool().await;
@@ -155,7 +155,7 @@ async fn audit_write_failure_rolls_back_a_database_create() {
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn audit_write_failure_rolls_back_a_grant_create() {
     start_without_failures();
     let pool = state_pool().await;
@@ -208,7 +208,7 @@ async fn audit_write_failure_rolls_back_a_grant_create() {
 
 /// An audited read whose row cannot be written: no row, no response.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn audit_write_failure_refuses_an_audited_read() {
     start_without_failures();
     let pool = state_pool().await;

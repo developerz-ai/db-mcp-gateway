@@ -1,7 +1,7 @@
 //! Audit-row lookups. CLAUDE.md non-negotiable: every tool dispatch produces
 //! an `audit_calls` row, so every tool test asserts one through here.
 
-use db_mcp_gateway::audit::drain::DetachedTasks;
+use db_mcp_gateway::audit::drain::{DRAIN_TIMEOUT, DetachedTasks};
 use db_mcp_gateway::audit::stream::StreamSinks;
 use db_mcp_gateway::audit::{AuditRow, latest_for_user_tool};
 use db_mcp_gateway::config::StreamSinkConfig;
@@ -60,6 +60,16 @@ impl DispatchSinks {
             sinks: &self.sinks,
             tasks: &self.tasks,
         }
+    }
+
+    /// Wait for the audit write and the stream events a dropped dispatch left
+    /// to run on their own, as shutdown does. Once this returns, a row that is
+    /// not there was never written.
+    pub async fn settle(&self) {
+        self.tasks
+            .drain(DRAIN_TIMEOUT)
+            .await
+            .expect("detached audit work finishes");
     }
 }
 

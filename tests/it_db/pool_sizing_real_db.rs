@@ -163,7 +163,7 @@ async fn other_clients(side: &mut MultiplexedConnection) -> i64 {
 /// The pooled connection a read left idle is closed by the sweeper once it
 /// is older than `idle_timeout`, while the adapter itself stays alive.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, redis)]
 async fn redis_sweep_closes_connections_idle_past_the_timeout() {
     for flavor in Flavor::ALL {
         let mut side = admin(flavor).await;

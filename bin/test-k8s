@@ -4,7 +4,8 @@
 # the cluster's CA, a token for the fixture's gateway service account and the
 # key the cluster signs service-account tokens with, then
 # runs tests/it_k8s (its tests are `#[ignore]`d everywhere else). Pass-through
-# args go to nextest; NEXTEST_PROFILE picks the profile (CI: `ci`).
+# args go to nextest; NEXTEST_PROFILE picks the profile (CI: `ci`). `--verbose`
+# first streams the whole output (bin/lib/report.sh).
 # Exit 75: a prerequisite is unavailable or the stack never became healthy.
 set -euo pipefail
 
@@ -14,11 +15,18 @@ cd "$(dirname "$0")/.."
 . bin/lib/dotenv.sh
 # shellcheck source=bin/lib/queue.sh
 . bin/lib/queue.sh
+# shellcheck source=bin/lib/report.sh
+. bin/lib/report.sh
+if [[ ${1:-} == --verbose ]]; then
+  export DBMCP_VERBOSE=1
+  shift
+fi
 queue_heavy_reexec bin/test-k8s "$@"
+report_begin bin/test-k8s
 queue_lock heavy "bin/test-k8s $*"
 queue_lock db "bin/test-k8s $*"
 
-compose=(docker compose -f docker-compose.dev.yml --profile k8s)
+compose=(docker compose -f "${DBMCP_COMPOSE_FILE:-docker-compose.dev.yml}" --profile k8s)
 services=(state-db target-k3s)
 
 unavailable() { echo "Required prerequisite unavailable: $*" >&2; exit 75; }
@@ -28,8 +36,12 @@ docker info >/dev/null 2>&1 || unavailable 'Docker daemon'
 "${compose[@]}" version >/dev/null 2>&1 || unavailable 'Docker Compose'
 command -v cargo-nextest >/dev/null 2>&1 || unavailable 'cargo-nextest'
 
-echo "→ ensuring ${services[*]} are healthy"
-if ! "${compose[@]}" up -d --wait "${services[@]}"; then
+# A recreated k3s container would otherwise take over the old one's anonymous
+# volume, and with it a dead node whose pods still read "Running". Asked for k3s
+# alone: with that flag compose recreates every service named, the shared state
+# DB included.
+if ! report_run "${compose[@]}" up -d --wait state-db \
+    || ! report_run "${compose[@]}" up -d --wait --renew-anon-volumes target-k3s; then
   "${compose[@]}" config --quiet >/dev/null || {
     echo 'docker compose configuration is invalid; not an environment fault' >&2
     exit 1
@@ -43,7 +55,7 @@ fi
 # The token is a credential, if only of a throwaway cluster: private files,
 # gone with the run.
 access=$(mktemp -d)
-trap 'rm -rf "$access"' EXIT
+trap 'rc=$?; rm -rf "$access"; report_verdict "$rc"' EXIT
 chmod 700 "$access"
 "${compose[@]}" exec -T target-k3s cat /var/lib/rancher/k3s/server/tls/server-ca.crt > "$access/ca.pem"
 "${compose[@]}" exec -T target-k3s kubectl -n dbmcp create token gateway --duration=2h > "$access/token"
@@ -54,4 +66,4 @@ chmod 700 "$access"
 
 export TARGET_K8S_CA_FILE="$access/ca.pem" TARGET_K8S_TOKEN_FILE="$access/token" \
   TARGET_K8S_SA_KEY_FILE="$access/sa.key"
-cargo nextest run --all-features --test it_k8s --run-ignored only "$@"
+report_run cargo nextest run --all-features --test it_k8s --run-ignored only "$@"

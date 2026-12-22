@@ -80,7 +80,7 @@ async fn delete_codes(pool: &PgPool, sub: &str) {
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn racing_code_inserts_fill_the_last_slot_once() {
     let pool = wide_pool().await;
     let sub = format!("caps-code-{}", Uuid::new_v4().simple());
@@ -179,7 +179,7 @@ async fn racing_consents_of_one_subject_stay_within_its_cap() {
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn racing_consents_stay_within_the_global_cap() {
     let pool = wide_pool().await;
     let prefix = format!("caps-global-{}", Uuid::new_v4().simple());
@@ -203,7 +203,7 @@ async fn racing_consents_stay_within_the_global_cap() {
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn racing_login_flows_stay_within_the_global_cap() {
     let pool = wide_pool().await;
     let prefix = format!("caps-flow-{}", Uuid::new_v4().simple());

@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use crate::common::ports::reserve_port;
+
 const FIXTURES: &str = "tests/data/check";
 
 /// Run the gateway binary from the package root with only `env` set.
@@ -162,11 +164,7 @@ fn boot_reports_every_config_error_at_once() {
 
 #[test]
 fn healthcheck_fails_when_nothing_listens() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("ephemeral port")
-        .port();
-    let bind = format!("127.0.0.1:{port}");
+    let bind = format!("127.0.0.1:{}", reserve_port());
     let output = gateway(
         &["--healthcheck"],
         &[("GATEWAY_BIND", &bind), ("TLS_DISABLED", "true")],

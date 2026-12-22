@@ -28,6 +28,7 @@ if command -v shellcheck >/dev/null 2>&1; then
   done
   if (( ${#scripts[@]} )); then
     echo '→ shellcheck (staged scripts)'
-    shellcheck -x -- "${scripts[@]}"
+    # `warning`, like the edit hook: the test scripts are full of info notes.
+    shellcheck -x -S warning -- "${scripts[@]}"
   fi
 fi

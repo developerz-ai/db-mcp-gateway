@@ -41,6 +41,8 @@ fi
 case "$name $*" in
   'docker compose '*' ps --status running --services') [[ -z ${PUBLISHED_PORT:-} ]] || echo target-db ;;
   'docker compose '*' port target-db 5432') echo "0.0.0.0:$PUBLISHED_PORT" ;;
+  'docker compose version --short') echo "${COMPOSE_VERSION-v2.30.0}" ;;
+  'docker version --format {{.Server.Version}}') echo "${ENGINE_VERSION-29.1.0}" ;;
   'uname -s') echo Linux ;;
   'uname -m') echo x86_64 ;;
   'curl '*) echo 'tarball-bytes' ;;
@@ -148,41 +150,49 @@ rc=0; setup --bogus || rc=$?
 fixture
 port_fixture free
 setup || { cat "$work/output"; fail "setup failed when port 5434 free"; }
-grep -qF "checking target-db port availability" "$work/output" || fail 'port check not announced'
+grep -qF "checking dev stack ports" "$work/output" || fail 'port check not announced'
 not_called 'find_free_port'
 grep -qxF 'TARGET_DB_PORT=5434' "$work/repo/.env" || fail 'free setup did not persist 5434'
 compose_port 5434
 
-# Free 5434, stale .env: rewrite it so compose, bin/* and the tests agree.
+# Free 5434, another port configured in .env and free: kept, .env untouched.
 fixture
 port_fixture free
 printf 'SOME_OTHER_KEY=keep-me\nTARGET_DB_PORT=5437\nTARGET_DB_NAME=app\n' > "$work/repo/.env"
 chmod 640 "$work/repo/.env"
 setup || fail "setup failed with a stale .env and free port: $(<"$work/output")"
 [[ $(stat -c %a "$work/repo/.env") == 640 ]] || fail 'atomic .env rewrite did not preserve its mode'
-grep -qxF 'TARGET_DB_PORT=5434' "$work/repo/.env" || fail 'stale port was not replaced with 5434'
+grep -qxF 'TARGET_DB_PORT=5437' "$work/repo/.env" || fail 'a configured free port was replaced'
 grep -qxF 'SOME_OTHER_KEY=keep-me' "$work/repo/.env" || fail 'unrelated .env line was dropped'
-compose_port 5434
+compose_port 5437
 
-# Occupied 5434 without .env: setup picks 5435 and persists it.
+# Occupied 5434 without .env: setup skips 5435 (target-yugabyte's) for 5436.
 fixture
 port_fixture occupied
 setup || fail "setup failed when port 5434 occupied: $(<"$work/output")"
 grep -qF "port 5434 occupied" "$work/output" || fail 'occupied port message missing'
-grep -qF "using port 5435" "$work/output" || fail 'alternative port message missing'
-grep -qxF 'TARGET_DB_PORT=5435' "$work/repo/.env" || fail 'TARGET_DB_PORT not set to alternative 5435 in .env'
-compose_port 5435
+grep -qF "using port 5436" "$work/output" || fail 'alternative port message missing'
+grep -qxF 'TARGET_DB_PORT=5436' "$work/repo/.env" || fail 'TARGET_DB_PORT not set to alternative 5436 in .env'
+compose_port 5436
 
-# Occupied 5434 with an existing stale .env: rewrite the persisted port and
-# export the same value to compose.
+# Occupied state-db port: that service moves too, and target-db keeps its own.
+fixture
+: > "$work/repo/occupied/5433"
+setup || fail "setup failed when port 5433 occupied: $(<"$work/output")"
+grep -qxF 'STATE_DB_PORT=5436' "$work/repo/.env" || fail 'STATE_DB_PORT not moved off a busy port'
+compose_port 5434
+
+# The configured port is occupied: rewrite the persisted port and export the
+# same value to compose.
 fixture
 port_fixture occupied
+: > "$work/repo/occupied/5437"
 printf 'SOME_OTHER_KEY=keep-me\nTARGET_DB_PORT=5437\nTARGET_DB_NAME=app\n' > "$work/repo/.env"
 setup || fail "setup failed with an existing .env: $(<"$work/output")"
 ! grep -qF 'local: can only be used in a function' "$work/output" || fail 'top-level local error in output'
-grep -qxF 'TARGET_DB_PORT=5435' "$work/repo/.env" || fail 'existing .env port not replaced with 5435'
+grep -qxF 'TARGET_DB_PORT=5436' "$work/repo/.env" || fail 'existing .env port not replaced with 5436'
 grep -qxF 'SOME_OTHER_KEY=keep-me' "$work/repo/.env" || fail 'unrelated .env line was dropped'
-compose_port 5435
+compose_port 5436
 
 # A persisted port held by our own running stack is not churned, even when
 # the default 5434 is free: re-picking would desync the rendered config from
@@ -206,8 +216,19 @@ cat >> "$work/repo/bin/lib/port.sh" <<'PORT'
 find_free_port() { return 1; }
 PORT
 if setup; then fail 'failed find_free_port accepted'; fi
-grep -qF 'checking target-db port availability' "$work/output" || fail 'port selection was not announced'
+grep -qF 'checking dev stack ports' "$work/output" || fail 'port selection was not announced'
 not_called 'docker compose -f docker-compose.dev.yml up'
+
+# A Docker too old for docker-compose.dev.yml is named before anything starts.
+for old in 'COMPOSE_VERSION=2.29.7|Docker Compose 2.30' 'ENGINE_VERSION=24.0.9|Docker Engine 25.0' \
+  'COMPOSE_VERSION=|Docker Compose 2.30'; do
+  fixture
+  env=("${old%%|*}")
+  if setup; then fail "accepted ${old%%|*}"; fi
+  grep -qF "${old#*|} or newer is required" "$work/output" || fail "no version named for ${old%%|*}"
+  not_called 'docker compose -f docker-compose.dev.yml up'
+done
+env=()
 
 # A malformed persisted port is never adopted: it is treated as stale and
 # rewritten to the validated default, so compose cannot publish port 0.

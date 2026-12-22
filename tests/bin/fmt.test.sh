@@ -2,7 +2,9 @@
 # bin/fmt --changed: hands rustfmt exactly the .rs files changed since the
 # merge base with origin/main (committed, staged, unstaged) plus untracked
 # ones, never a deleted or ignored file, with skip_children so a listed mod.rs
-# does not reformat its unlisted children. Plain bin/fmt stays `cargo fmt --all`.
+# does not reformat its unlisted children. `bin/fmt <path>...` touches only what
+# is listed: another agent's changed file, maybe half-written, stays as it is.
+# Plain bin/fmt stays `cargo fmt --all`.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
@@ -33,7 +35,7 @@ touch "$repo/src/new file.rs" "$repo/notes.md"
 
 fmt() {
   : > "$work/calls"
-  (cd "$repo" && PATH="$work/tools:$PATH" CALLS="$work/calls" bash bin/fmt "$@") > "$work/out" 2>&1
+  (cd "$repo/${DIR:-}" && PATH="$work/tools:$PATH" CALLS="$work/calls" bash "$repo/bin/fmt" "$@") > "$work/out" 2>&1
 }
 
 fmt --changed || fail "bin/fmt --changed failed: $(<"$work/out")"
@@ -52,5 +54,27 @@ fmt || fail 'plain bin/fmt failed'
 
 rc=0; fmt --bogus || rc=$?
 [[ $rc == 2 ]] || fail "unknown flag exited $rc"
+
+# Listed paths: a file, a directory, relative to the caller or absolute; not a
+# file that is no Rust, is deleted or ignored.
+listed() {
+  local want=$1
+  shift
+  fmt "$@" || fail "bin/fmt $* failed: $(<"$work/out")"
+  [[ $(<"$work/calls") == "${want:+rustfmt --config skip_children=true $want}" ]] || fail "bin/fmt $*: $(<"$work/calls")"
+}
+listed 'src/main.rs' src/main.rs notes.md
+listed 'src/new file.rs' "$repo/src/new file.rs"
+listed 'src/m/mod.rs' src/m
+DIR=src listed 'src/untouched.rs src/m/mod.rs' ./untouched.rs m
+listed 'src/untouched.rs' src/gone.rs src/untouched.rs
+listed '' notes.md
+listed '' target/ignored.rs
+for bad in src/typo.rs ../outside.rs /etc/passwd '--changed-files src/main.rs' 'src/main.rs --changed'; do
+  rc=0
+  # shellcheck disable=SC2086
+  fmt $bad || rc=$?
+  [[ $rc == 2 && ! -s $work/calls ]] || fail "'$bad' exited $rc or ran rustfmt"
+done
 
 echo 'ok: bin/fmt'

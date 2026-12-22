@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
-# bin/check — resource preflight, then the unchanged CI gate.
+# bin/check: resource preflight, then bin/ci, the CI jobs every change needs.
+# Not all of CI: its last lines name the jobs it leaves out and their commands,
+# and `bin/dev status <path>...` says which of them your files need.
+#   bin/check --verbose   stream every job's output (default: one line a job,
+#                         the first failure, a verdict line; the log has it all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
+
+if [[ ${1:-} == --verbose ]]; then
+  export DBMCP_VERBOSE=1
+  shift
+fi
 
 unavailable() {
   printf 'check: %s (gate not run; exit 75)\n' "$1" >&2
