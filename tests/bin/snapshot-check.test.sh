@@ -22,8 +22,7 @@ cp -r bin/lib "$repo/bin/"
 cat > "$work/tools/cargo" <<'CARGO'
 #!/usr/bin/env bash
 if [[ " $* " != *' --message-format=json '* ]]; then
-  { printf '%s %s\n' "${0##*/}" "$*"; echo "cwd=$PWD target=${CARGO_TARGET_DIR:-}"; } >> "$CALLS"
-  [[ ${CARGO_FAILS:-} != "$1" ]]
+  { printf '%s %s\n' "${0##*/}" "$*"; echo "cwd=$PWD target=$CARGO_TARGET_DIR"; } >> "$CALLS"
   exit
 fi
 args=$*
@@ -182,57 +181,52 @@ unset UNCOMPILED
 git_ rm -rq --cached tests && git_ commit -qm no-tests && rm -r "$repo/tests"
 
 # A new slot takes finished dependency units from another build directory, and
-# nothing else: not an unfinished unit, not the gateway's own crate. What rustc
-# alone makes is the donor's file, on the disk once; what a build script may
-# write into is the slot's own.
-unit() { mkdir -p "$1/$2/fingerprint" "$1/$2/out"; echo "$2" | tee "$1/$2/out/"{lib.rlib,lib.rmeta,native.so} > "$1/$2/out/generated.rs"; }
+# nothing else: not an unfinished unit, not the gateway's own crate. A library
+# rustc made is the donor's file, on the disk once; whatever a build script wrote
+# is the slot's own, so that it can write there again.
+unit() { mkdir -p "$1/$2/fingerprint" "$1/$2/out"; echo "$2" | tee "$1/$2/out/"{lib.rlib,lib.rmeta,lib.so} > "$1/$2/out/lib.d"; }
 donor=$repo/target/debug/build
 unit "$donor" serde/aaa; echo '{}' > "$donor/serde/aaa/fingerprint/lib-serde.json"
+unit "$donor" serde/run; echo '{}' > "$donor/serde/run/fingerprint/run-build-script-build-script-build.json"
 unit "$donor" half/bbb
 unit "$donor" db-mcp-gateway/ccc; echo '{}' > "$donor/db-mcp-gateway/ccc/fingerprint/lib.json"
 snap --slot seeded src/new.rs -- true || fail "seeding failed: $(<"$work/out")"
-grep -qF 'taking 1 compiled dependencies from target' "$work/out" || fail "seed not announced: $(<"$work/out")"
-[[ $(cd "$repo/target/snapshot/seeded/target/debug/build" && echo */*) == serde/aaa ]] || fail 'wrong units seeded'
-unit=serde/aaa/out seeded=$repo/target/snapshot/seeded/target/debug/build
+grep -qF 'taking 2 compiled dependencies from target' "$work/out" || fail "seed not announced: $(<"$work/out")"
+seeded=$repo/target/snapshot/seeded/target/debug/build
+[[ $(cd "$seeded" && echo */*) == 'serde/aaa serde/run' ]] || fail 'wrong units seeded'
 for f in lib.rlib lib.rmeta; do
-  [[ $seeded/$unit/$f -ef $donor/$unit/$f ]] || fail "$f was copied, not linked"
+  [[ $seeded/serde/aaa/out/$f -ef $donor/serde/aaa/out/$f ]] || fail "$f was copied, not linked"
 done
-for f in native.so generated.rs; do
-  [[ ! $seeded/$unit/$f -ef $donor/$unit/$f && $(<"$seeded/$unit/$f") == serde/aaa ]] || fail "$f, maybe a build script's, is shared with the donor"
+for f in "$seeded"/serde/run/out/* "$seeded"/serde/aaa/out/lib.{so,d}; do
+  echo again >> "$f"
+  ! grep -q again "$donor/${f#"$seeded/"}" || fail "writing to ${f#"$seeded/"} changed the donor"
 done
 snap --slot seeded src/new.rs -- true && ! grep -qF 'new slot' "$work/out" || fail 'an existing slot was seeded again'
 
 # Another dependency set, profile or compiler renames every target of the
-# gateway: what was built under the old names goes, once.
+# gateway: what was built under the old names goes, in every profile, and what is
+# built after that stays.
 printf '#!/usr/bin/env bash\necho "${COMPILER:-rustc 1}"\n' > "$work/tools/rustc"
 chmod +x "$work/tools/rustc"
 echo old > "$repo/Cargo.lock"
-seeded_run() { snap --slot seeded Cargo.lock -- sh -c 'echo "debug=$CARGO_PROFILE_DEV_DEBUG"' || fail "run failed: $(<"$work/out")"; }
-cleans() { grep -c "^cargo clean --quiet --offline -p db-mcp-gateway --target-dir $repo/target/snapshot/seeded/target\$" "$work/calls" || true; }
-seeded_run
-[[ $(cleans) == 0 && $(tail -1 "$work/out") == debug=false ]] || fail "a slot with no build of its own: $(<"$work/out")"
-mkdir -p "$seeded/db-mcp-gateway"
-changed() {
-  [[ $(cleans) == 1 ]] || fail "$1: old builds stay: $(<"$work/calls")"
-  seeded_run; seeded_run
-  [[ $(cleans) == 0 ]] || fail "$1: the builds of this very set were deleted"
+mkdir -p "$repo/.cargo"; echo old > "$repo/.cargo/config.toml"
+own=("$seeded/db-mcp-gateway" "${seeded%/build}/incremental" "$repo/target/snapshot/seeded/target/release/build/db-mcp-gateway")
+seeded_run() {
+  mkdir -p "${own[@]}"
+  snap --slot seeded Cargo.lock .cargo -- sh -c 'echo "debug=$CARGO_PROFILE_DEV_DEBUG"' || fail "run failed: $(<"$work/out")"
 }
-echo new > "$repo/Cargo.lock"; seeded_run; changed 'new dependencies'
-COMPILER='rustc 2' seeded_run; [[ $(cleans) == 1 ]] || fail 'another compiler: old builds stay'
-seeded_run; changed 'the first compiler again'
-CARGO_PROFILE_DEV_DEBUG=full seeded_run
-[[ $(cleans) == 1 && $(tail -1 "$work/out") == debug=full ]] || fail "another debug setting: $(<"$work/out")"
-seeded_run; changed 'the default debug setting again'
-CARGO_PROFILE_DEV_OPT_LEVEL=2 seeded_run; [[ $(cleans) == 1 ]] || fail 'another optimization level: old builds stay'
-seeded_run
-# A slot from before there was a record holds nobody knows what.
-rm "$repo/target/snapshot/seeded/generation"; seeded_run; changed 'no record'
-# Failed, it is tried again: the record is of what is on the disk.
-echo newer > "$repo/Cargo.lock"
-CARGO_FAILS=clean seeded_run
-grep -qF 'stay on the disk' "$work/out" || fail 'a failed cleanup is not named'
-seeded_run; changed 'after a failed cleanup'
-rm "$repo/Cargo.lock"
+goes() { local dir; for dir in "${own[@]}"; do [[ ! -e $dir ]] || fail "$1: old builds stay in ${dir#"$repo"/}"; done; [[ -e $seeded/serde/aaa ]] || fail "$1: dependencies are gone"; }
+stays() { seeded_run; [[ -e ${own[0]} && -e ${own[2]} ]] || fail "$1: the builds of this very set were deleted"; }
+seeded_run; goes 'the first record'; stays 'the first record'
+[[ $(tail -1 "$work/out") == debug=false ]] || fail "a slot builds debug info: $(tail -1 "$work/out")"
+echo new > "$repo/Cargo.lock"; seeded_run; goes 'new dependencies'; stays 'new dependencies'
+echo new > "$repo/.cargo/config.toml"; seeded_run; goes 'a new cargo configuration'; stays 'a new cargo configuration'
+COMPILER='rustc 2' seeded_run; goes 'another compiler'; seeded_run; goes 'the first compiler again'
+CARGO_PROFILE_DEV_DEBUG=full seeded_run; goes 'another debug setting'
+[[ $(tail -1 "$work/out") == debug=full ]] || fail "the caller's debug setting is ignored: $(tail -1 "$work/out")"
+seeded_run; stays 'the default debug setting again'
+CARGO_PROFILE_DEV_OPT_LEVEL=2 seeded_run; goes 'another optimization level'
+rm -r "$repo/Cargo.lock" "$repo/.cargo"
 
 # A slot unused for six hours is deleted, unless a run holds it.
 snap --slot old src/new.rs -- true && snap --slot held src/new.rs -- true
@@ -246,7 +240,11 @@ exec 5>&-
 [[ -e $repo/target/snapshot/held/tree && -e $repo/target/snapshot/seeded/tree ]] || fail 'a slot in use, or a recent one, was deleted'
 # A nearly full disk shortens that to an hour.
 touch -d '2 hours ago' "$repo/target/snapshot/seeded/lock"
-disk() { printf '#!/usr/bin/env bash\necho header\necho "/dev/x 100 90 %s 90%% /"\n' "$(($1 * 1048576))" > "$work/tools/df"; chmod +x "$work/tools/df"; }
+# target/ may be a disk of its own: that one counts.
+disk() {
+  printf '#!/usr/bin/env bash\ngb=99; [[ ${!#} != */target/snapshot ]] || gb=%s\necho header\necho "/dev/x 100 90 $((gb * 1048576)) 90%% /"\n' "$1" > "$work/tools/df"
+  chmod +x "$work/tools/df"
+}
 disk 41
 snap src/mine.rs -- true && [[ -e $repo/target/snapshot/seeded/tree ]] || fail 'a slot used today was deleted with disk to spare'
 disk 39

@@ -10,7 +10,7 @@
 #   bin/dev reset        down + remove volumes (fresh DBs)
 #   bin/dev clean [--all]  give back the disk that builds hold: snapshot slots
 #                        nobody used for an hour (--all: every one not running),
-#                        and the gateway's own builds in target/debug
+#                        and the gateway's own builds in target
 #   bin/dev logs [svc]   follow logs
 #   bin/dev psql state   psql into state-db
 #   bin/dev psql target  psql into target-db

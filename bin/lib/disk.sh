@@ -12,7 +12,8 @@ disk_idle_slots() {
   local slot
   for slot in target/snapshot/*/; do
     slot=${slot%/}
-    [[ -d $slot/tree ]] || continue
+    # A link would lead the deletion out of target/snapshot.
+    [[ -d $slot/tree && ! -L $slot ]] || continue
     [[ $1 == 0 || -n $(find "$slot" -maxdepth 1 -name lock -mmin "+$1") ]] || continue
     (
       exec 6>>"$slot/lock"
@@ -21,8 +22,12 @@ disk_idle_slots() {
   done
 }
 
-# bin/dev clean [--all]. The compiled dependencies in target/debug stay: the next
-# build, and every new slot, start from them.
+# Delete the gateway's own builds in a build directory, of every profile and
+# target triple. The compiled dependencies stay: the next build, and every new
+# slot, start from them.
+disk_own_builds() { rm -rf "${1:?}"/{*,*/*}/{incremental,build/db-mcp-gateway}; }
+
+# bin/dev clean [--all]
 disk_clean() {
   local before free left minutes=60 volumes
   case ${1:-} in
@@ -33,14 +38,15 @@ disk_clean() {
   mkdir -p target
   before=$(disk_free_gb target)
   disk_idle_slots "$minutes"
-  if [[ -d target/debug ]]; then
-    if flock -n "$(git rev-parse --git-common-dir)/dbmcp-heavy.lock" \
-      cargo clean --quiet --offline -p db-mcp-gateway --profile dev --target-dir target; then
-      echo "deleted the gateway's own builds in target/debug, kept its dependencies"
+  (
+    exec 6>>"$(git rev-parse --git-common-dir)/dbmcp-heavy.lock"
+    if flock -n 6; then
+      disk_own_builds target
+      echo "deleted the gateway's own builds in target, kept its dependencies"
     else
-      echo 'kept target/debug: a build is running there, or cargo said why not'
+      echo "kept the gateway's own builds in target: one is running"
     fi
-  fi
+  )
   # Not this script's to judge: scratch builds, and volumes of any project.
   for left in target/*/; do
     left=${left%/}
