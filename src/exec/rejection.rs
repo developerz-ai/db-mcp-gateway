@@ -15,6 +15,9 @@ use std::fmt;
 /// messages are one line, so this only bounds a pathological echo of input.
 const MAX_MESSAGE_CHARS: usize = 512;
 
+/// Longest advice kept beside a rejection: a table's columns, by name.
+const MAX_ADVICE_CHARS: usize = 2_048;
+
 /// Stand-in for the configured role name inside a server message.
 const ROLE_PLACEHOLDER: &str = "\"<role>\"";
 
@@ -34,6 +37,28 @@ pub enum RejectionKind {
     Other,
 }
 
+/// Which diagnostic raised the error, where one SQLSTATE covers several and
+/// the caller needs a different answer to each. Told by the server function's
+/// name: the message is localised, the function is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RaisedBy {
+    /// `42P01`: a name qualified by something `FROM` does not list.
+    MissingFromEntry,
+    /// `42883`: a function call, not an operator.
+    FunctionCall,
+    Other,
+}
+
+impl RaisedBy {
+    fn routine(name: Option<&str>) -> Self {
+        match name {
+            Some("errorMissingRTE") => Self::MissingFromEntry,
+            Some("ParseFuncOrColumn") => Self::FunctionCall,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbRejection {
     /// A Postgres SQLSTATE, a Redis error code, or a Mongo error code.
@@ -42,6 +67,7 @@ pub struct DbRejection {
     position: Option<usize>,
     hint: Option<String>,
     near_misses: Vec<String>,
+    raised_by: RaisedBy,
 }
 
 impl DbRejection {
@@ -51,10 +77,11 @@ impl DbRejection {
     pub(crate) fn new(sqlstate: &str, message: &str, role: &str) -> Self {
         Self {
             sqlstate: sqlstate.to_string(),
-            message: redact_role(message, role),
+            message: redact_role(message, role, MAX_MESSAGE_CHARS),
             position: None,
             hint: None,
             near_misses: Vec::new(),
+            raised_by: RaisedBy::Other,
         }
     }
 
@@ -67,13 +94,35 @@ impl DbRejection {
     /// `hint` is a server hint already judged free of row data (see
     /// `pg::redact::safe_hint`); the role is redacted here as in the message.
     pub(crate) fn with_hint(mut self, hint: Option<&str>, role: &str) -> Self {
-        self.hint = hint.map(|hint| redact_role(hint, role));
+        self.hint = hint.map(|hint| redact_role(hint, role, MAX_MESSAGE_CHARS));
         self
     }
 
     pub(crate) fn with_near_misses(mut self, near_misses: Vec<String>) -> Self {
         self.near_misses = near_misses;
         self
+    }
+
+    /// The gateway's own `advice`, behind whatever hint the server gave.
+    pub(crate) fn with_advice(mut self, advice: &str, role: &str) -> Self {
+        if !advice.is_empty() {
+            let advice = redact_role(advice, role, MAX_ADVICE_CHARS);
+            self.hint = Some(match self.hint {
+                Some(hint) => format!("{hint} {advice}"),
+                None => advice,
+            });
+        }
+        self
+    }
+
+    /// `routine` is the server function that raised the error, never shown.
+    pub(crate) fn with_raised_by(mut self, routine: Option<&str>) -> Self {
+        self.raised_by = RaisedBy::routine(routine);
+        self
+    }
+
+    pub(crate) fn raised_by(&self) -> RaisedBy {
+        self.raised_by
     }
 
     /// Move [`Self::position`] back by `chars`: the statement the target saw
@@ -102,16 +151,19 @@ impl DbRejection {
     }
 
     /// The server's hint, only when it is a parser or catalog hint (SQLSTATE
-    /// class `42`, raised at a position in the caller's statement), with the
-    /// role redacted. Never `DETAIL`.
+    /// class `42`, raised at a position in the caller's statement), and after
+    /// it what the catalog says of the names around that position: a table's
+    /// columns, a column's type, an enum's labels. The role redacted; never
+    /// `DETAIL`, never a value from a row.
     pub fn hint(&self) -> Option<&str> {
         self.hint.as_deref()
     }
 
-    /// For an [`RejectionKind::UndefinedObject`]: up to five existing table
-    /// or column names close to the one the caller typed, from the catalog
-    /// the read role can see, closest first. Empty when none is close or the
-    /// lookup did not finish in time.
+    /// Up to five names to use instead, as SQL would spell them, best first,
+    /// from the catalog the read role can see: tables or columns close to an
+    /// undefined one, the columns an ambiguous name could mean, the
+    /// signatures of a function called with other arguments. Empty when none
+    /// is close or the lookup did not finish in time.
     pub fn near_misses(&self) -> &[String] {
         &self.near_misses
     }
@@ -123,15 +175,16 @@ impl DbRejection {
             // `13`: Mongo's `Unauthorized`. Numeric, so it collides with
             // neither five-character SQLSTATEs nor upper-case Redis codes.
             "42501" | "25006" | "NOPERM" | "13" => RejectionKind::PermissionDenied,
-            "42P01" | "42703" => RejectionKind::UndefinedObject,
+            // `26`: Mongo's `NamespaceNotFound`.
+            "42P01" | "42703" | "26" => RejectionKind::UndefinedObject,
             _ => RejectionKind::Other,
         }
     }
 }
 
-/// `text` with every quoted occurrence of `role` replaced, cut to
-/// [`MAX_MESSAGE_CHARS`].
-fn redact_role(text: &str, role: &str) -> String {
+/// `text` with every quoted occurrence of `role` replaced, cut to `max`
+/// characters.
+fn redact_role(text: &str, role: &str, max: usize) -> String {
     let quoted_role = format!("\"{role}\"");
     // Repeat until none is left: a single `replace` pass skips an occurrence
     // that shares its opening quote with the previous one (`"app"app"`). Ends:
@@ -140,7 +193,7 @@ fn redact_role(text: &str, role: &str) -> String {
     while redacted.contains(&quoted_role) {
         redacted = redacted.replace(&quoted_role, ROLE_PLACEHOLDER);
     }
-    redacted.chars().take(MAX_MESSAGE_CHARS).collect()
+    redacted.chars().take(max).collect()
 }
 
 impl fmt::Display for DbRejection {
@@ -195,6 +248,17 @@ mod tests {
         assert_eq!(r.hint(), Some(r#"grant it to "<role>""#));
         assert_eq!(r.position(), Some(8));
         assert_eq!(r.behind_prefix(9).position(), None);
+    }
+
+    #[test]
+    fn advice_follows_the_servers_hint_with_the_role_redacted() {
+        let r = DbRejection::new("42883", "m", "app").with_advice(r#"a "app""#, "app");
+        assert_eq!(r.hint(), Some(r#"a "<role>""#));
+        let r = DbRejection::new("42883", "m", "app")
+            .with_hint(Some("Cast it."), "app")
+            .with_advice("x is uuid", "app")
+            .with_advice("", "app");
+        assert_eq!(r.hint(), Some("Cast it. x is uuid"));
     }
 
     #[test]

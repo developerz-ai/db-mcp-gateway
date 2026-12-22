@@ -101,3 +101,25 @@ async fn a_straggler_slot_left_unasked_is_swept_without_further_lookups() {
 fn no_request_outlives_a_retiring_snapshot() {
     assert!(SNAPSHOT_LIFETIME > crate::transport::MCP_TIMEOUT);
 }
+
+/// Within the seconds a failed open is remembered, a missing password file
+/// must not turn into "the database is down, retry".
+#[tokio::test]
+async fn a_remembered_configuration_error_stays_one() {
+    use crate::config::ConfigFile;
+    use crate::exec::ExecError;
+
+    let config = ConfigFile::from_yaml_str(
+        "servers:\n  - name: s\n    kind: mongo\n    host: h\n    port: 1\n    tls: insecure\n    databases:\n      - { name: d, role: ro, password: \"${FILE:/nonexistent/dbmcp-test}\" }\npermissions: []\n",
+    )
+    .expect("test yaml");
+    let server = &config.servers[0];
+    let registry = AdapterRegistry::new();
+    for attempt in ["first", "remembered"] {
+        let opened = registry.get_or_open(server, &server.databases[0]).await;
+        assert!(
+            matches!(opened, Err(ExecError::PasswordUnresolved { .. })),
+            "{attempt}: {opened:?}"
+        );
+    }
+}

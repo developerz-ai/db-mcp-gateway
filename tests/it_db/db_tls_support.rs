@@ -104,6 +104,28 @@ pub fn rendered(err: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
+/// Whether `text` holds the password of `url`, as the URL writes it or as the
+/// server gets it.
+pub fn holds_password_of(text: &str, url: &str) -> bool {
+    let url = url::Url::parse(url).expect("database url");
+    let written = url.password().expect("the dev database has a password");
+    let pair = format!("p={}", written.replace('+', "%2B").replace('&', "%26"));
+    let (_, sent) = url::form_urlencoded::parse(pair.as_bytes())
+        .next()
+        .expect("one pair");
+    text.contains(written) || text.contains(sent.as_ref())
+}
+
+#[test]
+#[serial_test::parallel(world)]
+fn a_password_is_found_in_both_its_forms() {
+    let url = "postgres://u:p%40s+s%26@db.test/app";
+    for text in ["said p%40s+s%26 aloud", "said p@s+s& aloud"] {
+        assert!(holds_password_of(text, url), "{text}");
+    }
+    assert!(!holds_password_of("said p@s s& aloud", url));
+}
+
 /// A certificate authority of the test's own.
 pub struct Ca {
     name: String,

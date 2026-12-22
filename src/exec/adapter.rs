@@ -192,9 +192,11 @@ pub trait DbAdapter: Send + Sync + std::fmt::Debug {
     /// [`ExecError::Cancelled`].
     async fn cancel_request(&self, request_id: Uuid) -> Result<bool, ExecError>;
 
-    /// Whether the adapter saw the target reject its credentials. The
-    /// registry replaces a stale adapter on the next lookup, so the new one
-    /// re-resolves the password reference — rotation without a restart.
+    /// Whether the adapter saw the target reject its credentials (or, on
+    /// Redis, refused the target's certificate). The registry replaces a
+    /// stale adapter on the next lookup, so the new one re-resolves the
+    /// password reference and reads the CA file again — rotation without a
+    /// restart.
     fn is_stale(&self) -> bool;
 }
 

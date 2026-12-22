@@ -14,6 +14,7 @@
 //! [`adapter`], and every impl applies it identically.
 
 pub mod adapter;
+pub mod answer_memory;
 mod budget;
 pub mod ident;
 pub mod k8s;
@@ -25,6 +26,10 @@ pub mod redis;
 mod registry;
 mod rejection;
 pub mod sql_guard;
+pub(crate) mod weight;
+
+#[cfg(test)]
+pub(crate) mod counting_allocator;
 
 pub use self::redis::{RedisAdapter, RedisDbIndex};
 pub use adapter::{

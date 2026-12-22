@@ -5,30 +5,32 @@
 //!
 //! Two properties under test:
 //!
-//! 1. **Backend cancelled** — after the task is aborted the backend PID is no
-//!    longer in the `active` state in `pg_stat_activity`.  Without
-//!    `pg_cancel_backend` the backend would remain `active` for the full 30 s
-//!    `statement_timeout`; the cancel terminates it within milliseconds.
+//! 1. **Backend cancelled** — once the task is aborted the backend stops
+//!    running the query, long before its 30 s `statement_timeout`.
 //!
 //! 2. **Audit row** — a full `audit_dispatch` + real `PgAdapter::execute` path
 //!    that is aborted mid-query leaves `outcome = "cancelled"` in the audit log.
 //!    Both the `CancelOnDrop` (exec layer) and `CancelledAuditGuard` (dispatch
 //!    layer) must fire on the same abort.
 //!
-//! ## pg_stat_activity query notes
+//! ## What the tests wait for
 //!
 //! Each test tags its SQL with a unique `/* marker */` comment and finds its
 //! backends by that marker, so concurrent tests (and reruns) never capture
 //! each other's backends; `pid != pg_backend_pid()` keeps the monitor query,
-//! which contains the marker too, out of the match. Every wait polls
-//! `pg_stat_activity` until a deadline — no fixed sleeps.
+//! which contains the marker too, out of the match.
 //!
-//! After `pg_cancel_backend` the backend transitions from `active` →
-//! `idle in transaction (aborted)`.  We check `state = 'active'` (NOT
-//! `state != 'idle'`) so the assertion passes as soon as the cancel is
-//! delivered — the subsequent ROLLBACK is not required for the test.
+//! - **Asleep, not just active.** A read is parsed and described before it
+//!   runs, and `pg_stat_activity` shows its text as `active` during that
+//!   Parse. An abort landing there leaves no query to cancel, so the tests
+//!   wait for the backend to be inside `pg_sleep`.
+//! - **The detached work, not a delay.** The cancel and the fallback audit
+//!   write run on tracked tasks. The tests drain those, as shutdown does, and
+//!   then look.
+//! - **One deadline, from before the query started.** It ends short of the
+//!   query's own `statement_timeout`, so however slow the box is, a backend
+//!   that is free by then was cancelled.
 
-use crate::common;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,7 +41,8 @@ use crate::common::pg_target;
 use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::auth::{Identity, SessionId};
 use db_mcp_gateway::exec::{
-    Access, DEFAULT_POOL_MAX_CONNECTIONS, DbAdapter, ExecQuery, PgAdapter, PoolSizing,
+    Access, DEFAULT_POOL_MAX_CONNECTIONS, DbAdapter, ExecError, ExecQuery, ExecResult, PgAdapter,
+    PoolSizing,
 };
 use db_mcp_gateway::mcp::jsonrpc::Response;
 use db_mcp_gateway::tools::audit_dispatch::{
@@ -48,54 +51,130 @@ use db_mcp_gateway::tools::audit_dispatch::{
 use serde_json::Value;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use uuid::Uuid;
 
-/// Bound on every wait: far below the 30 s `statement_timeout`, so only a
-/// fired cancel (not the timeout) can clear a backend in time.
-const WAIT: Duration = Duration::from_secs(5);
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Counted from before a query starts, so it ends before that query's
+/// [`STATEMENT_TIMEOUT`] can.
+const CANCELLED_WITHIN: Duration = Duration::from_secs(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// `SELECT pg_sleep(30)` tagged with a fresh marker; returns `(marker, sql)`.
 fn tagged_sleep(test: &str) -> (String, String) {
     let marker = format!("{test}-{}", Uuid::new_v4().simple());
-    let sql = format!("SELECT pg_sleep(30) /* {marker} */");
+    let sql = format!(
+        "SELECT pg_sleep({}) /* {marker} */",
+        STATEMENT_TIMEOUT.as_secs()
+    );
     (marker, sql)
 }
 
-/// PIDs of `active` backends whose query carries `marker`.
-async fn active_pids(monitor: &PgPool, marker: &str) -> Vec<i32> {
+async fn monitor() -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&target_db_url())
+        .await
+        .expect("monitor connection to target DB (run `bin/dev up`)")
+}
+
+/// An adapter and the set its detached cancels run on.
+async fn adapter() -> (Arc<PgAdapter>, DetachedTasks) {
+    let cancels = DetachedTasks::new();
+    let adapter = PgAdapter::open(
+        &pg_target::server(),
+        &pg_target::database(),
+        PoolSizing::default(),
+        cancels.clone(),
+    )
+    .await
+    .expect("PgAdapter open");
+    (Arc::new(adapter), cancels)
+}
+
+/// Run `sql` through `adapter` under [`STATEMENT_TIMEOUT`].
+async fn execute(adapter: &PgAdapter, sql: &str) -> Result<ExecResult, ExecError> {
+    adapter
+        .execute(ExecQuery {
+            sql,
+            binds: &[],
+            statement_timeout_ms: Some(STATEMENT_TIMEOUT.as_millis() as u32),
+            row_limit: 1,
+            access: Access::ReadOnly,
+            dry_run: false,
+            request_id: Uuid::new_v4(),
+        })
+        .await
+}
+
+/// PIDs of `active` backends whose query carries `marker`; with `asleep`,
+/// only those inside its `pg_sleep`.
+async fn active_pids(monitor: &PgPool, marker: &str, asleep: bool) -> Vec<i32> {
+    // Which wait events YSQL reports is its own business: there, `active`
+    // has to do.
+    let asleep = asleep && !pg_target::is_yugabyte();
     sqlx::query_scalar(
         "SELECT pid FROM pg_stat_activity \
          WHERE state = 'active' AND pid != pg_backend_pid() \
-         AND position($1 in query) > 0",
+         AND position($1 in query) > 0 \
+         AND (NOT $2 OR wait_event = 'PgSleep')",
     )
     .bind(marker)
+    .bind(asleep)
     .fetch_all(monitor)
     .await
     .expect("pg_stat_activity lookup")
 }
 
-/// Poll until exactly `count` marked backends are active; returns the last
-/// observed PIDs, whatever their number, once the deadline passes.
-async fn wait_for_active(monitor: &PgPool, marker: &str, count: usize) -> Vec<i32> {
-    let deadline = tokio::time::Instant::now() + WAIT;
+/// Wait until `count` backends sleep in `marker`'s query.
+async fn await_asleep(monitor: &PgPool, marker: &str, count: usize, by: Instant) {
     loop {
-        let pids = active_pids(monitor, marker).await;
-        if pids.len() == count || tokio::time::Instant::now() >= deadline {
-            return pids;
+        let asleep = active_pids(monitor, marker, true).await;
+        if asleep.len() == count {
+            return;
         }
+        assert!(
+            Instant::now() < by,
+            "{}/{count} backends asleep in {marker}: {asleep:?}",
+            asleep.len()
+        );
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
-/// Poll until the detached `cancelled` audit write lands (or the deadline).
-async fn wait_for_audit_row(pool: &PgPool, user_sub: &str) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while common::audit::find_audit(pool, user_sub, "run_query")
+/// Drop every task's future, as a disconnect does. Aborting only asks for it,
+/// so wait until each is gone: the drop guards have run by then.
+async fn abort_all<T: std::fmt::Debug>(tasks: Vec<JoinHandle<T>>) {
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let ended = task.await;
+        assert!(
+            ended.as_ref().is_err_and(|err| err.is_cancelled()),
+            "the query ended before the abort: {ended:?}"
+        );
+    }
+}
+
+/// The dropped queries' cancels are delivered and no backend runs `marker`'s
+/// query any more, all before its `statement_timeout` could have ended it.
+async fn assert_cancelled(monitor: &PgPool, marker: &str, cancels: &DetachedTasks, by: Instant) {
+    cancels
+        .drain(by.saturating_duration_since(Instant::now()))
         .await
-        .is_none()
-        && tokio::time::Instant::now() < deadline
-    {
+        .expect("every cancel reached the server, none queued behind a stuck query");
+    loop {
+        let active = active_pids(monitor, marker, false).await;
+        if active.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < by,
+            "backends {active:?} still active after the abort: \
+             pg_cancel_backend may not have fired (CancelOnDrop wiring broken)"
+        );
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
@@ -113,63 +192,22 @@ fn test_identity(user_sub: &str) -> Identity {
 
 /// Verify that dropping a `PgAdapter::execute` future mid-query fires
 /// `pg_cancel_backend` and the backend stops actively executing.
-///
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn pg_cancel_backend_fires_when_execute_future_dropped() {
-    let monitor = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&target_db_url())
-        .await
-        .expect("monitor connection to target DB (run `bin/dev up`)");
-
-    let adapter = Arc::new(
-        PgAdapter::open(
-            &pg_target::server(),
-            &pg_target::database(),
-            PoolSizing::default(),
-            DetachedTasks::new(),
-        )
-        .await
-        .expect("PgAdapter open"),
-    );
-
-    // Spawn a long-running query with a 30 s timeout so it outlives any
-    // reasonable test run without the cancel.  CancelOnDrop (inside
-    // `run_query`) fires `pg_cancel_backend` when this task is aborted.
+    let monitor = monitor().await;
+    let (adapter, cancels) = adapter().await;
     let (marker, sql) = tagged_sleep("drop-cancel");
-    let adapter_task = adapter.clone();
-    let task = tokio::spawn(async move {
-        adapter_task
-            .execute(ExecQuery {
-                sql: &sql,
-                binds: &[],
-                statement_timeout_ms: Some(30_000),
-                row_limit: 1,
-                access: Access::ReadOnly,
-                dry_run: false,
-                request_id: Uuid::new_v4(),
-            })
-            .await
-    });
+    let by = Instant::now() + CANCELLED_WITHIN;
+    let task = tokio::spawn(async move { execute(&adapter, &sql).await });
+    await_asleep(&monitor, &marker, 1, by).await;
 
-    assert_eq!(
-        wait_for_active(&monitor, &marker, 1).await.len(),
-        1,
-        "marked backend never became active — is the target DB up? (run `bin/dev up`)"
-    );
-
-    // Abort the task.  This drops the `PgAdapter::execute` future chain:
+    // Drops the `PgAdapter::execute` future chain:
     //   tokio::time::timeout → run_query → CancelOnDrop::drop fires
     //   → tokio::spawn(pg_cancel_backend(pid))
-    task.abort();
+    abort_all(vec![task]).await;
 
-    let still_active = wait_for_active(&monitor, &marker, 0).await;
-    assert!(
-        still_active.is_empty(),
-        "backends {still_active:?} still 'active' {WAIT:?} after task abort — \
-         pg_cancel_backend may not have fired (CancelOnDrop wiring broken)"
-    );
+    assert_cancelled(&monitor, &marker, &cancels, by).await;
 }
 
 /// Full-stack cancellation: `audit_dispatch` + real `PgAdapter::execute`
@@ -179,23 +217,8 @@ async fn pg_cancel_backend_fires_when_execute_future_dropped() {
 #[serial_test::parallel(world)]
 async fn cancelled_dispatch_cancels_pg_backend_and_writes_audit_row() {
     let state_pool = state_pool().await;
-
-    let monitor = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&target_db_url())
-        .await
-        .expect("monitor connection to target DB");
-
-    let adapter = Arc::new(
-        PgAdapter::open(
-            &pg_target::server(),
-            &pg_target::database(),
-            PoolSizing::default(),
-            DetachedTasks::new(),
-        )
-        .await
-        .expect("PgAdapter open"),
-    );
+    let monitor = monitor().await;
+    let (adapter, cancels) = adapter().await;
 
     let user = format!("cancel-rdb-{}", Uuid::new_v4().simple());
     let request_id = Value::from(Uuid::new_v4().to_string());
@@ -208,17 +231,17 @@ async fn cancelled_dispatch_cancels_pg_backend_and_writes_audit_row() {
     };
 
     let (marker, sql) = tagged_sleep("dispatch-cancel");
-    let adapter_task = adapter.clone();
     let state_pool_task = state_pool.clone();
     let user_task = user.clone();
-    let id_task = request_id.clone();
+    let sinks = Arc::new(DispatchSinks::new(&[]));
+    let sinks_task = sinks.clone();
 
     // Spawn a task running a real pg_sleep through the full
     // audit_dispatch → PgAdapter::execute stack.  When the task is aborted:
     //   - CancelledAuditGuard fires → writes outcome="cancelled" to state DB
     //   - CancelOnDrop fires        → pg_cancel_backend stops the backend
+    let by = Instant::now() + CANCELLED_WITHIN;
     let task = tokio::spawn(async move {
-        let id = id_task.clone();
         let identity = test_identity(&user_task);
         let header = AuditHeader {
             tool: "run_query",
@@ -232,21 +255,10 @@ async fn cancelled_dispatch_cancels_pg_backend_and_writes_audit_row() {
         // before it completes.  The Outcome arms are unreachable in normal
         // test execution but must compile for the type to resolve.
         let work = {
-            let id_out = id.clone();
+            let id_out = request_id.clone();
             let sql = sql.clone();
             async move {
-                let result = adapter_task
-                    .execute(ExecQuery {
-                        sql: &sql,
-                        binds: &[],
-                        statement_timeout_ms: Some(30_000),
-                        row_limit: 1,
-                        access: Access::ReadOnly,
-                        dry_run: false,
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                match result {
+                match execute(&adapter, &sql).await {
                     Ok(_) => Outcome {
                         reply: Reply::Response(Box::new(Response::result(
                             id_out,
@@ -271,37 +283,26 @@ async fn cancelled_dispatch_cancels_pg_backend_and_writes_audit_row() {
                 }
             }
         };
-        let sinks = DispatchSinks::new(&[]);
         audit_dispatch(
-            id_task,
+            request_id,
             &identity,
             &ctx,
             header,
-            sinks.store(&state_pool_task),
+            sinks_task.store(&state_pool_task),
             work,
         )
         .await
     });
+    await_asleep(&monitor, &marker, 1, by).await;
 
-    assert_eq!(
-        wait_for_active(&monitor, &marker, 1).await.len(),
-        1,
-        "marked backend should be visible in pg_stat_activity before abort"
-    );
-
-    // Abort → both CancelOnDrop and CancelledAuditGuard fire on the same drop.
-    task.abort();
+    // Both CancelOnDrop and CancelledAuditGuard fire on the same drop.
+    abort_all(vec![task]).await;
 
     // 1. DB backend must no longer be actively running the query.
-    let still_active = wait_for_active(&monitor, &marker, 0).await;
-    assert!(
-        still_active.is_empty(),
-        "backends {still_active:?} still 'active' after task abort — \
-         CancelOnDrop / pg_cancel_backend may not have fired"
-    );
+    assert_cancelled(&monitor, &marker, &cancels, by).await;
 
     // 2. Audit row must be present with outcome = "cancelled".
-    wait_for_audit_row(&state_pool, &user).await;
+    sinks.settle().await;
     let row = latest_audit(
         &state_pool,
         &user,
@@ -327,8 +328,8 @@ async fn cancelled_dispatch_cancels_pg_backend_and_writes_audit_row() {
 /// bug (#136). With the fix, `CancelOnDrop` fires on a dedicated cancel pool,
 /// so a fully-pinned query pool does NOT block the cancels. This test spawns
 /// enough hung queries to saturate the query pool, aborts them all at once,
-/// and asserts every backend transitions out of `active` well before
-/// `statement_timeout` could plausibly end them.
+/// and asserts every backend stops well before `statement_timeout` could
+/// plausibly end them.
 ///
 /// Under the pre-fix code, all N cancel spawns would `pool.acquire()` on the
 /// query pool — the exact pool whose N slots are held by the N stuck
@@ -337,91 +338,34 @@ async fn cancelled_dispatch_cancels_pg_backend_and_writes_audit_row() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn concurrent_aborts_do_not_queue_on_query_pool() {
-    let monitor = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&target_db_url())
-        .await
-        .expect("monitor connection to target DB (run `bin/dev up`)");
+    let monitor = monitor().await;
+    let (adapter, cancels) = adapter().await;
 
-    let adapter = Arc::new(
-        PgAdapter::open(
-            &pg_target::server(),
-            &pg_target::database(),
-            PoolSizing::default(),
-            DetachedTasks::new(),
-        )
-        .await
-        .expect("PgAdapter open"),
-    );
-
-    // Saturate the query pool so every slot is held by a pg_sleep. If cancels
-    // queued on this pool (the bug), none would run until statement_timeout
-    // expired. Tied to `DEFAULT_POOL_MAX_CONNECTIONS` so resizing the pool
-    // can't silently leave this test under-saturated.
+    // Tied to `DEFAULT_POOL_MAX_CONNECTIONS` so resizing the pool can't
+    // silently leave this test under-saturated.
     const HUNG_QUERIES: usize = DEFAULT_POOL_MAX_CONNECTIONS as usize;
     let (marker, sql) = tagged_sleep("pool-saturation");
-    let mut tasks = Vec::with_capacity(HUNG_QUERIES);
-    for _ in 0..HUNG_QUERIES {
-        let adapter_task = adapter.clone();
-        let sql = sql.clone();
-        tasks.push(tokio::spawn(async move {
-            adapter_task
-                .execute(ExecQuery {
-                    sql: &sql,
-                    binds: &[],
-                    statement_timeout_ms: Some(30_000),
-                    row_limit: 1,
-                    access: Access::ReadOnly,
-                    dry_run: false,
-                    request_id: Uuid::new_v4(),
-                })
-                .await
-        }));
-    }
+    let by = Instant::now() + CANCELLED_WITHIN;
+    let tasks = (0..HUNG_QUERIES)
+        .map(|_| {
+            let (adapter, sql) = (adapter.clone(), sql.clone());
+            tokio::spawn(async move { execute(&adapter, &sql).await })
+        })
+        .collect();
+    // The premise: the pool is FULLY pinned before the drop.
+    await_asleep(&monitor, &marker, HUNG_QUERIES, by).await;
 
-    // Wait until all N backends are visible as `active` — the test premise
-    // is that the pool is FULLY pinned before we drop.
-    let pids = wait_for_active(&monitor, &marker, HUNG_QUERIES).await;
-    assert_eq!(
-        pids.len(),
-        HUNG_QUERIES,
-        "expected {HUNG_QUERIES} marked backends visible, saw {}: \
-         did the query pool saturate? (run `bin/dev up`)",
-        pids.len(),
-    );
+    abort_all(tasks).await;
 
-    // Abort every task simultaneously. Under the fix, each `CancelOnDrop` spawns
-    // a cancel on the *cancel* pool; under the bug, each would queue on the
-    // saturated query pool.
-    for t in &tasks {
-        t.abort();
-    }
-
-    // With the fix, cancels land within a few ticks even over a size-2
-    // cancel pool. Under the bug, none lands before statement_timeout (30 s),
-    // far past the poll deadline.
-    let still_active = wait_for_active(&monitor, &marker, 0).await;
-    assert!(
-        still_active.is_empty(),
-        "{}/{HUNG_QUERIES} backends still active {WAIT:?} after abort — cancels \
-         are queueing on the query pool (bug), or the cancel pool is undersized. \
-         active pids: {still_active:?}",
-        still_active.len(),
-    );
+    assert_cancelled(&monitor, &marker, &cancels, by).await;
 
     // Every slot was released mid-query and went back through the reset
     // hook; the pool must still serve the next caller on a clean connection.
-    let next = adapter
-        .execute(ExecQuery {
-            sql: "SELECT current_setting('application_name') AS app",
-            binds: &[],
-            statement_timeout_ms: Some(5_000),
-            row_limit: 1,
-            access: Access::ReadOnly,
-            dry_run: false,
-            request_id: Uuid::new_v4(),
-        })
-        .await
-        .expect("query pool serves the next caller after N aborted queries");
+    let next = execute(
+        &adapter,
+        "SELECT current_setting('application_name') AS app",
+    )
+    .await
+    .expect("query pool serves the next caller after N aborted queries");
     assert_eq!(next.rows.len(), 1);
 }

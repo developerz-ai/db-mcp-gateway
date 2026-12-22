@@ -12,7 +12,9 @@
 //! matters: a query big enough to need truncating is a query where draining
 //! "the rest" is the expensive part.
 //!
-//! Cancel the backend instead — the same mechanism [`super::cancel::CancelOnDrop`]
+//! A read that is all but done is let finish (`stream` reads on for a moment:
+//! `sample` asks for one row past its cap, so its statement always is). For
+//! any other, cancel the backend — the same mechanism [`super::cancel::CancelOnDrop`]
 //! uses for a client disconnect, just invoked inline. Postgres checks for a
 //! pending cancel between row-generation steps, so the backend aborts
 //! server-side in short order rather than continuing to produce rows nobody
@@ -23,7 +25,7 @@
 
 use sqlx::{Connection, PgPool, Postgres, Transaction};
 
-use super::cancel::{Backend, cancel_backend};
+use super::cancel::{BackendTag, cancel_backend};
 use super::error::is_query_canceled;
 
 /// Cancel the backend then roll back the (aborted) read transaction, waiting
@@ -41,14 +43,14 @@ use super::error::is_query_canceled;
 pub(super) async fn cancel_and_rollback(
     mut tx: Transaction<'_, Postgres>,
     cancel_pool: &PgPool,
-    backend: &Backend,
+    tag: &BackendTag,
 ) {
-    // Same log shape as `CancelOnDrop::drop` — pid is enough for the operator
-    // to find the backend; sqlx error text is not included because its
-    // Display can quote the DSN on some variants (Configuration), and the
+    // Same log shape as `CancelOnDrop::drop` — the tag is enough for the
+    // operator to find the backend; sqlx error text is not included because
+    // its Display can quote the DSN on some variants (Configuration), and the
     // request path never leaks credentials.
-    if cancel_backend(cancel_pool, backend).await.is_err() {
-        tracing::warn!(pid = backend.pid, "pg_cancel_backend on truncation failed");
+    if cancel_backend(cancel_pool, tag).await.is_err() {
+        tracing::warn!(backend = %tag, "pg_cancel_backend on truncation failed");
     }
     // The statement's end — as a rule the cancel's `57014` — is still unread.
     // The driver reads it before it sends anything else, so a `rollback` now
@@ -56,11 +58,11 @@ pub(super) async fn cancel_and_rollback(
     if let Err(err) = tx.ping().await
         && !is_query_canceled(&err)
     {
-        tracing::warn!(pid = backend.pid, "draining a truncated read failed");
+        tracing::warn!(backend = %tag, "draining a truncated read failed");
     }
     // The backend is now in an aborted-transaction state — only ROLLBACK is
     // valid on it, and this is a read-only transaction with nothing to lose.
     if tx.rollback().await.is_err() {
-        tracing::warn!(pid = backend.pid, "rollback after truncation failed");
+        tracing::warn!(backend = %tag, "rollback after truncation failed");
     }
 }

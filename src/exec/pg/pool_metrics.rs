@@ -7,6 +7,8 @@
 //! Lives beside the Postgres tiers; the other adapters reach it the way they
 //! reach `resolve_password`.
 
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::OnceLock;
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -14,6 +16,19 @@ use metrics::{gauge, histogram};
 
 /// Far inside the recorder's one-hour idle timeout.
 const SAMPLE_EVERY: Duration = Duration::from_secs(15);
+
+/// A shorter [`SAMPLE_EVERY`] for this process's pools opened from now on, so
+/// that a test need not wait the 15 s out.
+#[cfg(any(test, feature = "test-support"))]
+pub static TEST_SAMPLE_EVERY: OnceLock<Duration> = OnceLock::new();
+
+fn sample_every() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(every) = TEST_SAMPLE_EVERY.get() {
+        return *every;
+    }
+    SAMPLE_EVERY
+}
 
 /// One pool's state at a sample.
 #[derive(Debug, Clone, Copy)]
@@ -24,7 +39,7 @@ pub(crate) struct PoolSample {
     pub(crate) idle: Option<u32>,
 }
 
-/// Publish `sample(source)` every [`SAMPLE_EVERY`], the first at once, until
+/// Publish `sample(source)` every [`sample_every`], the first at once, until
 /// `source` is dropped. The sampler holds only a `Weak`, so it never keeps a
 /// pool open.
 pub(crate) fn spawn_sampler<T, F>(source: Weak<T>, sample: F)
@@ -33,7 +48,7 @@ where
     F: Fn(&T) + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(SAMPLE_EVERY);
+        let mut ticker = tokio::time::interval(sample_every());
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;

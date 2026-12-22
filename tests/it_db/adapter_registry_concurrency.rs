@@ -67,6 +67,22 @@ async fn spawn_counted_blackhole() -> (u16, Arc<AtomicUsize>) {
     (port, accepted)
 }
 
+/// A listener that hangs up on every client, so an open fails at once, and
+/// how many it has hung up on: a real attempt shows there.
+async fn spawn_hangup() -> (u16, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(client);
+        }
+    });
+    (port, attempts)
+}
+
 /// Poll `done` every 10 ms; fail naming `what` past `within`.
 async fn wait_until(what: &str, within: Duration, mut done: impl AsyncFnMut() -> bool) {
     let deadline = Instant::now() + within;
@@ -186,46 +202,40 @@ async fn opens_for_different_databases_do_not_serialize() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_failed_open_is_cached_briefly_then_retried() {
-    let config = config_for(spawn_blackhole().await, spawn_blackhole().await);
+    let (port, attempts) = spawn_hangup().await;
+    let config = config_for(port, port);
     let registry = AdapterRegistry::new();
     let (server, database) = target(&config, "first");
 
+    let began = Instant::now();
     assert!(registry.get_or_open(server, database).await.is_err());
+    let dialled = attempts.load(Ordering::SeqCst);
+    assert!(dialled > 0, "the open never reached the target");
 
-    let started = Instant::now();
     let cached = registry.get_or_open(server, database).await;
     assert!(
         matches!(cached, Err(ExecError::Unavailable)),
         "a just-failed target answers unavailable"
     );
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "the cached failure must not wait out another connect: {:?}",
-        started.elapsed()
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        dialled,
+        "the remembered failure must not dial the target again"
     );
 
-    // Poll the slot: answers stay instant while the failure is cached, and
-    // the first slow one is a real open attempted again after the TTL.
-    let cached_since = Instant::now();
-    let mut retried_after = None;
     wait_until(
         "the failed open was never retried",
         FAILED_OPEN_TTL * 3,
         async || {
-            let started = Instant::now();
             assert!(registry.get_or_open(server, database).await.is_err());
-            let retried = started.elapsed() >= POOL_ACQUIRE_TIMEOUT / 2;
-            if retried {
-                retried_after = Some(started - cached_since);
-            }
-            retried
+            attempts.load(Ordering::SeqCst) > dialled
         },
     )
     .await;
-    let retried_after = retried_after.expect("retried");
     assert!(
-        retried_after + Duration::from_millis(600) >= FAILED_OPEN_TTL,
-        "retried before the TTL: {retried_after:?}"
+        began.elapsed() >= FAILED_OPEN_TTL,
+        "retried before the TTL: {:?}",
+        began.elapsed()
     );
 }
 

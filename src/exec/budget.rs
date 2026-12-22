@@ -1,17 +1,31 @@
 //! Per-result budget: the row cap and the byte cap, charged row by row.
 //!
-//! Both adapters stop collecting the moment either runs out and flag the
-//! result `truncated`; what happens to the rest of the statement is the
-//! adapter's call (a read is cancelled, a write is drained and committed).
+//! The adapters stop collecting the moment either runs out and flag the result
+//! `truncated`; what happens to the rest of the statement is the adapter's
+//! call (a read is cancelled, a write is drained and committed). So does
+//! running out of the memory all answers share ([`AnswerMemory`]), which
+//! remembers it: whoever answers the call can then tell the two apart. The
+//! rows are kept here, so that they go the moment that happens.
+
+use std::cell::Cell;
 
 use serde_json::Value;
 
 use super::adapter::MAX_RESULT_BYTES;
+use super::answer_memory::AnswerMemory;
+use super::weight::{BUFFER_OVERHEAD, row_bytes, value_size};
 
 #[derive(Debug)]
 pub(crate) struct ResultBudget {
+    rows: Vec<Vec<Value>>,
     rows_left: usize,
     bytes_left: usize,
+    /// `None` for the gateway's own reads.
+    memory: Option<AnswerMemory>,
+    /// Held in `memory` for `rows`.
+    kept: usize,
+    /// Held in `memory` for the row being decoded.
+    reserved: Cell<usize>,
 }
 
 impl ResultBudget {
@@ -21,8 +35,12 @@ impl ResultBudget {
 
     fn with_bytes(row_limit: u32, bytes: usize) -> Self {
         Self {
+            rows: Vec::new(),
             rows_left: usize::try_from(row_limit).unwrap_or(usize::MAX),
             bytes_left: bytes,
+            memory: AnswerMemory::current(),
+            kept: 0,
+            reserved: Cell::new(0),
         }
     }
 
@@ -39,87 +57,157 @@ impl ResultBudget {
         wire_len <= self.bytes_left
     }
 
-    /// Charge `row` against the budget. `false` means it does not fit and
-    /// must not be returned; the budget is left unchanged.
-    pub(crate) fn admit(&mut self, row: &[Value]) -> bool {
+    /// Hold memory for the row being decoded, `bytes` in all so far. `false`
+    /// when there is none.
+    pub(crate) fn reserve(&self, bytes: usize) -> bool {
+        bytes <= self.reserved.get() || self.reserve_exactly(bytes)
+    }
+
+    /// Whether the row being decoded still fits, now that it weighs `size` and
+    /// takes about `held` bytes of memory.
+    pub(crate) fn fits_decoded(&self, size: usize, held: usize) -> bool {
+        // An eighth ahead: not every value of a row has to ask.
+        let room = || held <= self.reserved.get() || self.reserve_exactly(held + held / 8);
+        size <= self.bytes_left && room()
+    }
+
+    fn reserve_exactly(&self, bytes: usize) -> bool {
+        let Some(memory) = &self.memory else {
+            return true;
+        };
+        let before = self.reserved.replace(bytes);
+        let fits = match bytes.checked_sub(before) {
+            Some(more) => memory.grow(more).is_ok(),
+            None => {
+                memory.shrink(before - bytes);
+                true
+            }
+        };
+        if !fits {
+            self.reserved.set(0);
+        }
+        fits
+    }
+
+    /// Keep `row`. `false` when it does not fit: past a cap the budget is left
+    /// unchanged; without memory for it, the rows before it go too.
+    pub(crate) fn push(&mut self, row: Vec<Value>) -> bool {
         let size = row.iter().map(value_size).sum::<usize>();
         if !self.has_row_left() || size > self.bytes_left {
+            self.stop();
             return false;
         }
+        if self.memory.is_some() && !self.reserve_exactly(row_bytes(&row)) {
+            self.stop();
+            return false;
+        }
+        // Held for the row from now on, not for the one being decoded.
+        self.kept += self.reserved.take();
         self.rows_left -= 1;
         self.bytes_left -= size;
+        self.rows.push(row);
         true
+    }
+
+    /// The row being decoded is not kept. Rows that memory ran out on are no
+    /// result, and go now: to end the statement and to write the audit row
+    /// takes time, and other calls wait for their share.
+    pub(crate) fn stop(&mut self) {
+        self.reserve_exactly(0);
+        let refused = self.memory.as_ref().and_then(AnswerMemory::refused);
+        if refused.is_some() {
+            self.rows = Vec::new();
+            self.kept = 0;
+        }
+    }
+
+    /// The rows, still charged to the call.
+    pub(crate) fn into_rows(mut self) -> Vec<Vec<Value>> {
+        self.kept = 0;
+        std::mem::take(&mut self.rows)
     }
 }
 
-/// What a decoded value holds in memory: every node is a whole [`Value`]
-/// (an array of small numbers weighs several times its wire form), plus the
-/// bytes of each string and key.
-fn value_size(value: &Value) -> usize {
-    const NODE: usize = size_of::<Value>();
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => NODE,
-        Value::String(s) => NODE + s.len(),
-        Value::Array(items) => NODE + items.iter().map(value_size).sum::<usize>(),
-        Value::Object(map) => {
-            NODE + map
-                .iter()
-                .map(|(k, v)| size_of::<String>() + k.len() + value_size(v))
-                .sum::<usize>()
+impl Drop for ResultBudget {
+    /// A read that fails, or runs out of time, drops its rows here, and with
+    /// them their charge: its statement has yet to be ended and its audit row
+    /// to be written, and other calls wait for their share.
+    fn drop(&mut self) {
+        self.rows = Vec::new();
+        // A call that was refused has given everything back.
+        if let Some(memory) = &self.memory
+            && memory.refused().is_none()
+        {
+            memory.shrink(self.kept + self.reserved.get());
         }
     }
+}
+
+/// What the row being decoded has claimed so far, against what the budget has
+/// left. Weighed the way [`ResultBudget::push`] weighs the finished row, so a
+/// row that is decoded to the end is one `push` can judge. For what decodes to
+/// many times its wire size: weighed once built, the harm would be done.
+#[derive(Debug)]
+pub(crate) struct RowWeight<'b> {
+    budget: &'b ResultBudget,
+    pub(super) used: usize,
+    /// How many buffers `used` is made of, about.
+    pub(super) claims: usize,
+    pub(super) over: bool,
+}
+
+impl<'b> RowWeight<'b> {
+    pub(crate) fn new(budget: &'b ResultBudget) -> Self {
+        Self {
+            budget,
+            used: 0,
+            claims: 0,
+            over: false,
+        }
+    }
+
+    /// Claim `bytes` more in a buffer of their own; `false` once the row no
+    /// longer fits.
+    pub(super) fn charge(&mut self, bytes: usize) -> bool {
+        self.charge_buffers(bytes, 1)
+    }
+
+    /// The same for `bytes` in several buffers.
+    pub(super) fn charge_buffers(&mut self, bytes: usize, buffers: usize) -> bool {
+        self.used = self.used.saturating_add(bytes);
+        self.claims += buffers;
+        let held = self.used.saturating_add(self.claims * BUFFER_OVERHEAD);
+        self.over = !self.budget.fits_decoded(self.used, held);
+        !self.over
+    }
+
+    /// Give back what `value`, which is dropped again, had claimed.
+    pub(super) fn refund(&mut self, value: &Value) {
+        self.claims = self.claims.saturating_sub(claims_of(value));
+        self.used = self.used.saturating_sub(value_size(value));
+    }
+}
+
+/// How many claims `value` is made of: one a node and one a key.
+pub(super) fn claims_of(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 1,
+        Value::Array(items) => 1 + items.iter().map(claims_of).sum::<usize>(),
+        Value::Object(map) => 1 + map.values().map(|v| 1 + claims_of(v)).sum::<usize>(),
+    }
+}
+
+/// What `digest` makes of `rows`, which are gone then and no longer charged to
+/// the call: for a read that is a step on the way to a result.
+pub(crate) fn digested<T>(rows: Vec<Vec<Value>>, digest: impl FnOnce(Vec<Vec<Value>>) -> T) -> T {
+    let held = rows.iter().map(row_bytes).sum();
+    let made = digest(rows);
+    if let Some(memory) = AnswerMemory::current() {
+        memory.shrink(held);
+    }
+    made
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn row_cap_runs_out_first() {
-        let mut b = ResultBudget::with_bytes(2, 1_000);
-        assert!(b.admit(&[json!(1)]));
-        assert!(b.admit(&[json!(2)]));
-        assert!(!b.has_row_left());
-        assert!(!b.admit(&[json!(3)]));
-    }
-
-    #[test]
-    fn byte_cap_rejects_the_row_that_would_overflow() {
-        const NODE: usize = size_of::<Value>();
-        let mut b = ResultBudget::with_bytes(100, 2 * NODE + 30);
-        assert!(b.admit(&[json!("0123456789")])); // leaves NODE + 20
-        assert!(!b.admit(&[json!("012345678901234567890")])); // NODE + 21
-        // A smaller row still fits: the failed admit charged nothing.
-        assert!(b.admit(&[json!("01234567890123456789")])); // NODE + 20
-    }
-
-    #[test]
-    fn every_node_weighs_a_whole_value() {
-        let numbers = value_size(&json!([1, 2, 3, 4]));
-        assert_eq!(numbers, 5 * size_of::<Value>());
-    }
-
-    #[test]
-    fn a_row_past_the_budget_on_the_wire_does_not_fit() {
-        let mut b = ResultBudget::with_bytes(10, 200);
-        assert!(b.fits_wire(200));
-        assert!(!b.fits_wire(201));
-        assert!(b.admit(&[json!("0123456789")]));
-        assert!(!b.fits_wire(200));
-    }
-
-    #[test]
-    fn nested_values_are_weighed() {
-        let flat = value_size(&json!("abcd"));
-        let nested = value_size(&json!({"k": ["abcd", {"kk": "abcd"}]}));
-        assert!(nested > 2 * flat, "{nested} vs {flat}");
-    }
-
-    #[test]
-    fn zero_row_limit_admits_nothing() {
-        let mut b = ResultBudget::new(0);
-        assert!(!b.has_row_left());
-        assert!(!b.admit(&[]));
-    }
-}
+#[path = "budget_tests.rs"]
+mod tests;

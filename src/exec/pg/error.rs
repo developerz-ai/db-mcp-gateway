@@ -71,12 +71,13 @@ pub(super) fn classify(err: sqlx::Error, origin: &Origin<'_>, sql: &str) -> Exec
 /// the server's hint when [`safe_hint`] admits it. `DETAIL` is never read.
 fn rejection(sqlstate: &str, db: &dyn DatabaseError, role: &str, sql: &str) -> DbRejection {
     let position = error_position(db);
-    let hint = db
-        .try_downcast_ref::<PgDatabaseError>()
-        .and_then(PgDatabaseError::hint);
-    let message = rejection_message(sqlstate, position, sql);
+    let server = db.try_downcast_ref::<PgDatabaseError>();
+    let hint = server.and_then(PgDatabaseError::hint);
+    let raised_by = server.and_then(PgDatabaseError::routine);
+    let message = rejection_message(sqlstate, raised_by, position, sql);
     DbRejection::new(sqlstate, &message, role)
         .with_position(position)
+        .with_raised_by(raised_by)
         .with_hint(safe_hint(sqlstate, position, sql, hint), role)
 }
 

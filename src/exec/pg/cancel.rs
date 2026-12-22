@@ -7,28 +7,33 @@
 //! sqlx `Transaction` does NOT stop the query already running on the
 //! Postgres backend — it only closes the client socket. The backend keeps
 //! executing until it finishes or hits `statement_timeout`, pinning a pool
-//! connection for up to the full timeout after the client is gone. So we
-//! capture the backend up front and, on drop, cancel it over the **cancel
-//! pool** — a pool that is deliberately separate from the query pool. Using
-//! the query pool would have `execute` queue on `acquire()` behind the very
-//! connections the cancels are trying to free (see
-//! [`super::cancel_pool`]).
+//! connection for up to the full timeout after the client is gone. So on
+//! drop we cancel it over the **cancel pool** — a pool that is deliberately
+//! separate from the query pool. Using the query pool would have `execute`
+//! queue on `acquire()` behind the very connections the cancels are trying to
+//! free (see [`super::cancel_pool`]).
 //!
-//! Why the identity check: a PID alone is not an identity. A cancel that
-//! lands late — the detached drop task, or a truncation cancel racing a
+//! What it cancels is a transaction, not a PID: a PID is reused, so a cancel
+//! that lands late — the detached drop task, or a truncation cancel racing a
 //! fast commit — could hit the *next* query that pooled backend runs. Each
 //! transaction therefore sets `application_name` to a fresh [`BackendTag`]
-//! (`SET LOCAL`, so it reverts at commit), and the cancel only fires while
-//! that backend still carries the tag. The tag also names the gateway
-//! request the transaction runs for, which is what `db_activity` reports and
-//! `cancel_request` matches on.
+//! (`SET LOCAL`, so it reverts at commit), and the cancel looks its backend up
+//! by that tag, on the target: asking for the PID first would cost every call
+//! a round trip and add nothing the tag does not say. The tag also names the
+//! gateway request the transaction runs for, which is what `db_activity`
+//! reports and `cancel_request` matches on.
 
 use std::fmt;
+use std::time::Duration;
 
 use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
 use crate::audit::drain::DetachedTasks;
+
+/// Bound on one cancel over a connection already open: a link that died
+/// silently must not keep a cancel from the next one.
+const CANCEL_ATTEMPT: Duration = Duration::from_secs(2);
 
 /// Every tag of one request starts with this. It is a UUID, so it renders as
 /// `dbmcp-<32 lowercase hex digits>-` and nothing else: no quote, no `LIKE`
@@ -78,49 +83,56 @@ impl fmt::Display for BackendTag {
     }
 }
 
-/// One running query's backend: its PID and the tag its transaction set.
-#[derive(Debug, Clone)]
-pub(super) struct Backend {
-    pub(super) pid: i32,
-    pub(super) tag: BackendTag,
-}
-
-/// Cancel `backend` if it is still running the tagged transaction. Not
-/// matching (the backend moved on, or is gone) is success: there is nothing
-/// left to cancel. Errors are the caller's to log — never with `Display`.
+/// Cancel the transaction tagged `tag` if a backend still runs it. Finding
+/// none (it moved on, or is gone) is success: there is nothing left to
+/// cancel. Errors are the caller's to log — never with `Display`.
 ///
 /// A simple query, because it runs outside a transaction: a transaction-mode
 /// pooler may send a `Parse` and the `Bind` after it to two backends, and
 /// the `Bind` would then run whatever another caller last parsed there.
 /// `pg_stat_activity` shows the caller's own backends in full, and the
 /// cancel pool connects as the same role.
+///
+/// An idle connection is not pinged first, the cancel itself finds out
+/// whether it still works: signalling twice is harmless, a round trip more
+/// on a statement that should have stopped is not.
 pub(super) async fn cancel_backend(
     cancel_pool: &PgPool,
-    backend: &Backend,
+    tag: &BackendTag,
 ) -> Result<(), sqlx::Error> {
     let sql = format!(
-        "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
-         WHERE pid = {} AND application_name = '{}'",
-        backend.pid, backend.tag
+        "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = '{tag}'"
     );
-    cancel_pool
-        .execute(sqlx::AssertSqlSafe(sql))
-        .await
-        .map(|_| ())
+    while let Some(mut idle) = cancel_pool.try_acquire() {
+        let cancel = idle.execute(sqlx::AssertSqlSafe(sql.clone()));
+        if let Ok(Ok(_)) = tokio::time::timeout(CANCEL_ATTEMPT, cancel).await {
+            return Ok(());
+        }
+        drop(idle.detach());
+    }
+    let mut conn = cancel_pool.acquire().await?;
+    let cancel = conn.execute(sqlx::AssertSqlSafe(sql));
+    match tokio::time::timeout(CANCEL_ATTEMPT, cancel).await {
+        Ok(cancelled) => cancelled.map(|_| ()),
+        Err(_elapsed) => {
+            drop(conn.detach());
+            Err(sqlx::Error::PoolTimedOut)
+        }
+    }
 }
 
 pub(super) struct CancelOnDrop {
     /// `Some` while armed: the cancel pool (never the main query pool) and
-    /// the backend to cancel.
-    armed: Option<(PgPool, Backend)>,
+    /// the transaction to cancel.
+    armed: Option<(PgPool, BackendTag)>,
     /// Where the detached cancel runs, so shutdown waits for it.
     detached: DetachedTasks,
 }
 
 impl CancelOnDrop {
-    pub(super) fn armed(cancel_pool: PgPool, backend: Backend, detached: DetachedTasks) -> Self {
+    pub(super) fn armed(cancel_pool: PgPool, tag: BackendTag, detached: DetachedTasks) -> Self {
         Self {
-            armed: Some((cancel_pool, backend)),
+            armed: Some((cancel_pool, tag)),
             detached,
         }
     }
@@ -132,17 +144,17 @@ impl CancelOnDrop {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        let Some((pool, backend)) = self.armed.take() else {
+        let Some((pool, tag)) = self.armed.take() else {
             return;
         };
         // Detached: the parent future is being dropped, so we can't await the
-        // cancel inline. The task outlives this Drop, runs on a fresh
-        // connection, and is tracked so a shutdown drain waits for it. No
-        // error Display in the log — this is the request path, and `pid`
-        // alone tells the operator which backend failed to cancel.
+        // cancel inline. The task outlives this Drop, runs on a connection of
+        // the cancel pool, and is tracked so a shutdown drain waits for it. No
+        // error Display in the log — this is the request path, and the tag is
+        // what the backend shows in `pg_stat_activity`.
         self.detached.spawn(async move {
-            if cancel_backend(&pool, &backend).await.is_err() {
-                tracing::warn!(pid = backend.pid, "pg_cancel_backend on drop failed");
+            if cancel_backend(&pool, &tag).await.is_err() {
+                tracing::warn!(backend = %tag, "pg_cancel_backend on drop failed");
             }
         });
     }

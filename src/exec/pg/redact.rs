@@ -67,6 +67,46 @@ const BY_SQLSTATE: &[(&str, &str)] = &[
     ("P0004", "assertion failed in a database function"),
 ];
 
+/// Wording where one SQLSTATE covers unlike mistakes, told apart by the server
+/// function that raised it (the start of its name): the message is localised,
+/// the function is not. An unlisted one keeps its SQLSTATE's wording.
+const BY_ROUTINE: &[(&str, &str, &str)] = &[
+    ("22P02", "enum_in", "not a value of the enum type"),
+    (
+        "22P02",
+        "pg_strtoint",
+        "invalid input syntax for an integer",
+    ),
+    (
+        "22P02",
+        "string_to_uuid",
+        "invalid input syntax for type uuid",
+    ),
+    ("22P02", "boolin", "invalid input syntax for type boolean"),
+    ("22P02", "json", "invalid input syntax for type json"),
+    (
+        "22P02",
+        "float",
+        "invalid input syntax for a floating-point number",
+    ),
+    (
+        "42803",
+        "check_agg",
+        "an aggregate cannot stand here (in WHERE, ON or GROUP BY, or inside another); \
+         HAVING filters groups",
+    ),
+    (
+        "42883",
+        "op_error",
+        "operator does not exist for these types",
+    ),
+    (
+        "42P01",
+        "errorMissingRTE",
+        "missing FROM-clause entry for the table of",
+    ),
+];
+
 /// Wording for a SQLSTATE class (its first two characters).
 const BY_CLASS: &[(&str, &str)] = &[
     ("22", "data exception"),
@@ -85,24 +125,39 @@ const UNKNOWN: &str = "statement rejected by the database";
 /// Longest name kept; a longer one is not named at all.
 const MAX_NAME_CHARS: usize = 128;
 
-fn wording(sqlstate: &str) -> &'static str {
+fn wording(sqlstate: &str, raised_by: Option<&str>) -> &'static str {
+    let by_routine = raised_by.and_then(|routine| {
+        BY_ROUTINE
+            .iter()
+            .find(|(state, start, _)| *state == sqlstate && routine.starts_with(start))
+            .map(|(_, _, text)| *text)
+    });
     let lookup = |table: &[(&str, &'static str)], key: &str| {
         table.iter().find(|(k, _)| *k == key).map(|(_, text)| *text)
     };
-    lookup(BY_SQLSTATE, sqlstate)
+    by_routine
+        .or_else(|| lookup(BY_SQLSTATE, sqlstate))
         .or_else(|| lookup(BY_CLASS, sqlstate.get(..2).unwrap_or(sqlstate)))
         .unwrap_or(UNKNOWN)
 }
 
-/// The message for `sqlstate`: the gateway's wording, then — for a parse or
-/// analysis diagnostic only — the identifier `sql` holds at `position`, the
-/// server's 1-based character offset into it: `relation does not exist:
-/// Usres`.
-pub(super) fn rejection_message(sqlstate: &str, position: Option<usize>, sql: &str) -> String {
-    let text = wording(sqlstate);
+/// The message for `sqlstate`, raised by the server function `raised_by`: the
+/// gateway's wording, then — for a parse or analysis diagnostic only — the
+/// identifier or operator `sql` holds at `position`, the server's 1-based
+/// character offset into it: `relation does not exist: Usres`.
+pub(super) fn rejection_message(
+    sqlstate: &str,
+    raised_by: Option<&str>,
+    position: Option<usize>,
+    sql: &str,
+) -> String {
+    let text = wording(sqlstate, raised_by);
     let name = position
         .filter(|_| is_parser_diagnostic(sqlstate))
-        .and_then(|at| name_at(sqlstate, sql, at));
+        .and_then(|at| match raised_by {
+            Some("op_error") => name_at(sqlstate, sql, at).or_else(|| operator_at(sql, at)),
+            _ => name_at(sqlstate, sql, at),
+        });
     match name {
         Some(name) => format!("{text}: {name}"),
         None => text.to_string(),
@@ -149,6 +204,15 @@ pub(super) fn safe_hint<'h>(
     let at = position.filter(|_| is_parser_diagnostic(sqlstate))?;
     let on_cast = identifier_at(sql, at).is_some_and(|(name, after)| is_cast(name, after));
     if on_cast { None } else { hint }
+}
+
+/// The operator starting at the 1-based character `position`.
+fn operator_at(sql: &str, position: usize) -> Option<&str> {
+    let (start, _) = sql.char_indices().nth(position.checked_sub(1)?)?;
+    let rest = &sql[start..];
+    let symbol = |c: char| "+-*/<>=~!@#%^&|`?".contains(c);
+    let len = rest.find(|c| !symbol(c)).unwrap_or(rest.len());
+    (len > 0).then(|| &rest[..len])
 }
 
 /// The (possibly qualified) identifier starting at the 1-based character

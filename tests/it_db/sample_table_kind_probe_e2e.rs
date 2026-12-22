@@ -78,6 +78,9 @@ async fn sample(gateway: &LoggedInGateway, server: &str, table: &str) -> (Value,
         body.as_object_mut().map(|b| b.remove("request_id"));
         response["result"]["content"][0]["text"] = body;
     }
+    if let Some(data) = response["error"]["data"].as_object_mut() {
+        data.remove("request_id");
+    }
     let row = latest_audit(&gateway.state_db, &gateway.user_sub, TOOL, table).await;
     assert_eq!(row.server.as_deref(), Some(server), "{table}");
     (

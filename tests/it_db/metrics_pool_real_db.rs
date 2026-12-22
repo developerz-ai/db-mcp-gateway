@@ -9,15 +9,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use db_mcp_gateway::exec::pg::TEST_SAMPLE_EVERY;
 use db_mcp_gateway::exec::{Access, DEFAULT_POOL_MAX_CONNECTIONS, DbAdapter, ExecQuery};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use uuid::Uuid;
 
 use crate::common::pg_target;
 
-/// One sampler period (15 s) plus margin: the in-use gauge moves on the
-/// sample after the queries start.
-const SAMPLE_DEADLINE: Duration = Duration::from_secs(25);
+/// The sampler's period here, 15 s in production.
+const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+/// The in-use gauge moves on the sample after the queries start.
+const SAMPLE_DEADLINE: Duration = Duration::from_secs(10);
 const BUSY_QUERIES: usize = 2;
 
 fn sample(body: &str, series: &str) -> Option<f64> {
@@ -33,6 +35,7 @@ async fn pool_gauges_track_connections_in_use_under_load() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let _local = metrics::set_default_local_recorder(&recorder);
+    TEST_SAMPLE_EVERY.get_or_init(|| SAMPLE_EVERY);
     let adapter = Arc::new(pg_target::adapter().await);
     let db = format!(
         "{}/{}",
@@ -73,25 +76,31 @@ async fn pool_gauges_track_connections_in_use_under_load() {
         })
         .collect();
 
+    // A connection being opened is in use before its acquire is over, so the
+    // two series get there in turn.
+    let series = [
+        format!("pool_connections_in_use{labels}"),
+        format!("pool_acquire_wait_seconds_count{labels}"),
+    ];
     let deadline = tokio::time::Instant::now() + SAMPLE_DEADLINE;
-    let in_use = loop {
+    let (seen, body) = loop {
         let body = handle.render();
-        let in_use = sample(&body, &format!("pool_connections_in_use{labels}"));
-        if in_use >= Some(BUSY_QUERIES as f64) || tokio::time::Instant::now() >= deadline {
-            break (in_use, body);
+        let seen = series.each_ref().map(|series| sample(&body, series));
+        let all = seen.iter().all(|value| *value >= Some(BUSY_QUERIES as f64));
+        if all || tokio::time::Instant::now() >= deadline {
+            break (seen, body);
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
     for task in busy {
         task.abort();
     }
-    let (in_use, body) = in_use;
+    let [in_use, acquires] = seen;
     assert_eq!(
         in_use,
         Some(BUSY_QUERIES as f64),
         "in-use gauge never showed the busy queries:\n{body}"
     );
-    let acquires = sample(&body, &format!("pool_acquire_wait_seconds_count{labels}"));
     assert!(
         acquires >= Some(BUSY_QUERIES as f64),
         "acquires not recorded:\n{body}"

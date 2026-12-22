@@ -14,3 +14,7 @@ pub mod scrub;
 pub mod state;
 pub mod tools;
 pub mod transport;
+
+#[cfg(test)]
+#[path = "../tests/common/log_capture.rs"]
+mod log_capture;

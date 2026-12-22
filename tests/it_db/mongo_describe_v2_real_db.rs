@@ -236,10 +236,11 @@ async fn a_malformed_payload_says_where_it_broke() {
     let ExecError::Forbidden(reason) = err else {
         panic!("expected the rejector's refusal, got {err:?}");
     };
-    assert_eq!(
-        reason,
-        "mongo command is not valid JSON at line 2, column 20"
+    assert!(
+        reason.starts_with("mongo command is not valid JSON at line 2, column 20"),
+        "{reason}"
     );
+    assert!(!reason.contains("ssn"), "{reason}");
 }
 
 const YAML: &str = r#"

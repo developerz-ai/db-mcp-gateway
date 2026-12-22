@@ -1,0 +1,262 @@
+//! What answers hold in memory, counted for each call that has an account: the
+//! adapters charge their rows here, and a charge past the budget is refused.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use super::adapter::MAX_RESULT_BYTES;
+
+const MIB: usize = 1024 * 1024;
+
+/// The size of a budget nobody sized.
+pub const DEFAULT_ANSWER_MEMORY_BYTES: usize = 96 * MIB;
+
+/// What a gateway needs beside answers and rows: the SQL guard's two threads,
+/// each parsing the costliest statement (229), and itself at rest (40).
+pub const BESIDE_ANSWERS_BYTES: usize = (229 + 40) * MIB;
+
+/// The most one call is charged: the rows, or the text made of them, and the
+/// text around them. A call that holds more (tiny values, which take up to
+/// twice what the result cap counts) is charged this much, or it could never
+/// be answered at all.
+const LARGEST_ANSWER_BYTES: usize = MAX_RESULT_BYTES + 8 * MIB;
+
+/// The least that lets a caller with nothing else in flight have any answer:
+/// each may take half ([`AnswerBudget::share`]).
+pub const MIN_ANSWER_MEMORY_BYTES: usize = 2 * LARGEST_ANSWER_BYTES;
+
+/// What every call may hold uncounted. The concurrency cap bounds these to
+/// 32 MiB in all, far less in practice, and ordinary answers stay possible
+/// whoever fills the rest.
+const UNCOUNTED_BYTES: usize = 64 * 1024;
+
+/// The most of one answer that has been handed to its connection and not yet
+/// been written: copies, beside what is left of the answer itself.
+pub const SENT_AHEAD_BYTES: usize = 256 * 1024;
+
+#[derive(Debug)]
+struct Pool {
+    taken: AtomicUsize,
+    cap: usize,
+}
+
+impl Pool {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            taken: AtomicUsize::new(0),
+            cap,
+        })
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        let mut taken = self.taken.load(Ordering::Acquire);
+        while let Some(sum) = taken.checked_add(bytes).filter(|sum| *sum <= self.cap) {
+            match self
+                .taken
+                .compare_exchange_weak(taken, sum, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(now) => taken = now,
+            }
+        }
+        false
+    }
+
+    fn give_back(&self, bytes: usize) {
+        self.taken.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+/// The process's budget; a clone is the same one.
+#[derive(Debug, Clone)]
+pub struct AnswerBudget(Arc<Pool>);
+
+/// One caller's share of it.
+#[derive(Debug, Clone)]
+pub struct AnswerShare(Arc<Pool>);
+
+impl AnswerBudget {
+    pub fn new(bytes: usize) -> Self {
+        Self(Pool::new(bytes))
+    }
+
+    /// Half of the budget.
+    pub fn share(&self) -> AnswerShare {
+        AnswerShare(Pool::new(self.0.cap / 2))
+    }
+
+    /// The account of one call by the caller `share` belongs to.
+    pub fn call(&self, share: &AnswerShare) -> AnswerMemory {
+        AnswerMemory(Arc::new(Account {
+            process: self.0.clone(),
+            caller: share.0.clone(),
+            held: AtomicUsize::new(0),
+            full: OnceLock::new(),
+        }))
+    }
+}
+
+/// Which budget had no room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Full {
+    Caller,
+    Process,
+}
+
+/// What one call holds. Given back with the last clone, which goes with the
+/// answer to the client.
+#[derive(Debug, Clone)]
+pub struct AnswerMemory(Arc<Account>);
+
+/// A call collects, renders and sends one step after the other, so `held` has
+/// one writer at a time.
+#[derive(Debug)]
+struct Account {
+    process: Arc<Pool>,
+    caller: Arc<Pool>,
+    held: AtomicUsize,
+    full: OnceLock<Full>,
+}
+
+tokio::task_local! {
+    static CALL: AnswerMemory;
+}
+
+impl AnswerMemory {
+    /// Charge what `call` collects and answers to this account.
+    pub async fn scope<F: Future>(self, call: F) -> F::Output {
+        CALL.scope(self, call).await
+    }
+
+    /// The account of the call being served. `None` outside one: the
+    /// gateway's own work is not counted.
+    pub fn current() -> Option<Self> {
+        CALL.try_with(Self::clone).ok()
+    }
+
+    /// Hold `bytes` more.
+    pub(super) fn grow(&self, bytes: usize) -> Result<(), Full> {
+        self.hold(self.held().saturating_add(bytes))
+    }
+
+    /// Hold `bytes` less.
+    pub(super) fn shrink(&self, bytes: usize) {
+        // Never refused: it takes nothing.
+        let _ = self.hold(self.held().saturating_sub(bytes));
+    }
+
+    /// Hold `bytes` in all from now on. Refused, it holds nothing any more, so
+    /// that calls refusing each other do not all fail: whoever asked drops
+    /// what it has. The refusal is remembered.
+    pub fn hold(&self, bytes: usize) -> Result<(), Full> {
+        let before = counted(self.held());
+        let after = counted(bytes);
+        if let Some(more) = after.checked_sub(before) {
+            if let Err(full) = self.take(more) {
+                self.0.held.store(0, Ordering::Release);
+                self.give_back(before);
+                let _ = self.0.full.set(full);
+                return Err(full);
+            }
+        } else {
+            self.give_back(before - after);
+        }
+        self.0.held.store(bytes, Ordering::Release);
+        Ok(())
+    }
+
+    /// Hold `bytes` in all, or what is held already if that is more.
+    pub fn at_least(&self, bytes: usize) -> Result<(), Full> {
+        self.hold(bytes.max(self.held()))
+    }
+
+    /// The answer is on its way to the client: `left` bytes of it are still
+    /// here, beside the frames handed over. Those are paid for until this
+    /// account is dropped, which is when the last of them is gone.
+    pub fn sending(&self, left: usize) {
+        // Never refused: no more than is held.
+        let _ = self.hold(left.max(UNCOUNTED_BYTES + 1).min(self.held()));
+    }
+
+    /// Whether anything this call wanted to hold was refused: what it has
+    /// collected is then not its whole result.
+    pub fn refused(&self) -> Option<Full> {
+        self.0.full.get().copied()
+    }
+
+    pub(super) fn held(&self) -> usize {
+        self.0.held.load(Ordering::Acquire)
+    }
+
+    fn take(&self, bytes: usize) -> Result<(), Full> {
+        if !self.0.caller.take(bytes) {
+            return Err(Full::Caller);
+        }
+        if !self.0.process.take(bytes) {
+            self.0.caller.give_back(bytes);
+            return Err(Full::Process);
+        }
+        Ok(())
+    }
+
+    fn give_back(&self, bytes: usize) {
+        self.0.process.give_back(bytes);
+        self.0.caller.give_back(bytes);
+    }
+}
+
+/// What a call that holds `bytes` is charged: past what is free, also for the
+/// frames its answer will be sent in.
+fn counted(bytes: usize) -> usize {
+    if bytes <= UNCOUNTED_BYTES {
+        return 0;
+    }
+    bytes
+        .saturating_add(SENT_AHEAD_BYTES)
+        .min(LARGEST_ANSWER_BYTES)
+        - UNCOUNTED_BYTES
+}
+
+/// What the call being served held before it read something: where it goes back
+/// to once that is dropped, or cut down.
+#[derive(Debug)]
+pub struct Checkpoint(Option<(AnswerMemory, usize)>);
+
+impl Checkpoint {
+    pub fn here() -> Self {
+        Self(AnswerMemory::current().map(|memory| {
+            let held = memory.held();
+            (memory, held)
+        }))
+    }
+
+    /// Of all that was read since, `kept` bytes are left.
+    pub fn keep(&self, kept: usize) -> Result<(), Full> {
+        match &self.0 {
+            // A call that was refused has given everything back.
+            Some((memory, held)) if memory.refused().is_none() => {
+                memory.hold(held.saturating_add(kept))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// All that was read since is gone.
+    pub fn restore(&self) {
+        // Never refused: it was held before.
+        let _ = self.keep(0);
+    }
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        let held = counted(*self.held.get_mut());
+        self.process.give_back(held);
+        self.caller.give_back(held);
+    }
+}
+
+#[cfg(test)]
+#[path = "answer_memory_tests.rs"]
+mod tests;

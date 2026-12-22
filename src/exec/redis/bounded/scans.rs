@@ -7,11 +7,14 @@ use redis::aio::MultiplexedConnection;
 use redis::{RedisError, Value as Reply};
 
 use super::super::rejector::MAX_SCAN_COUNT;
-use super::{BoundError, Fetched, byte_budget};
+use super::ranges::UNWEIGHED;
+use super::{BoundError, Fetched, affordable, byte_budget, weight};
 
-/// `HGETALL`/`HKEYS`/`HVALS`/`SMEMBERS` as an `HSCAN`/`SSCAN` loop (`COUNT`
-/// [`MAX_SCAN_COUNT`]) that stops once `cap` items or the byte budget are
-/// collected. The reply is laid out as the native command's would be (flat
+/// `HGETALL`/`HKEYS`/`HVALS`/`SMEMBERS` as an `HSCAN`/`SSCAN` loop that stops
+/// once `cap` items or the byte budget are collected. `COUNT` starts at
+/// [`UNWEIGHED`] and then follows the weight of what came, up to
+/// [`MAX_SCAN_COUNT`]: a thousand megabyte values never come in one page.
+/// The reply is laid out as the native command's would be (flat
 /// field/value pairs, or one element per item), so shaping is unchanged.
 /// A cursor scan may repeat an item; repeats are dropped.
 pub(super) async fn collection(
@@ -33,6 +36,7 @@ pub(super) async fn collection(
     } else {
         ("HSCAN", true)
     };
+    let mut count = cap.min(UNWEIGHED);
     let cap = usize::try_from(cap).unwrap_or(usize::MAX);
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut out: Vec<Reply> = Vec::new();
@@ -43,7 +47,7 @@ pub(super) async fn collection(
             .arg(key)
             .arg(&cursor)
             .arg("COUNT")
-            .arg(MAX_SCAN_COUNT)
+            .arg(count)
             .query_async(conn)
             .await?;
         let mut items = items.into_iter();
@@ -52,7 +56,7 @@ pub(super) async fn collection(
             if !seen.insert(identity(&item)) {
                 continue;
             }
-            bytes = bytes.saturating_add(size(&item) + value.as_ref().map_or(0, size));
+            bytes = bytes.saturating_add(weight(&item) + value.as_ref().map_or(0, weight));
             if bytes > byte_budget() {
                 return Ok(Fetched::Partial(Reply::Array(out)));
             }
@@ -69,20 +73,16 @@ pub(super) async fn collection(
             return Ok(Fetched::Reply(Reply::Array(out)));
         }
         cursor = next;
+        let seen = i64::try_from(seen.len()).unwrap_or(i64::MAX);
+        count = affordable(bytes, seen, bytes).clamp(1, MAX_SCAN_COUNT.into());
     }
 }
 
-fn identity(item: &Reply) -> Vec<u8> {
+/// What names an item: two with the same bytes are one.
+pub(super) fn identity(item: &Reply) -> Vec<u8> {
     match item {
         Reply::BulkString(bytes) => bytes.clone(),
         other => format!("{other:?}").into_bytes(),
-    }
-}
-
-fn size(item: &Reply) -> i64 {
-    match item {
-        Reply::BulkString(bytes) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
-        _ => 8,
     }
 }
 

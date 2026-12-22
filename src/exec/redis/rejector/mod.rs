@@ -12,13 +12,21 @@
 //!
 //! The `*SCAN` family is the one place the rejector rewrites the argv: its
 //! `COUNT` hint is clamped to [`MAX_SCAN_COUNT`] (and injected when absent),
-//! so one call cannot ask the server to walk an unbounded slice of the
+//! so one step cannot ask the server to walk an unbounded slice of the
 //! keyspace. Every other bound depends on the call's row limit and is
-//! applied when the command runs (`super::bounded`).
+//! applied when the command runs (`super::bounded`), from arguments this
+//! module has checked to be integers ([`integers`]).
 
 use serde_json::Value;
 
 use super::shape::Shape;
+
+mod integers;
+mod reason;
+
+pub(super) use integers::by_value;
+pub use reason::RejectReason;
+use reason::echoed_name;
 
 /// Read-only commands the gateway forwards. Upper case: the canonical form
 /// the argv's first element is matched against and sent as.
@@ -94,9 +102,6 @@ const ALLOWED_COMMANDS: &[&str] = &[
 /// caller gives none.
 pub const MAX_SCAN_COUNT: u32 = 1000;
 
-/// Longest command name echoed back in a rejection; the rest is cut.
-const MAX_ECHOED_NAME_CHARS: usize = 32;
-
 /// One accepted command: its canonical name, the arguments to send (with any
 /// gateway rewrite applied) and the result shape it answers in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,57 +109,6 @@ pub struct Command {
     pub name: &'static str,
     pub args: Vec<String>,
     pub shape: Shape,
-}
-
-/// Why a command was refused. `Display` is agent-facing; it names the
-/// command or option but never echoes an argument value.
-#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
-pub enum RejectReason {
-    #[error("redis command must be a JSON array of strings, e.g. [\"GET\",\"key\"]")]
-    Malformed,
-
-    #[error("redis command array is empty")]
-    EmptyCommand,
-
-    #[error("redis command argument {0} is not a string or number")]
-    NonStringArgument(usize),
-
-    #[error("redis command `{0}` is not in the read-only allowlist")]
-    DisallowedCommand(String),
-
-    #[error("redis command `{command}` does not allow option `{option}`")]
-    DisallowedOption {
-        command: &'static str,
-        option: String,
-    },
-
-    #[error("redis command `{command}` is missing {what}")]
-    MissingArgument {
-        command: &'static str,
-        what: &'static str,
-    },
-
-    #[error("redis command `{0}` needs COUNT to be a positive integer")]
-    InvalidCount(&'static str),
-
-    #[error("redis command `{0}` needs its count to be an integer")]
-    NonIntegerCount(&'static str),
-}
-
-impl RejectReason {
-    /// The argv itself is not well formed (as opposed to well formed but
-    /// refused by policy). The tool layer answers these `invalid_arguments`.
-    pub fn is_malformed(&self) -> bool {
-        matches!(
-            self,
-            Self::Malformed
-                | Self::EmptyCommand
-                | Self::NonStringArgument(_)
-                | Self::MissingArgument { .. }
-                | Self::InvalidCount(_)
-                | Self::NonIntegerCount(_)
-        )
-    }
 }
 
 /// Parse and police one argv. `Ok` carries the command to send — never the
@@ -177,19 +131,10 @@ pub fn validate_command(json: &str) -> Result<Command, RejectReason> {
     let name = canonical_name(&requested)
         .ok_or_else(|| RejectReason::DisallowedCommand(echoed_name(&requested)))?;
     let mut args = argv;
+    integers::check_integers(name, &args)?;
     let shape = match name {
         "SCAN" => scan_options(name, &mut args, 1, true)?,
         "SSCAN" | "HSCAN" | "ZSCAN" => scan_options(name, &mut args, 2, false)?,
-        "HRANDFIELD" | "SRANDMEMBER" | "ZRANDMEMBER" => {
-            // The executor clamps the count; it must be a number to clamp.
-            if args
-                .get(1)
-                .is_some_and(|count| count.parse::<i64>().is_err())
-            {
-                return Err(RejectReason::NonIntegerCount(name));
-            }
-            Shape::for_command(name, &args)
-        }
         _ => Shape::for_command(name, &args),
     };
     Ok(Command { name, args, shape })
@@ -200,10 +145,6 @@ fn canonical_name(requested: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|allowed| allowed.eq_ignore_ascii_case(requested))
-}
-
-fn echoed_name(requested: &str) -> String {
-    requested.chars().take(MAX_ECHOED_NAME_CHARS).collect()
 }
 
 /// Walk a `*SCAN` call's options after its `fixed` leading arguments (the

@@ -5,7 +5,8 @@ use futures::future::BoxFuture;
 use sqlx::pool::PoolConnectionMetadata;
 use sqlx::{Connection, Executor, PgConnection};
 
-use super::error::{is_feature_not_supported, log_discarded};
+use super::POOL_ACQUIRE_TIMEOUT;
+use super::error::{is_feature_not_supported, is_query_canceled, log_discarded};
 
 /// Everything a caller can leave on a session that the transaction's end
 /// does not undo. `RESET ALL` undoes session `SET`s / `set_config(…,
@@ -39,34 +40,51 @@ pub(super) fn pin_lexing(
 const UNLOCK_ALL: &str = "SELECT pg_advisory_unlock_all()";
 
 /// `after_release` hook: wipe session state before a connection serves the
-/// next caller. A failed reset discards the connection.
+/// next caller. A failed reset discards the connection, and so does one that
+/// takes longer than anybody waits for a connection: the pool counts it until
+/// then, and over a link that died silently it would never end.
 ///
 /// The driver names no statement on these connections (see `config`), so it
 /// has nothing of its own to close first. The read buffer is given back: one
 /// huge row must not stay allocated on an idle connection.
-///
-/// A server without advisory locks (YugabyteDB with the preview flag off)
-/// rejects the unlock as `feature_not_supported`; it can hold no advisory
-/// lock, so the connection is kept. The rejected statement aborted the
-/// implicit transaction the batch ran in, taking the resets with it, so
-/// they are repeated alone.
 pub(super) fn reset_on_release(
     conn: &mut PgConnection,
     _meta: PoolConnectionMetadata,
 ) -> BoxFuture<'_, Result<bool, sqlx::Error>> {
     Box::pin(async move {
         conn.shrink_buffers();
-        let with_unlock = format!("{RESET_SESSION}; {UNLOCK_ALL}");
-        let reset = match conn.execute(sqlx::AssertSqlSafe(with_unlock)).await {
-            Err(err) if is_feature_not_supported(&err) => conn.execute(RESET_SESSION).await,
-            other => other,
+        let reset = match tokio::time::timeout(POOL_ACQUIRE_TIMEOUT, reset(conn)).await {
+            Ok(reset) => reset,
+            Err(_elapsed) => Err(sqlx::Error::PoolTimedOut),
         };
         match reset {
-            Ok(_) => Ok(true),
+            Ok(()) => Ok(true),
             Err(err) => {
                 log_discarded(&err, None, "connection reset failed; discarding");
                 Ok(false)
             }
         }
     })
+}
+
+/// The reset, sent again when the first try only met the end of what came
+/// before it: a call dropped mid-statement leaves the cancel's `57014` unread,
+/// and the driver returns it without having sent the batch.
+///
+/// A server without advisory locks (YugabyteDB with the preview flag off)
+/// rejects the unlock as `feature_not_supported`; it can hold no advisory
+/// lock, so the connection is kept. The rejected statement aborted the
+/// implicit transaction the batch ran in, taking the resets with it, so
+/// they are repeated alone.
+async fn reset(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let with_unlock = format!("{RESET_SESSION}; {UNLOCK_ALL}");
+    let mut reset = conn.execute(sqlx::AssertSqlSafe(with_unlock.clone())).await;
+    if reset.as_ref().is_err_and(is_query_canceled) {
+        reset = conn.execute(sqlx::AssertSqlSafe(with_unlock)).await;
+    }
+    match reset {
+        Err(err) if is_feature_not_supported(&err) => conn.execute(RESET_SESSION).await,
+        other => other,
+    }
+    .map(|_| ())
 }

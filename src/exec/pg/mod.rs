@@ -27,14 +27,17 @@
 //! read-truncation cleanup, `decode` owns row → JSON, `error` owns
 //! `sqlx::Error` → `ExecError`, `config` owns password resolution and
 //! `PgConnectOptions` construction, `release` owns the session reset between
-//! callers, `run` owns the per-query transaction,
+//! callers, `call` owns one call from pool to answer, `run` the transaction
+//! it runs in,
 //! `stream` owns row collection against the result budget, `describe` owns
 //! what a read returns, asked before it runs, `recast` owns the text cast of
-//! columns the driver cannot take, `near_miss`
-//! owns the names offered for an undefined table or column.
+//! columns the driver cannot take, `advice` owns what a refused statement is
+//! told about the catalog: near names, signatures, types.
 //! `catalog`, `sample`, `explain` and `introspect` build the Postgres SQL
 //! behind the matching `DbAdapter` methods.
 
+mod advice;
+mod call;
 mod cancel;
 mod cancel_pool;
 mod catalog;
@@ -46,7 +49,6 @@ mod error;
 mod explain;
 mod introspect;
 mod methods;
-mod near_miss;
 pub(crate) mod pool_metrics;
 mod recast;
 mod redact;
@@ -60,22 +62,23 @@ mod truncate;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sqlx::PgPool;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::Postgres;
-use sqlx::{PgConnection, PgPool};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::audit::drain::DetachedTasks;
 use crate::config::{Database, Server};
 
-use super::adapter::{ExecError, ExecResult, TOKIO_TIMEOUT_SLACK_MS, effective_timeout_ms};
+use super::adapter::{ExecError, ExecResult};
 use super::pool_sizing::PoolSizing;
-use super::query::{ExecQuery, QueryParam};
+use super::query::ExecQuery;
 use super::sql_guard::Access;
 
+use describe::Shape;
 use error::{AcquireFailure, Origin};
-use run::{RunCtx, run_query};
+use run::Call;
 use stream::LARGE_ROW_DECODES;
 use tier::{Tier, WriteTier};
 
@@ -83,6 +86,8 @@ use tier::{Tier, WriteTier};
 // adapters (mongo::MongoAdapter::open) without exposing the config submodule.
 pub use cancel_pool::{InvalidCancelPoolSize, init_cancel_pool_size_from_env};
 pub(crate) use config::resolve_password;
+#[cfg(any(test, feature = "test-support"))]
+pub use pool_metrics::TEST_SAMPLE_EVERY;
 
 /// Bound on waiting for a pooled connection (or opening one). Spent *before*
 /// the statement budget starts: a saturated pool is `unavailable`, not a
@@ -199,50 +204,7 @@ impl PgAdapter {
         )
     }
 
-    /// Run `query` on `tier`'s query pool. The transaction mode comes from
-    /// `query.access`, not from the tier: `explain` of a write runs on the
-    /// write tier in a read-only transaction.
-    /// `params` are the caller's, bound after `query.binds`.
-    async fn run(
-        &self,
-        tier: &Tier,
-        query: &ExecQuery<'_>,
-        params: &[QueryParam],
-    ) -> Result<ExecResult, ExecError> {
-        // The caller's share of the pool first, so a caller at its share
-        // waits on itself rather than taking the connection others need.
-        let _slot = tier.callers.take(POOL_ACQUIRE_TIMEOUT).await?;
-        let mut conn = self.acquire(tier, &tier.pool, query.request_id).await?;
-        self.run_on(&mut conn, tier, query, params).await
-    }
-
-    /// Run `query` on `conn`, a connection of `tier`, under the Tokio-side
-    /// deadline.
-    async fn run_on(
-        &self,
-        conn: &mut PgConnection,
-        tier: &Tier,
-        query: &ExecQuery<'_>,
-        params: &[QueryParam],
-    ) -> Result<ExecResult, ExecError> {
-        // Belt-and-suspenders: a Tokio-side deadline so even a misapplied
-        // SET LOCAL (or a DB that ignores it) still bounds the call. Same
-        // effective value as the DB-side cap set inside `run_query`.
-        let effective_ms = effective_timeout_ms(query.statement_timeout_ms);
-        let budget = Duration::from_millis(u64::from(effective_ms) + TOKIO_TIMEOUT_SLACK_MS);
-        let ctx = RunCtx {
-            cancel_pool: &tier.cancel_pool,
-            origin: self.origin(tier, query.request_id),
-            detached: &self.detached,
-            large_rows: &self.large_rows,
-        };
-        match tokio::time::timeout(budget, run_query(conn, &ctx, query, params)).await {
-            Ok(result) => result,
-            Err(_elapsed) => Err(ExecError::Timeout),
-        }
-    }
-
-    /// A gateway-built read on the read tier: catalog, sample, statistics.
+    /// A gateway-built read of the catalog on the read tier.
     async fn run_read(
         &self,
         sql: &str,
@@ -260,7 +222,12 @@ impl PgAdapter {
             dry_run: false,
             request_id,
         };
-        self.run(&self.read, &query, &[]).await
+        let call = Call {
+            query: &query,
+            params: &[],
+            shape: Shape::Known,
+        };
+        self.run(&self.read, call).await
     }
 }
 

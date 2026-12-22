@@ -3,63 +3,21 @@
 //! the binary). Built once per process by [`shared`]; the boot calls it first
 //! and refuses to start when it cannot be built.
 
+mod benign;
+mod patterns;
+#[cfg(test)]
+mod tests;
+
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::{Map, Value};
+
+use benign::Benign;
+use patterns::SENSITIVE_JSON_KEYS;
 
 /// Sentinel substituted for every detected secret.
 pub const REDACTED: &str = "***REDACTED***";
-
-/// Bare service bearer tokens (spec 14). Matched on their prefix alone so a
-/// truncated token is redacted too.
-const SERVICE_TOKEN_PATTERN: &str = r"dbmcp_svc_[0-9A-Za-z]+";
-
-/// Compact JWS/JWT: base64url `{"…` header, payload, optional signature.
-const JWT_PATTERN: &str = r"eyJ[\w-]{4,}\.[\w-]{4,}\.[\w-]*";
-
-/// `Bearer <credential>` with or without an `Authorization:` key before it.
-const BEARER_PATTERN: &str = r"(?i)\b(bearer\s+)[\w.~+/=-]+";
-
-/// `scheme://userinfo@` — keeps the scheme, drops the userinfo. Two shapes:
-/// `user:password@` / `:password@`, where the password may itself contain `/`
-/// or `@` (the **last** `@` before whitespace, `?` or `#` delimits the host),
-/// and a username-only `token@`.
-const URL_CREDS_PATTERN: &str = r"(\w[\w.+-]*://)(?:[^\s/?#@:]*:[^\s?#]*|[^\s/?#@:]+)@";
-
-/// `key=value`, `key: value`, `"key": "value"` for credential-bearing keys.
-/// Case-insensitive; a plural key (`credentials:`) counts. The value is a double- or single-quoted string (spaces
-/// included), an auth-scheme-prefixed credential, or one whitespace-free run.
-const SECRET_PATTERN: &str = r#"(?i)((?:password|passwd|pwd|secret|token|dsn|api[_-]?key|authorization|cookie|credential|private[_-]?key)s?)(["']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*'|(?:(?:basic|bearer|digest|negotiate)\s+)?\S+)"#;
-
-/// Explicit allowlist of env names whose **values** must never reach GlitchTip
-/// (the file-header list). These keys carry hostnames or signing secrets that
-/// the other regexes miss: a userinfo-less `STATE_DB_URL=…` leaks the
-/// internal hostname, and `SESSION_SIGNING_KEY=…` matches no secret keyword.
-/// Leading `\b` is zero-width, so `MY_STATE_DB_URL` (`_`→`S` is not a word
-/// boundary) is left alone.
-const SENSITIVE_KEY_PATTERN: &str = r"(?i)\b(STATE_DB_URL|TARGET_DB_URL|PERMISSIONS_DB_DSN|OIDC_CLIENT_SECRET|SESSION_SIGNING_KEY)\s*[:=]\s*\S+";
-
-/// JSON object keys whose whole value is redacted regardless of its shape.
-/// Compared against the key lowercased with every non-alphanumeric dropped, so
-/// `api_key`, `Api-Key` and `apikey` are one entry; substring match, so
-/// `access_token`, `x-api-key` and `set-cookie` are covered.
-const SENSITIVE_JSON_KEYS: &[&str] = &[
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "token",
-    "dsn",
-    "apikey",
-    "authorization",
-    "cookie",
-    "credential",
-    "privatekey",
-    "statedburl",
-    "targetdburl",
-    "sessionsigningkey",
-];
 
 /// The scrubber could not be built. One failure mode only: a pattern that does
 /// not compile under this build's `regex` features. Names the constant so the
@@ -80,49 +38,114 @@ pub struct ScrubberError {
 /// branch on at send time.
 #[derive(Debug)]
 pub struct Scrubber {
-    service_token: Regex,
-    jwt: Regex,
-    bearer: Regex,
-    url_creds: Regex,
-    sensitive_key: Regex,
-    secret: Regex,
+    /// Applied in order; each replaces only the secret portion of its match.
+    passes: Vec<Pass>,
+}
+
+#[derive(Debug)]
+struct Pass {
+    pattern: Regex,
+    replacement: String,
+    benign: Benign,
+}
+
+impl Pass {
+    fn apply(&self, text: &str) -> String {
+        let masked = self.pattern.replace_all(text, |found: &Captures<'_>| {
+            if (self.benign)(text, found) {
+                return found[0].to_owned();
+            }
+            let mut masked = String::new();
+            found.expand(&self.replacement, &mut masked);
+            masked
+        });
+        masked.into_owned()
+    }
 }
 
 impl Scrubber {
     /// Compile every pattern. The literals are static, so the only way this
     /// fails is a build whose `regex` features do not cover what they use
     /// (`unicode-case` for `(?i)`, `unicode-perl` for `\w`/`\s`/`\b`) — a
-    /// dependency defect, surfaced at boot by [`super::init`].
+    /// dependency defect, surfaced at boot, which calls [`shared`] first.
     pub fn new() -> Result<Self, ScrubberError> {
+        let whole = REDACTED;
+        let after_1 = &format!("${{1}}{REDACTED}");
+        let after_key = &format!("${{1}}${{2}}${{3}}{REDACTED}");
+        let userinfo = &format!("${{1}}{REDACTED}@");
+        let bare = &format!("${{1}}{REDACTED}@${{3}}");
+        let env = &format!("${{1}}={REDACTED}");
+        // Self-identifying tokens go first so they are caught wherever they
+        // sit; then URL userinfo, so `dsn: postgres://u:p@h` loses `u:p` even
+        // though `dsn:` also matches a later pass; then the env-name
+        // allowlist (whole value); then secrets named by a keyword.
+        let passes: [(&'static str, &str, &str, Benign); 15] = [
+            ("BASIC", patterns::BASIC, after_1, benign::basic_word),
+            ("PEM_KEY", patterns::PEM_KEY, whole, benign::never),
+            (
+                "SERVICE_TOKEN",
+                patterns::SERVICE_TOKEN,
+                whole,
+                benign::never,
+            ),
+            ("JWT", patterns::JWT, whole, benign::never),
+            ("BEARER", patterns::BEARER, after_1, benign::never),
+            (
+                "URL_CREDS",
+                patterns::URL_CREDS,
+                userinfo,
+                benign::port_and_query,
+            ),
+            (
+                "ENCODED_URL_CREDS",
+                patterns::ENCODED_URL_CREDS,
+                userinfo,
+                benign::never,
+            ),
+            (
+                "SQL_PASSWORD",
+                patterns::SQL_PASSWORD,
+                after_1,
+                benign::never,
+            ),
+            ("SENSITIVE_KEY", patterns::SENSITIVE_KEY, env, benign::never),
+            (
+                "AUTHORIZATION",
+                patterns::AUTHORIZATION,
+                after_key,
+                benign::never,
+            ),
+            ("COOKIE", patterns::COOKIE, after_key, benign::never),
+            ("SECRET", patterns::SECRET, after_key, benign::never),
+            ("FLAG", patterns::FLAG, after_1, benign::prose),
+            ("REDIS_AUTH", patterns::REDIS_AUTH, after_1, benign::prose),
+            (
+                "BARE_CREDS",
+                patterns::BARE_CREDS,
+                bare,
+                benign::name_at_domain,
+            ),
+        ];
+        let compiled = passes
+            .into_iter()
+            .map(|(name, pattern, replacement, benign)| {
+                Ok(Pass {
+                    pattern: compile(name, pattern)?,
+                    replacement: replacement.to_owned(),
+                    benign,
+                })
+            });
         Ok(Self {
-            service_token: compile("SERVICE_TOKEN_PATTERN", SERVICE_TOKEN_PATTERN)?,
-            jwt: compile("JWT_PATTERN", JWT_PATTERN)?,
-            bearer: compile("BEARER_PATTERN", BEARER_PATTERN)?,
-            url_creds: compile("URL_CREDS_PATTERN", URL_CREDS_PATTERN)?,
-            sensitive_key: compile("SENSITIVE_KEY_PATTERN", SENSITIVE_KEY_PATTERN)?,
-            secret: compile("SECRET_PATTERN", SECRET_PATTERN)?,
+            passes: compiled.collect::<Result<_, ScrubberError>>()?,
         })
     }
 
-    /// Redact credentials in `s`.
-    ///
-    /// Self-identifying tokens go first (service tokens, JWTs, bearer values)
-    /// so they are caught wherever they sit; then URL userinfo (so
-    /// `dsn: postgres://u:p@h` loses `u:p` even though `dsn:` also matches a
-    /// later pass); then the env-name allowlist (whole value); then `key=value`
-    /// secrets by keyword. Each pass replaces only the secret *portion* — text
-    /// that matches nothing comes back byte-identical.
+    /// Redact credentials in `s`. Text that matches nothing comes back
+    /// byte-identical.
     pub fn scrub_str(&self, s: &str) -> String {
-        let s = self.service_token.replace_all(s, REDACTED);
-        let s = self.jwt.replace_all(&s, REDACTED);
-        let s = self.bearer.replace_all(&s, format!("${{1}}{REDACTED}"));
-        let s = self.url_creds.replace_all(&s, format!("${{1}}{REDACTED}@"));
-        let s = self
-            .sensitive_key
-            .replace_all(&s, format!("${{1}}={REDACTED}"));
-        self.secret
-            .replace_all(&s, format!("${{1}}${{2}}{REDACTED}"))
-            .into_owned()
+        self.passes
+            .iter()
+            .fold(s.to_owned(), |text, pass| pass.apply(&text))
     }
 
     /// Redact a JSON tree: the whole value under a sensitive key, every other
@@ -157,9 +180,10 @@ fn is_sensitive_key(key: &str) -> bool {
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    SENSITIVE_JSON_KEYS
-        .iter()
-        .any(|needle| normalized.contains(needle))
+    normalized == "pass"
+        || SENSITIVE_JSON_KEYS
+            .iter()
+            .any(|needle| normalized.contains(needle))
 }
 
 /// Replace every string and number beneath `value` with the sentinel. The

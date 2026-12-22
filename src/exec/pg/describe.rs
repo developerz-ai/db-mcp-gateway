@@ -5,7 +5,8 @@
 //! (see `config`): nothing outlives the call for a pooler to hand to another
 //! caller. Running it parses it again: one round trip and one Parse more
 //! than without this, and one catalog lookup per connection and newly seen
-//! table. The run takes nothing from the described statement but the choice
+//! table. A statement the gateway built is not asked about ([`Shape::Known`]).
+//! The run takes nothing from the described statement but the choice
 //! of text, so whatever the driver sends in between cannot disturb it.
 //!
 //! The description decides whether a column the driver cannot take needs
@@ -23,10 +24,22 @@ use super::error::{Origin, classify};
 use super::recast;
 use super::stream::bound_types;
 
+/// What is known of a read's columns before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shape {
+    /// The caller chose them: described first.
+    Asked,
+    /// A statement the gateway built over the catalog, or `EXPLAIN`: only
+    /// types the driver takes, none of them `money`. It just runs.
+    Known,
+}
+
 /// The statement a read runs and what it returns.
 pub(super) struct Described {
     /// The text-cast wrapper to run instead of the caller's statement.
     pub(super) recast: Option<String>,
+    /// Whether a column holds `money`, whose scale is the session's.
+    pub(super) money: bool,
     pub(super) columns: Vec<String>,
     /// The server's type name per column (`int4`, `text`, …).
     pub(super) column_types: Vec<String>,
@@ -124,6 +137,10 @@ async fn prepare(
 }
 
 fn described(recast: Option<String>, statement: &PgStatement) -> Described {
+    let money = statement
+        .columns()
+        .iter()
+        .any(|c| ColumnDecoder::for_type(c.type_info(), 0).reads_money());
     let (columns, column_types) = statement
         .columns()
         .iter()
@@ -131,6 +148,7 @@ fn described(recast: Option<String>, statement: &PgStatement) -> Described {
         .unzip();
     Described {
         recast,
+        money,
         columns,
         column_types,
     }

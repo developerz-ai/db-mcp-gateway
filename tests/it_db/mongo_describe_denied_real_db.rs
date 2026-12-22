@@ -1,15 +1,18 @@
 //! Mongo `describe_schema` `full` as a role that may list every collection
 //! but read only some: the unreadable one is still listed, its sample
 //! withheld, and the readable ones keep theirs — one denied `find` never
-//! sinks the listing. Against `target-mongo`.
+//! sinks the listing. And as the narrower role `target-roles.md` describes,
+//! which holds its privileges on one collection only. Against `target-mongo`.
 //!
 //! Audit assertion intentionally skipped: this drives the adapter directly,
 //! never the tool-dispatch path that writes audit rows.
 
 use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::config::{Database, Password};
-use db_mcp_gateway::exec::{DbAdapter, MongoAdapter, PoolSizing, SchemaDetail, SchemaQuery};
-use mongodb::bson::doc;
+use db_mcp_gateway::exec::{
+    DbAdapter, ExecError, ExecResult, MongoAdapter, PoolSizing, SchemaDetail, SchemaQuery,
+};
+use mongodb::bson::{Document, doc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -17,15 +20,25 @@ use crate::common::mongo_target::{database, server, side_client};
 
 const PASSWORD: &str = "deny-dev-only";
 
-/// A throwaway database holding `open` and `closed`, and a user of it whose
-/// role lists both but may `find` in `open` only.
+/// A throwaway database holding `open` and `closed`, and a user of it.
 struct Fixture {
     database: String,
     user: String,
 }
 
 impl Fixture {
+    /// The role lists both collections but may `find` in `open` only.
     async fn create() -> Self {
+        Self::with_privileges(&[
+            ("", &["listCollections", "listIndexes"]),
+            ("open", &["find"]),
+        ])
+        .await
+    }
+
+    /// The role holds `actions` on each `(collection, actions)`; an empty
+    /// name is every collection of the database.
+    async fn with_privileges(privileges: &[(&str, &[&str])]) -> Self {
         let id = Uuid::new_v4().simple().to_string();
         let fixture = Self {
             database: format!("deny_{}", &id[..12]),
@@ -38,18 +51,18 @@ impl Fixture {
                 .await
                 .expect("seed");
         }
-        db.run_command(doc! {
-            "createRole": "lister",
-            "privileges": [
-                { "resource": { "db": &fixture.database, "collection": "" },
-                  "actions": ["listCollections", "listIndexes"] },
-                { "resource": { "db": &fixture.database, "collection": "open" },
-                  "actions": ["find"] },
-            ],
-            "roles": [],
-        })
-        .await
-        .expect("createRole");
+        let privileges: Vec<Document> = privileges
+            .iter()
+            .map(|(collection, actions)| {
+                doc! {
+                    "resource": { "db": &fixture.database, "collection": *collection },
+                    "actions": actions.to_vec(),
+                }
+            })
+            .collect();
+        db.run_command(doc! { "createRole": "lister", "privileges": privileges, "roles": [] })
+            .await
+            .expect("createRole");
         db.run_command(doc! {
             "createUser": &fixture.user, "pwd": PASSWORD, "roles": ["lister"],
         })
@@ -92,23 +105,25 @@ impl Fixture {
     }
 }
 
+async fn describe(fixture: &Fixture, detail: SchemaDetail) -> Result<ExecResult, ExecError> {
+    let query = SchemaQuery {
+        schema: None,
+        table: None,
+        search: None,
+        detail,
+        statement_timeout_ms: None,
+        row_limit: 100,
+        sample_limit: 5,
+        request_id: Uuid::new_v4(),
+    };
+    fixture.adapter().await.describe_schema(query).await
+}
+
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_collection_the_role_cannot_read_is_listed_with_its_sample_withheld() {
     let fixture = Fixture::create().await;
-    let adapter = fixture.adapter().await;
-    let described = adapter
-        .describe_schema(SchemaQuery {
-            schema: None,
-            table: None,
-            search: None,
-            detail: SchemaDetail::Full,
-            statement_timeout_ms: None,
-            row_limit: 100,
-            sample_limit: 5,
-            request_id: Uuid::new_v4(),
-        })
-        .await;
+    let described = describe(&fixture, SchemaDetail::Full).await;
     fixture.drop().await;
 
     let described = described.expect("the listing answers");
@@ -125,5 +140,42 @@ async fn a_collection_the_role_cannot_read_is_listed_with_its_sample_withheld() 
         sample("closed"),
         json!({ "sampled": 0, "fields": [], "truncated": false,
                 "withheld": "not readable by the database role" })
+    );
+}
+
+/// A role with its actions on `open` alone cannot run a full
+/// `listCollections`; it still gets a listing, of the one it may read.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_role_narrowed_to_one_collection_describes_that_one() {
+    let fixture =
+        Fixture::with_privileges(&[("open", &["find", "listCollections", "listIndexes"])]).await;
+    let described = describe(&fixture, SchemaDetail::Full).await;
+    let name = fixture.database.clone();
+    fixture.drop().await;
+
+    let rows = described.expect("the listing answers").rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0][..3],
+        [json!(name), json!("open"), json!("collection")]
+    );
+    assert_eq!(rows[0][3][0]["name"], "_id_");
+    assert_eq!(rows[0][4]["sampled"], 1);
+}
+
+/// Without `listIndexes` the indexes are unknown, not none.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn indexes_the_role_cannot_list_are_withheld_not_shown_empty() {
+    let fixture = Fixture::with_privileges(&[("open", &["find"])]).await;
+    let described = describe(&fixture, SchemaDetail::Columns).await;
+    fixture.drop().await;
+
+    let rows = described.expect("the listing answers").rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0][3],
+        json!([{ "withheld": "not readable by the database role" }])
     );
 }

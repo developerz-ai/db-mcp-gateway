@@ -6,41 +6,54 @@
 //! How each command is bounded (`cap` = `row_limit + 1`):
 //!
 //! - Index ranges (`LRANGE`, `ZRANGE`, `ZREVRANGE`): `stop` clamped to
-//!   `start + cap - 1`; a negative index is first resolved with `LLEN` /
-//!   `ZCARD` on the same connection.
+//!   `start + cap - 1`; an index from the end that decides the range is first
+//!   resolved with `LLEN` / `ZCARD` on the same connection.
 //! - Score/lex ranges (`ZRANGE … BYSCORE|BYLEX`, `Z[REV]RANGEBY*`): `LIMIT`
 //!   count clamped to `cap`, or `LIMIT 0 cap` appended.
 //! - `XRANGE`/`XREVRANGE`: `COUNT` clamped to `cap` or appended.
 //! - `LPOS`: `COUNT` (0 = all) clamped to `cap`; `MAXLEN` held to
-//!   [`rewrite::LPOS_MAX_SCAN`].
+//!   [`rewrite::LPOS_MAX_SCAN`], and an answer that is short on a longer list
+//!   refused.
 //! - `HRANDFIELD`/`SRANDMEMBER`/`ZRANDMEMBER`: `|count|` clamped to `cap`.
+//! - All of the above but `LPOS`: past [`ranges::UNWEIGHED`] elements, no
+//!   further than elements of the weight seen so far fit
+//!   [`MAX_RESULT_BYTES`].
 //! - `HGETALL`/`HKEYS`/`HVALS`/`SMEMBERS`: served by an `HSCAN`/`SSCAN` loop
 //!   that stops at `cap` items or [`MAX_RESULT_BYTES`].
+//! - `SCAN`/`HSCAN`/`SSCAN`/`ZSCAN`: a page is fitted to `row_limit` and the
+//!   byte budget, and its cursor never points past a row left out (see
+//!   [`pages`]).
 //! - `SUNION`/`SINTER`/`SDIFF`: refused when the `SCARD` upper bound of the
 //!   result exceeds `row_limit`.
-//! - `GET`/`GETRANGE`/`SUBSTR`/`HGET`: `STRLEN`/`HSTRLEN` first; a value past
+//! - `GET`/`GETRANGE`/`SUBSTR`/`HGET`: `STRLEN`/`HSTRLEN` first (`GET` asks
+//!   for the first [`strings::PROBE_BYTES`] along with it); a value past
 //!   [`MAX_RESULT_BYTES`] is not fetched (zero rows, `truncated`).
 //!   `MGET`/`HMGET`: at most `cap` keys/fields, and only the prefix whose
 //!   summed length fits the byte budget.
 //!
 //! Residual race (TOCTOU): the precheck and the read are separate commands,
 //! so a key can grow between them. The gateway's client-side timeout stays
-//! the backstop, and the shaping budget still cuts what does arrive.
-//! Collection *elements* are not size-checked: a range of `cap` elements
-//! each near Redis' 512 MiB value limit is bounded only by that timeout.
+//! the backstop, and the shaping budget still cuts what does arrive. No
+//! command answers how large a collection's *elements* are, so the weight of
+//! the first ones stands for the rest: a few huge ones far behind small ones
+//! are bounded only by that timeout.
 
+mod pages;
+mod ranges;
+mod resume;
 mod rewrite;
 mod scans;
 mod strings;
 #[cfg(test)]
 mod tests;
 
+use std::time::Duration;
+
 use redis::aio::MultiplexedConnection;
 use redis::{RedisError, Value as Reply};
 
 use super::super::adapter::MAX_RESULT_BYTES;
-use super::rejector::Command;
-use rewrite::{bounded_indices, lpos_bounded, needs_length, random_count, with_count, with_limit};
+use super::rejector::{Command, by_value};
 
 /// What a bounded read produced.
 #[derive(Debug)]
@@ -75,41 +88,69 @@ fn byte_budget() -> i64 {
     i64::try_from(MAX_RESULT_BYTES).unwrap_or(i64::MAX)
 }
 
-/// Run `command` bounded to `row_limit`. Every await completes a full reply,
-/// so after any `Err(BoundError::Redis)` that is a server error, or any
+/// Bytes a reply's data takes; an integer or nil counts as its frame.
+fn weight(reply: &Reply) -> i64 {
+    match reply {
+        Reply::BulkString(bytes) => i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+        Reply::Array(items) => items
+            .iter()
+            .fold(0, |sum: i64, item| sum.saturating_add(weight(item))),
+        _ => 8,
+    }
+}
+
+/// How many more elements fit the byte budget with `spent` of it gone, when
+/// `seen` of them weighed `weight`.
+fn affordable(weight: i64, seen: i64, spent: i64) -> i64 {
+    let each = (weight / seen.max(1)).max(1);
+    byte_budget().saturating_sub(spent).max(0) / each
+}
+
+/// How far one call may go.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Bounds {
+    pub row_limit: u32,
+    /// How long a `*SCAN` goes on past pages that matched nothing.
+    pub search_for: Duration,
+}
+
+/// Run `command` within `bounds`. Every await completes a full reply, so
+/// after any `Err(BoundError::Redis)` that is a server error, or any
 /// `Refused`, the connection is still in step.
 pub(super) async fn fetch(
     conn: &mut MultiplexedConnection,
     command: &Command,
-    row_limit: u32,
+    bounds: Bounds,
 ) -> Result<Fetched, BoundError> {
+    let row_limit = bounds.row_limit;
     let cap = i64::from(row_limit) + 1;
     let args = &command.args;
     let name = command.name;
-    let reply = match name {
-        "LRANGE" => index_range(conn, name, "LLEN", args, cap).await?,
-        "ZRANGE" if is_score_or_lex(args) => send(conn, name, &with_limit(args, cap)).await?,
-        "ZRANGE" | "ZREVRANGE" => index_range(conn, name, "ZCARD", args, cap).await?,
+    Ok(match name {
+        "LRANGE" => ranges::by_index(conn, command, "LLEN", cap).await?,
+        "ZRANGE" if by_value(args) => ranges::by_value(conn, command, cap).await?,
+        "ZRANGE" | "ZREVRANGE" => ranges::by_index(conn, command, "ZCARD", cap).await?,
         "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" => {
-            send(conn, name, &with_limit(args, cap)).await?
+            ranges::by_value(conn, command, cap).await?
         }
-        "XRANGE" | "XREVRANGE" => send(conn, name, &with_count(args, cap)).await?,
-        "LPOS" => send(conn, name, &lpos_bounded(args, cap)).await?,
-        "HRANDFIELD" | "SRANDMEMBER" | "ZRANDMEMBER" => {
-            send(conn, name, &random_count(args, cap)).await?
-        }
+        "XRANGE" | "XREVRANGE" => ranges::by_id(conn, command, cap).await?,
+        "HRANDFIELD" | "SRANDMEMBER" | "ZRANDMEMBER" => ranges::random(conn, command, cap).await?,
+        "LPOS" => ranges::position(conn, command, cap).await?,
         "HGETALL" | "HKEYS" | "HVALS" | "SMEMBERS" => {
-            return Ok(scans::collection(conn, name, args, cap).await?);
+            scans::collection(conn, name, args, cap).await?
+        }
+        "SCAN" | "HSCAN" | "SSCAN" | "ZSCAN" => {
+            Fetched::Reply(pages::page(conn, command, row_limit, bounds.search_for).await?)
         }
         "SUNION" | "SINTER" | "SDIFF" => {
             scans::ensure_set_algebra_fits(conn, name, args, row_limit).await?;
-            send(conn, name, args).await?
+            Fetched::Reply(send(conn, name, args).await?)
         }
-        "GET" | "GETRANGE" | "SUBSTR" | "HGET" => return strings::single(conn, name, args).await,
-        "MGET" | "HMGET" => return strings::multiple(conn, name, args, cap).await,
-        _ => send(conn, name, args).await?,
-    };
-    Ok(Fetched::Reply(reply))
+        "GET" => strings::whole(conn, args).await?,
+        "GETRANGE" | "SUBSTR" | "HGET" => strings::single(conn, name, args).await?,
+        "MGET" | "HMGET" => strings::multiple(conn, name, args, cap).await?,
+        _ => Fetched::Reply(send(conn, name, args).await?),
+    })
 }
 
 async fn send(
@@ -118,44 +159,4 @@ async fn send(
     args: &[String],
 ) -> Result<Reply, RedisError> {
     redis::cmd(name).arg(args).query_async(conn).await
-}
-
-/// `ZRANGE … BYSCORE|BYLEX` ranges by value, not index.
-fn is_score_or_lex(args: &[String]) -> bool {
-    args.iter()
-        .skip(3)
-        .any(|a| a.eq_ignore_ascii_case("BYSCORE") || a.eq_ignore_ascii_case("BYLEX"))
-}
-
-/// `key start stop …` with `stop` bounded; a negative index costs one
-/// `LLEN`/`ZCARD` first. Unparsable indices go to Redis as sent (it refuses).
-async fn index_range(
-    conn: &mut MultiplexedConnection,
-    name: &str,
-    length_command: &str,
-    args: &[String],
-    cap: i64,
-) -> Result<Reply, RedisError> {
-    let (Some(key), Some(Ok(start)), Some(Ok(stop))) = (
-        args.first(),
-        args.get(1).map(|s| s.parse::<i64>()),
-        args.get(2).map(|s| s.parse::<i64>()),
-    ) else {
-        return send(conn, name, args).await;
-    };
-    let len = if needs_length(start, stop) {
-        Some(
-            redis::cmd(length_command)
-                .arg(key)
-                .query_async::<i64>(conn)
-                .await?,
-        )
-    } else {
-        None
-    };
-    let (start, stop) = bounded_indices(start, stop, len, cap);
-    let mut bounded = args.to_vec();
-    bounded[1] = start.to_string();
-    bounded[2] = stop.to_string();
-    send(conn, name, &bounded).await
 }

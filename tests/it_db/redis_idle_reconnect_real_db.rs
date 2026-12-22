@@ -41,15 +41,17 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Close the one connection that appeared since `before` and last ran a
-/// `GET` (where the server reports the last command): the adapter's. Every
-/// other client of the shared server keeps its connection.
+/// `GET`, or the `GETRANGE` one is served by (where the server reports the
+/// last command): the adapter's. Every other client of the shared server
+/// keeps its connection.
 async fn kill_new_client(side: &mut MultiplexedConnection, before: &BTreeMap<String, String>) {
     let candidates: Vec<String> = gateway_clients(side)
         .await
         .into_iter()
         .filter(|(id, line)| {
             !before.contains_key(id)
-                && field(line, "cmd=").is_none_or(|cmd| cmd.eq_ignore_ascii_case("get"))
+                && field(line, "cmd=")
+                    .is_none_or(|cmd| ["get", "getrange"].contains(&cmd.to_lowercase().as_str()))
         })
         .map(|(id, _)| id)
         .collect();

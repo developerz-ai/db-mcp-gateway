@@ -9,12 +9,14 @@
 //! a secret assignment *before* it hits the wire.
 //!
 //! What is redacted, by value anywhere in the event: bare service tokens
-//! (`dbmcp_svc_…`), JWTs, `Bearer …` credentials, URL userinfo (including
-//! password-only and passwords containing `/` or `@`), `key=value` /
-//! `"key":"value"` assignments for credential keywords (quoted values with
-//! spaces included), and the whole value of the env keys `STATE_DB_URL`,
-//! `TARGET_DB_URL`, `PERMISSIONS_DB_DSN`, `OIDC_CLIENT_SECRET`,
-//! `SESSION_SIGNING_KEY`. By key: every value under a JSON object key that
+//! (`dbmcp_svc_…`), JWTs, `Bearer …` and base64 `Basic …` credentials, PEM
+//! private keys, URL userinfo (password-only, percent-encoded and unencoded
+//! passwords included), `key=value` / `"key":"value"` assignments for
+//! credential keywords (quoted, JSON-escaped and multi-line values included),
+//! role DDL (`PASSWORD '…'`), every cookie of a cookie header, and the whole
+//! value of the env keys `STATE_DB_URL`, `TARGET_DB_URL`,
+//! `PERMISSIONS_DB_DSN`, `OIDC_CLIENT_SECRET`, `SESSION_SIGNING_KEY`: the
+//! patterns are in `src/scrub/patterns.rs`. By key: every value under a JSON object key that
 //! names a credential (`password`, `token`, `authorization`, `cookie`, …),
 //! whatever its shape. The event is serialised, walked once and deserialised,
 //! so every protocol field is covered — not a hand-kept list. This is defense

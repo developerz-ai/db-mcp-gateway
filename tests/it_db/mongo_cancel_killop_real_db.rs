@@ -6,7 +6,8 @@
 //! privilege — this test exercises the full kill path exactly as an
 //! operator who has opted into the privilege documented in
 //! `config-reference.md` §Mongo would see it, not just the best-effort
-//! fallback.
+//! fallback. One test does it as a role holding `read` and nothing else,
+//! which is what a deployment configures.
 //!
 //! Property under test: dropping a `MongoAdapter::execute` future mid-query
 //! (agent disconnect) causes `cancel::KillOpOnDrop` to fire `currentOp` +
@@ -25,11 +26,16 @@ use std::time::Duration;
 
 use mongodb::Client;
 use mongodb::bson::{Document, doc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::common::mongo_target::{
-    TARGET_DB, adapter, drop_collection, side_client, unique_collection,
+    TARGET_DB, TARGET_HOST, adapter, database, drop_collection, server, side_client, target_port,
+    unique_collection,
 };
-use db_mcp_gateway::exec::{Access, DbAdapter, ExecQuery};
+use db_mcp_gateway::audit::drain::DetachedTasks;
+use db_mcp_gateway::config::{Database, Password};
+use db_mcp_gateway::exec::{Access, DbAdapter, ExecError, ExecQuery, MongoAdapter, PoolSizing};
 
 const SERVER_NAME: &str = "mongo-cancel-test";
 
@@ -77,6 +83,14 @@ async fn op_running_against(client: &Client, collection: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// An aggregation over `collection` that keeps the server busy for a while:
+/// 500 additions a document, then a sort no index can serve.
+fn slow_aggregate(collection: &str) -> String {
+    format!(
+        r#"{{"aggregate":"{collection}","pipeline":[{{"$addFields":{{"h":{{"$reduce":{{"input":{{"$range":[0,500]}},"initialValue":0,"in":{{"$add":["$$value","$$this"]}}}}}}}}}},{{"$sort":{{"h":-1,"i":-1}}}}],"cursor":{{}}}}"#
+    )
+}
+
 /// Poll `op_running_against` until it returns `want` or the deadline passes.
 /// Returns the last observed value. Reuses the caller's `Client` — see
 /// `op_running_against` for why.
@@ -121,11 +135,8 @@ async fn dropped_execute_future_kills_the_mongo_op() {
     let adapter = Arc::new(adapter(SERVER_NAME).await);
     // `$reduce` walks a 500-element `$range` per doc → ~100M cheap ops for
     // 200k docs, dominating the pipeline cost. Sort on the computed field
-    // `h` prevents any index shortcut. Kept inline as a JSON string so the
-    // full pipeline is legible next to the intent above.
-    let sql = format!(
-        r#"{{"aggregate":"{coll}","pipeline":[{{"$addFields":{{"h":{{"$reduce":{{"input":{{"$range":[0,500]}},"initialValue":0,"in":{{"$add":["$$value","$$this"]}}}}}}}}}},{{"$sort":{{"h":-1,"i":-1}}}}],"cursor":{{}}}}"#
-    );
+    // `h` prevents any index shortcut.
+    let sql = slow_aggregate(&coll);
 
     let adapter_task = adapter.clone();
     let sql_task = sql.clone();
@@ -231,4 +242,154 @@ async fn completed_command_leaves_nothing_in_current_op() {
 
     assert!(result.is_ok(), "expected the find to succeed: {result:?}");
     assert!(!lingering, "a completed command left an entry in currentOp");
+}
+
+/// The target behind a proxy that keeps its server side open after the
+/// client hung up, as a connection pooler does: the server never sees the
+/// disconnect, so only a `killOp` can stop the operation.
+async fn lingering_proxy() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(target) = TcpStream::connect((TARGET_HOST, target_port())).await else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_target, mut to_target) = target.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_target, &mut to_client).await;
+                });
+                let mut request = vec![0; 64 * 1024];
+                while let Ok(n @ 1..) = from_client.read(&mut request).await {
+                    if to_target.write_all(&request[..n]).await.is_err() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    port
+}
+
+/// A user may see and kill its own operations with no cluster privilege, so
+/// the plain `read` role the docs ask for cancels too.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_read_only_role_kills_its_own_abandoned_operation() {
+    const PASSWORD: &str = "cancel-dev-only";
+    let monitor = side_client();
+    let coll = unique_collection("mongocancelro");
+    seed(&monitor, &coll, 200_000).await;
+    let user = unique_collection("gw_cancel");
+    monitor
+        .database(TARGET_DB)
+        .run_command(doc! { "createUser": &user, "pwd": PASSWORD, "roles": ["read"] })
+        .await
+        .expect("createUser");
+
+    let mut via_proxy = server(SERVER_NAME);
+    via_proxy.host = "127.0.0.1".to_owned();
+    via_proxy.port = lingering_proxy().await;
+    let database = Database {
+        role: user.clone(),
+        password: Password::Literal(PASSWORD.into()),
+        auth_database: None,
+        ..database()
+    };
+    let adapter = MongoAdapter::open(
+        &via_proxy,
+        &database,
+        PoolSizing::default(),
+        DetachedTasks::new(),
+    )
+    .await
+    .expect("client builds");
+    let sql = slow_aggregate(&coll);
+    let task = tokio::spawn(async move {
+        adapter
+            .execute(ExecQuery {
+                sql: &sql,
+                binds: &[],
+                statement_timeout_ms: Some(30_000),
+                row_limit: 1,
+                access: Access::ReadOnly,
+                dry_run: false,
+                request_id: uuid::Uuid::new_v4(),
+            })
+            .await
+    });
+
+    let started = poll_until(&monitor, &coll, true, Duration::from_secs(5)).await;
+    task.abort();
+    let join_result = task.await;
+    let aborted = std::time::Instant::now();
+    let still_running = poll_until(&monitor, &coll, false, Duration::from_secs(5)).await;
+    let stopped_after = aborted.elapsed();
+
+    let _ = monitor
+        .database(TARGET_DB)
+        .run_command(doc! { "dropUser": &user })
+        .await;
+    drop_collection(&monitor, &coll).await;
+
+    assert!(started, "the aggregate never appeared in currentOp");
+    assert!(
+        matches!(&join_result, Err(e) if e.is_cancelled()),
+        "the aggregate finished before it was dropped: {join_result:?}"
+    );
+    assert!(
+        !still_running,
+        "still running {stopped_after:?} after the caller hung up"
+    );
+}
+
+/// An operator (or another tool) kills the operation while the caller still
+/// waits: the server answers `Interrupted`, which is a cancellation and not
+/// something wrong with the command.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_operation_killed_on_the_server_is_cancelled() {
+    let monitor = side_client();
+    let coll = unique_collection("mongokilled");
+    seed(&monitor, &coll, 200_000).await;
+    let adapter = adapter(SERVER_NAME).await;
+    let sql = slow_aggregate(&coll);
+    let task = tokio::spawn(async move {
+        adapter
+            .execute(ExecQuery {
+                sql: &sql,
+                binds: &[],
+                statement_timeout_ms: Some(30_000),
+                row_limit: 1,
+                access: Access::ReadOnly,
+                dry_run: false,
+                request_id: uuid::Uuid::new_v4(),
+            })
+            .await
+    });
+
+    let started = poll_until(&monitor, &coll, true, Duration::from_secs(5)).await;
+    let admin = monitor.database("admin");
+    let running = admin
+        .run_command(doc! {
+            "currentOp": 1,
+            "$ownOps": false,
+            "ns": format!("{TARGET_DB}.{coll}"),
+        })
+        .await
+        .expect("currentOp lookup");
+    for op in running.get_array("inprog").expect("inprog") {
+        let opid = op.as_document().and_then(|op| op.get("opid"));
+        let _ = admin
+            .run_command(doc! { "killOp": 1, "op": opid.expect("opid").clone() })
+            .await;
+    }
+    let outcome = task.await.expect("the call returns");
+    drop_collection(&monitor, &coll).await;
+
+    assert!(started, "the aggregate never appeared in currentOp");
+    assert!(matches!(outcome, Err(ExecError::Cancelled)), "{outcome:?}");
 }

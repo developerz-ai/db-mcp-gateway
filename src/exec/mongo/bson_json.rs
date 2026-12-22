@@ -1,9 +1,40 @@
-//! BSON → JSON rendering for tool responses.
+//! BSON → JSON rendering for tool responses, read straight from the raw
+//! bytes: a document is never decoded into an owned tree only to be copied
+//! into another one. What it becomes is claimed before it is built, for a
+//! null of 9 bytes becomes a value of 72.
 
-use mongodb::bson::{Bson, Document, JavaScriptCodeWithScope, RawDocument};
+use mongodb::bson::raw::{RawBsonRef, RawJavaScriptCodeWithScopeRef};
+use mongodb::bson::{Bson, RawArray, RawDocument};
 use serde_json::{Map, Value};
 
 use super::super::adapter::ExecError;
+use super::super::budget::{RowWeight, claims_of};
+use super::super::weight::{all_to_measure, value_size};
+
+/// Why a document was not rendered.
+#[derive(Debug)]
+pub(super) enum Unrendered {
+    /// The result has no room left for it.
+    TooLarge,
+    Failed(ExecError),
+}
+
+impl From<ExecError> for Unrendered {
+    fn from(err: ExecError) -> Self {
+        Self::Failed(err)
+    }
+}
+
+/// A place in a list or an object.
+const NODE: usize = size_of::<Value>();
+
+fn claim(weight: &mut RowWeight<'_>, bytes: usize, buffers: usize) -> Result<(), Unrendered> {
+    if weight.charge_buffers(bytes, buffers) {
+        Ok(())
+    } else {
+        Err(Unrendered::TooLarge)
+    }
+}
 
 /// Convert a raw BSON document to a `serde_json::Value` using mongo's
 /// relaxed extended JSON format. Plain scalars / arrays / docs map 1:1;
@@ -11,9 +42,35 @@ use super::super::adapter::ExecError;
 /// standard `{ "$oid": ... }` / `{ "$date": ... }` shapes operators
 /// expect — same rendering `mongosh` produces. Malformed BSON is the
 /// driver's opaque failure.
-pub(super) fn raw_to_json(raw: &RawDocument) -> Result<Value, ExecError> {
-    let document = Document::try_from(raw).map_err(|_| ExecError::Sql)?;
-    bson_to_json(Bson::Document(document))
+pub(super) fn raw_to_json(
+    raw: &RawDocument,
+    weight: &mut RowWeight<'_>,
+) -> Result<Value, Unrendered> {
+    claim(weight, NODE, 0)?;
+    document_to_json(raw, weight)
+}
+
+/// [`raw_to_json`] for one value of a document.
+pub(super) fn raw_value_to_json(
+    raw: RawBsonRef<'_>,
+    weight: &mut RowWeight<'_>,
+) -> Result<Value, Unrendered> {
+    claim(weight, NODE, 0)?;
+    value_to_json(raw, weight)
+}
+
+// From here on whoever has the place a value goes to has claimed it.
+
+fn document_to_json(raw: &RawDocument, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
+    let fields = raw.iter_elements().count();
+    claim(weight, fields * (size_of::<String>() + NODE), 1)?;
+    let mut object = Map::with_capacity(fields);
+    for element in raw {
+        let (key, value) = element.map_err(|_| ExecError::Sql)?;
+        claim(weight, key.as_str().len(), 1)?;
+        object.insert(key.as_str().to_owned(), value_to_json(value, weight)?);
+    }
+    Ok(Value::Object(object))
 }
 
 /// A value that fails to serialize is an error, never a fabricated `null`
@@ -21,39 +78,69 @@ pub(super) fn raw_to_json(raw: &RawDocument) -> Result<Value, ExecError> {
 /// documents, arrays, a code's scope — is walked here rather than by serde
 /// because a JSON number cannot hold a NaN or an infinity: serde would render
 /// one as `null`.
-pub(super) fn bson_to_json(b: Bson) -> Result<Value, ExecError> {
-    match b {
-        Bson::Double(value) if !value.is_finite() => Ok(non_finite_double(value)),
-        Bson::Document(document) => document_to_json(document),
-        Bson::Array(items) => items
-            .into_iter()
-            .map(bson_to_json)
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
-        Bson::JavaScriptCodeWithScope(code) => code_to_json(code),
-        other => serde_json::to_value(&other).map_err(|_| ExecError::Decode),
+fn value_to_json(raw: RawBsonRef<'_>, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
+    match raw {
+        RawBsonRef::Double(value) if value.is_finite() => Ok(Value::from(value)),
+        RawBsonRef::Double(value) => claimed(non_finite_double(value), weight),
+        RawBsonRef::String(text) => {
+            claim(weight, text.len(), 1)?;
+            Ok(Value::from(text))
+        }
+        RawBsonRef::Boolean(value) => Ok(Value::Bool(value)),
+        RawBsonRef::Int32(value) => Ok(Value::from(value)),
+        RawBsonRef::Int64(value) => Ok(Value::from(value)),
+        RawBsonRef::Null => Ok(Value::Null),
+        RawBsonRef::Document(document) => document_to_json(document, weight),
+        RawBsonRef::Array(items) => array_to_json(items, weight),
+        RawBsonRef::JavaScriptCodeWithScope(code) => code_to_json(code, weight),
+        // One at a time and no larger than its bytes make it.
+        other => claimed(scalar_to_json(other)?, weight),
     }
 }
 
-// The two below are split out of `bson_to_json` so that a nesting level costs
-// the stack only its own kind's frame.
+/// `value`, small or built by something that does not ask, once it has claimed
+/// what it takes beside its place.
+fn claimed(value: Value, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
+    claim(weight, value_size(&value) - NODE, claims_of(&value))?;
+    Ok(value)
+}
 
-fn document_to_json(document: Document) -> Result<Value, ExecError> {
-    document
-        .into_iter()
-        .map(|(key, value)| Ok((key, bson_to_json(value)?)))
-        .collect::<Result<Map<_, _>, _>>()
-        .map(Value::Object)
+// The three below are split out of `value_to_json` so that a nesting level
+// costs the stack only its own kind's frame.
+
+fn array_to_json(items: &RawArray, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
+    let places = items.into_iter().count();
+    claim(weight, places * NODE, 1)?;
+    let mut rendered = Vec::with_capacity(places);
+    for item in items {
+        rendered.push(value_to_json(item.map_err(|_| ExecError::Sql)?, weight)?);
+    }
+    Ok(Value::Array(rendered))
 }
 
 /// Both parts are moved in: `json!` would serialize the rendered scope again,
 /// once per nesting level.
-fn code_to_json(code: JavaScriptCodeWithScope) -> Result<Value, ExecError> {
-    let scope = document_to_json(code.scope)?;
+fn code_to_json(
+    code: RawJavaScriptCodeWithScopeRef<'_>,
+    weight: &mut RowWeight<'_>,
+) -> Result<Value, Unrendered> {
+    let keys = "$code".len() + "$scope".len();
+    let places = 2 * (size_of::<String>() + NODE);
+    claim(weight, places + keys + code.code.len(), 4)?;
+    let scope = document_to_json(code.scope, weight)?;
     Ok(Value::Object(Map::from_iter([
-        ("$code".to_owned(), Value::String(code.code)),
+        ("$code".to_owned(), Value::from(code.code)),
         ("$scope".to_owned(), scope),
     ])))
+}
+
+/// The types with an extended JSON wrapper of their own, which the driver's
+/// serde impl spells.
+fn scalar_to_json(raw: RawBsonRef<'_>) -> Result<Value, ExecError> {
+    let value = Bson::try_from(raw).map_err(|_| ExecError::Sql)?;
+    let mut value = serde_json::to_value(&value).map_err(|_| ExecError::Decode)?;
+    all_to_measure(&mut value);
+    Ok(value)
 }
 
 /// Extended JSON's spelling of a double JSON has no number for — the same in
@@ -66,104 +153,10 @@ fn non_finite_double(value: f64) -> Value {
     } else {
         "-Infinity"
     };
-    serde_json::json!({ "$numberDouble": text })
+    let spelled = ("$numberDouble".to_owned(), Value::from(text));
+    Value::Object(Map::from_iter([spelled]))
 }
 
 #[cfg(test)]
-mod tests {
-    use mongodb::bson::{doc, oid::ObjectId};
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn non_finite_doubles_render_as_extended_json_never_null() {
-        let doc = doc! {
-            "nan": f64::NAN,
-            "inf": f64::INFINITY,
-            "ninf": f64::NEG_INFINITY,
-            "nested": { "list": [1.5, f64::NAN, { "deep": f64::INFINITY }] },
-            "null": Bson::Null,
-        };
-        assert_eq!(
-            bson_to_json(Bson::Document(doc)).expect("renders"),
-            json!({
-                "nan": { "$numberDouble": "NaN" },
-                "inf": { "$numberDouble": "Infinity" },
-                "ninf": { "$numberDouble": "-Infinity" },
-                "nested": { "list": [1.5, { "$numberDouble": "NaN" }, { "deep": { "$numberDouble": "Infinity" } }] },
-                "null": null,
-            })
-        );
-    }
-
-    /// The scope is the one value besides a document or an array that nests
-    /// doubles; it must not fall back to serde's `null`.
-    #[test]
-    fn non_finite_doubles_in_a_code_scope_render_as_extended_json() {
-        let code = Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
-            code: "x".into(),
-            scope: doc! {
-                "nan": f64::NAN,
-                "nested": [f64::NEG_INFINITY, { "deep": f64::INFINITY }],
-                "inner": Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
-                    code: "y".into(),
-                    scope: doc! { "nan": f64::NAN, "n": 1 },
-                }),
-            },
-        });
-        assert_eq!(
-            bson_to_json(Bson::Array(vec![code])).expect("renders"),
-            json!([{
-                "$code": "x",
-                "$scope": {
-                    "nan": { "$numberDouble": "NaN" },
-                    "nested": [{ "$numberDouble": "-Infinity" }, { "deep": { "$numberDouble": "Infinity" } }],
-                    "inner": { "$code": "y", "$scope": { "nan": { "$numberDouble": "NaN" }, "n": 1 } },
-                },
-            }])
-        );
-    }
-
-    /// 200 levels is the server's default nesting limit, on a worker thread's
-    /// stack and in an unoptimised build.
-    #[test]
-    fn scopes_nested_to_the_servers_limit_render_in_order() {
-        const LEVELS: usize = 200;
-        let rendered = std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(|| {
-                let nested = (0..LEVELS).fold(doc! { "nan": f64::NAN }, |scope, _| {
-                    doc! { "z": 1, "c": Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope { code: "x".into(), scope }) }
-                });
-                let mut value = &bson_to_json(Bson::Document(nested)).expect("renders");
-                for _ in 0..LEVELS {
-                    let code = value["c"].as_object().expect("a code object");
-                    assert!(code.keys().eq(["$code", "$scope"]));
-                    value = &code["$scope"];
-                }
-                value.clone()
-            })
-            .expect("spawns")
-            .join();
-        assert_eq!(
-            rendered.expect("the stack holds"),
-            json!({ "nan": { "$numberDouble": "NaN" } })
-        );
-    }
-
-    /// The walk keeps serde's rendering for everything else, key order
-    /// included.
-    #[test]
-    fn other_values_keep_their_extended_json_shape() {
-        let oid = ObjectId::parse_str("507f1f77bcf86cd799439011").expect("oid");
-        let doc = doc! { "z": 1_i32, "a": 2_i64, "id": oid, "s": "x", "f": -0.25 };
-        let rendered = bson_to_json(Bson::Document(doc)).expect("renders");
-        assert_eq!(
-            rendered,
-            json!({ "z": 1, "a": 2, "id": { "$oid": "507f1f77bcf86cd799439011" }, "s": "x", "f": -0.25 })
-        );
-        let keys: Vec<_> = rendered.as_object().expect("object").keys().collect();
-        assert_eq!(keys, ["z", "a", "id", "s", "f"]);
-    }
-}
+#[path = "bson_json_tests.rs"]
+mod tests;

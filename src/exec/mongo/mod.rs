@@ -21,10 +21,13 @@
 mod bson_json;
 mod cancel;
 mod catalog;
+mod collection;
 mod dispatch;
 mod error;
 mod infer;
+mod missing;
 pub mod rejector;
+mod spelling;
 
 pub use catalog::sample_command;
 #[cfg(test)]
@@ -53,12 +56,14 @@ use super::query::{
     ActivityQuery, ExecQuery, ExplainQuery, SampleQuery, SchemaQuery, TableStatsQuery,
 };
 
-use bson_json::raw_to_json;
-
 /// Bound on server selection and on opening one connection — the Mongo
 /// analogue of the pg pool's acquire timeout. Without it the driver waits
 /// 30 s for an unreachable host.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Collections described at once whatever the pool: a sample can weigh
+/// [`MAX_RESULT_BYTES`](super::MAX_RESULT_BYTES) while it is read.
+const MAX_FAN_OUT: usize = 4;
 
 /// Per-`(server, database)` mongo adapter. Wraps a `mongodb::Client`; one
 /// instance per logical DB so a slow query on DB A can never block DB B.
@@ -84,6 +89,9 @@ pub struct MongoAdapter {
     /// waiting here instead keeps a saturated pool from reading as a
     /// `timeout`. Shared with the pool-gauge sampler.
     connections: Arc<Semaphore>,
+    /// Collections one `describe_schema` reads at once: a caller's share of
+    /// the pool, so the call never waits on itself.
+    fan_out: usize,
 }
 
 impl std::fmt::Debug for MongoAdapter {
@@ -177,6 +185,9 @@ impl MongoAdapter {
             detached,
             callers: CallerSlots::new(sizing),
             connections,
+            fan_out: usize::try_from(sizing.max_connections.saturating_sub(1))
+                .unwrap_or(usize::MAX)
+                .clamp(1, MAX_FAN_OUT),
         })
     }
 
@@ -224,31 +235,25 @@ impl DbAdapter for MongoAdapter {
     ///   cursor's is not covered), so a large result set would otherwise
     ///   blow straight through the budget.
     ///
-    /// **Cancellation** — best-effort server-side kill of the *initial*
-    /// command phase via `cancel::KillOpOnDrop` (#141), the mongo analogue
-    /// of the pg path's `pg_cancel_backend` drop guard. Every command is
-    /// stamped with a unique `comment` marker before dispatch; if the
-    /// future is dropped mid-operation (agent disconnect), the guard's
-    /// `Drop` spawns a detached `currentOp` lookup by that marker followed
-    /// by `killOp` on every matching `opid` (a `mongos` fan-out surfaces
-    /// one entry per shard). A disconnect during the *cursor drain* is
-    /// covered by the driver's own `killCursors` on `Cursor::drop`, not by
-    /// this guard — the marker rides on the initial `find` / `aggregate`
-    /// but each `getMore` round-trip is a fresh operation with no marker
-    /// to find. That `killCursors` runs on a task of the driver's, where no
-    /// permit can follow it: it stays inside the driver's `max_pool_size`,
-    /// and only a byte-cap cut, a catalog cut or a mid-drain stop leaves a
-    /// cursor to close. Three things keep even the initial-phase kill short of a
-    /// guarantee (see `cancel` module docs for the full rationale):
-    /// `killOp` and `currentOp` (with `$ownOps: false`) both require
-    /// cluster-admin privileges the least-privilege mongo role doesn't
-    /// have by default, the `currentOp` lookup can race a very short-lived
-    /// operation's own registration, and only the initial command is
-    /// targeted. Either way `maxTimeMS` remains the hard backstop. (The
-    /// `outcome: cancelled` audit row is unaffected: it is written by the
-    /// backend-agnostic drop guard in `tools::audit_dispatch`.)
+    /// **Cancellation** — a dropped future (agent disconnect) or an expired
+    /// budget closes the command's connection, which `mongod` answers by
+    /// interrupting the operation, and `cancel::KillOpOnDrop` (#141) makes
+    /// sure of it: every command is stamped with a unique `comment` before
+    /// dispatch, and the guard's `Drop` spawns a detached `currentOp` lookup
+    /// by that marker followed by `killOp` on every match. What the guard
+    /// needs of the role, and what can still slip past it, is in the
+    /// `cancel` module docs. A stop during the *cursor drain* is also
+    /// covered by the driver's own `killCursors` on `Cursor::drop`. That
+    /// runs on a task of the driver's, where no permit can follow it: it
+    /// stays inside the driver's `max_pool_size`, and only a byte-cap cut, a
+    /// catalog cut or a mid-drain stop leaves a cursor to close. `maxTimeMS`
+    /// remains the hard backstop. (The `outcome: cancelled` audit row is
+    /// written by the backend-agnostic drop guard in `tools::audit_dispatch`.)
+    ///
+    /// **Unknown collection** — refused with the names close to it, where
+    /// the server would answer an empty result (see `missing`).
     async fn execute(&self, query: ExecQuery<'_>) -> Result<ExecResult, ExecError> {
-        self.run(&query, raw_to_json).await
+        self.run_known(&query).await
     }
 
     /// No caller slot here: each catalog command goes through `execute`,

@@ -41,16 +41,19 @@ use super::pool_sizing::{CallerSlots, PoolSizing};
 use super::query::{
     ActivityQuery, ExecQuery, ExplainQuery, SampleQuery, SchemaQuery, TableStatsQuery,
 };
-use bounded::{BoundError, Fetched};
+use bounded::{BoundError, Bounds};
 use error::{connection_lost, connection_survives};
 use pool::{ConnPool, Lease};
 use rejector::Command;
-use shape::{Shaped, shape_reply};
+use shape::shape_fetched;
 
 /// Bound on waiting for a pooled connection, or opening one — spent before
 /// the statement budget starts. Same value and meaning as the Postgres
 /// adapter's acquire timeout.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest one `*SCAN` call goes on past pages that matched nothing.
+const SEARCH_FOR: Duration = Duration::from_secs(1);
 
 /// Per-`(server, database)` Redis adapter: one pool per logical database, so
 /// a slow command on one never blocks another.
@@ -64,8 +67,9 @@ pub struct RedisAdapter {
     role: String,
     /// Bound on waiting for a caller slot or a pooled connection.
     acquire_timeout: Duration,
-    /// Set when the server rejected the credentials; the registry then
-    /// replaces this adapter so the password is resolved again.
+    /// Set when the server rejected the credentials, or the client the
+    /// server's certificate; the registry then replaces this adapter, so the
+    /// password is resolved and the CA file read again.
     stale: AtomicBool,
 }
 
@@ -165,7 +169,7 @@ impl RedisAdapter {
         }
     }
 
-    /// Run one accepted command bounded to `row_limit` and shape the reply.
+    /// Run one accepted command within `bounds` and shape the reply.
     /// A pooled connection found closed is replaced once and the command run
     /// again on the new one. The connection goes back to the pool only after
     /// complete replies; if
@@ -175,10 +179,10 @@ impl RedisAdapter {
         &self,
         mut lease: Lease,
         command: Command,
-        row_limit: u32,
+        bounds: Bounds,
     ) -> Result<ExecResult, ExecError> {
         let started = Instant::now();
-        let mut outcome = bounded::fetch(lease.conn(), &command, row_limit).await;
+        let mut outcome = bounded::fetch(lease.conn(), &command, bounds).await;
         if let Err(BoundError::Redis(err)) = &outcome
             && lease.reused()
             && connection_lost(err)
@@ -190,7 +194,7 @@ impl RedisAdapter {
                 .reconnect()
                 .await
                 .map_err(|err| self.classify_connect(err))?;
-            outcome = bounded::fetch(lease.conn(), &command, row_limit).await;
+            outcome = bounded::fetch(lease.conn(), &command, bounds).await;
         }
         let fetched = match outcome {
             Ok(fetched) => {
@@ -208,19 +212,7 @@ impl RedisAdapter {
                 return Err(self.classify_command(err));
             }
         };
-        let shaped = match fetched {
-            Fetched::Reply(reply) => shape_reply(command.shape, reply, row_limit)?,
-            Fetched::Partial(reply) => Shaped {
-                truncated: true,
-                ..shape_reply(command.shape, reply, row_limit)?
-            },
-            // Only single-value commands (shape `value`) answer `TooLarge`.
-            Fetched::TooLarge => Shaped {
-                columns: vec!["value".to_string()],
-                rows: Vec::new(),
-                truncated: true,
-            },
-        };
+        let shaped = shape_fetched(command.shape, fetched, bounds.row_limit)?;
         Ok(ExecResult {
             columns: shaped.columns,
             column_types: Vec::new(),
@@ -251,7 +243,13 @@ impl DbAdapter for RedisAdapter {
         let lease = self.lease().await?;
         let budget =
             Duration::from_millis(u64::from(effective_timeout_ms(query.statement_timeout_ms)));
-        match tokio::time::timeout(budget, self.run(lease, command, query.row_limit)).await {
+        let bounds = Bounds {
+            row_limit: query.row_limit,
+            // Short of the budget, so an empty search still answers with
+            // its cursor rather than time out without one.
+            search_for: SEARCH_FOR.min(budget / 2),
+        };
+        match tokio::time::timeout(budget, self.run(lease, command, bounds)).await {
             Ok(result) => result,
             Err(_elapsed) => Err(ExecError::Timeout),
         }

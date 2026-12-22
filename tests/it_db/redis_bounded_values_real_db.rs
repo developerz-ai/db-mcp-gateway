@@ -1,6 +1,6 @@
 //! Bounds that cannot be a rewrite, against Redis AND Dragonfly: set
-//! algebra past the row limit is refused, and a value past the byte budget
-//! is never fetched — with server-side evidence from `INFO commandstats`.
+//! algebra past the row limit is refused, and a value or a range past the
+//! byte budget is never fetched — with server-side evidence from `INFO`.
 
 use crate::common::redis_target::{
     Flavor, adapter, admin, admin_cmd, calls, delete_keys, ok, run, seed, texts, unique_key,
@@ -112,6 +112,8 @@ async fn the_server_is_never_asked_for_an_unbounded_reply() {
         let a = adapter(flavor, PoolSizing::default()).await;
         let mut side = admin(flavor).await;
         let (h, set, big) = (unique_key("ch"), unique_key("cs"), unique_key("cbig"));
+        let small = unique_key("csmall");
+        admin_cmd(&mut side, &["SET", &small, "v"]).await;
         let fields: Vec<String> = (0..600)
             .flat_map(|i| [format!("f{i}"), "v".to_string()])
             .collect();
@@ -135,6 +137,8 @@ async fn the_server_is_never_asked_for_an_unbounded_reply() {
         ok(&a, flavor, &format!(r#"["HGETALL","{h}"]"#), 20).await;
         ok(&a, flavor, &format!(r#"["SMEMBERS","{set}"]"#), 20).await;
         let get = ok(&a, flavor, &format!(r#"["GET","{big}"]"#), 20).await;
+        // A small one is answered by the length and probe alone.
+        ok(&a, flavor, &format!(r#"["GET","{small}"]"#), 20).await;
         let after = [
             calls(&mut side, "hgetall").await,
             calls(&mut side, "smembers").await,
@@ -143,15 +147,138 @@ async fn the_server_is_never_asked_for_an_unbounded_reply() {
             calls(&mut side, "sscan").await,
             calls(&mut side, "strlen").await,
         ];
-        delete_keys(&mut side, &[&h, &set, &big]).await;
+        delete_keys(&mut side, &[&h, &set, &big, &small]).await;
 
         let name = flavor.name();
         assert_eq!(after[0], before[0], "{name}: HGETALL was sent");
         assert_eq!(after[1], before[1], "{name}: SMEMBERS was sent");
-        assert_eq!(after[2], before[2], "{name}: the oversized GET was sent");
+        assert_eq!(after[2], before[2], "{name}: a GET was sent");
         assert!(after[3] > before[3], "{name}: no HSCAN");
         assert!(after[4] > before[4], "{name}: no SSCAN");
         assert!(after[5] > before[5], "{name}: no STRLEN precheck");
         assert!(get.rows.is_empty() && get.truncated);
+        large_elements_are_not_read_past_the_byte_budget(flavor).await;
+    }
+}
+
+/// `GET` answers in one round trip; what it answers is `GET`'s own.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn get_tells_every_value_apart() {
+    const PROBE_BYTES: usize = 1024 * 1024;
+    for flavor in Flavor::ALL {
+        let a = adapter(flavor, PoolSizing::default()).await;
+        let mut side = admin(flavor).await;
+        let keys: Vec<String> = ["small", "empty", "under", "exact", "over", "list"]
+            .iter()
+            .map(|label| unique_key(label))
+            .collect();
+        let [small, empty, under, exact, over, list] = keys.as_slice() else {
+            unreachable!("six keys");
+        };
+        admin_cmd(&mut side, &["SET", small, "caf\u{e9}"]).await;
+        admin_cmd(&mut side, &["SET", empty, ""]).await;
+        for (key, len) in [
+            (under, PROBE_BYTES - 1),
+            (exact, PROBE_BYTES),
+            (over, PROBE_BYTES + 1),
+        ] {
+            admin_cmd(&mut side, &["SET", key, &"x".repeat(len)]).await;
+        }
+        admin_cmd(&mut side, &["RPUSH", list, "a"]).await;
+
+        let get = async |key: &str| run(&a, &format!(r#"["GET","{key}"]"#), 10).await;
+        let missing = get(&format!("{small}:none")).await;
+        let (small, empty) = (get(small).await, get(empty).await);
+        let sized = [
+            (PROBE_BYTES - 1, get(under).await),
+            (PROBE_BYTES, get(exact).await),
+            (PROBE_BYTES + 1, get(over).await),
+        ];
+        let wrong_type = get(list).await;
+        let owned: Vec<&str> = keys.iter().map(String::as_str).collect();
+        delete_keys(&mut side, &owned).await;
+
+        let name = flavor.name();
+        assert_eq!(missing.expect(name).rows, [[Value::Null]], "{name}");
+        assert_eq!(small.expect(name).rows, [[json!("caf\u{e9}")]], "{name}");
+        assert_eq!(empty.expect(name).rows, [[json!("")]], "{name}");
+        for (len, result) in sized {
+            let result = result.expect(name);
+            assert_eq!(
+                result.rows[0][0].as_str().map(str::len),
+                Some(len),
+                "{name}"
+            );
+            assert!(!result.truncated, "{name}: {len}");
+        }
+        let Err(ExecError::Rejected(rejection)) = wrong_type else {
+            panic!("{name}: GET of a list: {wrong_type:?}");
+        };
+        assert_eq!(rejection.sqlstate(), "WRONGTYPE", "{name}");
+        assert!(
+            rejection.hint().is_some_and(|hint| hint.contains("TYPE")),
+            "{name}: {rejection:?}"
+        );
+    }
+}
+
+/// Bytes the server has sent since it started, to every client.
+async fn sent_bytes(side: &mut redis::aio::MultiplexedConnection) -> usize {
+    let info = match admin_cmd(side, &["INFO", "stats"]).await {
+        redis::Value::BulkString(bytes) => String::from_utf8(bytes).expect("UTF-8 INFO"),
+        redis::Value::VerbatimString { text, .. } => text,
+        other => panic!("INFO: {other:?}"),
+    };
+    info.lines()
+        .find_map(|line| line.strip_prefix("total_net_output_bytes:"))
+        .and_then(|n| n.trim().parse().ok())
+        .expect("total_net_output_bytes")
+}
+
+/// Two thousand elements of 100 KB fit the row limit and are 200 MB: neither
+/// a list nor a hash of them is read past what the result can hold. The byte
+/// counter is server-wide, so only a serial test may call this.
+async fn large_elements_are_not_read_past_the_byte_budget(flavor: Flavor) {
+    const ELEMENTS: usize = 2_000;
+    const EACH: usize = 100_000;
+    let name = flavor.name();
+    let a = adapter(flavor, PoolSizing::default()).await;
+    let mut side = admin(flavor).await;
+    let value = "x".repeat(EACH);
+    for (write, read) in [("RPUSH", "LRANGE"), ("HSET", "HGETALL")] {
+        let key = unique_key("heavy");
+        for chunk in (0..ELEMENTS).collect::<Vec<_>>().chunks(50) {
+            let mut cmd = redis::cmd(write);
+            cmd.arg(&key);
+            for n in chunk {
+                if write == "HSET" {
+                    cmd.arg(n);
+                }
+                cmd.arg(&value);
+            }
+            cmd.exec_async(&mut side).await.expect("seed");
+        }
+        let argv = match read {
+            "LRANGE" => format!(r#"["LRANGE","{key}",0,-1]"#),
+            _ => format!(r#"["HGETALL","{key}"]"#),
+        };
+        let before = sent_bytes(&mut side).await;
+        let result = run(&a, &argv, 5_000).await;
+        let sent = sent_bytes(&mut side).await - before;
+        delete_keys(&mut side, &[&key]).await;
+
+        let result = result.unwrap_or_else(|err| panic!("{name}: {read}: {err:?}"));
+        assert!(result.truncated, "{name}: {read}");
+        assert!(
+            result.rows.len() > 250,
+            "{name}: {read}: {} rows",
+            result.rows.len()
+        );
+        assert!(
+            sent < 2 * MAX_RESULT_BYTES,
+            "{name}: {read}: {} MB sent for a 32 MiB result",
+            sent / 1_000_000
+        );
     }
 }

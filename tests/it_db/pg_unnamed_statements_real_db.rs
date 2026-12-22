@@ -880,6 +880,10 @@ impl WireRecorder {
         self.seen.lock().unwrap().sent(b'P', needle)
     }
 
+    fn queried(&self, needle: &str) -> bool {
+        self.seen.lock().unwrap().sent(b'Q', needle)
+    }
+
     /// What was recorded since the last call.
     fn take(&self) -> Seen {
         std::mem::take(&mut *self.seen.lock().unwrap())
@@ -1193,8 +1197,8 @@ async fn every_target_statement_is_servable_by_a_transaction_mode_pooler() {
     ] {
         assert_refused(a.execute(read(sql)).await, sqlstate, sql);
     }
-    // The near-miss lookup behind an undefined name gives up, silently, after
-    // 200 ms: on a busy box it is asked for until it got as far as the wire.
+    // The lookup behind an undefined name gives up, silently, after its
+    // budget: on a busy box it is asked for until it got as far as the wire.
     for (sql, sqlstate, lookup) in [
         (nope.as_str(), "42703", "quote_ident(a.attname)"),
         (
@@ -1204,8 +1208,8 @@ async fn every_target_statement_is_servable_by_a_transaction_mode_pooler() {
         ),
     ] {
         let deadline = Instant::now() + PATIENCE;
-        while !wire.parsed(lookup) {
-            assert!(Instant::now() < deadline, "{sql}: no near-miss lookup");
+        while !wire.queried(lookup) {
+            assert!(Instant::now() < deadline, "{sql}: no catalog lookup");
             assert_refused(a.execute(read(sql)).await, sqlstate, sql);
         }
     }
@@ -1626,44 +1630,40 @@ async fn a_truncated_read_waits_for_its_rollback_to_be_answered() {
     )
     .await
     .expect("adapter over the relay");
-    for sql in [
-        "SELECT generate_series(1, 5000000)",
-        "SELECT generate_series(1, 101)",
-    ] {
-        let mut capped = std::pin::pin!(a.execute(read(sql)));
-        // Keep driving the gateway while the rollback's answer is held.
-        // Receiving the sender means the Z frame is being kept back.
-        let release = tokio::select! {
-            early = &mut capped => panic!("{sql}: answered before its rollback: {early:?}"),
-            release = relay.held.recv() => release.expect("the rollback was held"),
-        };
-        // One non-blocking poll: still pending while that answer is held.
-        let state = poll_fn(|cx| Poll::Ready(capped.as_mut().poll(cx))).await;
-        assert!(
-            matches!(state, Poll::Pending),
-            "{sql}: answered before its rollback"
-        );
-        release
-            .send(())
-            .expect("the relay still waits for this rollback");
-        assert!(capped.await.expect("capped read").truncated, "{sql}");
-    }
+    let sql = "SELECT generate_series(1, 5000000)";
+    let mut capped = std::pin::pin!(a.execute(read(sql)));
+    // Keep driving the gateway while the rollback's answer is held.
+    // Receiving the sender means the Z frame is being kept back.
+    let release = tokio::select! {
+        early = &mut capped => panic!("answered before its rollback: {early:?}"),
+        release = relay.held.recv() => release.expect("the rollback was held"),
+    };
+    // One non-blocking poll: still pending while that answer is held.
+    let state = poll_fn(|cx| Poll::Ready(capped.as_mut().poll(cx))).await;
+    assert!(
+        matches!(state, Poll::Pending),
+        "answered before its rollback"
+    );
+    release
+        .send(())
+        .expect("the relay still waits for this rollback");
+    assert!(capped.await.expect("capped read").truncated);
 }
 
-/// A read cut off at the row cap ends its transaction itself: `ROLLBACK` went
-/// out by the time the rows are handed over, whether the
-/// cancel caught the statement or came after it, and neither is a warning.
-/// None is left queued for the connection's release.
+/// A read cut off at the row cap ends its transaction itself: `ROLLBACK`
+/// after a cancel, or `COMMIT` when the statement had ended anyway — a cancel
+/// is a wait for nothing then. Either went out by the time the rows are
+/// handed over, and neither is a warning. None is left queued for the
+/// connection's release.
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_truncated_read_is_rolled_back_before_it_answers() {
+async fn a_truncated_read_ends_its_transaction_before_it_answers() {
     let wire = WireRecorder::start().await;
     ensure_read_role().await;
     let a = wire.adapter(1, DetachedTasks::new()).await;
-    // Caught by the cancel; and done before it.
-    for sql in [
-        "SELECT generate_series(1, 5000000)",
-        "SELECT generate_series(1, 101)",
+    for (sql, ends) in [
+        ("SELECT generate_series(1, 5000000)", "ROLLBACK"),
+        ("SELECT generate_series(1, 101)", "COMMIT"),
     ] {
         a.execute(read("SELECT 1")).await.expect("warm");
         wire.take();
@@ -1677,10 +1677,11 @@ async fn a_truncated_read_is_rolled_back_before_it_answers() {
         assert!(capped.truncated, "{sql}");
         assert_eq!(capped.rows.len(), 100, "{sql}");
         assert_eq!(warned, Vec::<String>::new(), "{sql}");
-        assert!(seen.sent(b'Q', "pg_cancel_backend"), "{sql}");
+        let cancelled = seen.sent(b'Q', "pg_cancel_backend");
+        assert_eq!(cancelled, ends == "ROLLBACK", "{sql}");
         assert!(
-            seen.sent(b'Q', "ROLLBACK"),
-            "{sql}: not rolled back yet: {:?}",
+            seen.sent(b'Q', ends),
+            "{sql}: no {ends} yet: {:?}",
             seen.messages
         );
         let next = a.execute(read("SELECT 1")).await.expect("next call");

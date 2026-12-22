@@ -91,7 +91,7 @@ servers:
         # auth_database: admin    # only if you created the user in `admin`
 ```
 
-To narrow below a whole database, define a custom role with `find` / `listCollections` / `listIndexes` on specific collections instead of `read`. Optional cancellation on disconnect needs `inprog` + `killop` on the `cluster` resource (or `clusterManager`) — see [config reference §Mongo](config-reference.md#mongo). Mongo targets stay read-only whatever the grant, and need MongoDB 4.4+.
+To narrow below a whole database, define a custom role with `find` / `listCollections` / `listIndexes` on specific collections instead of `read`. Cancelling an operation on disconnect needs nothing more, except through a `mongos`: there the role also needs `inprog` + `killop` on the `cluster` resource ([config reference §Mongo](config-reference.md#mongo)). Mongo targets stay read-only whatever the grant, and need MongoDB 4.4+.
 
 Check it: `db.auth("mcp_gateway_app_ro", …)` in `app`, a `find` works, an `insertOne` fails with `Unauthorized`.
 

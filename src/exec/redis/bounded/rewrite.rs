@@ -1,41 +1,57 @@
 //! Pure argv rewrites that bound a command's reply at the source: the server
 //! never builds more than `cap` (= `row_limit + 1`) elements, one past the
-//! cap so `truncated` can still be detected. An argument that does not
-//! parse is left alone — Redis then refuses the command itself, with no data.
+//! cap so `truncated` can still be detected. Every number a rewrite reads was
+//! checked to be one by the rejector; a missing one is left missing, and the
+//! server then refuses the command itself, with no data.
+
+use super::ranges::UNWEIGHED;
 
 /// Longest list prefix `LPOS` may scan (`MAXLEN`). `LPOS` replies with at
 /// most `COUNT` positions, but without `MAXLEN` it may walk the whole list.
 pub(super) const LPOS_MAX_SCAN: i64 = 100_000;
 
-/// `[start, stop]` of an index range, bounded to `cap` elements. `len` is
-/// the collection's length, needed only when an index is negative
-/// ([`needs_length`]). An empty result is spelled `(1, 0)`.
-pub(super) fn bounded_indices(start: i64, stop: i64, len: Option<i64>, cap: i64) -> (i64, i64) {
-    let (start, stop) = match len {
-        Some(len) => {
-            let start = if start < 0 {
-                (len + start).max(0)
-            } else {
-                start
-            };
-            let stop = if stop < 0 {
-                len + stop
-            } else {
-                stop.min(len - 1)
-            };
-            (start, stop)
-        }
-        None => (start, stop),
+/// `[start, stop]` of an index range over a `len`-long collection, bounded
+/// to `cap` elements. An empty result is spelled `(1, 0)`.
+pub(super) fn bounded_indices(start: i64, stop: i64, len: i64, cap: i64) -> (i64, i64) {
+    let start = if start < 0 {
+        (len + start).max(0)
+    } else {
+        start
     };
-    if stop < start || start < 0 {
+    let stop = if stop < 0 {
+        len + stop
+    } else {
+        stop.min(len - 1)
+    };
+    if stop < start {
         return (1, 0);
     }
     (start, stop.min(start.saturating_add(cap - 1)))
 }
 
-/// Whether [`bounded_indices`] needs the length to resolve the range.
-pub(super) fn needs_length(start: i64, stop: i64) -> bool {
-    start < 0 || stop < 0
+/// [`bounded_indices`] for the ranges that need no length: from the front up
+/// to a given index or the very end (`0 -1`), and a tail short enough to be
+/// read in one go. `None` when the length decides — a longer tail starts at
+/// the front of a shorter collection, so its first part cannot be spelled
+/// without it.
+pub(super) fn bounded_without_length(start: i64, stop: i64, cap: i64) -> Option<(i64, i64)> {
+    let last = start.saturating_add(cap - 1);
+    match (start >= 0, stop >= 0) {
+        (true, true) | (false, false) if stop < start => Some((1, 0)),
+        (true, true) => Some((start, stop.min(last))),
+        (true, false) if stop == -1 => Some((start, last)),
+        (false, false) if stop - start < cap.min(UNWEIGHED) => Some((start, stop)),
+        _ => None,
+    }
+}
+
+/// The value `at` places behind the last `option`, the one a server
+/// honours when an option is repeated.
+pub(super) fn last_value(args: &[String], option: &str, at: usize) -> Option<i64> {
+    let found = args
+        .iter()
+        .rposition(|arg| arg.eq_ignore_ascii_case(option))?;
+    args.get(found + at)?.parse().ok()
 }
 
 /// Clamp every `<option> <n>` from position `from` on to `cap`, or append
