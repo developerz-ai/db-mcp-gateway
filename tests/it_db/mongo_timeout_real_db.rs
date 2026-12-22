@@ -27,13 +27,15 @@ use crate::common::audit::{DispatchSinks, latest_audit};
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::state_pool;
 use crate::common::mongo_target::{
-    TARGET_DB, adapter, drop_collection, server, side_client, unique_collection,
+    TARGET_DB, adapter, database, drop_collection, server, side_client, unique_collection,
 };
+use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::auth::{Identity, SessionId};
 use db_mcp_gateway::authz::PermissionsCache;
 use db_mcp_gateway::config::{Action, ConfigFile, Constraints, Grant, Permission};
 use db_mcp_gateway::exec::{
     Access, AdapterRegistry, DEFAULT_STATEMENT_TIMEOUT_MS, DbAdapter, ExecError, ExecQuery,
+    MongoAdapter, PoolSizing,
 };
 use db_mcp_gateway::state::permissions::PermissionsRepo;
 use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
@@ -43,38 +45,38 @@ use db_mcp_gateway::tools::{RequestContext, ToolCtx, Upstream};
 const SERVER_NAME: &str = "mongo";
 const GROUP: &str = "mongo-timeout-test";
 
-/// Bulk-insert `count` trivial documents. Chunked because a single
-/// `insert` command is capped at 100k documents (and 16MB of BSON).
-async fn seed(collection: &str, count: usize) {
+/// Bulk-insert `count` trivial documents into `database`. Chunked because a
+/// single `insert` command is capped at 100k documents (and 16MB of BSON).
+async fn seed(database: &str, collection: &str, count: usize) {
     const CHUNK: usize = 20_000;
     let client = side_client();
     for start in (1..=count).step_by(CHUNK) {
         let end = (start + CHUNK - 1).min(count);
         let docs: Vec<Document> = (start..=end).map(|i| doc! { "i": i as i64 }).collect();
         client
-            .database(TARGET_DB)
+            .database(database)
             .run_command(doc! { "insert": collection, "documents": docs })
             .await
             .expect("seed insert");
     }
 }
 
-/// `profile: 2` records every operation against `app` into
-/// `app.system.profile`, including the command document verbatim.
-async fn set_profiling(level: i32) {
+/// `profile: 2` records every operation against `database` into its
+/// `system.profile`, including the command document verbatim.
+async fn profile_everything(database: &str) {
     side_client()
-        .database(TARGET_DB)
-        .run_command(doc! { "profile": level })
+        .database(database)
+        .run_command(doc! { "profile": 2 })
         .await
         .expect("setProfilingLevel");
 }
 
 /// The `maxTimeMS` mongo actually received on the most recent profiled
 /// `find` against `collection`. `None` when the profiler has no entry.
-async fn profiled_max_time_ms(collection: &str) -> Option<i64> {
+async fn profiled_max_time_ms(database: &str, collection: &str) -> Option<i64> {
     use futures::StreamExt;
     let mut cursor = side_client()
-        .database(TARGET_DB)
+        .database(database)
         .run_cursor_command(doc! {
             "find": "system.profile",
             "filter": { "command.find": collection },
@@ -102,15 +104,26 @@ async fn profiled_max_time_ms(collection: &str) -> Option<i64> {
 /// asking for an hour was honoured verbatim — a grant loosening past the
 /// gateway ceiling, which inverts most-restrictive-wins.
 ///
-/// One test rather than three because it toggles database-wide profiling;
-/// splitting it would let two tests race on that global.
+/// The database is this test's own. `system.profile` is capped, and a reader
+/// sees none of its entries past one another session has not committed yet: in
+/// the shared database, the other tests' operations hid the newest `find`, and
+/// the one before it was read instead.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn command_always_carries_the_clamped_max_time_ms() {
-    let a = adapter(SERVER_NAME).await;
     let coll = unique_collection("mongotmo");
-    seed(&coll, 3).await;
-    set_profiling(2).await;
+    let mut own = database();
+    own.name.clone_from(&coll);
+    let a = MongoAdapter::open(
+        &server(SERVER_NAME),
+        &own,
+        PoolSizing::default(),
+        DetachedTasks::new(),
+    )
+    .await
+    .expect("target-mongo reachable; run `bin/dev up`");
+    seed(&own.name, &coll, 3).await;
+    profile_everything(&own.name).await;
 
     let ceiling = i64::from(DEFAULT_STATEMENT_TIMEOUT_MS);
     let cases: [(Option<u32>, i64); 3] = [
@@ -136,11 +149,13 @@ async fn command_always_carries_the_clamped_max_time_ms() {
         })
         .await
         .expect("find runs");
-        observed.push(profiled_max_time_ms(&coll).await);
+        observed.push(profiled_max_time_ms(&own.name, &coll).await);
     }
 
-    set_profiling(0).await;
-    drop_collection(&side_client(), &coll).await;
+    // The level would outlive the database.
+    let side = side_client().database(&own.name);
+    let _ = side.run_command(doc! { "profile": 0 }).await;
+    let _ = side.drop().await;
 
     for ((grant, expected), got) in cases.into_iter().zip(observed) {
         assert_eq!(
@@ -169,7 +184,7 @@ async fn command_always_carries_the_clamped_max_time_ms() {
 async fn expensive_cursor_read_is_bounded_by_the_budget() {
     let a = adapter(SERVER_NAME).await;
     let coll = unique_collection("mongotmo");
-    seed(&coll, 4_000).await;
+    seed(TARGET_DB, &coll, 4_000).await;
 
     // Unindexed self-join: every input document triggers a full collection
     // scan, so the pipeline is O(n²) — far more work than the budget allows.
@@ -262,7 +277,7 @@ async fn slow_operation_times_out_and_writes_timeout_audit_row() {
     let coll = unique_collection("mongotmo");
     // Enough documents that an unindexed sort + group cannot finish inside
     // a 1ms budget.
-    seed(&coll, 5_000).await;
+    seed(TARGET_DB, &coll, 5_000).await;
 
     let user = format!("mongo-timeout-{}", Uuid::new_v4().simple());
     let identity = identity(&user);
