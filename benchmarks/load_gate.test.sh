@@ -37,6 +37,10 @@ amend failing ok1 '.verdict = "regressed" | .shapes[0] |= (.candidate_errors = 3
 amend dead ok1 '.verdict = "regressed" | .shapes[0] |= (.candidate_errors = 200 | .rounds = []
   | .comparisons[] |= (.reference_ms = null | .candidate_ms = null | .ratio = null | .verdict = "inconclusive"))
   | .peak_rss |= (.candidate_bytes = null | .ratio = null | .verdict = "regressed")'
+amend not_started ok1 '.verdict = "regressed" | .shapes = [] | .candidate_down = "exited during boot"
+  | .peak_rss |= (.candidate_bytes = null | .ratio = null | .verdict = "regressed")'
+amend other_candidate ok1 '.environment.git_commit = "cccccccccc"'
+amend other_reference ok1 '.reference = "cccccccccc"'
 amend no_baseline slow1 '.verdict = "inconclusive" | .shapes[0] |= (.direct_errors = 1
   | .comparisons[].verdict = "inconclusive")'
 result noisy1 inconclusive 1 0.8
@@ -61,6 +65,7 @@ expect 1 'load gate: REGRESSION*' slow1 slow2 ok1
 expect 1 'load gate: REGRESSION*' slow1 slow2 gone
 expect 1 'load gate: REGRESSION*' slow1
 expect 1 'load gate: REGRESSION*' dead failing ok1
+expect 1 'load gate: REGRESSION*' not_started slow1 ok1
 expect 1 'load gate: NO VERDICT*' ok1 noisy1 noisy2
 expect 1 'load gate: NO VERDICT*' ok1 slow1 noisy1
 expect 1 'load gate: NO VERDICT*' ok1 no_baseline no_baseline
@@ -83,8 +88,17 @@ names 'more memory on 1 of 3 runner(s): peak RSS: 1.31x' ok1 ok2 memory
 names 'failed requests on 1 of 3 runner(s): point_lookup, 1 caller(s): 3' ok1 ok2 failing
 names 'failed requests on 1 of 3 runner(s): point_lookup, 1 caller(s): 200
 more memory on 1 of 3 runner(s): peak RSS: process gone' ok1 ok2 dead
+names 'did not start on 1 of 3 runner(s): exited during boot' ok1 ok2 not_started
 # Without a baseline a ratio is no slowdown, however large.
 expect 0 "$plain" ok1 ok2 no_baseline
+
+# Two passes for another pair of commits do not outvote a regression in this one.
+for other in other_candidate other_reference; do
+  status=0
+  ./load_gate.sh "$tmp"/{$other,$other,slow1}.json > "$tmp/out" 2>&1 || status=$?
+  [[ $status -eq 2 ]] || fail "$other: exit $status, want 2"
+  grep -q 'do not compare the same commits' "$tmp/out" || fail "$other: $(tail -n 1 "$tmp/out")"
+done
 
 # A result without a verdict (an overhead run, a format change) is refused.
 echo '{"environment":{"cpu_model":"x","git_commit":"a"},"reference":"b","shapes":[],"peak_rss":{"reference_bytes":1,"candidate_bytes":1}}' > "$tmp/odd.json"

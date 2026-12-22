@@ -125,8 +125,9 @@ Options:
   --reference REF           Compare this checkout's gateway with commit REF's,
                             interleaved on this host, instead of measuring the
                             overhead. One instance, no --mysql-rejection.
-                            --queries counts the lone caller's requests;
-                            --concurrent sizes the crowd
+                            --queries counts the lone caller's requests,
+                            rounded up to full rounds; --concurrent sizes the
+                            crowd, 1 leaves it out
   --rounds N                Rounds --queries is spread over in a --reference
                             run (default: 100, at least 6)
   -h, --help                Print this help and exit
@@ -243,13 +244,43 @@ if [[ -n "$REFERENCE" ]]; then
   fi
 fi
 
-STACK_WAS_UP=0
+# A port something else holds stops our gateway from booting, or answers in its
+# place: neither says anything about this checkout. curl exits 7 when nothing
+# listens.
+GATEWAY_PORTS=()
+METRICS_PORTS=()
+for i in $(seq 0 $((INSTANCES - 1))); do
+  GATEWAY_PORTS+=($((GATEWAY_BASE_PORT + i)))
+  METRICS_PORTS+=($((METRICS_BASE_PORT + i)))
+done
+if [[ -n "$REFERENCE" ]]; then
+  GATEWAY_PORTS+=("$REFERENCE_PORT")
+  METRICS_PORTS+=("$REFERENCE_METRICS_PORT")
+fi
+for port in "${GATEWAY_PORTS[@]}" "${METRICS_PORTS[@]}"; do
+  curl_status=0
+  curl -s --connect-timeout 2 --max-time 5 "http://127.0.0.1:${port}/" >/dev/null || curl_status=$?
+  if [[ "$curl_status" -ne 7 ]]; then
+    echo "port ${port} is taken: stop what listens there first" >&2
+    exit 1
+  fi
+done
+
+# What `cleanup` may undo. Nothing is this run's until it has made it, or has
+# seen that it was not there.
+STACK_STARTED_BY_US=0
 MONGO_STARTED_BY_US=0
-# The scratch databases of a paired run. Named here before they are created,
-# so an interrupt at any point still removes them; the names are this run's own
-# (see new_state_db), so nothing else can be called that.
 SCRATCH_DBS=()
 GATEWAY_PIDS=()
+
+# is_running SERVICE — whether the dev stack already has it up. Not knowing ends
+# the run: taken for "no", it would tear down somebody else's stack. No pipe, or
+# a `grep -q` that stops reading early fails it under pipefail, a "no" as well.
+is_running() {
+  local running
+  running="$("${COMPOSE[@]}" ps --status running)" || exit 1
+  grep -q "$1" <<<"$running"
+}
 
 state_psql() {
   "${COMPOSE[@]}" exec -T state-db psql -U "${STATE_DB_USER:-gateway}" \
@@ -257,11 +288,31 @@ state_psql() {
 }
 
 # new_state_db SIDE — create an empty database for one gateway of a paired run
-# and leave its name in NEW_STATE_DB.
+# and leave its name in NEW_STATE_DB. Only a CREATE that succeeded makes it this
+# run's to drop: one that failed may have met somebody else's database.
 new_state_db() {
+  local stop=0
   NEW_STATE_DB="bench_$1_$(openssl rand -hex 8)"
-  SCRATCH_DBS+=("$NEW_STATE_DB")
-  state_psql -c "CREATE DATABASE $NEW_STATE_DB"
+  # An interrupt waits for that answer: ending in between would leave a database
+  # behind that nobody knows the owner of. `set -m` gives the CREATE a process
+  # group of its own, out of Ctrl-C's reach; ignoring the signal is not enough,
+  # docker compose handles it anyway.
+  trap 'stop=130' INT
+  trap 'stop=143' TERM
+  if (
+    trap '' INT TERM
+    set -m
+    state_psql -c "CREATE DATABASE $NEW_STATE_DB" < /dev/null &
+    wait "$!"
+  ); then
+    SCRATCH_DBS+=("$NEW_STATE_DB")
+  else
+    echo "could not create the scratch database $NEW_STATE_DB in state-db" >&2
+    [[ "$stop" -ne 0 ]] || stop=1
+  fi
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [[ "$stop" -eq 0 ]] || exit "$stop"
 }
 
 cleanup() {
@@ -270,10 +321,15 @@ cleanup() {
   # A second Ctrl-C would cut the cleanup short.
   trap '' INT TERM
   for pid in ${GATEWAY_PIDS[@]+"${GATEWAY_PIDS[@]}"}; do
-    if kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    fi
+    kill "$pid" 2>/dev/null || continue
+    # One that hangs may not even stop when asked, and waiting for it would
+    # keep the result this run already has from being uploaded.
+    for _ in $(seq 50); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
   done
   # Before the stack goes: `bin/dev down` keeps its volumes, databases included.
   for db in ${SCRATCH_DBS[@]+"${SCRATCH_DBS[@]}"}; do
@@ -282,7 +338,7 @@ cleanup() {
   done
   # Only tear down what we brought up. A dev stack that was already running
   # belongs to whoever started it.
-  if [[ "$STACK_WAS_UP" -eq 0 ]]; then
+  if [[ "$STACK_STARTED_BY_US" -eq 1 ]]; then
     echo "-- tearing down the dev stack this run started"
     bin/dev down >/dev/null 2>&1 || true
     exit "$status"
@@ -299,11 +355,12 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if "${COMPOSE[@]}" ps --status running 2>/dev/null | grep -q state-db; then
-  STACK_WAS_UP=1
+if is_running state-db; then
   echo "-- dev stack already running, leaving it up afterwards"
 else
   echo "-- starting dev stack"
+  # Before `up`: one that fails halfway has containers to take down too.
+  STACK_STARTED_BY_US=1
   bin/dev up >/dev/null
 fi
 
@@ -326,7 +383,7 @@ else
   # The mongo container is part of the same compose file, but a stack that was
   # already up may have been started without it. Start it if it is missing —
   # and remember that we did, so the teardown stops exactly that container.
-  if ! "${COMPOSE[@]}" ps --status running 2>/dev/null | grep -q target-mongo; then
+  if ! is_running target-mongo; then
     echo "-- starting the mongo container"
     # The ownership flag is set BEFORE `up`: under `set -e`, a container that
     # starts but fails the `--wait` health check would otherwise exit here
@@ -379,6 +436,9 @@ export TLS_DISABLED=1
 export RUST_LOG="${RUST_LOG:-warn}"
 
 echo "-- building release gateway + harness"
+# Built where it is run from below: with another target directory in the
+# environment, an older gateway left in ./target would be measured instead.
+export CARGO_TARGET_DIR="$PWD/target"
 # One command, so the library is compiled and link-optimised once: the feature
 # only switches the harness binary on, no gateway code depends on it.
 cargo build --release --quiet --features bench-harness --bin db-mcp-gateway --bin bench-harness
@@ -418,8 +478,6 @@ for i in $(seq 0 $((INSTANCES - 1))); do
     ./target/release/db-mcp-gateway --config benchmarks/gateway.bench.yaml &
   GATEWAY_PIDS+=($!)
 done
-GATEWAY_PORTS=()
-for i in $(seq 0 $((INSTANCES - 1))); do GATEWAY_PORTS+=($((GATEWAY_BASE_PORT + i))); done
 if [[ -n "$REFERENCE" ]]; then
   echo "-- booting the reference gateway on 127.0.0.1:${REFERENCE_PORT}"
   GATEWAY_BIND="127.0.0.1:${REFERENCE_PORT}" \
@@ -427,9 +485,11 @@ if [[ -n "$REFERENCE" ]]; then
   STATE_DB_URL="$REFERENCE_STATE_DB_URL" \
     "$REFERENCE_DIR/target/release/db-mcp-gateway" --config benchmarks/gateway.bench.yaml &
   GATEWAY_PIDS+=($!)
-  GATEWAY_PORTS+=("$REFERENCE_PORT")
 fi
 
+# await_gateway INDEX — wait until that gateway serves. If it does not, the
+# status is 1 and BOOT_FAILURE says why.
+#
 # PID check first — an /healthz reply from a stale process on port 8899 must
 # not satisfy readiness for a gateway that already exited.
 #
@@ -437,26 +497,33 @@ fi
 # hang on a stalled socket for far longer than one iteration, blowing past the
 # advertised 60 s bound. `--connect-timeout` caps the TCP handshake, `--max-time`
 # caps the whole request; a single stalled probe can no longer wedge the loop.
-for i in "${!GATEWAY_PIDS[@]}"; do
-  pid="${GATEWAY_PIDS[$i]}"
-  port="${GATEWAY_PORTS[$i]}"
-  gateway_ready=0
-  deadline=$(( $(date +%s) + 60 ))
+await_gateway() {
+  local pid="${GATEWAY_PIDS[$1]}" port="${GATEWAY_PORTS[$1]}"
+  local deadline=$(( $(date +%s) + 60 ))
   while (( $(date +%s) < deadline )); do
     if ! kill -0 "$pid" 2>/dev/null; then
-      echo "gateway on port ${port} exited during boot" >&2; exit 1
+      BOOT_FAILURE="gateway on port ${port} exited during boot"
+      return 1
     fi
     if curl -fsS --connect-timeout 2 --max-time 5 \
          "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
-      gateway_ready=1
-      break
+      return 0
     fi
     sleep 1
   done
-  if [[ "$gateway_ready" -ne 1 ]]; then
-    echo "gateway on port ${port} did not become ready in 60s" >&2
-    exit 1
-  fi
+  BOOT_FAILURE="gateway on port ${port} did not become ready in 60s"
+  return 1
+}
+
+CANDIDATE_DOWN=""
+for i in "${!GATEWAY_PIDS[@]}"; do
+  await_gateway "$i" && continue
+  echo "$BOOT_FAILURE" >&2
+  # In a paired run the candidate comes first and the reference decides what
+  # its failure means: served by the same stack on the same host, a reference
+  # that starts makes it the candidate's own, a regression the harness records.
+  [[ -n "$REFERENCE" && "$i" -eq 0 ]] || exit 1
+  CANDIDATE_DOWN="$BOOT_FAILURE"
 done
 
 # Best-effort channel for the harness's resource sampler: the PIDs of the
@@ -504,6 +571,7 @@ if [[ -n "$REFERENCE" ]]; then
     --reference-gateway-url "http://127.0.0.1:${REFERENCE_PORT}"
     --rounds "$ROUNDS"
   )
+  [[ -z "$CANDIDATE_DOWN" ]] || HARNESS_ARGS+=(--candidate-down "$CANDIDATE_DOWN")
 fi
 
 echo "-- measuring (backend=$BACKEND queries=$QUERIES concurrent=$CONCURRENT warmup=$WARMUP instances=$INSTANCES)"

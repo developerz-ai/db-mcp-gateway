@@ -176,9 +176,15 @@ struct Cli {
     #[arg(long)]
     reference: Option<String>,
 
+    /// Why the candidate gateway did not come up although the reference did.
+    /// Nothing is measured then: the result says so and is a regression.
+    #[arg(long, requires = "reference_gateway_url")]
+    candidate_down: Option<String>,
+
     /// Paired mode: how many rounds the lone caller's `--queries` are spread
-    /// over. Many short rounds beat few long ones: a burst of host noise then
-    /// ruins a few rounds, not a tenth of the run.
+    /// over, rounded up so that every round is full. Many short rounds beat few
+    /// long ones: a burst of host noise then ruins a few rounds, not a tenth of
+    /// the run.
     #[arg(long, default_value_t = 100)]
     rounds: u32,
 }
@@ -418,6 +424,10 @@ async fn run_paired(
     environment: env::Environment,
 ) -> anyhow::Result<()> {
     paired::check_rounds(cli.rounds).map_err(|e| anyhow::anyhow!(e))?;
+    let plan = Plan {
+        requests: paired::whole_rounds(plan.requests, cli.rounds),
+        ..plan
+    };
     let pids = paired::Pids {
         reference: pid_from_env("BENCH_REFERENCE_PID")?,
         candidate: pid_from_env("BENCH_GATEWAY_PIDS")?,
@@ -435,9 +445,12 @@ async fn run_paired(
         candidate,
     };
     let shapes = Shape::for_backend(cli.backend);
-    let compared = paired::measure(&paths, &shapes, plan, cli.rounds)
-        .await
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let compared = match cli.candidate_down {
+        Some(_) => Vec::new(),
+        None => paired::measure(&paths, &shapes, plan, cli.rounds, paired::PATIENCE)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?,
+    };
     let peak_rss = paired::PeakRss::of(pids);
     close_baseline(baseline, cli.backend).await?;
 
@@ -445,6 +458,7 @@ async fn run_paired(
         environment,
         cli.reference.clone().unwrap_or_default(),
         effective_config(cli, plan),
+        cli.candidate_down.clone(),
         compared,
         peak_rss,
     );
@@ -855,6 +869,43 @@ mod tests {
         ];
         argv.extend_from_slice(args);
         Cli::parse_from(argv)
+    }
+
+    /// The runner measures nothing then, and the result still has to exist.
+    #[test]
+    fn a_candidate_that_never_served_is_a_regression() {
+        let cli = cli_with(&[
+            "--reference",
+            "abc",
+            "--reference-gateway-url",
+            "http://127.0.0.1:9002",
+            "--candidate-down",
+            "exited during boot",
+        ]);
+        let plan = Plan {
+            concurrency: 8,
+            requests: 2000,
+            warmup: 200,
+        };
+        let report = |down: Option<String>| {
+            let own = std::process::id();
+            paired::PairedReport::new(
+                env::Environment::capture(),
+                "abc".into(),
+                effective_config(&cli, plan),
+                down,
+                Vec::new(),
+                paired::PeakRss::of(paired::Pids {
+                    reference: own,
+                    candidate: own,
+                }),
+            )
+        };
+        assert_eq!(report(None).verdict, verdict::Verdict::Pass);
+        let down = report(cli.candidate_down.clone());
+        assert_eq!(down.verdict, verdict::Verdict::Regressed);
+        let written = serde_json::to_value(&down).expect("serializes");
+        assert_eq!(written["candidate_down"], "exited during boot");
     }
 
     /// The effective configuration must name the target the run measured —

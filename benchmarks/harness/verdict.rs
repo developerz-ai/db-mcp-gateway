@@ -57,9 +57,11 @@ impl Verdict {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct RatioEstimate {
     pub median: f64,
+    /// The interval's ends. Infinite (`null` in the result file) when too many
+    /// rounds have no ratio to bound that side.
     pub low: f64,
     pub high: f64,
-    /// Rounds the estimate rests on.
+    /// Rounds that have a ratio.
     pub rounds: usize,
 }
 
@@ -70,19 +72,25 @@ impl RatioEstimate {
     /// ratio. It assumes nothing about the noise, which on a shared runner is
     /// bursts, not a bell curve — a burst that ruins one round moves the ends
     /// by one rank, never by its own size.
+    ///
+    /// A round without a finite ratio is not left out, which would let the
+    /// rest decide without it. It may lie anywhere, so it counts as below all
+    /// others for the lower end and as above all others for the upper one: a
+    /// few widen the interval, many leave it open.
     pub fn from_ratios(ratios: &[f64]) -> Option<Self> {
-        let mut sorted: Vec<f64> = ratios.iter().copied().filter(|r| r.is_finite()).collect();
-        if sorted.len() < MIN_ROUNDS {
+        let mut known: Vec<f64> = ratios.iter().copied().filter(|r| r.is_finite()).collect();
+        if known.len() < MIN_ROUNDS {
             return None;
         }
-        sorted.sort_by(f64::total_cmp);
-        let n = sorted.len();
-        let rank = interval_rank(n);
+        known.sort_by(f64::total_cmp);
+        let unknown = ratios.len() - known.len();
+        let rank = interval_rank(ratios.len());
+        let end = |index: Option<usize>| index.and_then(|i| known.get(i)).copied();
         Some(RatioEstimate {
-            median: (sorted[(n - 1) / 2] + sorted[n / 2]) / 2.0,
-            low: sorted[rank - 1],
-            high: sorted[n - rank],
-            rounds: n,
+            median: (known[(known.len() - 1) / 2] + known[known.len() / 2]) / 2.0,
+            low: end((rank - 1).checked_sub(unknown)).unwrap_or(f64::NEG_INFINITY),
+            high: end(Some(ratios.len() - rank)).unwrap_or(f64::INFINITY),
+            rounds: known.len(),
         })
     }
 
@@ -164,6 +172,27 @@ mod tests {
         assert!(RatioEstimate::from_ratios(&ratios).is_none());
         ratios.push(1.0);
         assert!(RatioEstimate::from_ratios(&ratios).is_some());
+    }
+
+    /// Dropping them once let six ties out of 100 rounds pass a slower build.
+    #[test]
+    fn rounds_without_a_ratio_widen_the_interval_instead_of_dropping_out() {
+        let with_unknown = |ratio: f64, unknown: usize| {
+            let mut ratios = vec![ratio; 100 - unknown];
+            ratios.extend(vec![f64::NAN; unknown]);
+            verdict(&ratios)
+        };
+        // 40 is the rank of 100 rounds: fewer unknown ones move neither end
+        // past the known ratios.
+        for (unknown, same, slower) in [
+            (0, Verdict::Pass, Verdict::Regressed),
+            (39, Verdict::Pass, Verdict::Regressed),
+            (40, Verdict::Inconclusive, Verdict::Inconclusive),
+            (94, Verdict::Inconclusive, Verdict::Inconclusive),
+        ] {
+            assert_eq!(with_unknown(1.0, unknown), same, "{unknown} unknown");
+            assert_eq!(with_unknown(1.5, unknown), slower, "{unknown} unknown");
+        }
     }
 
     /// Ranks from the published sign-test tables (two-sided 95%).

@@ -38,7 +38,11 @@ impl Path for Scripted {
         });
         tokio::task::yield_now().await;
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
-        if self.served.fetch_add(1, Ordering::Relaxed) < self.side.failures {
+        let nth = self.served.fetch_add(1, Ordering::Relaxed);
+        if nth >= self.side.answers && nth - self.side.answers < self.side.failures {
+            if !self.side.hangs.is_zero() {
+                tokio::time::sleep(self.side.hangs).await;
+            }
             return Err("refused".to_string());
         }
         // A spread, so p50 and p95 are different numbers.
@@ -55,21 +59,29 @@ impl Path for Scripted {
 struct Side {
     cost_ms: f64,
     service_ms: f64,
-    /// How many requests fail before the first one is answered.
+    /// How many requests it answers before the first one that fails.
+    answers: u64,
+    /// How many fail in a row then.
     failures: u64,
+    /// How long each of those takes to fail.
+    hangs: Duration,
 }
 
 const DIRECT: Side = Side {
     cost_ms: 1.0,
     service_ms: 0.0,
+    answers: 0,
     failures: 0,
+    hangs: Duration::ZERO,
 };
 /// What the reference does: 5 ms for a lone caller; eight keep it saturated
 /// at 2 ms each.
 const SAME: Side = Side {
     cost_ms: 5.0,
     service_ms: 2.0,
+    answers: 0,
     failures: 0,
+    hangs: Duration::ZERO,
 };
 
 impl Side {
@@ -126,7 +138,7 @@ const ALONE: Load = Load {
 };
 
 async fn measured(fleet: &Fleet, shapes: &[Shape]) -> Vec<ShapeComparison> {
-    measure(&fleet.paths, shapes, PLAN, ROUNDS)
+    measure(&fleet.paths, shapes, PLAN, ROUNDS, PATIENCE)
         .await
         .expect("measured")
 }
@@ -197,6 +209,46 @@ async fn the_crowd_runs_the_first_shape_then_one_caller_runs_them_all() {
     assert!(lone.iter().all(|call| call.busy == 1));
     let most = crowd.iter().map(|call| call.busy).max();
     assert_eq!(most, Some(u64::from(CROWD)));
+}
+
+/// One caller is no crowd: the first shape would come out twice, and
+/// `load_gate.sh` would count one runner's figure as two.
+#[tokio::test]
+async fn one_caller_measures_each_shape_once() {
+    let fleet = fleet(DIRECT, SAME, SAME);
+    let plan = Plan {
+        concurrency: 1,
+        ..PLAN
+    };
+    let shapes = [Shape::PointLookup, Shape::RangeScan];
+    let compared = measure(&fleet.paths, &shapes, plan, ROUNDS, PATIENCE)
+        .await
+        .expect("measured");
+    let loads: Vec<(Shape, u32)> = compared.iter().map(|c| (c.shape, c.callers)).collect();
+    assert_eq!(loads, shapes.map(|shape| (shape, 1)));
+}
+
+/// 250 requests over 100 rounds once ran as 200 and were recorded as 250.
+#[tokio::test]
+async fn the_lone_caller_sends_as_many_requests_as_are_recorded() {
+    for (asked, recorded) in [(2_000, 2_000), (250, 400), (100, 200), (0, 200)] {
+        assert_eq!(whole_rounds(asked, 100), recorded, "{asked} asked");
+    }
+    let fleet = fleet(DIRECT, SAME, SAME);
+    let plan = Plan {
+        concurrency: 1,
+        requests: 50,
+        warmup: 0,
+    };
+    measure(&fleet.paths, &[Shape::PointLookup], plan, ROUNDS, PATIENCE)
+        .await
+        .expect("measured");
+    let sent = fleet
+        .calls()
+        .iter()
+        .filter(|c| c.path == "candidate")
+        .count();
+    assert_eq!(sent as u64, whole_rounds(plan.requests, ROUNDS));
 }
 
 /// Mirrored within a round, swapped between rounds, in every round of both
@@ -278,6 +330,47 @@ async fn a_candidate_that_answers_nothing_is_a_regression_not_a_missing_result()
     assert_eq!(only.verdict(), Verdict::Regressed);
 }
 
+/// A gateway that hangs once held every request of a warm-up for the client's
+/// whole timeout, and the job ended before the verdict.
+#[tokio::test]
+async fn a_candidate_that_hangs_is_given_up_on_and_reported() {
+    let plan = Plan {
+        warmup: 200,
+        ..PLAN
+    };
+    // Healthy until the lone caller's warm-up starts.
+    let crowd = plan.warmup + u64::from(CROWD_ROUNDS) * CROWD_REQUESTS;
+    let hangs = Side {
+        answers: crowd,
+        failures: u64::MAX,
+        hangs: Duration::from_millis(20),
+        ..SAME
+    };
+    let fleet = fleet(DIRECT, SAME, hangs);
+    let shapes = [Shape::PointLookup, Shape::RangeScan];
+    let patience = Duration::from_millis(50);
+    let compared = measure(&fleet.paths, &shapes, plan, ROUNDS, patience)
+        .await
+        .expect("measured");
+
+    let asked = fleet
+        .calls()
+        .iter()
+        .filter(|c| c.path == "candidate")
+        .count() as u64;
+    assert!(asked <= crowd + 3, "asked {} more times", asked - crowd);
+    let [healthy, hung] = compared.as_slice() else {
+        panic!("a path that is down is not asked again: {}", compared.len());
+    };
+    assert_eq!(healthy.verdict(), Verdict::Pass);
+    assert_eq!(hung.verdict(), Verdict::Regressed);
+    let error = hung.first_error.as_deref();
+    assert_eq!(
+        error,
+        Some("candidate: refused (not asked again after 50ms)")
+    );
+}
+
 /// What is left of a side whose requests fail is a selection: it proves
 /// neither a pass nor a regression.
 #[tokio::test]
@@ -355,6 +448,28 @@ fn a_reference_that_adds_nothing_measurable_is_no_basis_for_a_pass() {
         candidate: summary(9.0, 14.0),
     };
     assert_eq!(verdict_of(vec![round; 8]), Verdict::Inconclusive);
+}
+
+/// Rounds in which the reference added nothing measurable were once dropped,
+/// and the rest passed a build that was slower in every one of them.
+#[test]
+fn rounds_the_reference_adds_nothing_in_cannot_be_outvoted_by_the_rest() {
+    let round = |direct, reference, candidate| Round {
+        direct: summary(direct, direct),
+        reference: summary(reference, reference),
+        candidate: summary(candidate, candidate),
+    };
+    let equal = round(1.0, 5.0, 5.0);
+    for (hidden, dropped) in [(round(5.0, 5.0, 9.0), 60), (round(6.0, 5.0, 10.0), 94)] {
+        let mut rounds = vec![hidden.clone(); dropped];
+        rounds.resize(100, equal.clone());
+        assert_eq!(verdict_of(rounds), Verdict::Inconclusive, "{dropped}");
+
+        // One such round is ordinary noise on a real host and decides nothing.
+        let mut rounds = vec![hidden];
+        rounds.resize(100, equal.clone());
+        assert_eq!(verdict_of(rounds), Verdict::Pass);
+    }
 }
 
 #[test]

@@ -8,10 +8,13 @@
 # (benchmarks/harness/verdict.rs holds the thresholds and why). Nothing here
 # compares milliseconds between hosts. A path that is not a file is a runner
 # that died; it counts against the gate like any result that is not a pass.
+# All of them have to compare the same two commits: votes on different
+# questions are not a majority.
 #
 # Exit 0: a majority passed. Exit 1: a majority regressed, or no majority —
 # the two print different messages, because the second means "measure again",
-# not "find the slow commit". A pass still names what got worse: failed
+# not "find the slow commit". Exit 2: the results cannot be judged together. A
+# pass still names what got worse: a gateway that did not start, failed
 # requests, memory or a figure that one runner calls a regression, or a figure
 # that at least two measured as slower by less than the gate acts on. Requires
 # jq.
@@ -44,6 +47,7 @@ for result in "$@"; do
     "",
     "| shape | callers | figure | reference | candidate | ratio | 95% interval | verdict |",
     "|---|---|---|---|---|---|---|---|",
+    (.candidate_down // empty | "| all | | start | served | \(.) | | | regressed |"),
     (.shapes[] | "| \(.shape) | \(.callers) |" as $row
       | (.comparisons[]
           | "\($row) \(.metric) | \(.reference_ms | x) ms | \(.candidate_ms | x) ms | \(.ratio.median | x) | \(.ratio.low | x) – \(.ratio.high | x) | \(.verdict)\(if .must_conclude then "" else " (advisory unless regressed)" end) |"),
@@ -53,6 +57,14 @@ for result in "$@"; do
     ""
   ' "$result"
 done
+
+if ((${#results[@]} > 0)); then
+  compared=$(jq -r '"candidate \(.environment.git_commit), reference \(.reference)"' "${results[@]}" | sort -u)
+  if [[ $compared == *$'\n'* ]]; then
+    printf 'load gate: the results do not compare the same commits:\n%s\n' "$compared" >&2
+    exit 2
+  fi
+fi
 
 # What got worse, by runner. A latency figure counts when its whole interval
 # lies above 1: noise does that to one figure in forty, hardly ever to the same
@@ -64,10 +76,13 @@ if ((${#results[@]} > 0)); then
     def list(f): map(f | tostring) | join(", ");
     def ratios: list(if . == null then "process gone" else "\(. * 100 | round / 100)x" end);
     def at: "\(.shape), \(.callers) caller(s)";
+    ([.[] | .candidate_down // empty]
+      | select(length > 0)
+      | "did not start \(on): \(list(.))"),
     ([.[] | .shapes[] | select(.candidate_errors > 0) | {at: at, n: .candidate_errors}]
       | group_by(.at)[]
       | "failed requests \(on): \(.[0].at): \(list(.n))"),
-    ([.[] | .peak_rss | select(.verdict == "regressed")]
+    ([.[] | select(.candidate_down == null) | .peak_rss | select(.verdict == "regressed")]
       | select(length > 0)
       | "more memory \(on): peak RSS: \(map(.ratio) | ratios)"),
     ([.[] | .shapes[] | select(.direct_errors + .reference_errors == 0) | at as $at

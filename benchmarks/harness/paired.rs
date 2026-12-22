@@ -18,8 +18,11 @@
 //!   it is kept busy. A lock that makes calls take turns costs one caller
 //!   nothing and shows only here.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use serde::Serialize;
 
 use crate::driver::{self, Block, Path, Plan};
@@ -37,11 +40,63 @@ const CROWD_REQUESTS: u64 = 200;
 /// interval, so its limit sits well above that.
 const RSS_LIMIT: f64 = 1.20;
 
+/// How long callers may wait, in total, for requests of one path that then
+/// fail, before it counts as down. A healthy run has none; at the client's
+/// timeout of 30 s this is the second.
+pub const PATIENCE: Duration = Duration::from_secs(60);
+
 /// The three paths of a round.
 pub struct Paths {
     pub direct: Arc<dyn Path>,
     pub reference: Arc<dyn Path>,
     pub candidate: Arc<dyn Path>,
+}
+
+/// A path that is not asked again once its failed requests, warm-up included,
+/// have cost `patience`: from then on it fails at once, with the error that
+/// used the patience up. A gateway that hangs would otherwise hold every
+/// request for the client's whole timeout, 100 minutes in one warm-up, and the
+/// job would be killed before it had a verdict.
+struct Bounded {
+    path: Arc<dyn Path>,
+    patience: Duration,
+    wasted_us: AtomicU64,
+    down: OnceLock<String>,
+}
+
+impl Bounded {
+    fn wrap(path: &Arc<dyn Path>, patience: Duration) -> Arc<dyn Path> {
+        Arc::new(Bounded {
+            path: Arc::clone(path),
+            patience,
+            wasted_us: AtomicU64::new(0),
+            down: OnceLock::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Path for Bounded {
+    async fn run(&self, shape: Shape, iteration: u64) -> Result<f64, String> {
+        if let Some(error) = self.down.get() {
+            return Err(error.clone());
+        }
+        let started = Instant::now();
+        let result = self.path.run(shape, iteration).await;
+        if let Err(error) = &result {
+            let cost = started.elapsed().as_micros() as u64;
+            let wasted = self.wasted_us.fetch_add(cost, Ordering::Relaxed) + cost;
+            if u128::from(wasted) >= self.patience.as_micros() {
+                self.down
+                    .get_or_init(|| format!("{error} (not asked again after {:?})", self.patience));
+            }
+        }
+        result
+    }
+
+    fn label(&self) -> &'static str {
+        self.path.label()
+    }
 }
 
 /// The gateway processes, for their peak memory.
@@ -67,6 +122,9 @@ pub struct PairedReport {
     /// What the reference gateway was built from, as the runner named it.
     pub reference: String,
     pub effective_config: EffectiveConfig,
+    /// Why the candidate never served, when the reference beside it did. There
+    /// are no `shapes` then.
+    pub candidate_down: Option<String>,
     /// The thresholds this verdict was reached with ([`crate::verdict`]).
     pub noise_floor: f64,
     pub limit: f64,
@@ -154,7 +212,8 @@ pub struct PeakRss {
 
 /// Measure the first shape with `plan`'s callers, then every shape with one.
 /// `plan.requests` is the lone caller's total per path and shape, spread
-/// evenly over `rounds`.
+/// evenly over `rounds` (see [`whole_rounds`]). With one caller in `plan` there
+/// is no crowd to measure.
 ///
 /// The crowd goes first because it opens every connection the gateways' pools
 /// allow, and the pools hand them out in turn. On a pool with one connection a
@@ -165,11 +224,17 @@ pub async fn measure(
     shapes: &[Shape],
     plan: Plan,
     rounds: u32,
+    patience: Duration,
 ) -> Result<Vec<ShapeComparison>, String> {
+    let paths = Paths {
+        direct: Bounded::wrap(&paths.direct, patience),
+        reference: Bounded::wrap(&paths.reference, patience),
+        candidate: Bounded::wrap(&paths.candidate, patience),
+    };
     let alone = Load {
         callers: 1,
         rounds,
-        requests: (plan.requests / u64::from(rounds.max(1)) / 2).max(1) * 2,
+        requests: whole_rounds(plan.requests, rounds) / u64::from(rounds),
         warmup: plan.warmup,
     };
     let crowd = Load {
@@ -180,6 +245,7 @@ pub async fn measure(
     };
     let loads = shapes
         .first()
+        .filter(|_| crowd.callers > 1)
         .map(|&shape| (shape, crowd))
         .into_iter()
         .chain(shapes.iter().map(|&shape| (shape, alone)));
@@ -187,7 +253,7 @@ pub async fn measure(
     let mut compared = Vec::with_capacity(shapes.len() + 1);
     for (shape, load) in loads {
         eprintln!("── {} ── {} caller(s)", shape.name(), load.callers);
-        let shape = compare_shape(paths, shape, load).await?;
+        let shape = compare_shape(&paths, shape, load).await?;
         for c in &shape.comparisons {
             eprintln!("  {}", c.line());
         }
@@ -196,8 +262,7 @@ pub async fn measure(
         }
         let complete = shape.rounds.len() == load.rounds as usize;
         compared.push(shape);
-        // A path that answers nothing is down. The verdict is in, and waiting
-        // out its timeouts on every other shape would cost the job its limit.
+        // A path that answers nothing is down, and the verdict is in.
         if !complete {
             break;
         }
@@ -393,6 +458,7 @@ impl PairedReport {
         environment: Environment,
         reference: String,
         effective_config: EffectiveConfig,
+        candidate_down: Option<String>,
         shapes: Vec<ShapeComparison>,
         peak_rss: PeakRss,
     ) -> Self {
@@ -400,12 +466,14 @@ impl PairedReport {
             shapes
                 .iter()
                 .map(ShapeComparison::verdict)
-                .chain([peak_rss.verdict]),
+                .chain([peak_rss.verdict])
+                .chain(candidate_down.iter().map(|_| Verdict::Regressed)),
         );
         PairedReport {
             environment,
             reference,
             effective_config,
+            candidate_down,
             noise_floor: NOISE_FLOOR,
             limit: LIMIT,
             shapes,
@@ -413,6 +481,13 @@ impl PairedReport {
             verdict,
         }
     }
+}
+
+/// `requests` rounded up to what `rounds` rounds of two equal blocks can hold:
+/// what the lone caller sends, and so what the result has to record.
+pub fn whole_rounds(requests: u64, rounds: u32) -> u64 {
+    let blocks = u64::from(rounds) * 2;
+    requests.div_ceil(blocks).max(1) * blocks
 }
 
 /// Rejects a run too short to reach any verdict before it takes the time.

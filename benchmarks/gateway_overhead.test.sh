@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# gateway_overhead.sh --reference against stubs: which commit it builds, and
-# that it creates and drops databases of its own and no others, however it ends.
-# Real: git and the script. Stubbed: docker, cargo, curl, both gateways and the
-# harness.
+# gateway_overhead.sh --reference against stubs: which commit it builds, that
+# it creates and drops databases of its own and no others, however it ends, that
+# it leaves a stack it did not start alone, and what it makes of a gateway that
+# does not start.
+# Real: git and the script. Stubbed: docker, bin/dev, cargo, curl, both gateways
+# and the harness.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -14,13 +16,20 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export DBMCP_NO_QUEUE=1
+# A caller's target directory is not where the script runs its binaries from.
+export CARGO_TARGET_DIR="$tmp/elsewhere"
+# Part of the URL each gateway gets, and nothing any output may show.
+export STATE_DB_PASSWORD=must-not-be-logged
 
 # An origin with a branch and a tag the checkout under test never fetched.
 seed="$tmp/seed"
 mkdir -p "$seed/benchmarks" "$seed/bin/lib"
 cp benchmarks/gateway_overhead.sh "$seed/benchmarks/"
 cp bin/lib/queue.sh "$seed/bin/lib/"
-printf '#!/bin/sh\n' > "$seed/bin/dev"
+cat > "$seed/bin/dev" <<'STUB'
+#!/bin/sh
+echo "DEV $*" >> "$STUB_LOG"
+STUB
 chmod +x "$seed/bin/dev"
 git -C "$seed" init -q -b main
 git -C "$seed" add .
@@ -35,48 +44,102 @@ git clone -q --depth 1 --branch main --no-tags "file://$seed" "$tmp/repo"
 base_commit=$(git -C "$tmp/repo" rev-parse HEAD)
 
 mkdir "$tmp/stubs"
-export STUB_LOG="$tmp/log" STUB_STACK_UP=1 STUB_HARNESS=''
+export STUB_LOG="$tmp/log"
+# What the stubs do unless a run says otherwise. STUB_STACK_UP: 1, 0 or
+# `unknown`; STUB_CREATE_FAILS: the side whose database exists already;
+# STUB_DEAD, STUB_HUNG, STUB_TAKEN: ports; STUB_INTERRUPT: the step at which the
+# script's whole process group gets SIGINT, as from a terminal's Ctrl-C.
+export STUB_STACK_UP=1 STUB_CREATE_FAILS='' STUB_DEAD='' STUB_HUNG='' STUB_TAKEN='' \
+  STUB_INTERRUPT='' STUB_HARNESS=''
 cat > "$tmp/stubs/docker" <<'STUB'
 #!/usr/bin/env bash
+# Like the real one, it dies of a SIGINT its caller ignores.
+[[ -n ${STUB_FRESH:-} ]] || STUB_FRESH=1 exec env --default-signal=INT "$0" "$@"
 case "$*" in
-  *' ps '*) [[ $STUB_STACK_UP -eq 0 ]] || echo state-db ;;
+  *' ps '*)
+    [[ $STUB_INTERRUPT != ps ]] || kill -INT -- "-$STUB_GROUP"
+    [[ $STUB_STACK_UP != unknown ]] || exit 1
+    [[ $STUB_STACK_UP == 0 ]] || echo state-db
+    ;;
   *' port state-db 5432') echo 127.0.0.1:5433 ;;
-  *DATABASE*) grep -oE '(CREATE|DROP) DATABASE.*' <<<"$*" >> "$STUB_LOG" ;;
+  *'CREATE DATABASE'*)
+    if [[ -n $STUB_CREATE_FAILS && $* == *"bench_${STUB_CREATE_FAILS}_"* ]]; then
+      echo 'ERROR:  database already exists' >&2
+      exit 1
+    fi
+    grep -oE 'CREATE DATABASE.*' <<<"$*" >> "$STUB_LOG"
+    [[ $STUB_INTERRUPT != create ]] || kill -INT -- "-$STUB_GROUP"
+    ;;
+  *'DROP DATABASE'*) grep -oE 'DROP DATABASE.*' <<<"$*" >> "$STUB_LOG" ;;
 esac
 STUB
-# A build leaves programs that log what they were started with.
+# A build leaves programs that log what they were started with; of the state
+# database's URL only the name, the rest holds the password.
 cat > "$tmp/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
 out="${CARGO_TARGET_DIR:-target}/release"
 mkdir -p "$out"
 cat > "$out/db-mcp-gateway" <<'GATEWAY'
 #!/usr/bin/env bash
-echo "GATEWAY $STATE_DB_URL" >> "$STUB_LOG"
+[[ " $STUB_DEAD " != *" ${GATEWAY_BIND##*:} "* ]] || exit 1
+[[ ${GATEWAY_BIND##*:} != "$STUB_HUNG" ]] || trap '' TERM
+echo "GATEWAY $GATEWAY_BIND ${STATE_DB_URL##*/}" >> "$STUB_LOG"
 exec sleep 60
 GATEWAY
-printf '#!/usr/bin/env bash\necho "HARNESS $*" >> "$STUB_LOG"\n%s\n' "$STUB_HARNESS" > "$out/bench-harness"
+cat > "$out/bench-harness" <<'HARNESS'
+#!/usr/bin/env bash
+echo "HARNESS $*" >> "$STUB_LOG"
+[[ $STUB_INTERRUPT != harness ]] || kill -INT -- "-$STUB_GROUP"
+exit "${STUB_HARNESS:-0}"
+HARNESS
 chmod +x "$out/db-mcp-gateway" "$out/bench-harness"
 STUB
-printf '#!/bin/sh\nexit 0\n' > "$tmp/stubs/curl"
+# A gateway stub serves once it has logged: were it ready before, the run could
+# end and stop it first. Half a second of patience saves most runs the script's
+# pause of a second between two probes. Exit 7: nothing listens.
+cat > "$tmp/stubs/curl" <<'STUB'
+#!/usr/bin/env bash
+port=$(grep -oE '127\.0\.0\.1:[0-9]+' <<<"$*")
+[[ ${port##*:} != "$STUB_TAKEN" ]] || exit 0
+[[ $* == */healthz ]] || exit 7
+for _ in $(seq 10); do
+  ! grep -q "^GATEWAY $port " "$STUB_LOG" || exit 0
+  sleep 0.05
+done
+exit 7
+STUB
 chmod +x "$tmp"/stubs/*
 export PATH="$tmp/stubs:$PATH"
 
-# run REF — one paired run in the checkout; its exit code in $status.
-run() {
-  : > "$STUB_LOG"
-  status=0
-  "$tmp/repo/benchmarks/gateway_overhead.sh" --reference "$1" > "$tmp/out" 2>&1 || status=$?
-}
 logged() { grep -oE -e "$1" "$STUB_LOG" || true; }
-# Every database created is dropped, once, and nothing else is.
+# run REF — one paired run in the checkout; its exit code in $status. `set -m`
+# gives it a process group of its own, STUB_GROUP. CI starts this test in the
+# background, where a shell hands SIGINT down ignored: `env` undoes that.
+run() {
+  local script
+  : > "$STUB_LOG"
+  set -m
+  # shellcheck disable=SC2016 # for the inner shell, whose pid names the group
+  bash -c 'STUB_GROUP=$$ exec env --default-signal=INT "$@"' _ \
+    "$tmp/repo/benchmarks/gateway_overhead.sh" --reference "$1" > "$tmp/out" 2>&1 &
+  script=$!
+  set +m
+  status=0
+  wait "$script" || status=$?
+  ! grep -q "$STATE_DB_PASSWORD" "$STUB_LOG" "$tmp/out" || fail 'the state-db password was logged'
+  [[ $STUB_STACK_UP == 0 || -z $(logged '^DEV.*') ]] \
+    || fail "a stack this run did not start: $(logged '^DEV.*')"
+}
+# only_its_own LABEL [COUNT] — COUNT databases (2) were created, each of them was
+# dropped, once, and nothing else was.
 only_its_own() {
   local created dropped
   created=$(logged '^CREATE DATABASE [a-z0-9_]+' | awk '{print $3}' | sort)
   dropped=$(logged '^DROP DATABASE IF EXISTS [a-z0-9_]+' | awk '{print $5}' | sort)
-  [[ $(wc -l <<<"$created") -eq 2 ]] || fail "$1: created: $created"
+  [[ $(grep -c . <<<"$created") -eq ${2:-2} ]] || fail "$1: created: $created"
   [[ $created == "$dropped" ]] || fail "$1: created $created, dropped $dropped"
   # Creation first: a drop before it would hit a database it did not make.
-  [[ $(head -n 1 "$STUB_LOG") == CREATE* ]] || fail "$1: $(head -n 1 "$STUB_LOG")"
+  [[ $(logged '^(CREATE|DROP)' | head -n 1) != DROP ]] || fail "$1: dropped before it created"
 }
 
 # Refs: here, only on origin as a branch or a tag, nowhere.
@@ -86,7 +149,7 @@ logged "HARNESS .*--reference $base_commit " | grep -q . || fail "a local commit
 only_its_own 'a finished run'
 first=$(logged '^CREATE DATABASE [a-z0-9_]+')
 # Both gateways got one of the two databases each.
-used=$(logged '^GATEWAY .*' | sed 's|.*/||' | sort)
+used=$(logged '^GATEWAY .*' | awk '{print $3}' | sort)
 [[ $used == "$(awk '{print $3}' <<<"$first" | sort)" ]] || fail "gateways ran on: $used"
 for ref in only-on-origin only-a-tag; do
   run "$ref"
@@ -102,31 +165,63 @@ run no-such-ref
 run "$base_commit"
 [[ $(logged '^CREATE DATABASE [a-z0-9_]+') != "$first" ]] || fail 'two runs used the same databases'
 
+# A database that exists already is somebody else's: the run ends there and
+# drops the one it did create, if any.
+STUB_CREATE_FAILS=reference run "$base_commit"
+[[ $status -eq 1 ]] || fail "the first CREATE failed: exit $status"
+[[ -z $(logged '^(CREATE|DROP).*') ]] || fail "the first CREATE failed, then: $(cat "$STUB_LOG")"
+STUB_CREATE_FAILS=candidate run "$base_commit"
+[[ $status -eq 1 ]] || fail "the second CREATE failed: exit $status"
+only_its_own 'the second CREATE failed' 1
+
 # A failed measurement, and a stack this run started: `bin/dev down` keeps the
 # volumes, so the databases go first.
-STUB_HARNESS='exit 7' run "$base_commit"
+STUB_HARNESS=7 run "$base_commit"
 [[ $status -eq 7 ]] || fail "a failed harness: exit $status"
 only_its_own 'a failed run'
 STUB_STACK_UP=0 run "$base_commit"
 only_its_own 'a stack of its own'
+[[ $(tail -n 1 "$STUB_LOG") == 'DEV down' ]] || fail "its own stack: ended with $(tail -n 1 "$STUB_LOG")"
+# Not knowing whether a stack is up is no licence to take it down (see `run`).
+STUB_STACK_UP=unknown run "$base_commit"
+[[ $status -ne 0 && ! -s $STUB_LOG ]] || fail "an unknown stack: exit $status: $(cat "$STUB_LOG")"
 
-# Interrupted while measuring. The signal goes to the script's process group,
-# as a terminal's Ctrl-C does; `set -m` gives it one. CI starts this test in
-# the background, where a shell hands SIGINT down ignored: `env` undoes that.
-: > "$STUB_LOG"
-set -m
-STUB_HARNESS='exec sleep 60' env --default-signal=INT "$tmp/repo/benchmarks/gateway_overhead.sh" \
-  --reference "$base_commit" > "$tmp/out" 2>&1 &
-script=$!
-set +m
-for _ in $(seq 100); do
-  ! grep -q '^HARNESS' "$STUB_LOG" || break
-  sleep 0.1
+# A candidate (8899) that does not start beside a reference (8898) that does is
+# a result. Without that reference it could be the host, and there is none.
+STUB_DEAD=8899 run "$base_commit"
+[[ $status -eq 0 ]] || fail "a dead candidate: exit $status: $(cat "$tmp/out")"
+logged 'HARNESS .*--candidate-down gateway on port 8899 exited during boot' | grep -q . \
+  || fail "a dead candidate is not reported: $(cat "$STUB_LOG")"
+only_its_own 'a dead candidate'
+for dead in 8898 '8898 8899'; do
+  STUB_DEAD=$dead run "$base_commit"
+  [[ $status -eq 1 ]] || fail "dead on $dead: exit $status"
+  [[ -z $(logged '^HARNESS') ]] || fail "dead on $dead still measured"
+  only_its_own "dead on $dead"
 done
-kill -INT -- "-$script"
-status=0
-wait "$script" || status=$?
-[[ $status -eq 130 ]] || fail "Ctrl-C: exit $status: $(cat "$tmp/out")"
-only_its_own 'Ctrl-C'
+# One that hangs, deaf to SIGTERM too, does not keep the run from ending.
+started=$SECONDS
+STUB_HUNG=8899 run "$base_commit"
+[[ $status -eq 0 ]] || fail "a hung candidate: exit $status: $(cat "$tmp/out")"
+((SECONDS - started < 30)) || fail "a hung candidate held the run for $((SECONDS - started)) s"
+only_its_own 'a hung candidate'
+# Something else on one of the ports would stop a gateway or answer for it.
+for port in 8899 9899 8898 9898; do
+  STUB_TAKEN=$port run "$base_commit"
+  [[ $status -eq 1 ]] || fail "port $port taken: exit $status"
+  grep -q "port $port is taken" "$tmp/out" || fail "port $port taken: $(cat "$tmp/out")"
+  [[ ! -s $STUB_LOG ]] || fail "port $port taken, and still did: $(cat "$STUB_LOG")"
+done
+
+# Ctrl-C: before it is known whose stack it is, right after a database was
+# created, and while measuring.
+STUB_INTERRUPT='ps' run "$base_commit"
+[[ $status -ne 0 && ! -s $STUB_LOG ]] || fail "Ctrl-C at ps: exit $status: $(cat "$STUB_LOG")"
+STUB_INTERRUPT=create run "$base_commit"
+[[ $status -eq 130 ]] || fail "Ctrl-C at CREATE: exit $status: $(cat "$tmp/out")"
+only_its_own 'Ctrl-C at CREATE' 1
+STUB_INTERRUPT=harness run "$base_commit"
+[[ $status -eq 130 ]] || fail "Ctrl-C while measuring: exit $status: $(cat "$tmp/out")"
+only_its_own 'Ctrl-C while measuring'
 
 echo 'ok: gateway overhead runner'

@@ -230,13 +230,14 @@ slept 5 ms in every call on two runners of three. So the gate drives two loads:
 The crowd goes first because it fills the connection pools the lone caller
 then rotates through. On one connection per build, the same code once stayed 3%
 apart on the aggregate from the first round to the last, which no number of
-rounds averages out.
+rounds averages out. `--concurrent 1` leaves the crowd out.
 
 **How a run measures.** Both gateways are up at once, each on a throwaway
 state database. Each round measures the direct path, then the two builds in
 mirrored order (`R C C R`, next round `C R R C`), so a host that drifts during
 a round drifts under both. Every request moves on to the next key, and all three
-paths go through the same ones. A round yields one ratio per figure.
+paths go through the same ones. A round yields one ratio per figure. `--queries`
+is rounded up until every round is full, and the result records that number.
 
 **How it decides** (`harness/verdict.rs`), from the median ratio and its 95%
 sign-test interval:
@@ -247,18 +248,26 @@ sign-test interval:
 | entirely below 1.15, the slowdown it must catch | `pass` |
 | anything else | `inconclusive`: too noisy to rule a 15% slowdown out |
 
-- A failed candidate request, a candidate that dies, or a peak RSS more than
-  20% up is a regression whatever the latencies say.
+- A candidate that does not start although the reference does, or dies, a failed
+  candidate request, or a peak RSS more than 20% up is a regression whatever the
+  latencies say.
+- A path whose failed requests have cost 60 s, warm-up included, is not asked
+  again: a gateway that hangs ends in a verdict, not at the job's time limit.
 - A failed direct or reference request leaves that shape `inconclusive`: what is
   left of the baseline is a selection, and a ratio against it proves nothing.
+- A round in which the reference added nothing measurable has no ratio. It counts
+  as possibly the lowest and possibly the highest: a few such rounds widen the
+  interval, 40 of 100 leave it open.
 - An open question at p95 is reported and does not block: the tail of one
   round is a single request. A proven p95 regression counts.
-- Three runners measure. The gate is green only when two of the three pass.
+- Three runners measure, all of them the same two commits; `load_gate.sh` refuses
+  results that differ in that. The gate is green only when two of the three pass.
   `REGRESSION` and `NO VERDICT` are both red and say so: the second means
   measure again, not find the slow commit.
 - A green gate still says `PASS, BUT WORSE` and names what got worse when one
-  runner called a regression (latency, memory or failed requests), or two
-  measured the same figure as slower by less than the gate acts on.
+  runner called a regression (latency, memory, failed requests or a gateway that
+  did not start), or two measured the same figure as slower by less than the
+  gate acts on.
 
 **What it said about real binaries**, one run each on a shared 8-CPU host at
 load 7 to 12, `e3dccdf` against builds of the same commit that wait or lock
@@ -300,8 +309,9 @@ one. Do it in the PR that makes an intended performance change, with the
 before and after of a `--reference` run in its description.
 
 `load_gate.test.sh` covers the 2-of-3 decision, `gateway_overhead.test.sh` which
-commit a `--reference` run builds and which databases it touches, the harness's
-unit tests the two loads, the measurement order and the verdict.
+commit a `--reference` run builds, which databases it touches and what it makes
+of a gateway that does not start, the harness's unit tests the two loads, the
+measurement order and the verdict.
 
 ## Adding a query shape
 
