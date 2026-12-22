@@ -6,7 +6,7 @@
 #   bin/dev up           start the default services (state-db, target-db, target-mongo,
 #                        target-redis, target-dragonfly, permissions-mysql) and wait for health;
 #                        the profiles `yugabyte` (target-yugabyte) and `idp` (dex) stay off
-#   bin/dev down         stop and remove containers; the databases stay
+#   bin/dev down         stop and remove containers; named volumes, the databases', stay
 #   bin/dev reset        down + remove volumes (fresh DBs)
 #   bin/dev clean [--all]  give back the disk that builds hold: snapshot slots
 #                        nobody used for an hour (--all: every one not running),
@@ -49,8 +49,8 @@ COMPOSE=(docker compose -f "${DBMCP_COMPOSE_FILE:-docker-compose.dev.yml}")
 
 case "${1:-up}" in
   up)    "${COMPOSE[@]}" up -d --wait ;;
-  # `down` alone leaves the volumes an image declares without a name behind, a
-  # set for each `up`; `rm --volumes` takes those and no named one.
+  # `down` alone leaves the volumes without a name behind, a set for each `up`
+  # that no later one finds again; `rm --volumes` takes those and no named one.
   down)  "${COMPOSE[@]}" rm --stop --force --volumes && "${COMPOSE[@]}" down ;;
   reset) "${COMPOSE[@]}" down -v ;;
   clean)

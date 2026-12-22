@@ -26,9 +26,12 @@ dev() {
   (cd "$repo" && PATH="$work/tools:$PATH" CALLS="$work/calls" bash bin/dev "$@") > "$work/out" 2>&1
 }
 
+dev clean || fail "clean failed in a fresh checkout: $(<"$work/out")"
+[[ $(tail -1 "$work/out") == 'bin/dev clean: 0 GB given back, '* ]] || fail "fresh checkout: $(<"$work/out")"
+
 slots=$repo/target/snapshot
 for slot in idle recent held; do
-  mkdir -p "$slots/$slot/"{tree,target,objects}
+  mkdir -p "$slots/$slot/"{tree,target,seed,objects}
   touch "$slots/$slot/lock"
 done
 mkdir -p "$repo/target/"{debug/build,mine,logs}
@@ -36,16 +39,17 @@ touch -d '2 hours ago' "$slots/"{idle,held}/lock
 exec 5>>"$slots/held/lock"
 flock 5
 
-dev clean || fail "clean failed: $(<"$work/out")"
-[[ ! -e $slots/idle/tree && ! -e $slots/idle/target && -e $slots/idle/lock ]] || fail 'the idle slot was kept, or its lock file deleted'
+# Whatever build directory and profile the caller works with, these are the
+# checkout's own.
+CARGO_TARGET_DIR=$repo/target/mine dev clean || fail "clean failed: $(<"$work/out")"
+[[ $(ls "$slots/idle") == lock ]] || fail "of the idle slot are left: $(ls "$slots/idle")"
 [[ -e $slots/recent/target && -e $slots/held/target ]] || fail 'a recent slot, or one in use, was deleted'
-grep -qxF 'cargo clean --quiet --offline -p db-mcp-gateway' "$work/calls" || fail "target/debug: $(<"$work/calls")"
+grep -qxF 'cargo clean --quiet --offline -p db-mcp-gateway --profile dev --target-dir target' "$work/calls" || fail "target/debug: $(<"$work/calls")"
 [[ -e $repo/target/mine ]] || fail 'a directory nobody asked about was deleted'
 grep -qF 'left alone: 2 unnamed Docker volumes' "$work/out" || fail "volumes not named: $(<"$work/out")"
 ! grep -qE 'docker volume (rm|prune)' "$work/calls" || fail "volumes of any project were deleted: $(<"$work/calls")"
 [[ $(tail -1 "$work/out") == 'bin/dev clean: '*' GB free' ]] || fail "no verdict: $(tail -1 "$work/out")"
 
-touch -d '2 minutes ago' "$slots/recent/lock"
 exec 4>>"$repo/.git/dbmcp-heavy.lock"
 flock 4
 dev clean --all || fail "clean --all failed: $(<"$work/out")"

@@ -199,9 +199,9 @@ slot_git index "$tree" clean -ffdxq
 # once, its fingerprint/*.json last. So the finished ones of any other build
 # directory can be used, even while that build runs. From one donor only: two
 # builds of one crate may not link together. The gateway's own crate is left
-# out, its files here are newer than any copy. The libraries, 97% of the 1.7 GB,
-# are hard links: rustc and the linker replace such a file, they never write into
-# one. The rest is copied, a build script does write into its files. sccache does
+# out, its files here are newer than any copy. The .rlib and .rmeta files, 1.6 of
+# 1.7 GB, are hard links: only rustc makes those, and it replaces them, it never
+# writes into one. The rest is copied: it may be a build script's. sccache does
 # not do this: a crate that includes a file its build script wrote (serde_core)
 # embeds the target path, so it and everything above it misses in every new
 # directory.
@@ -222,7 +222,7 @@ seed_dependencies() {
   mkdir -p "$base/seed"
   # One that fails costs a cold build, never a wrong one.
   if (cd "$donor" && finished_units "$donor" | xargs -d '\n' cp -al --parents -t "$base/seed") \
-    && (cd "$base/seed" && find debug -type f ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.so' -print0) \
+    && (cd "$base/seed" && find debug -type f ! -name '*.rlib' ! -name '*.rmeta' -print0) \
       | (cd "$donor" && xargs -0r cp -a --parents --remove-destination -t "$base/seed"); then
     mv "$base/seed" "$base/target"
   else
@@ -235,21 +235,26 @@ seed_dependencies() {
 # it, and less CPU. A failing test still names file and line, only the frames of
 # RUST_BACKTRACE lose theirs; the dependencies are built without it everywhere.
 export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-false}
-# Another profile, dependency set or toolchain gives every target of the gateway
-# a new name, and cargo never deletes what it built under the old one: 2.4 GB
-# each time. `cargo clean` wants the tag cargo puts into a directory it made
-# itself, a seeded one has none.
-generation="debug=$CARGO_PROFILE_DEV_DEBUG $(slot_git index "$tree" ls-files -s -- Cargo.toml Cargo.lock rust-toolchain.toml)"
-built=$(cat "$base/generation" 2>/dev/null) || built=$generation
-if [[ -d $base/target && $built != "$generation" ]]; then
-  echo 'Signature: 8a477f597d28d172789f06886806bc55' > "$base/target/CACHEDIR.TAG"
-  (cd "$tree" && cargo clean --quiet --offline -p db-mcp-gateway --target-dir "$base/target") \
-    || echo "snapshot-check: the slot's builds for other dependencies stay on the disk" >&2
+# Another profile, dependency set or compiler gives every target of the gateway a
+# new name, and cargo never deletes what it built under the old one: 2.4 GB each
+# time. `cargo clean` wants the tag cargo puts into a directory it made itself, a
+# seeded one has none. Where it fails, the next run tries again.
+generation=$(
+  slot_git index "$tree" ls-files -s -- Cargo.toml Cargo.lock rust-toolchain.toml
+  (cd "$tree" && rustc -vV 2>/dev/null) || true
+  env | grep -E '^(CARGO_PROFILE_DEV_|CARGO_ENCODED_RUSTFLAGS=|RUSTFLAGS=)' | sort
+)
+if [[ ! -d $base/target/debug/build/db-mcp-gateway || $(cat "$base/generation" 2>/dev/null) == "$generation" ]]; then
+  echo "$generation" > "$base/generation"
+elif echo 'Signature: 8a477f597d28d172789f06886806bc55' > "$base/target/CACHEDIR.TAG" \
+  && (cd "$tree" && cargo clean --quiet --offline -p db-mcp-gateway --target-dir "$base/target"); then
+  echo "$generation" > "$base/generation"
+else
+  echo "snapshot-check: the slot's builds for other dependencies stay on the disk" >&2
 fi
-echo "$generation" > "$base/generation"
 touch "$base/lock"
 idle=360
-(( $(disk_free_gb) >= 40 )) || idle=60
+(( $(disk_free_gb "$slots") >= 40 )) || idle=60
 disk_idle_slots "$idle"
 
 export CARGO_TARGET_DIR=$base/target CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
