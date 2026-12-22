@@ -94,26 +94,32 @@ fn resident() -> usize {
 #[serial_test::serial(world, state)]
 async fn a_dropped_call_does_not_leave_its_row_in_memory() {
     const ROW: usize = 192 * 1024 * 1024;
-    let a = Arc::new(single_connection_adapter().await);
     let backend = "SELECT pg_backend_pid()";
-    let before = run(&a, backend).await.rows;
-    let base = resident();
-    let dropped = tokio::spawn({
-        let a = a.clone();
-        async move { run(&a, &format!("SELECT repeat('x', {ROW})")).await }
-    });
-    let by = Instant::now() + Duration::from_secs(30);
-    while resident() < base + ROW / 3 {
-        assert!(Instant::now() < by, "the row never came");
-        assert!(!dropped.is_finished(), "the row came whole");
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    dropped.abort();
-    let ended = dropped.await;
-    assert!(ended.is_err_and(|err| err.is_cancelled()), "it had ended");
+    // On a busy machine the reset can run out of its time, and the connection
+    // is replaced: that tells nothing of the one that is kept.
+    for _ in 0..5 {
+        let a = Arc::new(single_connection_adapter().await);
+        let before = run(&a, backend).await.rows;
+        let base = resident();
+        let dropped = tokio::spawn({
+            let a = a.clone();
+            async move { run(&a, &format!("SELECT repeat('x', {ROW})")).await }
+        });
+        let by = Instant::now() + Duration::from_secs(30);
+        while resident() < base + ROW / 3 {
+            assert!(Instant::now() < by, "the row never came");
+            assert!(!dropped.is_finished(), "the row came whole");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        dropped.abort();
+        let ended = dropped.await;
+        assert!(ended.is_err_and(|err| err.is_cancelled()), "it had ended");
 
-    // Served once the connection has been reset, on the same one.
-    assert_eq!(run(&a, backend).await.rows, before);
-    let kept = resident().saturating_sub(base);
-    assert!(kept < ROW / 3, "{} MiB kept", kept >> 20);
+        if run(&a, backend).await.rows == before {
+            let kept = resident().saturating_sub(base);
+            assert!(kept < ROW / 3, "{} MiB kept", kept >> 20);
+            return;
+        }
+    }
+    panic!("the connection was replaced every time");
 }

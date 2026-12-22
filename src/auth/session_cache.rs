@@ -12,12 +12,20 @@
 //! out. The TTL caps that window: after `ttl`, A's next lookup re-reads the
 //! state DB and honors `revoked_at`.
 //!
+//! An entry is as old as the *start* of the read that produced it, not its
+//! answer: the row may have been read any time in between, and a state DB that
+//! answers slowly would otherwise add that wait to the window.
+//!
 //! Tombstones: a revoke (or a DB read that finds the session inactive) leaves a
 //! negative entry that [`SessionCache::insert`] refuses to overwrite. That
 //! closes the race where a lookup reads the row just before a concurrent revoke
 //! commits and would otherwise re-cache the now-revoked session for a full TTL.
 //! A revoked/expired/missing session never becomes valid again, so a tombstone
 //! can't wrongly reject anyone.
+//!
+//! A revoke whose COMMIT is under way is neither: it may land without this
+//! replica ever hearing of it. [`SessionCache::doubt`] leaves such a session to
+//! the state DB alone until a tombstone settles it.
 //!
 //! Bounded growth: a full cache stops admitting new live entries (the lookup
 //! still succeeds from the DB) instead of scanning the map under the write
@@ -72,13 +80,27 @@ enum Entry {
     Live {
         identity: Arc<Identity>,
         expires_at: DateTime<Utc>,
-        /// Monotonic stamp of when this entry was last validated against the DB.
-        cached_at: Instant,
+        /// When the DB read behind this entry started.
+        read_at: Instant,
     },
     Tombstone {
         until: Instant,
         reason: Inactive,
     },
+    /// See [`SessionCache::doubt`].
+    Doubtful {
+        until: Instant,
+    },
+}
+
+impl Entry {
+    /// Whether this entry still bars a live one from taking its place.
+    fn bars_caching(&self) -> bool {
+        match self {
+            Self::Live { .. } => false,
+            Self::Tombstone { until, .. } | Self::Doubtful { until } => Instant::now() < *until,
+        }
+    }
 }
 
 /// Why a session can no longer authenticate. None of these ever reverts.
@@ -109,6 +131,9 @@ pub struct SessionCache {
     tombstone_lifetime: Duration,
     max_entries: usize,
     inner: RwLock<HashMap<SessionId, Entry>>,
+    /// When [`SessionCache::forget_subject`] last ran, for whomever: a read
+    /// begun before may bring back what it forgot, and is not cached.
+    forgot_at: RwLock<Option<Instant>>,
     /// One DB read per session id at a time; see [`SessionCache::flight`].
     flights: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
 }
@@ -121,37 +146,59 @@ impl SessionCache {
             // 0 would refuse every entry; clamp to a sane floor.
             max_entries: config.max_entries.max(1),
             inner: RwLock::new(HashMap::new()),
+            forgot_at: RwLock::new(None),
             flights: Mutex::new(HashMap::new()),
         }
     }
 
     pub async fn get(&self, id: SessionId, now: DateTime<Utc>) -> Cached {
+        self.find(id, now, |read_at| read_at.elapsed() < self.ttl)
+            .await
+    }
+
+    /// [`Self::get`] for a caller that has been waiting since `since`: a read
+    /// started after that is as good as its own, whatever the TTL.
+    pub async fn get_since(&self, id: SessionId, now: DateTime<Utc>, since: Instant) -> Cached {
+        self.find(id, now, |read_at| {
+            read_at >= since || read_at.elapsed() < self.ttl
+        })
+        .await
+    }
+
+    async fn find(
+        &self,
+        id: SessionId,
+        now: DateTime<Utc>,
+        fresh: impl Fn(Instant) -> bool,
+    ) -> Cached {
         let map = self.inner.read().await;
         match map.get(&id) {
             None => Cached::Miss,
             Some(Entry::Tombstone { until, reason }) if Instant::now() < *until => {
                 Cached::Gone(*reason)
             }
-            Some(Entry::Tombstone { .. }) => Cached::Miss,
+            Some(Entry::Tombstone { .. } | Entry::Doubtful { .. }) => Cached::Miss,
             Some(Entry::Live { expires_at, .. }) if *expires_at <= now => {
                 Cached::Gone(Inactive::Expired)
             }
             Some(Entry::Live {
-                identity,
-                cached_at,
-                ..
-            }) if cached_at.elapsed() < self.ttl => Cached::Live(Arc::clone(identity)),
+                identity, read_at, ..
+            }) if fresh(*read_at) => Cached::Live(Arc::clone(identity)),
             Some(Entry::Live { .. }) => Cached::Miss,
         }
     }
 
-    /// Cache an active session. Refused when a live tombstone holds the id (a
-    /// revoke raced this lookup) or when the cache is full of other entries.
-    pub async fn insert(&self, identity: Identity, expires_at: DateTime<Utc>) {
+    /// Cache an active session whose DB read started at `read_at`. Refused
+    /// when a tombstone or a doubt holds the id (a revoke raced this lookup)
+    /// or when the cache is full of other entries.
+    pub async fn insert(&self, identity: Identity, expires_at: DateTime<Utc>, read_at: Instant) {
         let id = identity.session_id;
         let mut map = self.inner.write().await;
+        if self.forgot_at.read().await.is_some_and(|at| read_at <= at) {
+            return;
+        }
         match map.get(&id) {
-            Some(Entry::Tombstone { until, .. }) if Instant::now() < *until => return,
+            Some(held) if held.bars_caching() => return,
             Some(_) => {}
             None if map.len() >= self.max_entries => {
                 tracing::debug!("session cache at capacity; serving uncached");
@@ -164,7 +211,7 @@ impl SessionCache {
             Entry::Live {
                 identity: Arc::new(identity),
                 expires_at,
-                cached_at: Instant::now(),
+                read_at,
             },
         );
     }
@@ -179,14 +226,43 @@ impl SessionCache {
             .insert(id, Entry::Tombstone { until, reason });
     }
 
-    /// Drop stale live entries and lapsed tombstones. Called by the GC task.
+    /// A revoke of `ids` is about to be committed. Until [`Self::tombstone`]
+    /// settles one, or for a tombstone's lifetime if nothing does, every
+    /// lookup reads the state DB and none is cached: a read that finds the
+    /// session live may have overtaken a COMMIT that lands after it.
+    pub async fn doubt(&self, ids: &[SessionId]) {
+        let until = Instant::now() + self.tombstone_lifetime;
+        let mut map = self.inner.write().await;
+        for id in ids {
+            let settled =
+                matches!(map.get(id), Some(e @ Entry::Tombstone { .. }) if e.bars_caching());
+            if !settled {
+                map.insert(*id, Entry::Doubtful { until });
+            }
+        }
+    }
+
+    /// A revoke of everything `user_sub` has is under way. The state DB names
+    /// only what it revokes now, not what another replica revoked before it
+    /// and this one still has cached. Forgetting costs a read at most.
+    pub async fn forget_subject(&self, user_sub: &str) {
+        let mut map = self.inner.write().await;
+        *self.forgot_at.write().await = Some(Instant::now());
+        map.retain(|_, entry| {
+            !matches!(entry, Entry::Live { identity, .. } if identity.user_sub == user_sub)
+        });
+    }
+
+    /// Drop stale live entries, lapsed tombstones and the flights of lookups
+    /// that were dropped before they could end them. Called by the GC task.
     pub async fn sweep(&self) {
-        let now = Instant::now();
         let ttl = self.ttl;
         self.inner.write().await.retain(|_, entry| match entry {
-            Entry::Live { cached_at, .. } => cached_at.elapsed() < ttl,
-            Entry::Tombstone { until, .. } => now < *until,
+            Entry::Live { read_at, .. } => read_at.elapsed() < ttl,
+            Entry::Tombstone { .. } | Entry::Doubtful { .. } => entry.bars_caching(),
         });
+        let mut flights = self.flights.lock().await;
+        flights.retain(|_, flight| Arc::strong_count(flight) > 1);
     }
 
     /// The per-id lock a DB read holds, so concurrent misses for one session
@@ -196,10 +272,16 @@ impl SessionCache {
         Arc::clone(self.flights.lock().await.entry(id).or_default())
     }
 
-    /// Forget the flight lock for `id`. Waiters still holding a clone proceed
-    /// and find the cache filled; a newcomer starts a fresh flight.
-    pub async fn end_flight(&self, id: SessionId) {
-        self.flights.lock().await.remove(&id);
+    /// Let go of `flight`. The last to do so forgets it: while anyone still
+    /// waits, a newcomer has to join them, or a caller giving up on a stalled
+    /// state DB would let one more query for the same session through.
+    pub async fn end_flight(&self, id: SessionId, flight: Arc<Mutex<()>>) {
+        // Clones are only made under this lock, so the count cannot grow here.
+        let mut flights = self.flights.lock().await;
+        drop(flight);
+        if flights.get(&id).is_some_and(|f| Arc::strong_count(f) == 1) {
+            flights.remove(&id);
+        }
     }
 
     #[cfg(test)]

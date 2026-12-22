@@ -4,6 +4,7 @@
 //! Uses a per-test `user_sub` so concurrent runs (and any dev rows from
 //! other tests) don't interfere with the assertions.
 
+use crate::audit_state_support::ScratchDatabase;
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::state_pool;
 use db_mcp_gateway::audit::{self, AuditRow, OutcomeCode};
@@ -204,4 +205,44 @@ async fn pruner_deletes_permissions_audit_rows_older_than_ttl() {
         .execute(&p)
         .await
         .expect("cleanup");
+}
+
+/// The state DB failed over to a server whose clock is behind: the call's
+/// completion is older than its intent. Pruned alone, it would leave the reaper
+/// an intent to call abandoned.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_completion_is_kept_while_its_intent_is() {
+    // Of its own: one of the runs prunes what is younger than the default.
+    let scratch = ScratchDatabase::create().await;
+    let two = std::num::NonZeroU32::new(2).expect("non-zero");
+    let p = db_mcp_gateway::state::connect(&scratch.url, two)
+        .await
+        .expect("migrates");
+    let user = format!("pruner-test-{}", Uuid::new_v4().simple());
+    sqlx::query(
+        "WITH intent AS ( \
+           INSERT INTO audit_call_intents (request_id, user_sub, user_email, tool, server_name, \
+             database_name, access, occurred_at) \
+           VALUES ($1, $1, 'pruner-test@example.com', 'run_query', 's', 'd', 'read', \
+                   now() - interval '89 days')) \
+         INSERT INTO audit_calls (id, request_id, user_sub, user_email, tool, outcome, occurred_at) \
+         VALUES (gen_random_uuid(), $1, $1, 'pruner-test@example.com', 'run_query', 'success', \
+                 now() - interval '91 days')",
+    )
+    .bind(&user)
+    .execute(&p)
+    .await
+    .expect("insert the call");
+    for (ttl_days, left) in [(90, 1), (88, 0)] {
+        audit::pruner::run_once(&p, ttl_days).await.expect("prunes");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_calls WHERE user_sub = $1")
+            .bind(&user)
+            .fetch_one(&p)
+            .await
+            .unwrap();
+        assert_eq!(rows, left, "after a run at {ttl_days} days");
+    }
+    p.close().await;
+    scratch.drop_database().await;
 }

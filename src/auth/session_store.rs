@@ -4,19 +4,26 @@
 //! cross-replica staleness bound.
 //!
 //! The `*_in` methods run against a caller's transaction (OAuth rotation, the
-//! admin revoke-sessions endpoint); the caller reports the outcome with
-//! [`SessionStore::committed`] once the transaction commits, never before — a
-//! rolled-back revoke must not tombstone a still-valid session.
+//! admin revoke-sessions endpoint). A caller that revoked something tells the
+//! cache twice: [`SessionStore::committing`] before it sends the COMMIT, whose
+//! answer may never come, and [`SessionStore::committed`] once the transaction
+//! commits, never before — a rolled-back revoke must not tombstone a
+//! still-valid session.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::errors::AuthError;
+use super::oauth::delete_logins_in_progress;
 use super::session::{Identity, Session, SessionId, is_service_subject};
 use super::session_cache::{Cached, Inactive, SessionCache, SessionCacheConfig};
+use super::state_deadline::{bounded, bounded_sweep};
+use crate::state::oauth::{begin_for, connection};
 use crate::state::sessions::{self, NewSession};
 
 /// How long an expired row outlives its `expires_at` before GC deletes it.
@@ -28,7 +35,7 @@ const GC_GRACE: ChronoDuration = ChronoDuration::hours(1);
 #[derive(Clone)]
 pub struct SessionStore {
     pool: PgPool,
-    cache: Arc<SessionCache>,
+    pub(super) cache: Arc<SessionCache>,
 }
 
 impl std::fmt::Debug for SessionStore {
@@ -55,12 +62,16 @@ impl SessionStore {
         }
     }
 
-    /// The state-DB pool, for callers that open a transaction around `*_in`.
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
+    /// This store over another pool, cache included: the GC sweeps the cache
+    /// requests read, without taking a connection they wait for.
+    pub fn with_pool(&self, pool: PgPool) -> Self {
+        Self {
+            pool,
+            cache: Arc::clone(&self.cache),
+        }
     }
 
-    /// Persist a new session row and warm the cache.
+    /// Persist a new session row.
     ///
     /// `original_issued_at`: when `Some`, overrides the row's `issued_at` with
     /// the caller's value instead of stamping `now()`. Used by the OAuth
@@ -76,8 +87,12 @@ impl SessionStore {
         original_issued_at: Option<DateTime<Utc>>,
     ) -> Result<Session, AuthError> {
         let session = Self::prepare(user_sub, user_email, groups, ttl, original_issued_at);
-        let mut conn = self.pool.acquire().await?;
-        Self::insert_in(&mut conn, &session).await?;
+        bounded(async {
+            let mut tx = begin_for(&self.pool, user_sub).await?;
+            Self::insert_in(&mut tx, &session).await?;
+            Ok::<_, AuthError>(tx.commit().await?)
+        })
+        .await?;
         self.committed(Some(&session), &[]).await;
         Ok(session)
     }
@@ -126,34 +141,33 @@ impl SessionStore {
     }
 
     /// Resolve a session id to an Identity. `RevokedSession` if the row is
-    /// revoked or expired, `InvalidSession` if missing. Concurrent misses for
-    /// one id share a single DB read.
+    /// revoked or expired, `InvalidSession` if missing, `StateUnavailable`
+    /// once a state DB that does not answer has used up the caller's
+    /// deadline. Concurrent misses for one id share a single DB read.
     pub async fn lookup(&self, id: SessionId) -> Result<Identity, AuthError> {
-        if let Some(result) = self.cached(id).await {
+        if let Some(result) = answer(self.cache.get(id, Utc::now()).await) {
             return result;
         }
         let flight = self.cache.flight(id).await;
-        let result = {
-            let _leader = flight.lock().await;
-            // A previous holder of this flight may have just filled the cache.
-            match self.cached(id).await {
-                Some(result) => result,
-                None => self.load(id).await,
-            }
-        };
-        self.cache.end_flight(id).await;
+        // The deadline covers the wait for the read ahead of this one too:
+        // each caller's own, or a queue would pay for every failure before it.
+        let result = bounded(self.load_in_turn(id, &flight)).await;
+        self.cache.end_flight(id, flight).await;
         result
     }
 
-    async fn cached(&self, id: SessionId) -> Option<Result<Identity, AuthError>> {
-        match self.cache.get(id, Utc::now()).await {
-            Cached::Live(identity) => Some(Ok(Identity::clone(&identity))),
-            Cached::Gone(reason) => Some(Err(reason.into())),
-            Cached::Miss => None,
+    async fn load_in_turn(&self, id: SessionId, flight: &Mutex<()>) -> Result<Identity, AuthError> {
+        let arrived = Instant::now();
+        let _leader = flight.lock().await;
+        // The previous holder may have read the row while this caller waited.
+        match answer(self.cache.get_since(id, Utc::now(), arrived).await) {
+            Some(result) => result,
+            None => self.load(id).await,
         }
     }
 
     async fn load(&self, id: SessionId) -> Result<Identity, AuthError> {
+        let read_at = Instant::now();
         let Some(row) = sessions::fetch(&self.pool, Uuid::from(id)).await? else {
             self.cache.tombstone(id, Inactive::Unknown).await;
             return Err(Inactive::Unknown.into());
@@ -171,15 +185,19 @@ impl SessionStore {
         }
         let identity = session.identity();
         self.cache
-            .insert(identity.clone(), session.expires_at)
+            .insert(identity.clone(), session.expires_at, read_at)
             .await;
         Ok(identity)
     }
 
     /// Mark a session revoked in the DB and tombstone it in cache. Idempotent.
     pub async fn revoke(&self, id: SessionId) -> Result<(), AuthError> {
-        let mut conn = self.pool.acquire().await?;
-        let revoked = Self::revoke_in(&mut conn, id).await?;
+        self.committing(&[id]).await;
+        let revoked = bounded(async {
+            let mut conn = connection(&self.pool).await?;
+            Self::revoke_in(&mut conn, id).await
+        })
+        .await?;
         self.cache.tombstone(id, Inactive::Revoked).await;
         if revoked {
             metrics::counter!("sessions_revoked_total").increment(1);
@@ -193,26 +211,54 @@ impl SessionStore {
         Ok(sessions::revoke(conn, Uuid::from(id)).await? > 0)
     }
 
-    /// Revoke every live session of `user_sub` (logout everywhere). Returns how
-    /// many were revoked.
+    /// Logout everywhere: revoke every live session of `user_sub`, and count them.
     pub async fn revoke_all_for_sub(&self, user_sub: &str) -> Result<usize, AuthError> {
-        let mut conn = self.pool.acquire().await?;
-        let ids = Self::revoke_all_for_sub_in(&mut conn, user_sub).await?;
-        self.committed(None, &ids).await;
-        Ok(ids.len())
+        bounded(async {
+            let mut tx = begin_for(&self.pool, user_sub).await?;
+            let (ids, _) = self.revoke_all_for_sub_in(&mut tx, user_sub).await?;
+            self.commit_revoke(tx, &ids).await?;
+            Ok(ids.len())
+        })
+        .await
     }
 
-    /// Revoke every live session of `user_sub` inside the caller's transaction.
+    /// Revoke every live session of `user_sub` inside the caller's transaction,
+    /// and drop the logins it has under way, counted in the second value: they
+    /// hold a verified identity, and need no other IdP login for a new session.
     pub async fn revoke_all_for_sub_in(
+        &self,
         conn: &mut PgConnection,
         user_sub: &str,
-    ) -> Result<Vec<SessionId>, AuthError> {
+    ) -> Result<(Vec<SessionId>, i64), AuthError> {
+        self.cache.forget_subject(user_sub).await;
+        let logins = delete_logins_in_progress(&mut *conn, user_sub).await?;
         let ids = sessions::revoke_all_for_sub(conn, user_sub).await?;
-        Ok(ids.into_iter().map(SessionId::from).collect())
+        Ok((ids.into_iter().map(SessionId::from).collect(), logins))
     }
 
-    /// Apply a committed transaction's outcome to the cache and counters:
-    /// warm `created`, tombstone `revoked`.
+    /// Commit `tx`, which revokes `revoked`.
+    pub async fn commit_revoke(
+        &self,
+        tx: Transaction<'_, Postgres>,
+        revoked: &[SessionId],
+    ) -> Result<(), sqlx::Error> {
+        self.committing(revoked).await;
+        tx.commit().await?;
+        self.committed(None, revoked).await;
+        Ok(())
+    }
+
+    /// The COMMIT that revokes `revoked` is about to be sent. It may land
+    /// without an answer, or with nobody left to hear one: until
+    /// [`Self::committed`] settles it, the state DB decides on every call
+    /// whether these sessions are live, never this replica's cache.
+    pub async fn committing(&self, revoked: &[SessionId]) {
+        self.cache.doubt(revoked).await;
+    }
+
+    /// Apply a committed transaction's outcome: tombstone `revoked`, count
+    /// both. `created` is not cached: its commit may have been acknowledged
+    /// late, and another replica may have revoked the session by then.
     pub async fn committed(&self, created: Option<&Session>, revoked: &[SessionId]) {
         for &id in revoked {
             self.cache.tombstone(id, Inactive::Revoked).await;
@@ -220,10 +266,7 @@ impl SessionStore {
         if !revoked.is_empty() {
             metrics::counter!("sessions_revoked_total").increment(revoked.len() as u64);
         }
-        if let Some(session) = created {
-            self.cache
-                .insert(session.identity(), session.expires_at)
-                .await;
+        if created.is_some() {
             metrics::counter!("sessions_created_total").increment(1);
         }
     }
@@ -233,7 +276,16 @@ impl SessionStore {
     /// deleted.
     pub async fn gc_expired(&self) -> Result<u64, AuthError> {
         self.cache.sweep().await;
-        Ok(sessions::delete_expired(&self.pool, GC_GRACE).await?)
+        Ok(bounded_sweep(sessions::delete_expired(&self.pool, GC_GRACE)).await?)
+    }
+}
+
+/// What a cache read settles without the state DB; `None` is a miss.
+fn answer(cached: Cached) -> Option<Result<Identity, AuthError>> {
+    match cached {
+        Cached::Live(identity) => Some(Ok(Identity::clone(&identity))),
+        Cached::Gone(reason) => Some(Err(reason.into())),
+        Cached::Miss => None,
     }
 }
 

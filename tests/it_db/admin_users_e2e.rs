@@ -1774,13 +1774,17 @@ async fn admin_routes_are_concurrency_capped_per_identity() {
 
 /// Slice 08 step 2 (admin revoke): `POST /admin/v1/users/{id}/revoke-sessions`
 /// kills every live session of the subject — its bearer is 401 on the next
-/// call — and writes exactly one audit row, in the revoke's transaction.
+/// call — and every login it has under way, and writes exactly one audit row
+/// that counts them all, in the revoke's transaction.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn revoke_sessions_logs_the_subject_out_and_audits_once() {
+    use crate::oauth_kill_switch_real_db::{finish_logins, start_logins};
+
     let (mut h, auth_cfg, sessions) = spawn_gateway().await;
     let admin_sub = format!("admin-e2e-{}", Uuid::new_v4().simple());
-    let target_sub = format!("target-e2e-revoke-{}", Uuid::new_v4().simple());
+    let logins = start_logins(&h.pool).await;
+    let target_sub = logins.sub.clone();
     h.track(admin_sub.clone());
     h.track(target_sub.clone());
     let admin_jwt = mint_session(
@@ -1823,12 +1827,16 @@ async fn revoke_sessions_logs_the_subject_out_and_audits_once() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["revoked_sessions"], 1);
+    assert_eq!(
+        body,
+        json!({ "revoked_sessions": 1, "revoked_refresh_tokens": 0, "revoked_logins": 2 })
+    );
 
     assert_eq!(
         tools_list().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(finish_logins(&h.pool, &logins).await, (false, false));
     let audit_rows: i64 =
         sqlx::query("SELECT COUNT(*) FROM permissions_audit WHERE target_id = $1")
             .bind(target.id)
@@ -1841,8 +1849,16 @@ async fn revoke_sessions_logs_the_subject_out_and_audits_once() {
         .await
         .expect("audit");
     assert_eq!(action, "update");
-    assert_eq!(before.unwrap()["live_sessions"], 1);
-    assert_eq!(after.unwrap()["live_sessions"], 0);
+    let counts = |sessions: u32, logins: u32| {
+        json!({
+            "user_sub": target_sub,
+            "live_sessions": sessions,
+            "refresh_tokens": 0,
+            "logins_in_progress": logins,
+        })
+    };
+    assert_eq!(before, Some(counts(1, 2)));
+    assert_eq!(after, Some(counts(0, 0)));
 
     h.cleanup().await;
 }

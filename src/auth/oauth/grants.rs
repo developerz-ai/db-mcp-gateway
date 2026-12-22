@@ -10,9 +10,11 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use super::commit::commit_pair;
 use super::refresh_db::{NewDbToken, store_db};
 use super::refresh_tokens::RefreshBackend;
-use super::{GrantIdentity, RefreshTokens, hash_secret};
+use super::{AuthCode, AuthCodes, GrantIdentity, RefreshTokens, hash_secret};
+use crate::auth::state_deadline::bounded;
 use crate::auth::{AuthError, Session, SessionId, SessionStore};
 use crate::state::oauth as db;
 
@@ -20,8 +22,6 @@ use crate::state::oauth as db;
 /// redacts the token.
 pub struct Minted {
     pub session: Session,
-    /// The lifetime `session` was minted with: the bearer's `expires_in`.
-    pub session_ttl: Duration,
     pub refresh_token: String,
 }
 
@@ -29,22 +29,9 @@ impl std::fmt::Debug for Minted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Minted")
             .field("session", &self.session)
-            .field("session_ttl", &self.session_ttl)
             .field("refresh_token", &"<redacted>")
             .finish()
     }
-}
-
-/// Why a fresh authorization got no grant handed back.
-#[derive(Debug, thiserror::Error)]
-pub enum MintError {
-    /// Failed before any COMMIT was sent: nothing exists, a retry is safe.
-    #[error(transparent)]
-    NotMinted(#[from] AuthError),
-    /// The grant was or may have been committed, but its tokens never reached
-    /// the caller. A retry could mint a second grant for one authorization.
-    #[error("grant minted or commit outcome unknown; tokens not delivered")]
-    Unconfirmed,
 }
 
 impl RefreshTokens {
@@ -56,25 +43,75 @@ impl RefreshTokens {
         identity: GrantIdentity,
         refresh_token: String,
         session_ttl: Duration,
-    ) -> Result<Minted, MintError> {
+    ) -> Result<Minted, AuthError> {
         let RefreshBackend::Db(pool) = &self.backend else {
-            let minted = self
+            return self
                 .mint_in_memory(sessions, identity, refresh_token, session_ttl, None)
-                .await?;
-            return Ok(minted);
+                .await;
         };
         let session = new_session(&identity, session_ttl, None);
-        let mut tx = pool.begin().await.map_err(AuthError::from)?;
-        self.write_fresh_chain(&mut tx, &identity, &refresh_token, &session)
-            .await?;
-        // An error here does not say which way the commit went.
-        tx.commit().await.map_err(|_| MintError::Unconfirmed)?;
-        sessions.committed(Some(&session), &[]).await;
-        Ok(Minted {
+        let write = async {
+            let mut tx = db::begin_for(pool, &identity.sub).await?;
+            self.write_fresh_chain(&mut tx, &identity, &refresh_token, &session)
+                .await?;
+            Ok::<_, AuthError>(tx)
+        };
+        let tx = bounded(write).await?;
+        let minted = Minted {
             session,
-            session_ttl,
             refresh_token,
-        })
+        };
+        commit_pair(pool, sessions, tx, &minted, &[]).await?;
+        Ok(minted)
+    }
+
+    /// [`Self::mint`] for `code`, which [`AuthCodes::find`] read: the code is
+    /// spent in the mint's own transaction, under the subject lock. So a
+    /// logout or admin revoke of the subject comes either before it, and has
+    /// deleted the code (`Ok(None)`, as for one spent or lapsed since), or
+    /// after it, and ends the new grant. A redemption that fails leaves the
+    /// code as it was, for the retry the client is asked for.
+    pub async fn redeem(
+        &self,
+        sessions: &SessionStore,
+        codes: &AuthCodes,
+        code: &AuthCode,
+        refresh_token: String,
+        session_ttl: Duration,
+    ) -> Result<Option<Minted>, AuthError> {
+        let (RefreshBackend::Db(pool), true) = (&self.backend, codes.in_state_db()) else {
+            // Tests only: a store in memory has no transaction to share.
+            if !codes.take_entry(code).await? {
+                return Ok(None);
+            }
+            let minted = self
+                .mint(sessions, code.identity.clone(), refresh_token, session_ttl)
+                .await;
+            if minted.is_err() {
+                codes.put_back(code).await;
+            }
+            return minted.map(Some);
+        };
+        let identity = &code.identity;
+        let session = new_session(identity, session_ttl, None);
+        let write = async {
+            let mut tx = db::begin_for(pool, &identity.sub).await?;
+            if db::take_auth_code(&mut *tx, code.hash()).await?.is_none() {
+                return Ok(None);
+            }
+            self.write_fresh_chain(&mut tx, identity, &refresh_token, &session)
+                .await?;
+            Ok::<_, AuthError>(Some(tx))
+        };
+        let Some(tx) = bounded(write).await? else {
+            return Ok(None);
+        };
+        let minted = Minted {
+            session,
+            refresh_token,
+        };
+        commit_pair(pool, sessions, tx, &minted, &[]).await?;
+        Ok(Some(minted))
     }
 
     /// RFC 7009 for a refresh token: end its chain and revoke the paired
@@ -96,7 +133,7 @@ impl RefreshTokens {
             }
             return Ok(true);
         };
-        Self::revoke_in(sessions, pool.begin().await?, presented).await
+        bounded(async { Self::revoke_in(sessions, db::begin(pool).await?, presented).await }).await
     }
 
     /// Logout: revoke every session of `sub` and drop every refresh chain, in
@@ -112,13 +149,14 @@ impl RefreshTokens {
             self.purge_for_sub(sub).await;
             return Ok(revoked);
         };
-        let mut tx = pool.begin().await?;
-        db::lock_subject(&mut *tx, sub).await?;
-        let revoked = SessionStore::revoke_all_for_sub_in(&mut tx, sub).await?;
-        db::delete_refresh_tokens_for_sub(&mut *tx, sub).await?;
-        tx.commit().await?;
-        sessions.committed(None, &revoked).await;
-        Ok(revoked.len())
+        bounded(async {
+            let mut tx = db::begin_for(pool, sub).await?;
+            let (revoked, _) = sessions.revoke_all_for_sub_in(&mut tx, sub).await?;
+            db::delete_refresh_tokens_for_sub(&mut *tx, sub).await?;
+            sessions.commit_revoke(tx, &revoked).await?;
+            Ok(revoked.len())
+        })
+        .await
     }
 
     /// The memory backend's mint (tests only): no transaction to lose.
@@ -150,12 +188,12 @@ impl RefreshTokens {
         .map_err(|_| AuthError::StoreFull)?;
         Ok(Minted {
             session,
-            session_ttl,
             refresh_token,
         })
     }
 
-    /// Everything a fresh grant writes, up to but not including its COMMIT.
+    /// Everything a fresh grant writes. The caller holds the subject lock, and
+    /// commits.
     async fn write_fresh_chain(
         &self,
         tx: &mut sqlx::PgConnection,
@@ -163,7 +201,6 @@ impl RefreshTokens {
         refresh_token: &str,
         session: &Session,
     ) -> Result<(), AuthError> {
-        db::lock_subject(&mut *tx, &identity.sub).await?;
         SessionStore::insert_in(tx, session).await?;
         // A fresh chain is born with its session, so both clocks start together.
         let (born, chain_id) = (session.issued_at, Uuid::new_v4());

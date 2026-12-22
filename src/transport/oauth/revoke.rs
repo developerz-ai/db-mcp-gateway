@@ -9,7 +9,7 @@ use super::super::app_state::OAuthState;
 use super::helpers::{form_rejected, oauth_error};
 use crate::auth::AuthError;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RevokeForm {
     token: Option<String>,
     /// RFC 7009 §2.1 advisory hint (`access_token` | `refresh_token`). We probe
@@ -17,6 +17,15 @@ pub struct RevokeForm {
     /// not acted on.
     #[allow(dead_code)]
     token_type_hint: Option<String>,
+}
+
+/// Without the token: it is a live credential.
+impl std::fmt::Debug for RevokeForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevokeForm")
+            .field("token_type_hint", &self.token_type_hint)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `POST /revoke` — RFC 7009 OAuth 2.0 Token Revocation. A client presents a

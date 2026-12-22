@@ -7,6 +7,8 @@
 use sqlx::types::Json;
 use sqlx::{PgExecutor, PgPool};
 
+use super::{begin, connection};
+
 /// A live registration as read back by [`find_client`].
 #[derive(Debug, sqlx_macros::FromRow)]
 pub struct ClientRow {
@@ -116,7 +118,7 @@ pub async fn insert_client_capped(
              THEN EXCLUDED.expires_at ELSE oauth_clients.expires_at END\
          {only_lapsed}"
     );
-    let mut tx = pool.begin().await?;
+    let mut tx = begin(pool).await?;
     lock_client_registry(&mut *tx).await?;
     let now = registry_clock(&mut *tx).await?;
     let result = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -135,12 +137,13 @@ pub async fn insert_client_capped(
 /// The live client; `None` when absent or expired. Read-only: `/authorize`
 /// is unauthenticated, so resolving a client must not extend its lifetime.
 pub async fn find_client(pool: &PgPool, client_id: &str) -> Result<Option<ClientRow>, sqlx::Error> {
+    let mut conn = connection(pool).await?;
     sqlx::query_as(
         "SELECT redirect_uris, client_name FROM oauth_clients \
          WHERE client_id = $1 AND expires_at > now()",
     )
     .bind(client_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
 }
 
@@ -152,7 +155,7 @@ pub async fn promote_client(
     client_id: &str,
     ttl: chrono::Duration,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin(pool).await?;
     lock_client_registry(&mut *tx).await?;
     let now = registry_clock(&mut *tx).await?;
     let result = sqlx::query(

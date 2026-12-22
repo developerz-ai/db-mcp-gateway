@@ -9,6 +9,7 @@ pub mod export;
 pub mod grants;
 pub mod notify;
 mod rows;
+mod subscription;
 pub mod users;
 
 use async_trait::async_trait;

@@ -19,6 +19,7 @@ pub mod permissions;
 pub mod pruner;
 pub mod reaper;
 pub mod stream;
+mod write;
 
 pub(crate) use history::prefix_at_char_boundary;
 pub use history::{
@@ -49,7 +50,7 @@ pub const AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 ///
 /// `Serialize` backs `audit::stream`'s network sinks (syslog's MSG body) —
 /// this is exactly what's already durable in `audit_calls`, nothing more.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AuditRow {
     /// Row primary key. Callers on the request path (see
     /// `tools::audit_dispatch`) generate this once per dispatch and share
@@ -154,19 +155,15 @@ impl AuditError {
 
 /// Persist one audit row. Synchronous on the request path: callers MUST
 /// propagate this error to the agent so an unaudited call never succeeds.
-/// The write is wrapped in an [`AUDIT_WRITE_TIMEOUT`] deadline so a wedged
-/// state DB fails the request instead of hanging the tool response.
+/// Bounded by [`AUDIT_WRITE_TIMEOUT`], so a wedged state DB fails the request
+/// instead of hanging the tool response, and patient within it: the work is
+/// already done, and a stall that ends in time costs the caller a wait rather
+/// than an answer.
 pub async fn log(pool: &PgPool, row: &AuditRow) -> Result<(), AuditError> {
-    match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, insert_row(pool, row)).await {
-        Ok(res) => res,
-        Err(_) => Err(AuditError::Timeout(AUDIT_WRITE_TIMEOUT)),
-    }
-}
-
-async fn insert_row(pool: &PgPool, row: &AuditRow) -> Result<(), AuditError> {
-    crate::state::audit::insert_call(pool, row)
-        .await
-        .map_err(AuditError::Write)
+    write::persist("audit_completion", || {
+        crate::state::audit::insert_call(pool, row)
+    })
+    .await
 }
 
 /// Convenience read for tests. Looks up the most recent audit row for a

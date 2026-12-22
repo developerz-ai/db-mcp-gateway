@@ -6,6 +6,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use secrecy::{ExposeSecret, SecretSlice};
 use serde::{Deserialize, Serialize};
@@ -81,9 +82,15 @@ impl SessionJwt {
         )?)
     }
 
+    /// `ExpiredSession` for a token this gateway did sign whose `exp` has
+    /// passed: the signature is checked first, so a forgery is never told so.
     pub fn verify(&self, token: &str) -> Result<SessionClaims, AuthError> {
-        let data = jsonwebtoken::decode::<SessionClaims>(token, &self.decoding, &self.validation)?;
-        Ok(data.claims)
+        jsonwebtoken::decode::<SessionClaims>(token, &self.decoding, &self.validation)
+            .map(|data| data.claims)
+            .map_err(|err| match err.kind() {
+                ErrorKind::ExpiredSignature => AuthError::ExpiredSession,
+                _ => AuthError::Jwt(err),
+            })
     }
 }
 
@@ -159,7 +166,14 @@ mod tests {
             &EncodingKey::from_secret(key),
         )
         .unwrap();
-        assert!(verify(&secret(key), &token).is_err());
+        assert!(matches!(
+            verify(&secret(key), &token),
+            Err(AuthError::ExpiredSession)
+        ));
+        assert!(
+            matches!(verify(&secret(b"other"), &token), Err(AuthError::Jwt(_))),
+            "an expired forgery is a forgery"
+        );
     }
 
     #[test]

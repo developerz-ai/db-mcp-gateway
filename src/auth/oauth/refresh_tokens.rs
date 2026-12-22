@@ -12,6 +12,7 @@ use super::refresh_chain::{DEFAULT_REFRESH_TTL, chain_expired};
 use super::refresh_db::{NewDbToken, REFRESH_TOKENS_MAX_SIZE, store_db};
 use super::{GrantIdentity, StoreError, hash_secret};
 use crate::auth::SessionId;
+use crate::auth::state_deadline::{bounded, bounded_sweep};
 use crate::state::oauth::{self as db, RefreshTokenRow};
 
 /// Refresh-token store: hashed token → the verified identity it renews. Rotated
@@ -139,7 +140,6 @@ impl RefreshTokens {
     ) -> Result<(), StoreError> {
         match &self.backend {
             RefreshBackend::Db(pool) => {
-                let mut conn = pool.acquire().await.map_err(|_| StoreError::Backend)?;
                 let new = NewDbToken {
                     token_hash: hash_secret(token),
                     identity: &identity,
@@ -148,7 +148,13 @@ impl RefreshTokens {
                     // A bare insert has no predecessor, so it starts a chain.
                     chain_id: uuid::Uuid::new_v4(),
                 };
-                match store_db(&mut conn, &new, self.ttl).await {
+                let write = async {
+                    let mut tx = db::begin_for(pool, &identity.sub).await?;
+                    let stored = store_db(&mut tx, &new, self.ttl).await?;
+                    tx.commit().await?;
+                    Ok::<_, sqlx::Error>(stored)
+                };
+                match bounded(write).await {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(StoreError::StoreFull),
                     Err(_) => {
@@ -242,7 +248,7 @@ impl RefreshTokens {
     /// periodically by a background task. A DB failure is logged and counts 0.
     pub async fn gc_expired(&self) -> u64 {
         match &self.backend {
-            RefreshBackend::Db(pool) => db::delete_expired_refresh_tokens(pool)
+            RefreshBackend::Db(pool) => bounded_sweep(db::delete_expired_refresh_tokens(pool))
                 .await
                 .unwrap_or_else(|_| {
                     // No error source — see the DSN-leak note on `store`.

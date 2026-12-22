@@ -1,6 +1,6 @@
 //! `POST /admin/v1/users/{id}/revoke-sessions` — operator kill switch for one
-//! subject: every live session and refresh chain, in one audited
-//! transaction (plan 101 slice 08 step 2).
+//! subject: every live session, refresh chain and login in progress, in one
+//! audited transaction (plan 101 slice 08 step 2).
 //!
 //! Audited as an `update` of the user row: the `permissions_audit` CHECKs
 //! admit only create/update/delete, and the change *is* to that subject's
@@ -15,7 +15,6 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::audit::permissions::{PermissionsAuditAction, PermissionsAuditTargetType};
-use crate::auth::SessionStore;
 use crate::state::oauth::{delete_refresh_tokens_for_sub, lock_subject};
 use crate::state::permissions::pg::users;
 
@@ -30,6 +29,8 @@ use super::handlers::lock_actor_unless_self;
 pub struct RevokeSessionsResponse {
     pub revoked_sessions: usize,
     pub revoked_refresh_tokens: u64,
+    /// Unanswered consents and unredeemed codes.
+    pub revoked_logins: i64,
 }
 
 pub async fn revoke_sessions(
@@ -54,7 +55,9 @@ pub async fn revoke_sessions(
     lock_subject(&mut **atx.tx(), &user.user_sub)
         .await
         .map_err(|err| internal("lock_subject", err, rid))?;
-    let revoked = SessionStore::revoke_all_for_sub_in(atx.tx(), &user.user_sub)
+    let (revoked, logins) = state
+        .sessions
+        .revoke_all_for_sub_in(atx.tx(), &user.user_sub)
         .await
         .map_err(|err| internal("revoke_sessions", err, rid))?;
     let refresh = delete_refresh_tokens_for_sub(&mut **atx.tx(), &user.user_sub)
@@ -64,14 +67,21 @@ pub async fn revoke_sessions(
         "user_sub": user.user_sub,
         "live_sessions": revoked.len(),
         "refresh_tokens": refresh,
+        "logins_in_progress": logins,
     });
-    let after = json!({ "user_sub": user.user_sub, "live_sessions": 0, "refresh_tokens": 0 });
+    let after = json!({
+        "user_sub": user.user_sub,
+        "live_sessions": 0,
+        "refresh_tokens": 0,
+        "logins_in_progress": 0,
+    });
     let (action, target) = (
         PermissionsAuditAction::Update,
         PermissionsAuditTargetType::User,
     );
     atx.audit(action, target, id, Some(before), Some(after))
         .await?;
+    state.sessions.committing(&revoked).await;
     // Grants are untouched, so no cached grant set changes.
     atx.commit(&state.cache, None).await?;
     // Tombstone only after commit: a rolled-back revoke must not log anyone out.
@@ -80,5 +90,6 @@ pub async fn revoke_sessions(
     Ok(Json(RevokeSessionsResponse {
         revoked_sessions: revoked.len(),
         revoked_refresh_tokens: refresh,
+        revoked_logins: logins,
     }))
 }

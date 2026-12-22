@@ -9,13 +9,33 @@ use serde_json::Value;
 
 use super::options::GroupsPrefix;
 
+/// The groups of a verified ID token: the claim named `claim`, after the
+/// optional prefix filter.
+pub(super) fn read(claims: &Value, claim: &str, prefix: Option<&GroupsPrefix>) -> Vec<String> {
+    let value = claims.get(claim);
+    if value.is_none() && is_held_elsewhere(claims, claim) {
+        tracing::warn!(
+            claim,
+            "the IdP left the groups out of the ID token and points elsewhere for them (Entra ID \
+             does for a user in more than about 200 groups); login has no groups. Have the IdP \
+             emit only the groups assigned to this application"
+        );
+        return Vec::new();
+    }
+    from_claim(claim, value, prefix)
+}
+
+/// OIDC Core §5.6.2: a claim named in `_claim_names` is not in this token but
+/// at an endpoint `_claim_sources` describes.
+fn is_held_elsewhere(claims: &Value, claim: &str) -> bool {
+    claims
+        .get("_claim_names")
+        .is_some_and(|names| names.get(claim).is_some())
+}
+
 /// The group names `value` carries, after the optional prefix filter.
 /// `claim` is the configured claim name, for the log line only.
-pub(super) fn from_claim(
-    claim: &str,
-    value: Option<&Value>,
-    prefix: Option<&GroupsPrefix>,
-) -> Vec<String> {
+fn from_claim(claim: &str, value: Option<&Value>, prefix: Option<&GroupsPrefix>) -> Vec<String> {
     let names = match value {
         Some(Value::Array(items)) => array_names(claim, items),
         Some(Value::Object(roles)) => object_names(claim, roles),
@@ -138,6 +158,22 @@ mod tests {
             from_claim(CLAIM, Some(&claim), None),
             ["db-oncall", "db-readers"]
         );
+    }
+
+    #[test]
+    fn a_groups_overage_is_told_from_a_missing_claim() {
+        let overage = json!({
+            "sub": "u",
+            "_claim_names": {"groups": "src1"},
+            "_claim_sources": {"src1": {"endpoint": "https://idp.example/getMemberObjects"}},
+        });
+        assert!(is_held_elsewhere(&overage, CLAIM));
+        assert!(read(&overage, CLAIM, None).is_empty());
+        assert!(!is_held_elsewhere(&overage, "roles"));
+        assert!(!is_held_elsewhere(&json!({"sub": "u"}), CLAIM));
+
+        let present = json!({"groups": ["db-oncall"], "_claim_names": {"photo": "src1"}});
+        assert_eq!(read(&present, CLAIM, None), ["db-oncall"]);
     }
 
     #[test]

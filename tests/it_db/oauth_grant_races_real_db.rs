@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::common::env::state_pool;
 use crate::oauth_grant_locks_real_db::Chain;
 use crate::oauth_revoke_race_real_db::{SESSION_TTL, session_store, token};
 
@@ -42,8 +43,9 @@ where
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn concurrent_replay_and_logout_never_deadlock() {
+    let pool = state_pool().await;
     for round in 0..60 {
-        let chain = Chain::mint("replay-logout", true).await;
+        let chain = Chain::mint(pool.clone(), "replay-logout", true).await;
         let sessions = session_store(&chain.pool);
         let replay = {
             let (store, sessions, first) =
@@ -73,8 +75,9 @@ async fn concurrent_replay_and_logout_never_deadlock() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn concurrent_revoke_and_rotation_never_leave_a_live_grant() {
+    let pool = state_pool().await;
     for round in 0..60 {
-        let chain = Chain::mint("revoke-race", false).await;
+        let chain = Chain::mint(pool.clone(), "revoke-race", false).await;
         let sessions = session_store(&chain.pool);
         let rotate = {
             let (store, sessions, first) =

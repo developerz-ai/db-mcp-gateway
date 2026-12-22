@@ -7,19 +7,18 @@
 use axum::extract::State;
 use axum::extract::rejection::FormRejection;
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{Extension, Form};
 use serde::Deserialize;
 use url::Url;
 
 use super::super::app_state::OAuthState;
-use super::bridge_login::issue_code;
-use super::helpers::{oauth_error, random_token, redirect_with_error};
+use super::helpers::{client_redirect, oauth_error, random_token, redirect_with_error};
 use super::pages::{
     NO_GROUPS_NOTICE, PageContext, consent_rejected, escape_html, login_unavailable,
     with_page_headers,
 };
-use crate::auth::oauth::{AuthFacade, ClientName, GrantIdentity, OAuthBridge};
+use crate::auth::oauth::{AuthFacade, ClientName, GrantIdentity, OAuthBridge, PendingConsent};
 use crate::transport::request_id::GatewayRequestId;
 
 /// Where the consent form posts. Mounted by `transport::router`.
@@ -33,14 +32,8 @@ pub(super) async fn request_consent(
     bridge: OAuthBridge,
     page: &PageContext,
 ) -> Response {
-    // The redirect was validated at /register and matched at /authorize, so
-    // this only fails on a corrupted registry row: fail closed, no redirect.
     let Some(target) = RedirectTarget::parse(&bridge.client_redirect_uri) else {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "invalid redirect_uri",
-        );
+        return unusable_redirect();
     };
     let consent_id = random_token();
     let csrf = random_token();
@@ -64,7 +57,7 @@ pub(super) async fn request_consent(
     {
         // Same always-redirect contract as a failed code mint: the client's
         // listener is waiting for an answer.
-        return redirect_with_error(&bridge, "temporarily_unavailable");
+        return redirect_with_error(auth, &bridge, "temporarily_unavailable");
     }
     with_page_headers(Html(html).into_response(), Some(&target.origin))
 }
@@ -95,7 +88,8 @@ impl std::fmt::Debug for ConsentForm {
 
 /// `POST /authorize/consent` — the user's answer. Approve mints the code and
 /// 303s it to the client; deny 303s `access_denied` (RFC 6749 §4.1.2.1). An
-/// unknown, expired, reused or CSRF-mismatched submission releases nothing.
+/// unknown, expired, reused, revoked or CSRF-mismatched submission releases
+/// nothing.
 pub async fn consent(
     State(state): State<OAuthState>,
     Extension(request_id): Extension<GatewayRequestId>,
@@ -105,19 +99,58 @@ pub async fn consent(
     let Ok(Form(form)) = form else {
         return consent_rejected(&page);
     };
-    let pending = match state.auth.flows.take_consent(&form.consent_id).await {
+    let auth = &state.auth;
+    let pending = match auth.flows.find_consent(&form.consent_id).await {
         Ok(Some(pending)) => pending,
         Ok(None) => return consent_rejected(&page),
         Err(_) => return login_unavailable(&page),
     };
-    if !pending.csrf_matches(&form.csrf) {
+    let csrf_matches = pending.csrf_matches(&form.csrf);
+    if csrf_matches && matches!(form.decision, Decision::Approve) {
+        return release_code(auth, &form.consent_id, &pending, &page).await;
+    }
+    if !csrf_matches {
         tracing::warn!(%request_id, "consent submission with a mismatched CSRF token; flow discarded");
-        return consent_rejected(&page);
     }
-    match form.decision {
-        Decision::Approve => issue_code(&state.auth, pending.identity, &pending.bridge).await,
-        Decision::Deny => redirect_with_error(&pending.bridge, "access_denied"),
+    // Spent either way: a wrong token ends the flow, and whoever sent it
+    // cannot come back with another.
+    match auth.flows.take_consent(&form.consent_id).await {
+        Ok(Some(_)) if csrf_matches => redirect_with_error(auth, &pending.bridge, "access_denied"),
+        Ok(_) => consent_rejected(&page),
+        Err(_) => login_unavailable(&page),
     }
+}
+
+/// Mint the code of an approved consent and 303 it to the client.
+async fn release_code(
+    auth: &AuthFacade,
+    consent_id: &str,
+    pending: &PendingConsent,
+    page: &PageContext,
+) -> Response {
+    let code = random_token();
+    match auth.approve_consent(consent_id, pending, &code).await {
+        Ok(true) => {}
+        Ok(false) => return consent_rejected(page),
+        Err(_) => {
+            metrics::counter!("login_failures_total", "code" => "state_unavailable").increment(1);
+            return redirect_with_error(auth, &pending.bridge, "temporarily_unavailable");
+        }
+    }
+    match client_redirect(auth, &pending.bridge, ("code", &code)) {
+        Some(url) => Redirect::to(&url).into_response(),
+        None => unusable_redirect(),
+    }
+}
+
+/// The redirect was validated at /register and matched at /authorize, so only
+/// a corrupted registry row gets here: fail closed, no redirect.
+fn unusable_redirect() -> Response {
+    oauth_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "invalid redirect_uri",
+    )
 }
 
 /// The redirect's host (shown to the user) and origin (allowed as a CSP
@@ -202,18 +235,27 @@ Otherwise deny.</p>\
 mod tests {
     use super::*;
 
+    const VIEW: ConsentView<'static> = ConsentView {
+        email: "u@example.com",
+        no_groups: false,
+        footer: "<p class=\"meta\">footer</p>",
+        client_id: "mcp-1",
+        client_name: None,
+        redirect_uri: "https://app.example/cb",
+        redirect_host: "app.example",
+        consent_id: "id",
+        csrf: "tok",
+    };
+
     #[test]
     fn page_escapes_every_interpolated_value() {
         let page = consent_page(&ConsentView {
             email: "<script>e</script>",
-            no_groups: false,
-            footer: "",
             client_id: "\"><img>",
             client_name: Some("<script>alert(1)</script>"),
             redirect_uri: "https://evil.example/cb?<x>",
             redirect_host: "evil.example",
-            consent_id: "id",
-            csrf: "tok",
+            ..VIEW
         });
         assert!(!page.contains("<script>e"));
         assert!(!page.contains("\"><img>"));
@@ -227,17 +269,7 @@ mod tests {
 
     #[test]
     fn missing_name_reads_as_no_name_and_host_stays_prominent() {
-        let page = consent_page(&ConsentView {
-            email: "u@example.com",
-            no_groups: false,
-            footer: "<p class=\"meta\">footer</p>",
-            client_id: "mcp-1",
-            client_name: None,
-            redirect_uri: "https://app.example/cb",
-            redirect_host: "app.example",
-            consent_id: "id",
-            csrf: "tok",
-        });
+        let page = consent_page(&VIEW);
         assert!(page.contains("class=\"client-name\">(no name)</span>"));
         let host = page.find("class=\"host\"").expect("host line");
         let name = page.find("class=\"client-name\"").expect("name line");
@@ -253,23 +285,15 @@ mod tests {
 
     #[test]
     fn a_login_without_groups_is_told_so_before_approving() {
-        let view = |no_groups| ConsentView {
-            email: "u@example.com",
-            no_groups,
-            footer: "<p class=\"meta\">footer</p>",
-            client_id: "mcp-1",
-            client_name: None,
-            redirect_uri: "https://app.example/cb",
-            redirect_host: "app.example",
-            consent_id: "id",
-            csrf: "tok",
-        };
-        let warned = consent_page(&view(true));
+        let warned = consent_page(&ConsentView {
+            no_groups: true,
+            ..VIEW
+        });
         assert!(warned.contains("<strong>no groups</strong>"), "{warned}");
         let notice = warned.find("no groups").expect("notice");
         let form = warned.find("<form").expect("form");
         assert!(notice < form, "the notice renders before the buttons");
         assert!(warned.ends_with("<p class=\"meta\">footer</p></body></html>"));
-        assert!(!consent_page(&view(false)).contains("no groups"));
+        assert!(!consent_page(&VIEW).contains("no groups"));
     }
 }

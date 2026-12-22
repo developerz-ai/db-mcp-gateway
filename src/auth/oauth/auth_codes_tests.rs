@@ -38,6 +38,7 @@ async fn insert_with_expiry(store: &AuthCodes, code: &str, expires_at: DateTime<
             redirect_uri: "https://app/cb".into(),
             client_id: "client".into(),
             expires_at,
+            hash: hash_secret(code),
         },
     );
 }
@@ -53,12 +54,18 @@ async fn auth_code_round_trips_by_raw_code_and_is_consumed_once() {
 }
 
 #[tokio::test]
-async fn restored_code_is_redeemable_again() {
+async fn finding_a_code_does_not_spend_it() {
     let store = AuthCodes::default();
     insert(&store, "raw-code").await.unwrap();
-    let entry = take(&store, "raw-code").await.expect("code is live");
-    store.restore("raw-code", entry).await.unwrap();
+    for _ in 0..2 {
+        let found = store.find("raw-code").await.expect("memory read");
+        assert_eq!(found.expect("code is live").client_id, "client-1");
+    }
     assert!(take(&store, "raw-code").await.is_some());
+    assert!(store.find("raw-code").await.unwrap().is_none());
+
+    insert_with_expiry(&store, "stale", Utc::now() - Duration::seconds(1)).await;
+    assert!(store.find("stale").await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -138,6 +138,36 @@ fn audit_failure_after_a_write_flags_it_once() {
     );
 }
 
+/// The tool panicked while the state DB was away, so its intent could not be
+/// read, and then the completion failed: row and client are told that the
+/// access is not known, and not in the same breath that it was a write.
+#[test]
+fn audit_failure_after_an_unknown_access_claims_no_write() {
+    let panicked = format!("internal error ({ACCESS_NOT_KNOWN})");
+    let mut guard = unarmed_guard();
+    guard.record_outcome(&outcome(OutcomeCode::Internal, Some(&panicked)));
+    guard.record_audit_failure(Some(WriteState::Unknown));
+    assert_eq!(
+        guard.row.error_message,
+        Some(format!("tool outcome internal: {panicked}"))
+    );
+
+    let told = |write, said| super::super::audit_failure_message(write_note(write, said));
+    let unknown = told(Some(WriteState::Unknown), &panicked);
+    assert!(
+        unknown.ends_with(&format!("({ACCESS_NOT_KNOWN})")),
+        "{unknown}"
+    );
+    for claim in ["access: write", "the write may already be"] {
+        assert!(!unknown.contains(claim), "{unknown}");
+    }
+    let landed = told(Some(WriteState::Applied), "");
+    assert!(
+        landed.ends_with(&format!("({WRITE_MAY_HAVE_COMMITTED})")),
+        "{landed}"
+    );
+}
+
 /// Armed and dropped mid-work, the row says `cancelled` with the
 /// distinguishing message, so operators can tell it from a `forbidden`.
 #[tokio::test]
@@ -159,15 +189,50 @@ async fn armed_row_reads_cancelled_until_an_outcome_is_recorded() {
     guard.disarm();
 }
 
-/// A failed fallback write holds `audit_failure_recent{kind="fallback"}`. The
-/// state DB here refuses connections; nothing else in this binary marks it.
+/// A pool whose every call fails at once, and for good.
+async fn closed_pool() -> PgPool {
+    let pool = PgPool::connect_lazy("postgres://unused@localhost/unused").expect("lazy pool");
+    pool.close().await;
+    pool
+}
+
+/// Silence about the access says that nothing was written. A guard that could
+/// not ask says that instead.
+#[tokio::test]
+async fn an_access_that_could_not_be_read_is_not_passed_over() {
+    let mut row = row();
+    row.error_message = Some(DISCONNECTED.to_string());
+    note_write_access(&closed_pool().await, &mut row).await;
+    assert_eq!(
+        row.error_message,
+        Some(format!("{DISCONNECTED} ({ACCESS_NOT_KNOWN})"))
+    );
+}
+
+/// A state DB that takes connections and says nothing. At shutdown the row that
+/// this is about has yet to be written in the time the lookup leaves.
+#[tokio::test]
+async fn an_access_that_takes_too_long_is_not_waited_for() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let pool = PgPool::connect_lazy(&format!("postgres://unused@127.0.0.1:{port}/unused"));
+    let mut row = row();
+    let asking = async { note_write_access(&pool.expect("lazy pool"), &mut row).await };
+    tokio::time::timeout(ACCESS_LOOKUP + Duration::from_secs(3), asking)
+        .await
+        .expect("the lookup gives up by itself");
+    assert!(
+        row.error_message
+            .is_some_and(|said| said.contains(ACCESS_NOT_KNOWN))
+    );
+}
+
+/// A failed fallback write holds `audit_failure_recent{kind="fallback"}`.
+/// Nothing else in this binary marks it.
 #[tokio::test]
 async fn a_failed_fallback_write_starts_the_fallback_hold() {
     let recent = || audit_failures().is_recent(FailedAuditWrite::Fallback);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_millis(100))
-        .connect_lazy("postgres://nobody@127.0.0.1:1/none")
-        .expect("lazy pool");
+    let pool = closed_pool().await;
     let tasks = DetachedTasks::new();
     let mut guard = unarmed_guard();
     guard.completed = true;

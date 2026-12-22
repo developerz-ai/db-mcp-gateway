@@ -4,6 +4,7 @@ use url::Url;
 
 use super::super::app_state::OAuthState;
 use super::helpers::oauth_error;
+use crate::auth::oauth::AuthFacade;
 
 /// The single scope the gateway advertises. Authorization is by IdP `groups`
 /// claim against the permissions YAML, not OAuth scopes — so one umbrella
@@ -17,12 +18,21 @@ fn origin_of(raw: &str) -> Option<String> {
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
-/// The gateway's external base URL: the origin of the configured
-/// `OIDC_REDIRECT_URL` — the one URL we *know* the public edge resolves to
-/// (the IdP redirects a real browser there). Never the request `Host` header,
-/// which the client controls. Fails closed (500) when that URL is unparseable.
+/// The gateway's issuer identifier, and its external base URL: the origin of
+/// the configured `OIDC_REDIRECT_URL` — the one URL we *know* the public edge
+/// resolves to (the IdP redirects a real browser there). Never the request
+/// `Host` header, which the client controls.
+///
+/// The one source of both the metadata's `issuer` and the `iss` of an
+/// authorization response: a client compares the two byte for byte and drops
+/// the sign-in on any difference (RFC 9207 §2.4).
+pub(super) fn issuer(auth: &AuthFacade) -> Option<String> {
+    origin_of(&auth.config.redirect_url)
+}
+
+/// [`issuer`], failing closed (500) when the configured URL is unparseable.
 pub(crate) fn base_url(state: &OAuthState) -> Result<String, Box<Response>> {
-    origin_of(&state.auth.config.redirect_url).ok_or_else(|| {
+    issuer(&state.auth).ok_or_else(|| {
         Box::new(oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",

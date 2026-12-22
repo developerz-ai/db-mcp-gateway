@@ -46,7 +46,7 @@ Warnings, which never fail the check:
 - **Expired grants** — a YAML grant past its `expires_at`, by its place (`permissions[0].grants[2]`), subject, action and target: it gives nothing. Boot and a reload log the same line.
 - **Unknown environment variables** — a variable that shares a prefix with the gateway's own (`OIDC_`, `TLS_`, `STATE_DB_`, …) but is not one of them, e.g. `OIDC_ISUER`: the setting it was meant for silently keeps its default. Only names are read. A variable the config references as `${ENV:…}` is never flagged.
 
-Then the **connection budget**: for each target server, the connections one replica may open with every pool full — per database the read tier, the write tier when `write_role` is set, and each Postgres tier's two-connection cancel pool — and for the state DB the request pool (`STATE_DB_POOL_SIZE`) plus the background and `LISTEN` pools. Pools are lazy, so this is the ceiling, not the steady state. Sum every `servers:` entry that points at the same database instance (same host and port), multiply that sum by the replica count, and keep it under the instance's `max_connections` (`doctor` reads that live). `--check` totals each entry on its own and cannot tell that two entries share an instance.
+Then the **connection budget**: for each target server, the connections one replica may open with every pool full — per database the read tier, the write tier when `write_role` is set, and each Postgres tier's two-connection cancel pool — and for the state DB the request pool (`STATE_DB_POOL_SIZE`, default 10) plus a fixed 5: 2 for background jobs, 2 for the permissions `LISTEN` and its ping, and 1 that `/readyz` opens while the request pool is full. Pools are lazy, so this is the ceiling, not the steady state. Sum every `servers:` entry that points at the same database instance (same host and port), multiply that sum by the replica count, and keep it under the instance's `max_connections` (`doctor` reads that live). `--check` totals each entry on its own and cannot tell that two entries share an instance.
 
 ```text
 config: config.yml
@@ -56,7 +56,7 @@ warning: env `OIDC_ISUER` is set but the gateway reads no such variable (known: 
 connection budget (one replica, every pool full; multiply by replicas):
   prod/app: read 6 + cancel 2, write 6 + cancel 2 = 16
   prod total: 16 — keep below the target's max_connections (`db-mcp-gateway doctor` reads it)
-  state DB: request 10 (STATE_DB_POOL_SIZE) + background 2 + listener 2 = 14
+  state DB: request 10 (STATE_DB_POOL_SIZE) + background 2 + listener 2 + readiness 1 = 15
 result: valid (0 error(s), 2 warning(s))
 ```
 
@@ -146,7 +146,7 @@ db-mcp-gateway grants apply grants.json
 db-mcp-gateway sessions revoke alice@example.com   # or a user_sub, or the user's id
 ```
 
-`POST /admin/v1/users/:id/revoke-sessions`: every live session and refresh chain of that subject, in one audited transaction. The argument is matched against each user's id, `user_sub` and email through `GET /admin/v1/users`; `--by id|sub|email` restricts it to one field, and a value that matches two different users (a UUID-shaped `user_sub` equal to another user's id) is refused until you pass `--by`.
+`POST /admin/v1/users/:id/revoke-sessions`: every live session, refresh chain and login in progress (unanswered consents, unredeemed codes) of that subject, in one audited transaction. The argument is matched against each user's id, `user_sub` and email through `GET /admin/v1/users`; `--by id|sub|email` restricts it to one field, and a value that matches two different users (a UUID-shaped `user_sub` equal to another user's id) is refused until you pass `--by`.
 
 ### `audit query` / `audit export`
 

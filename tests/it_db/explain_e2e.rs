@@ -421,7 +421,7 @@ async fn an_explain_is_read_as_postgres_reads_it() {
         let right = if taken {
             ours.is_some() && ours == theirs
         } else {
-            outcome == code
+            ours.is_none() && outcome == code
         };
         if !right {
             wrong.push(format!("{sql:?}: {theirs:?}, taken as {ours:?}: {body}"));

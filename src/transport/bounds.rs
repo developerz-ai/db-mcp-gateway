@@ -21,6 +21,7 @@ use serde_json::json;
 use tower_http::timeout::{RequestBodyDeadlineLayer, TimeoutLayer};
 
 use crate::audit::AUDIT_WRITE_TIMEOUT;
+use crate::auth::REDEMPTION_BUDGET;
 use crate::auth::oidc::LOGIN_IDP_BUDGET;
 use crate::exec::DEFAULT_STATEMENT_TIMEOUT_MS;
 
@@ -55,9 +56,14 @@ const OAUTH_TIMEOUT: Duration =
     Duration::from_secs(LOGIN_IDP_BUDGET.as_secs() + AFTER_IDP_ALLOWANCE.as_secs());
 /// State-DB writes and the response after the IdP has answered.
 const AFTER_IDP_ALLOWANCE: Duration = Duration::from_secs(10);
+/// Whatever becomes of a redemption, `/token` has to say so itself, also to a
+/// client that took its time over the form: cut off by the route, it would
+/// leave the client with a spent code and no answer.
+const _: () =
+    assert!(OAUTH_BODY_DEADLINE.as_secs() + REDEMPTION_BUDGET.as_secs() < OAUTH_TIMEOUT.as_secs());
 /// Admin API: a handful of state-DB statements in one transaction.
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(30);
-/// Probes and discovery documents: in-memory, or `/readyz`'s 2 s DB probe.
+/// Probes and discovery documents: in-memory, or `/readyz`, which answers within 0.5 s.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// SQL text plus arguments; generous for any hand-written query.

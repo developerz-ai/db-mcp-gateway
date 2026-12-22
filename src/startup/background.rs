@@ -18,8 +18,8 @@ use arc_swap::ArcSwap;
 use db_mcp_gateway::audit;
 use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::audit::stream::StreamSinks;
-use db_mcp_gateway::auth::SessionStore;
 use db_mcp_gateway::auth::oauth::{AuthCodes, ClientRegistry, PendingFlows, RefreshTokens};
+use db_mcp_gateway::auth::{AuthConfig, SessionStore};
 use db_mcp_gateway::state::fences;
 
 use super::metrics::held::{held, unix_now_secs};
@@ -150,18 +150,39 @@ async fn prune_once(pool: &PgPool, ttl_days: u32) {
         }
         Err(err) => {
             metrics::counter!("audit_pruner_runs_total", "result" => "error").increment(1);
-            tracing::error!(%err, "audit pruner run failed");
+            // `class` says why; `err` is a fixed phrase, its source may not be shown.
+            tracing::error!(%err, class = %err.class(), "audit pruner run failed");
         }
     }
 }
 
-/// The auth stores the GC loop sweeps.
+/// The auth stores the GC loop sweeps, and no request uses: they are built
+/// over the background pool, so that a sweep caught in a state DB stall does
+/// not hold a connection an audit write is waiting for.
 pub(crate) struct AuthGcTargets {
-    pub(crate) sessions: SessionStore,
-    pub(crate) flows: PendingFlows,
-    pub(crate) codes: AuthCodes,
-    pub(crate) refresh: RefreshTokens,
-    pub(crate) client_registry: ClientRegistry,
+    sessions: SessionStore,
+    flows: PendingFlows,
+    codes: AuthCodes,
+    refresh: RefreshTokens,
+    client_registry: ClientRegistry,
+}
+
+impl AuthGcTargets {
+    pub(crate) fn new(
+        sessions: &SessionStore,
+        config: &AuthConfig,
+        background_db: &PgPool,
+    ) -> Self {
+        let db = || background_db.clone();
+        Self {
+            // Not a new store: its sweep also clears the cache requests read.
+            sessions: sessions.with_pool(db()),
+            flows: PendingFlows::with_db(db(), &config.session_signing_key),
+            codes: AuthCodes::with_db(db()),
+            refresh: RefreshTokens::with_db(db(), config.refresh_ttl),
+            client_registry: ClientRegistry::with_db(db()),
+        }
+    }
 }
 
 /// Collect expired sessions, authorization codes, pending flows, refresh
@@ -221,6 +242,10 @@ fn jitter(max: Duration) -> Duration {
     let max_ms = u64::try_from(max.as_millis()).unwrap_or(u64::MAX).max(1);
     Duration::from_millis(u64::from(seed) % max_ms)
 }
+
+#[cfg(test)]
+#[path = "auth_gc_tests.rs"]
+mod auth_gc_tests;
 
 #[cfg(test)]
 mod tests {

@@ -76,25 +76,29 @@ Even with the gateway in place, follow these practices:
 
 We follow these practices to minimize vulnerabilities:
 
-- **Code review:** Every PR undergoes review; security-sensitive changes (auth, authz, SQL execution, audit) require a designated security reviewer.
+- **Code review:** Every PR undergoes review; security-sensitive changes (auth, authz, credentials, audit, tools, SQL execution) carry the `security review required` label and merge only after a security review pass.
 - **Testing:** Unit + integration tests cover normal paths and adversarial cases (failed authz, malformed SQL, etc.).
 - **Linting:** `clippy -D warnings` is enforced; no `unwrap`/`expect` outside `main.rs` and tests.
-- **Logging:** Sensitive data (credentials, tokens, email addresses) are never logged or included in error messages.
-- **Dependencies:** Pinned to known-good versions; security advisories are monitored and addressed.
+- **Logging:** Credentials and tokens never appear in logs or error messages; tests search for them. Operational log lines name the caller by subject. The audit log, and the audit stream when an operator turns it on, hold the caller's email, the SQL and the reason on purpose: protect both like the data they describe.
+- **Dependencies:** `Cargo.lock` is what ships; advisories are checked in CI and daily, and updates wait 14 days after publication (security fixes excepted).
+- **Releases:** The image is the one CI tested, signed with cosign, with an SBOM and build provenance ([how to verify](website/docs/deployment/releasing.md#image-provenance)).
 
 ---
 
 ## Security advisories
 
-- **[Advisory-2026-001]** — OAuth authorization code injection in ≤0.2.0. Fixed in 1.0.0. [Details](docs/sec/qa/2026-06-29/).
-- **[Advisory-2026-002]** — SQL execution bypass via CTE in ≤0.1.1. Fixed in 0.2.0 and later. [Details](docs/sec/qa/2026-06-29/).
+Published advisories are on the repository's [Security tab](https://github.com/developerz-ai/db-mcp-gateway/security/advisories).
 
-See [`docs/sec/qa/2026-06-29/`](docs/sec/qa/2026-06-29/) for a detailed security audit and remediation status.
+| Advisory | Severity | Affected | Fixed in | Summary |
+|---|---|---|---|---|
+| [GHSA-j6xv-c57r-59rw](https://github.com/developerz-ai/db-mcp-gateway/security/advisories/GHSA-j6xv-c57r-59rw) | High | ≤ 2.3.0 | 2.3.1 | SQL guard bypass, crash and resource exhaustion by an authenticated caller; login-state exhaustion by an unauthenticated one |
+
+The [2026-06-29 audit](docs/sec/qa/2026-06-29/00-summary.md) of 0.1.0 found 23 issues, five of them high (three ways past the read-only SQL guard, a default signing key, authentication that failed open). The high ones were fixed in 0.1.1, all of them by 1.0.0.
 
 ---
 
 ## Questions?
 
-For non-security questions, open a GitHub issue or check the documentation at [`docs/`](docs/).
+For non-security questions, open a GitHub issue or read the [documentation](https://developerz-ai.github.io/db-mcp-gateway/docs/deployment/quickstart).
 
 For security questions or reporting, email **security@developerz.ai**.

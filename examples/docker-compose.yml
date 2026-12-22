@@ -5,9 +5,11 @@
 # Security: secrets come from your orchestrator (K8s secrets, Vault, etc.), not .env.
 # Never commit .env or secret values. See website/docs/deployment/quickstart.md.
 #
-# Usage:
-#   # Copy examples/gateway.yaml → ./config.yml and edit
-#   cp examples/gateway.yaml ./config.yml
+# Usage, from an empty deploy directory (`<repo>` is a checkout of this repository):
+#   cp <repo>/examples/docker-compose.yml .
+#   cp <repo>/examples/gateway.yaml ./config.yml      # then edit: servers, grants
+#   mkdir tls    # tls.crt (leaf + intermediates) and tls.key, PEM, for the gateway's DNS name.
+#                # The container runs as uid 65532: that uid must be able to read both.
 #
 #   # Set environment variables before `docker compose up` (every one is required):
 #   export STATE_DB_PW=...
@@ -19,8 +21,8 @@
 #   export PROD_APP_RO_PASSWORD=...      # config.yml: ${ENV:PROD_APP_RO_PASSWORD}
 #   export STAGING_APP_RO_PASSWORD=...   # config.yml: ${ENV:STAGING_APP_RO_PASSWORD}
 #
-#   docker compose up -d
-#   docker compose logs -f gateway
+#   docker compose up -d --wait      # returns once /healthz answers
+#   docker compose logs gateway
 
 services:
   gateway:
@@ -29,9 +31,8 @@ services:
     ports:
       - "8443:8443"  # HTTPS MCP endpoint
     environment:
-      # Config and logging
+      # Config
       DB_MCP_GATEWAY_CONFIG: /etc/gateway/config.yml
-      RUST_LOG: info  # set to debug for verbose logs
 
       # State DB (gateway's own Postgres for sessions + audit log)
       STATE_DB_URL: postgres://gateway:${STATE_DB_PW}@state-db:5432/gateway
@@ -64,19 +65,25 @@ services:
       # Mount your config file (read-only)
       - ./config.yml:/etc/gateway/config.yml:ro
       # TLS cert + key (paths match TLS_CERT_PATH / TLS_KEY_PATH above)
-      - /etc/ssl/certs/gateway.crt:/etc/gateway/certs/tls.crt:ro
-      - /etc/ssl/private/gateway.key:/etc/gateway/certs/tls.key:ro
+      - ./tls:/etc/gateway/certs:ro
 
     depends_on:
       state-db:
         condition: service_healthy
 
-    # No compose healthcheck: the distroless image ships no shell, wget or curl,
-    # and the binary has no self-probe flag. Probe from outside instead — a
-    # Kubernetes httpGet on /healthz (liveness) and /readyz (readiness, checks
-    # the state DB), or your load balancer's HTTP health check.
+    # The distroless image ships no shell, wget or curl: the binary probes its own
+    # /healthz. Readiness (/readyz, checks the state DB) is your load balancer's
+    # or orchestrator's probe.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/db-mcp-gateway", "--healthcheck"]
+      interval: 10s
+      timeout: 6s
+      start_period: 60s
 
     restart: unless-stopped
+    # What the gateway needs after SIGTERM to finish calls and their audit rows.
+    # Docker's own default is 10 s, then it kills.
+    stop_grace_period: 120s
     networks:
       - gateway-net
 
@@ -100,8 +107,7 @@ services:
     restart: unless-stopped
     networks:
       - gateway-net
-    # Security: state DB should be internal only, never exposed to the host network
-    # docker-compose will wire it via the gateway-net overlay
+    # No `ports:`: only the gateway reaches it, over gateway-net.
 
 volumes:
   state-db-data:

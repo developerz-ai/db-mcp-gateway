@@ -1,9 +1,26 @@
-//! Transport-layer wiring errors.
+//! Transport-layer wiring errors, and what every outage answer shares.
 //!
-//! These surface at boot — `main` propagates the `?` and the process exits
-//! before binding the listener (spec 08: refuse to come up half-loaded).
+//! [`TransportError`] surfaces at boot — `main` propagates the `?` and the
+//! process exits before binding the listener (spec 08: refuse to come up
+//! half-loaded).
 
+use axum::http::HeaderValue;
+use axum::http::header::RETRY_AFTER;
+use axum::response::Response;
 use thiserror::Error;
+
+/// `Retry-After` of a `503` caused by a dependency that is down, not by load:
+/// long enough for a state-DB failover to make progress.
+const OUTAGE_RETRY_AFTER_S: u64 = 5;
+
+/// `response` telling the client when to ask again. Without the header a
+/// client either hammers the outage or reads it as final.
+pub(super) fn retry_later(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from(OUTAGE_RETRY_AFTER_S));
+    response
+}
 
 /// Failures that prevent the axum router from being built.
 #[derive(Debug, Error)]

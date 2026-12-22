@@ -96,6 +96,12 @@ impl MemoryFlows {
         );
     }
 
+    pub(super) async fn find_consent(&self, consent_hash: &[u8; 32]) -> Option<PendingConsent> {
+        let consents = self.consents.lock().await;
+        let held = consents.get(consent_hash)?;
+        (held.expires_at > Utc::now()).then(|| held.consent.clone())
+    }
+
     pub(super) async fn take_consent(&self, consent_hash: &[u8; 32]) -> Option<PendingConsent> {
         let held = self.consents.lock().await.remove(consent_hash)?;
         (held.expires_at > Utc::now()).then_some(held.consent)

@@ -1,11 +1,13 @@
 //! Drop-fired fallback audit write: the reason no dispatch — cancelled
 //! mid-work or failed mid-audit — ends without an attempted audit row.
 
+use std::time::Duration;
+
 use metrics::counter;
 use sqlx::PgPool;
 
-use crate::audit::drain::DetachedTasks;
-use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
+use crate::audit::drain::{DRAIN_TIMEOUT, DetachedTasks};
+use crate::audit::intent::{ACCESS_NOT_KNOWN, WRITE_MAY_HAVE_COMMITTED};
 use crate::audit::stream::StreamSinks;
 use crate::audit::{self, AuditRow, OutcomeCode};
 use crate::exec::Access;
@@ -15,6 +17,10 @@ use super::metric_names::{ACCESS_UNKNOWN, AUDIT_FALLBACK_FAILURES, CallLabels};
 use super::{Outcome, WriteState};
 
 const DISCONNECTED: &str = "client disconnected before completion";
+
+/// What a fallback may spend on asking for the call's access: at shutdown the
+/// other half of the drain is for its row.
+const ACCESS_LOOKUP: Duration = Duration::from_secs(DRAIN_TIMEOUT.as_secs() / 2);
 
 /// Drop-fired guard that writes the dispatch's audit row if the dispatch
 /// future is dropped before `disarm()` is called.
@@ -99,9 +105,10 @@ impl CancelledAuditGuard {
             Some(message) => format!("tool outcome {}: {message}", row.outcome),
             None => format!("tool outcome {}", row.outcome),
         };
-        let may_have_written = matches!(write, Some(WriteState::Applied | WriteState::Unknown));
-        if may_have_written && !tool_outcome.contains(WRITE_MAY_HAVE_COMMITTED) {
-            tool_outcome.push_str(&format!(" ({WRITE_MAY_HAVE_COMMITTED})"));
+        if let Some(note) = write_note(write, &tool_outcome)
+            && !tool_outcome.contains(note)
+        {
+            tool_outcome.push_str(&format!(" ({note})"));
         }
         row.outcome = OutcomeCode::AuditUnavailable;
         row.error_message = Some(tool_outcome);
@@ -148,38 +155,45 @@ impl Drop for CancelledAuditGuard {
     }
 }
 
-/// A dispatch dropped mid-work may have been dropped mid-commit. The work
-/// that knew its access is gone, so ask the intent it committed.
-async fn note_write_access(pool: &PgPool, row: &mut AuditRow) {
-    let message = row.error_message.as_deref().unwrap_or(DISCONNECTED);
-    row.error_message = Some(flag_if_write(pool, &row.request_id, message).await);
-}
-
-/// `message`, flagged as possibly committed when the intent of `request_id`
-/// recorded write access — for work that ended without saying how far it
-/// got.
-async fn flag_if_write(pool: &PgPool, request_id: &str, message: &str) -> String {
-    if intent_wrote(pool, request_id).await {
-        format!("{message} ({WRITE_MAY_HAVE_COMMITTED})")
-    } else {
-        message.to_string()
+/// What has to be said of a call that ends in `write`, after `said`, the
+/// tool's own words: nothing, that it may have written, or that not even its
+/// access is known. Only those words tell the last two apart.
+pub(super) fn write_note(write: Option<WriteState>, said: &str) -> Option<&'static str> {
+    match write? {
+        WriteState::NotApplied => None,
+        WriteState::Applied | WriteState::Unknown if said.contains(ACCESS_NOT_KNOWN) => {
+            Some(ACCESS_NOT_KNOWN)
+        }
+        WriteState::Applied | WriteState::Unknown => Some(WRITE_MAY_HAVE_COMMITTED),
     }
 }
 
-/// Whether the intent of `request_id` recorded write access. A failed
-/// lookup answers `false`; the row is still written, without the access.
-pub(super) async fn intent_wrote(pool: &PgPool, request_id: &str) -> bool {
+/// A dispatch dropped mid-work may have been dropped mid-commit. The work
+/// that knew its access is gone, so ask the intent it committed.
+async fn note_write_access(pool: &PgPool, row: &mut AuditRow) {
+    let asked = tokio::time::timeout(ACCESS_LOOKUP, access_note(pool, &row.request_id)).await;
+    let Some(note) = asked.unwrap_or(Some(ACCESS_NOT_KNOWN)) else {
+        return;
+    };
+    let message = row.error_message.as_deref().unwrap_or(DISCONNECTED);
+    row.error_message = Some(format!("{message} ({note})"));
+}
+
+/// What the row of a call that ended without saying how far it got must say
+/// about its access. Nothing for a read, or a call that never reached its
+/// target.
+pub(super) async fn access_note(pool: &PgPool, request_id: &str) -> Option<&'static str> {
     match audit::intent::access_of(pool, request_id).await {
-        Ok(Some(Access::ReadWrite)) => true,
-        Ok(Some(Access::ReadOnly) | None) => false,
+        Ok(Some(Access::ReadWrite)) => Some(WRITE_MAY_HAVE_COMMITTED),
+        Ok(Some(Access::ReadOnly) | None) => None,
         Err(err) => {
             tracing::warn!(
                 %err,
                 class = %err.class(),
                 request_id,
-                "intent access lookup failed; row carries no access"
+                "intent access lookup failed; the row says so"
             );
-            false
+            Some(ACCESS_NOT_KNOWN)
         }
     }
 }

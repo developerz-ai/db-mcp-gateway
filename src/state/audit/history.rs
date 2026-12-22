@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use super::super::stall::read;
 use crate::audit::{HistoryCursor, HistoryEntry, HistoryPage, HistoryQuery, cap_history_sql};
 
 /// One history page's SQL; `$digest` is either nothing or the digest
@@ -83,20 +84,24 @@ pub async fn select_user_history(
         Some(_) => HISTORY_BY_DIGEST_SQL,
         None => HISTORY_SQL,
     };
+    let digest = digest.as_deref();
     // Explicit casts so the bind types are unambiguous when a value is NULL.
-    let mut statement = sqlx::query(sql)
-        .bind(query.user_sub)
-        .bind(query.server)
-        .bind(query.database)
-        .bind(query.since)
-        .bind(before_at)
-        .bind(before_id)
-        .bind(i64::from(query.limit) + 1)
-        .bind(query.upstream_run_id);
-    if let Some(digest) = digest {
-        statement = statement.bind(digest);
-    }
-    let rows = statement.fetch_all(pool).await?;
+    let rows = read(pool, |mut conn| async move {
+        let mut statement = sqlx::query(sql)
+            .bind(query.user_sub)
+            .bind(query.server)
+            .bind(query.database)
+            .bind(query.since)
+            .bind(before_at)
+            .bind(before_id)
+            .bind(i64::from(query.limit) + 1)
+            .bind(query.upstream_run_id);
+        if let Some(digest) = digest {
+            statement = statement.bind(digest);
+        }
+        statement.fetch_all(&mut *conn).await
+    })
+    .await?;
 
     let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
     let has_more = rows.len() > limit;

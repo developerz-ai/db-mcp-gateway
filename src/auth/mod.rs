@@ -15,6 +15,7 @@ mod service_token;
 pub mod session;
 pub mod session_cache;
 mod session_store;
+mod state_deadline;
 
 pub use config::AuthConfig;
 pub use errors::AuthError;
@@ -23,3 +24,4 @@ pub use service_token::{ServicePolicy, ServiceTokenError, ServiceTokenStore};
 pub use session::{Identity, IdentityKind, Session, SessionId};
 pub use session_cache::SessionCacheConfig;
 pub use session_store::SessionStore;
+pub(crate) use state_deadline::REDEMPTION_BUDGET;

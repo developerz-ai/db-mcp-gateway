@@ -22,11 +22,13 @@ use chrono::{DateTime, Utc};
 use futures::TryStreamExt as _;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
-use sqlx::Row;
+use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgRow;
+use sqlx::{Postgres, Row};
 use tokio::sync::mpsc;
 
 use crate::audit::OutcomeCode;
+use crate::state::stall::read;
 
 use super::ReadState;
 use super::error::AdminError;
@@ -146,9 +148,10 @@ async fn produce(
     let mut window = MIN_WINDOW;
     while remaining > 0 {
         let asked = remaining.min(window);
-        let batch = match fetch_batch(&pool, &q, after, asked).await {
+        // Detached: nothing else ends a read the state DB does not answer.
+        let batch = match read(&pool, |conn| fetch_batch(conn, &q, after, asked)).await {
             Ok(batch) => batch,
-            Err(()) => {
+            Err(_) => {
                 // The cause can carry row text; only the stage is logged.
                 tracing::error!(%request_id, "admin audit stream failed mid-body");
                 let _ = tx.send(error_line()).await;
@@ -197,11 +200,11 @@ impl Batch {
 /// end — the next batch's keyset starts after its last row — with its
 /// connection back in the pool before any line is sent.
 async fn fetch_batch(
-    pool: &sqlx::PgPool,
+    mut conn: PoolConnection<Postgres>,
     q: &AuditCallsQuery,
     after: Option<(DateTime<Utc>, uuid::Uuid)>,
     limit: i64,
-) -> Result<Batch, ()> {
+) -> Result<Batch, sqlx::Error> {
     let mut rows = sqlx::query(SELECT)
         .bind(q.user.as_deref())
         .bind(q.server.as_deref())
@@ -215,15 +218,12 @@ async fn fetch_batch(
         .bind(after.map(|(at, _)| at))
         .bind(after.map(|(_, id)| id))
         .bind(BATCH_BYTES)
-        .fetch(pool);
+        .fetch(&mut *conn);
     let mut batch = Batch::default();
-    while let Some(row) = rows.try_next().await.map_err(|_| ())? {
-        let at = (
-            row.try_get("occurred_at").map_err(|_| ())?,
-            row.try_get("id").map_err(|_| ())?,
-        );
-        batch.page_rows = row.try_get("page_rows").map_err(|_| ())?;
-        batch.push(&row_json(&row).map_err(|_| ())?, at);
+    while let Some(row) = rows.try_next().await? {
+        let at = (row.try_get("occurred_at")?, row.try_get("id")?);
+        batch.page_rows = row.try_get("page_rows")?;
+        batch.push(&row_json(&row)?, at);
     }
     Ok(batch)
 }
