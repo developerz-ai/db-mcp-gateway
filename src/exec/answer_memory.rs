@@ -51,7 +51,7 @@ pub const BESIDE_ANSWERS_BYTES: usize = (229 + 40) * MIB;
 /// text around them. A call that holds more (tiny values, which take up to
 /// twice what the result cap counts) is charged this much, or it could never
 /// be answered at all.
-const LARGEST_ANSWER_BYTES: usize = MAX_RESULT_BYTES + 8 * MIB;
+pub(crate) const LARGEST_ANSWER_BYTES: usize = MAX_RESULT_BYTES + 8 * MIB;
 
 /// The least that lets a caller with nothing else in flight have any answer:
 /// each may take half ([`AnswerBudget::share`]).
@@ -73,6 +73,13 @@ pub struct AnswerBudget(Arc<Pool>);
 /// One caller's share of it.
 #[derive(Debug, Clone)]
 pub struct AnswerShare(Arc<Pool>);
+
+impl AnswerShare {
+    /// Whether a call, or a clone, still has a hold on it.
+    pub fn in_use(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+}
 
 impl AnswerBudget {
     pub fn new(bytes: usize) -> Self {

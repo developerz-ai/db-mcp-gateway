@@ -116,17 +116,25 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
 
 {{/* The container environment, shared by the Deployment and the config check.
-Of two entries with one name Kubernetes takes the last, so extraEnv may not name
-one of the chart's own: the probes, for one, ask the port the chart gave. */}}
+An extraEnv entry takes the place of the chart's own of the same name. */}}
 {{- define "gateway.env" -}}
-{{- $own := include "gateway.ownEnv" . }}
-{{- $own }}
+{{- $theirs := list }}
+{{- range .Values.extraEnv }}{{ $theirs = append $theirs .name }}{{ end }}
+{{- $env := list }}
+{{- range include "gateway.ownEnv" . | fromYamlArray }}
+{{- if not (has .name $theirs) }}{{ $env = append $env . }}{{ end }}
+{{- end }}
+{{- toYaml (concat $env (.Values.extraEnv | default list)) }}
+{{- end -}}
+
+{{/* Where startup and liveness ask: the metrics listener. A METRICS_BIND from
+extraEnv may be another port, or loopback only: then the gateway's own port. */}}
+{{- define "gateway.healthPort" -}}
+{{- $port := "port: metrics" }}
 {{- range .Values.extraEnv }}
-{{- if contains (printf "- name: %s\n" .name) $own }}
-{{- fail (printf "the chart sets %s itself, so extraEnv may not: see metrics.port, stateDb, secrets, oidc and tls" .name) }}
+{{- if eq .name "METRICS_BIND" }}
+{{- $port = printf "port: gateway\nscheme: %s" (include "gateway.probeScheme" $) }}
 {{- end }}
 {{- end }}
-{{- with .Values.extraEnv }}
-{{- toYaml . | nindent 0 }}
-{{- end }}
+{{- $port }}
 {{- end -}}

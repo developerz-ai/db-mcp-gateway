@@ -26,7 +26,13 @@ printf '%s\n' "$*" >> "$CALLS"
 [[ -n ${FAIL_ON:-} && $* == *"$FAIL_ON"* ]] && exit 3
 if [[ $* == *' --set '* && $* != *' --set '@(configCheck|tolerations)=null ]]; then
   [[ -n ${RENDERS:-} ]] && exit 0
-  echo "${REFUSAL:-Error: execution error at (db-mcp-gateway/templates/x.yaml:1:1): refused}" >&2
+  key=$*; key=${key##* --set }; key=${key%%=*}
+  case $key in
+    tls) own='- (root): tls is required' ;;
+    tls.enabled) own='- tls: enabled is required' ;;
+    *) own="Error: execution error at (db-mcp-gateway/templates/x.yaml:1:1): $key must be set" ;;
+  esac
+  echo "${REFUSAL:-$own}" >&2
   exit 1
 fi
 [[ $* == *' template '* || $* == *' kustomize '* ]] && echo 'kind: Service'
@@ -41,7 +47,7 @@ check() {
 }
 
 check || fail "bin/check-deploy failed: $(<"$work/out")"
-[[ $(wc -l < "$work/calls") == 30 ]] || fail "expected 30 docker runs: $(<"$work/calls")"
+[[ $(wc -l < "$work/calls") == 26 ]] || fail "expected 26 docker runs: $(<"$work/calls")"
 while IFS= read -r call; do
   [[ $call =~ \ [^\ ]+:[^\ ]+@sha256:[0-9a-f]{64}( |$) ]] || fail "image not pinned by digest: $call"
   [[ $call == *kubeconform* || $call == *'/deploy:ro '* ]] || fail "deploy/ not mounted read-only: $call"
@@ -60,11 +66,13 @@ rc=0; FAIL_ON='lint --strict' check || rc=$?
 rc=0; RENDERS=1 check || rc=$?
 [[ $rc == 1 ]] || fail "a refused value that rendered exited $rc"
 grep -qF 'must refuse it' "$work/out" || fail 'a refused value that rendered was not reported'
-rc=0; REFUSAL='Error: unknown flag' check || rc=$?
-[[ $rc == 1 ]] || fail "an unrelated render failure exited $rc"
-grep -qF "not in the chart's own check" "$work/out" || fail 'an unrelated render failure was not reported'
-! grep -q kubeconform "$work/calls" || fail 'kubeconform ran after a refusal check failed'
-REFUSAL='- (root): tls is required' check || fail "a refusal by the schema was not taken for one: $(<"$work/out")"
+for unrelated in 'Error: unknown flag' '- (root): tls is required' \
+  'Error: execution error at (db-mcp-gateway/templates/x.yaml:1:1): workerThreads must be set'; do
+  rc=0; REFUSAL=$unrelated check || rc=$?
+  [[ $rc == 1 ]] || fail "refused with '$unrelated', it exited $rc"
+  grep -qF "not in the chart's own check of networkPolicy.ingress.gatewayFrom" "$work/out" || fail "'$unrelated' was not reported"
+  ! grep -q kubeconform "$work/calls" || fail 'kubeconform ran after a refusal check failed'
+done
 
 rc=0; FAIL_ON='--set tolerations=null' check || rc=$?
 [[ $rc == 3 ]] || fail "a null key that does not render exited $rc"

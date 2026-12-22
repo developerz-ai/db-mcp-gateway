@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Sections the chart cannot do without. Helm drops a default that is set to null; for these that is refused by name, so that it never reads as `off`.",
   "type": "object",
-  "required": ["image", "config", "secrets", "oidc", "stateDb", "tls", "service", "metrics", "probes", "networkPolicy", "podSecurityContext", "securityContext"],
+  "required": ["image", "config", "secrets", "oidc", "stateDb", "tls", "service", "metrics", "probes", "networkPolicy"],
   "properties": {
     "image": { "type": "object" },
     "config": { "type": "string" },
@@ -13,8 +13,6 @@
     "service": { "type": "object" },
     "metrics": { "type": "object" },
     "probes": { "type": "object" },
-    "networkPolicy": { "type": "object", "required": ["enabled"] },
-    "podSecurityContext": { "type": "object" },
-    "securityContext": { "type": "object" }
+    "networkPolicy": { "type": "object" }
   }
 }

@@ -362,6 +362,11 @@ async fn patch_with_dsn_field_is_rejected() {
     let changed: Value = resp.json().await.unwrap();
     assert_eq!(changed["db_type"], "mysql", "{changed}");
     assert_ne!(changed["created_at"], row["created_at"], "{changed}");
+    // To another row it would do the same.
+    row["id"] = json!(Uuid::new_v4());
+    let patch = client().patch(format!("{}/admin/v1/databases/{id}", h.base_url));
+    let resp = patch.bearer_auth(&jwt).json(&row).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     h.cleanup().await;
 }

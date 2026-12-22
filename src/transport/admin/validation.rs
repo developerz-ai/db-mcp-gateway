@@ -4,6 +4,7 @@
 use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
 use crate::config::ConfigFile;
 use crate::state::permissions::RepoError;
@@ -102,6 +103,22 @@ pub(super) fn declared_database(
         "db_name `{db_name}` is not a database the gateway config declares on server `{server}`"
     ))
     .with_request_id(request_id))
+}
+
+/// The `id` a PATCH body may repeat is that of its path. With another, or
+/// `null`, it is the body of another row, and would change this one.
+pub(super) fn same_id(
+    body: Option<Option<Uuid>>,
+    path: Uuid,
+    request_id: &str,
+) -> Result<(), AdminError> {
+    if body.is_none_or(|id| id == Some(path)) {
+        return Ok(());
+    }
+    Err(
+        AdminError::invalid("id in the body is not the one in the path")
+            .with_request_id(request_id),
+    )
 }
 
 /// Optimistic-concurrency precondition: when the caller names the

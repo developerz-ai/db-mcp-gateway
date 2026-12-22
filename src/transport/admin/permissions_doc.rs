@@ -6,6 +6,7 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, State};
+use axum::response::Response;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -15,13 +16,13 @@ use crate::config::schema::Subject;
 use crate::config::{ConfigFile, Grant};
 use crate::state::permissions::pg::export::all_live_grants;
 
-use super::ReadState;
 use super::error::AdminError;
 use super::grant_view::{Origin, grant_json, usable_grants};
 use super::middleware::AdminActor;
 use super::permissions_diff::{DocGrant, Entry, desired_entry, diff, entry};
 use super::read_audit::{AdminRead, ReadScope, audit_read};
 use super::validation::{internal, invalid_body};
+use super::{ReadState, charged};
 
 /// Body limit of `POST /admin/v1/permissions/diff`: an export of 10,000
 /// grants with full constraints, with room to spare, where every other admin
@@ -87,20 +88,25 @@ impl Effective {
 pub async fn export(
     State(state): State<ReadState>,
     Extension(actor): Extension<AdminActor>,
-) -> Result<Json<JsonValue>, AdminError> {
+) -> Result<Response, AdminError> {
     let rid = actor.request_id.as_str();
     let effective = load_effective(&state, rid).await?;
     let scope = ReadScope {
         row_count: i64::try_from(effective.len()).ok(),
         ..ReadScope::default()
     };
-    audit_read(&state.state_db, &actor, AdminRead::Export, scope).await?;
     let now = Utc::now();
-    Ok(Json(json!({
+    let answer = json!({
         "generated_at": now,
         "grants": effective.document(now),
         "unusable": effective.unusable,
-    })))
+    });
+    let response = match charged(&answer, rid) {
+        Ok(response) => response,
+        Err(refused) => return Ok(*refused),
+    };
+    audit_read(&state.state_db, &actor, AdminRead::Export, scope).await?;
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,7 +124,7 @@ pub async fn diff_document(
     State(state): State<ReadState>,
     Extension(actor): Extension<AdminActor>,
     body: Result<Json<DiffRequest>, JsonRejection>,
-) -> Result<Json<JsonValue>, AdminError> {
+) -> Result<Response, AdminError> {
     let rid = actor.request_id.as_str();
     let Json(body) = body.map_err(|rejection| invalid_body(&rejection, rid))?;
     let desired = body
@@ -136,8 +142,12 @@ pub async fn diff_document(
         row_count: i64::try_from(effective.len()).ok(),
         ..ReadScope::default()
     };
-    audit_read(&state.state_db, &actor, AdminRead::Diff, scope).await?;
     let mut answer = diff(effective.entries(), desired);
     answer["unusable"] = effective.unusable.into();
-    Ok(Json(answer))
+    let response = match charged(&answer, rid) {
+        Ok(response) => response,
+        Err(refused) => return Ok(*refused),
+    };
+    audit_read(&state.state_db, &actor, AdminRead::Diff, scope).await?;
+    Ok(response)
 }

@@ -83,10 +83,16 @@ fn gives_back(var: impl Fn(&str) -> Option<String>) -> bool {
 /// container that is the root it sees.
 fn cgroup_limit() -> Option<usize> {
     let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let own = Path::new(CGROUPS).join(own_cgroup(&membership)?);
-    [own.as_path(), Path::new(CGROUPS)]
-        .iter()
-        .find_map(|dir| limit_of(&std::fs::read_to_string(dir.join("memory.max")).ok()?))
+    lowest_limit(Path::new(CGROUPS), own_cgroup(&membership)?)
+}
+
+/// Each cgroup from `own` up to `root` holds what is below it to its limit.
+fn lowest_limit(root: &Path, own: &str) -> Option<usize> {
+    root.join(own)
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .filter_map(|dir| limit_of(&std::fs::read_to_string(dir.join("memory.max")).ok()?))
+        .min()
 }
 
 /// The path in `/proc/self/cgroup`'s v2 line, `0::/path`.
@@ -164,5 +170,22 @@ mod tests {
             Some("user.slice/a.scope")
         );
         assert_eq!(own_cgroup("4:memory:/docker/1\n"), None);
+    }
+
+    #[test]
+    fn the_lowest_limit_up_to_the_root_counts() {
+        let outside = tempfile::tempdir().expect("a directory");
+        let root = outside.path().join("cgroup");
+        let limit = |dir: &Path, limit: &str| {
+            std::fs::create_dir_all(dir).expect("a cgroup");
+            std::fs::write(dir.join("memory.max"), limit).expect("its limit");
+        };
+        limit(outside.path(), "1");
+        limit(&root.join("app/a.scope"), "max\n");
+        assert_eq!(lowest_limit(&root, "app/a.scope"), None);
+        limit(&root, "1073741824\n");
+        limit(&root.join("app"), "268435456\n");
+        assert_eq!(lowest_limit(&root, "app/a.scope"), Some(256 * MIB));
+        assert_eq!(lowest_limit(&root, ""), Some(1024 * MIB));
     }
 }

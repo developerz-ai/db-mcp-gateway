@@ -2,7 +2,7 @@
 //! binary: one JSON record on stdout with a cause and a remedy, nothing on
 //! stderr, and a signal that is honoured while boot still waits.
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::cli_check::gateway;
+use crate::common::ports::reserve_port;
 
 /// Enough environment to boot, up to a state DB nothing answers for.
 const ENV: [(&str, &str); 8] = [
@@ -123,14 +124,17 @@ fn a_bad_setting_is_refused_before_the_state_db_is_asked() {
     }
 }
 
+/// Before the state DB is asked as well, or it would be migrated for nothing.
 #[test]
 fn a_taken_port_names_the_listener() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap().to_string();
-    let failure = boot_failure(EMPTY, &[("METRICS_BIND", &addr)]);
-    assert_eq!(failure["code"], "listener_failed", "{failure}");
-    assert!(cause(&failure).contains("METRICS_BIND"), "{failure}");
-    assert!(cause(&failure).contains(&addr), "{failure}");
+    for listener in ["METRICS_BIND", "GATEWAY_BIND"] {
+        let failure = boot_failure(EMPTY, &[(listener, &addr)]);
+        assert_eq!(failure["code"], "listener_failed", "{failure}");
+        assert!(cause(&failure).contains(listener), "{failure}");
+        assert!(cause(&failure).contains(&addr), "{failure}");
+    }
 }
 
 /// A pod that will not start is found in CI: every config here keeps boot from
@@ -223,15 +227,19 @@ fn a_permissions_dsn_that_does_not_parse_is_refused_by_both() {
 /// PID 1 has no default signal action, so before boot installed its handler
 /// first, a SIGTERM sent while it waited for the state DB was lost. Outside a
 /// container the same gap shows as death by signal instead of a clean exit.
+/// Until then the public port is taken, and refuses whoever connects: nothing
+/// would answer them.
 #[test]
 fn a_sigterm_while_boot_waits_for_the_state_db_exits_cleanly() {
     let config = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(config.path(), EMPTY).unwrap();
+    let public = ("127.0.0.1", reserve_port());
     let mut child = Command::new(env!("CARGO_BIN_EXE_db-mcp-gateway"))
         .arg("--config")
         .arg(config.path())
         .env_clear()
         .envs(ENV)
+        .env("GATEWAY_BIND", format!("{}:{}", public.0, public.1))
         .env("STATE_DB_CONNECT_TIMEOUT_SECONDS", "300")
         .stdout(Stdio::piped())
         .spawn()
@@ -251,6 +259,8 @@ fn a_sigterm_while_boot_waits_for_the_state_db_exits_cleanly() {
         .expect("boot reaches the state DB wait")
         .contains(waiting)
     {}
+    let refused = std::net::TcpStream::connect(public).expect_err("not serving yet");
+    assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
 
     let killed = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])

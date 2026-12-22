@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
+use axum::http::header::RETRY_AFTER;
 use axum::middleware::Next;
 use axum::response::Response;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
@@ -33,8 +34,8 @@ use super::write_out::{self, Connection, Deadlines, Held};
 use crate::auth::{Identity, ServicePolicy};
 use crate::exec::answer_memory::{AnswerBudget, AnswerShare, DEFAULT_ANSWER_MEMORY_BYTES};
 use crate::mcp::in_flight::InFlight;
-pub(super) use shed::no_memory;
 use shed::{insert_budget, limited};
+pub(super) use shed::{no_memory, no_memory_for_admin};
 
 /// Soft ceiling on tracked identities. `user_sub` values come from the SSO IdP,
 /// so real cardinality is the org's user count — but the map is still bounded so
@@ -84,8 +85,10 @@ impl IdentityPool {
         }
     }
 
+    /// Also when its cap changed: what was let in under the old one takes no
+    /// permit here, and may still have its share of the memory.
     fn is_idle(&self) -> bool {
-        self.permits.available_permits() >= self.cap
+        self.permits.available_permits() >= self.cap && !self.answers.in_use()
     }
 }
 
@@ -264,6 +267,9 @@ pub async fn enforce(
         Some(memory) => memory.scope(answered).await,
         None => answered.await,
     };
+    // Not on an answer there was no memory for, the one here that says when to
+    // come back: it is not for want of a place.
+    let report_budget = report_budget && !response.headers().contains_key(RETRY_AFTER);
     if let Some((limit, remaining)) = budget.filter(|_| report_budget) {
         insert_budget(&mut response, limit, remaining);
     }

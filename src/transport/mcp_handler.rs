@@ -34,8 +34,12 @@ const TOOLS_CALL: &str = "tools/call";
 const TOOLS_LIST: &str = "tools/list";
 const INITIALIZE: &str = "initialize";
 const MCP_CLIENT_HEADER: HeaderName = HeaderName::from_static("x-mcp-client");
-/// Bytes of the caller's `method` a log line keeps; the body may hold 1 MiB.
+/// Bytes of the caller's `method` a log line or an answer keeps; the body may
+/// hold 1 MiB.
 const LOGGED_METHOD_BYTES: usize = 64;
+/// The longest `id`, as JSON. Clients count, or send a UUID; one that filled
+/// the body would make every small answer a large one.
+const MAX_ID_BYTES: usize = 4 * 1024;
 
 /// Who `bearer_auth` authenticated: the `Identity` (absent only on the
 /// auth-less `test_router`) and, for a service token, its account policy.
@@ -146,7 +150,7 @@ pub(super) async fn post_handler(
         return answer(jsonrpc::Response::result(id, &list), None);
     }
     if request.method != TOOLS_CALL {
-        return Json(dispatch::dispatch(id, &request.method)).into_response();
+        return Json(dispatch::dispatch(id, method)).into_response();
     }
 
     // `bearer_auth` guarantees an identity on the production router; a
@@ -210,6 +214,13 @@ fn parse(body: &[u8]) -> Result<Request, Box<jsonrpc::Response>> {
             Value::Null,
             ErrorObject::invalid_request_with("batch requests are not supported"),
         ));
+    }
+    // Every answer repeats the id, and none is charged for it
+    // (`exec::answer_memory`).
+    if value["id"].to_string().len() > MAX_ID_BYTES {
+        let message = format!("the id is longer than {MAX_ID_BYTES} bytes");
+        let error = ErrorObject::invalid_request_with(message);
+        return Err(rejection(Value::Null, error));
     }
     let recovered_id = match value.get("id") {
         Some(id) if !id.is_null() => id.clone(),

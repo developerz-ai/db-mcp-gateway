@@ -19,13 +19,15 @@ pub(super) fn unmoved(
     request_id: &str,
 ) -> Result<(), AdminError> {
     let (server, database_id, wildcard) = grant.target.columns();
-    let moved = body.user_id.is_some_and(|id| id != grant.user_id)
-        || body.database_id.is_some_and(|id| Some(id) != database_id)
+    let moved = body.user_id.is_some_and(|id| id != Some(grant.user_id))
+        || body.database_id.is_some_and(|id| id != database_id)
         || body
             .server
-            .as_deref()
-            .is_some_and(|name| Some(name) != server)
-        || body.db_name_wildcard.is_some_and(|all| all != wildcard);
+            .as_ref()
+            .is_some_and(|name| name.as_deref() != server)
+        || body
+            .db_name_wildcard
+            .is_some_and(|all| all != Some(wildcard));
     if !moved {
         return Ok(());
     }

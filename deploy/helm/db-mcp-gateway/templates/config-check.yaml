@@ -1,13 +1,15 @@
 {{- /* The brackets: `--reuse-values` from a release before this section leaves it out. */}}
 {{- if (.Values.configCheck).enabled }}
-{{- $name := printf "%s-config-check" (include "gateway.fullname" . | trunc 50 | trimSuffix "-") }}
+{{- /* Uncut, so longer than the live ConfigMap's name and never the same: the
+hook deletes what has this name. */}}
+{{- $configMap := printf "%s-config-check" (include "gateway.fullname" .) }}
 # Runs `--check` with the release's own image, config, environment and secret
 # mounts before anything of the release changes. If it fails, so does the
 # install or upgrade, and the running pods keep their config.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ $name }}
+  name: {{ $configMap }}
   labels:
     {{- include "gateway.labels" . | nindent 4 }}
   annotations:
@@ -21,7 +23,7 @@ data:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ $name }}
+  name: {{ include "gateway.fullname" . | trunc 50 | trimSuffix "-" }}-config-check
   labels:
     {{- include "gateway.labels" . | nindent 4 }}
   annotations:
@@ -65,6 +67,11 @@ spec:
             - name: config
               mountPath: /etc/gateway/config
               readOnly: true
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/gateway/tls
+              readOnly: true
+            {{- end }}
             {{- range .Values.secretMounts }}
             - name: secret-{{ .name }}
               mountPath: {{ .mountPath }}
@@ -73,7 +80,14 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: {{ $name }}
+            name: {{ $configMap }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ include "gateway.tlsSecretName" . }}
+            # cert-manager writes it only after a first install.
+            optional: true
+        {{- end }}
         {{- range .Values.secretMounts }}
         - name: secret-{{ .name }}
           secret:

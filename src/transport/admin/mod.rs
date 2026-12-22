@@ -37,19 +37,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use axum::Router;
+use axum::body::HttpBody;
 use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderValue;
 use axum::http::header::CACHE_CONTROL;
 use axum::middleware as axum_mw;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Serialize;
 use sqlx::PgPool;
 
 use crate::auth::SessionStore;
 use crate::authz::PermissionsCache;
 use crate::config::{AdminGroup, ConfigFile};
+use crate::exec::answer_memory::AnswerMemory;
 use crate::state::permissions::PermissionsRepo;
+use crate::transport::limit;
 
 use self::databases::DatabasesState;
 use self::grants::GrantsState;
@@ -183,6 +187,22 @@ pub fn router(deps: AdminDeps) -> Router {
         .merge(read_routes)
         .route("/admin/v1/openapi.json", get(openapi::document))
         .route_layer(axum_mw::from_fn_with_state(mw_state, require_admin_group))
+}
+
+/// `answer` as a response, for a list or a document that can be large: charged
+/// to its caller until it is read, as what a tool answers is (spec 03 §Resource
+/// safety). `Err` is the refusal to send instead, where there is no room for it:
+/// an audited read asks before it writes its row. Not for a write, whose
+/// answer is one row and may not be refused.
+fn charged(answer: &impl Serialize, request_id: &str) -> Result<Response, Box<Response>> {
+    let response = Json(answer).into_response();
+    let bytes = response.body().size_hint().lower();
+    let charge = AnswerMemory::current()
+        .map(|memory| memory.at_least(usize::try_from(bytes).unwrap_or(usize::MAX)));
+    match charge {
+        Some(Err(full)) => Err(Box::new(limit::no_memory_for_admin(full, request_id))),
+        _ => Ok(response),
+    }
 }
 
 /// Admin bodies carry subjects, emails and grant sets: no shared or browser

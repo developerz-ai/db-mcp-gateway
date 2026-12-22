@@ -489,7 +489,7 @@ Three unauthenticated ops endpoints. `/healthz` and `/readyz` are mounted alongs
 | `/readyz` | Answers within 0.5 s: `503` once the state DB has not answered or has taken no writes (a standby) for 15 s, or never has, and during shutdown; else `200 ok`. On `METRICS_BIND` also `503 starting` until boot completes | Takes the pod out of the Service when the state DB is down, not for a short stall; no restart |
 | `/metrics` (on `METRICS_BIND`) | Prometheus text exposition (`text/plain; version=0.0.4`) | See the metric catalogue below |
 
-`METRICS_BIND` binds before boot connects to the state DB, so probes pointed at it answer during `STATE_DB_CONNECT_TIMEOUT_SECONDS` retries (liveness `200 starting`, readiness `503 starting`) — no `startupProbe` budget needed for that window.
+`METRICS_BIND` binds before boot connects to the state DB, so probes pointed at it answer during `STATE_DB_CONNECT_TIMEOUT_SECONDS` retries (liveness `200 starting`, readiness `503 starting`) — no `startupProbe` budget needed for that window. `GATEWAY_BIND` is taken before that too, so a port in use stops boot before anything is migrated, but refuses connections until the gateway serves.
 
 ### Metric catalogue
 

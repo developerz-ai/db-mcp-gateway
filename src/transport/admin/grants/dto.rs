@@ -14,6 +14,7 @@ use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
 use crate::authz::ConstraintsPatch;
+use crate::authz::patch::present;
 use crate::config::Constraints;
 use crate::state::permissions::{Page, PermissionsGrant};
 
@@ -68,22 +69,23 @@ pub struct UpdateGrantRequest {
     pub constraints: Option<ConstraintsPatch>,
     /// Tri-state: absent keeps it, `null` clears it (never expires), a
     /// timestamp sets it.
-    #[serde(default, deserialize_with = "crate::authz::patch::present")]
+    #[serde(default, deserialize_with = "present")]
     pub expires_at: Option<Option<DateTime<Utc>>>,
     /// Optimistic-concurrency precondition: 409 if the row's `updated_at`
     /// differs.
     #[serde(default)]
     pub expected_updated_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub user_id: Option<Uuid>,
-    #[serde(default)]
-    pub database_id: Option<Uuid>,
-    #[serde(default)]
-    pub server: Option<String>,
-    #[serde(default)]
-    pub db_name_wildcard: Option<bool>,
-    #[serde(default, rename = "id")]
-    pub _id: IgnoredAny,
+    /// The grant's own, these five: `null` is a value like any other.
+    #[serde(default, deserialize_with = "present")]
+    pub id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    pub user_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    pub database_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    pub server: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub db_name_wildcard: Option<Option<bool>>,
     #[serde(default, rename = "expired")]
     pub _expired: IgnoredAny,
     #[serde(default, rename = "created_at")]

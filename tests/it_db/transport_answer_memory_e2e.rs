@@ -20,6 +20,7 @@ use crate::common::pg_target::{config_yaml, ensure_read_role};
 /// Fixture service tokens, never valid anywhere else.
 const WRITER: &str = "dbmcp_svc_6666666666666666666666666666666666666666666666666666666666666666";
 const OTHER: &str = "dbmcp_svc_7777777777777777777777777777777777777777777777777777777777777777";
+const THIRD: &str = "dbmcp_svc_8888888888888888888888888888888888888888888888888888888888888888";
 
 const YAML: &str = r#"
 servers:
@@ -51,6 +52,9 @@ service_accounts:
   - name: memory-other
     group: svc-memory-read
     token: dbmcp_svc_7777777777777777777777777777777777777777777777777777777777777777
+  - name: memory-third
+    group: svc-memory-read
+    token: dbmcp_svc_8888888888888888888888888888888888888888888888888888888888888888
 "#;
 
 /// Two of these are most of a caller's half of the default budget, 48 MiB,
@@ -87,41 +91,112 @@ async fn payload(response: reqwest::Response) -> (String, Value) {
     (id, serde_json::from_str(text).unwrap())
 }
 
+/// Refused for want of memory: the outcome its row has, and no word of places.
+async fn assert_refused(gw: &TestGateway, refused: reqwest::Response, code: &str) {
+    let places = "x-dbmcp-concurrency-remaining";
+    assert!(!refused.headers().contains_key(places), "{refused:?}");
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["id"], 7, "{body}");
+    assert_eq!(body["error"]["data"]["code"], code, "{body}");
+    let id = body["error"]["data"]["request_id"].as_str().unwrap();
+    let rows = calls_for_request(&gw.state_db, id).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "unavailable");
+}
+
 /// Three reads of 20 MB at once are more than one caller's half. The one that
 /// is refused gives back what it has at once, or the other two are refused
-/// for want of it: paced by the target, all three have come equally far.
+/// for want of it: held up in the target, all three have come equally far, and
+/// have less room left than one of them needs.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn parallel_reads_of_one_caller_do_not_all_refuse_each_other() {
     ensure_read_role().await;
-    let state_db = state_pool().await;
     let gw = GatewayBuilder::new(&config_yaml(YAML))
-        .spawn(state_db.clone())
+        .spawn(state_pool().await)
         .await;
-    let read = async || {
-        let sql = "SELECT repeat(md5(g::text), 6250) FROM generate_series(1, 100) g \
-                   WHERE pg_sleep(0.01) IS NOT NULL";
-        let response = ask(&gw, OTHER, sql).await;
-        if response.status() != 200 {
-            let status = response.status();
-            let body: Value = response.json().await.unwrap();
-            assert_eq!(status, 429, "{body}");
-            let id = body["error"]["data"]["request_id"].as_str().unwrap();
-            let rows = calls_for_request(&state_db, id).await;
-            assert_eq!(rows.len(), 1, "{rows:?}");
-            assert_eq!(rows[0].0, "unavailable");
-            return false;
+    let target = PgPool::connect(&target_db_url()).await.expect("target");
+    let unique = uuid::Uuid::new_v4();
+    let (gate, key) = (
+        format!("answer_gate_{}", unique.simple()),
+        i64::from(unique.as_fields().0),
+    );
+    let run = async |sql: String| {
+        let sql = sqlx::AssertSqlSafe(sql);
+        sqlx::raw_sql(sql).execute(&target).await.expect("fixture");
+    };
+    run(format!(
+        "CREATE FUNCTION {gate}() RETURNS boolean LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_advisory_xact_lock_shared({key}); RETURN true; END $$"
+    ))
+    .await;
+    let mut closed = target.begin().await.expect("a transaction");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&mut *closed)
+        .await
+        .expect("the gate");
+
+    let sql = format!(
+        "SELECT repeat(md5(g::text), 6250) FROM generate_series(1, 100) g \
+         WHERE CASE g WHEN 79 THEN {gate}() ELSE true END"
+    );
+    let open = async {
+        let waiting = "SELECT count(*) FROM pg_locks \
+                       WHERE locktype = 'advisory' AND objid::bigint = $1 AND NOT granted";
+        let at_the_gate = async || {
+            let count = sqlx::query_scalar::<_, i64>(waiting).bind(key);
+            count.fetch_one(&target).await.expect("pg_locks")
+        };
+        while at_the_gate().await < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let (id, answer) = payload(response).await;
+        closed.rollback().await.expect("opens the gate");
+    };
+    let open = tokio::time::timeout(Duration::from_secs(20), open);
+    let read = || ask(&gw, OTHER, &sql);
+    // None is read before all are answered, which would make room for others.
+    let (one, two, three, opened) = tokio::join!(read(), read(), read(), open);
+    opened.expect("all three come to the gate");
+    run(format!("DROP FUNCTION {gate}()")).await;
+
+    let (mut refused, answered): (Vec<_>, Vec<_>) = [one, two, three]
+        .into_iter()
+        .partition(|answer| answer.status() == 429);
+    assert_eq!(answered.len(), 2, "refused: {refused:?}");
+    let refused = refused.pop().expect("one refused");
+    assert_refused(&gw, refused, "concurrency_limit_exceeded").await;
+    for answer in answered {
+        let (id, answer) = payload(answer).await;
         assert_eq!(answer["rows"].as_array().map(Vec::len), Some(100));
         assert_eq!(answer["truncated"], false);
-        let rows = calls_for_request(&state_db, &id).await;
+        let rows = calls_for_request(&gw.state_db, &id).await;
         assert_eq!(rows, [("success".to_owned(), None)]);
-        true
-    };
-    let (one, two, three) = tokio::join!(read(), read(), read());
-    let answered = [one, two, three].into_iter().filter(|read| *read).count();
-    assert!(answered >= 2, "{answered} of three");
+    }
+}
+
+/// The budget of all callers together is the configured one, less than half
+/// the default here. Two answers nobody reads leave no room for a third,
+/// though its caller has nothing else.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_full_budget_refuses_a_caller_below_its_own_share() {
+    ensure_read_role().await;
+    let gw = GatewayBuilder::new(&config_yaml(YAML))
+        .answer_memory(44 * 1024 * 1024)
+        .spawn(state_pool().await)
+        .await;
+    let large = format!("SELECT repeat('x', {LARGE})");
+    let unread = [
+        ask(&gw, WRITER, &large).await,
+        ask(&gw, OTHER, &large).await,
+    ];
+    for answer in &unread {
+        assert_eq!(answer.status(), 200);
+    }
+    let refused = ask(&gw, THIRD, &large).await;
+    assert_eq!(refused.status(), 503);
+    assert_refused(&gw, refused, "service_overloaded").await;
 }
 
 /// Ten pages of 500 events, 700 KB each, most of it the short fields clusters

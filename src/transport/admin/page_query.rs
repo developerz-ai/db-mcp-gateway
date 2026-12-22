@@ -11,13 +11,7 @@ use serde::Deserialize;
 use url::form_urlencoded;
 
 use super::error::AdminError;
-use crate::audit::prefix_at_char_boundary;
 use crate::state::permissions::Page;
-
-/// How many ignored keys one warning names, and how much of each: the caller
-/// chose them.
-const NAMED_KEYS: usize = 8;
-const NAMED_KEY_BYTES: usize = 64;
 
 /// A malformed `?limit=`/`?offset=` (or any unparseable query string) on an
 /// admin list endpoint. Shared by all three so the wording stays identical.
@@ -44,16 +38,17 @@ impl PageQuery {
     pub const KEYS: [&str; 2] = ["limit", "offset"];
 
     /// The window `uri` asks for. A key that means nothing here is ignored,
-    /// as in every 2.x, and named in a warning: 3.0 refuses it, since a client
-    /// that misspells `offset` reads the first page for ever.
+    /// as in every 2.x, with a warning: 3.0 refuses it, since a client that
+    /// misspells `offset` reads the first page for ever. The warning does not
+    /// repeat it: what is pasted by mistake may be a credential.
     pub fn read(uri: &Uri, request_id: &str) -> Result<Page, AdminError> {
         let Query(query) =
             Query::<Self>::try_from_uri(uri).map_err(|_| invalid_query(request_id))?;
         let ignored = ignored_keys(uri.query().unwrap_or_default());
-        if !ignored.is_empty() {
+        if ignored > 0 {
             tracing::warn!(
                 request_id,
-                ?ignored,
+                ignored,
                 "unknown query parameters ignored; 3.0 will refuse them"
             );
         }
@@ -65,33 +60,34 @@ impl PageQuery {
     }
 }
 
-/// The first few keys of `query` that no list reads.
-fn ignored_keys(query: &str) -> Vec<String> {
+/// How many keys of `query` no list reads.
+fn ignored_keys(query: &str) -> usize {
     form_urlencoded::parse(query.as_bytes())
         .filter(|(key, _)| !PageQuery::KEYS.contains(&key.as_ref()))
-        .take(NAMED_KEYS)
-        .map(|(key, _)| prefix_at_char_boundary(&key, NAMED_KEY_BYTES).to_owned())
-        .collect()
+        .count()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_capture::BufWriter;
 
     #[test]
-    fn an_unknown_key_is_ignored_and_named_without_its_value() {
+    fn an_unknown_key_is_ignored_and_counted_but_not_logged() {
         let page = |query: &str| {
             let uri: Uri = format!("/admin/v1/users?{query}").parse().unwrap();
             PageQuery::read(&uri, "req-1").map(|page| (page.limit(), page.offset()))
         };
-        assert_eq!(page("limit=5&ofset=7&offset=9").ok(), Some((5, 9)));
         assert!(page("limit=five").is_err());
 
-        assert_eq!(ignored_keys("limit=5&ofset=7&offset=9"), ["ofset"]);
-        let long = format!("{}=1&", "k".repeat(1000)).repeat(100);
-        let named = ignored_keys(&long);
-        assert_eq!(named.len(), NAMED_KEYS);
-        assert!(named.iter().all(|key| key.len() == NAMED_KEY_BYTES));
+        let log = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt().with_writer(log.clone());
+        tracing::subscriber::with_default(subscriber.with_ansi(false).finish(), || {
+            assert_eq!(page("limit=5&ofset=7&pasted&offset=9").ok(), Some((5, 9)));
+        });
+        let log = log.contents();
+        assert!(log.contains("ignored=2"), "{log}");
+        assert!(!log.contains("ofset") && !log.contains("pasted"), "{log}");
     }
 
     #[test]

@@ -59,6 +59,7 @@ The gateway speaks **MCP over Streamable HTTP** (the 2025-03+ MCP transport), no
 | **Null** (`"id": null` explicit) | MCP forbids null request ids (JSON-RPC 2.0 also `SHOULD NOT` be null). Not a notification. | `invalid_request` JSON-RPC error with `"id": null`. `tools/call` is rejected before any authz/query/audit work — the caller could never observe the outcome, so executing would just run an unowned query. |
 | **Present, string or integer number** | A real request with a well-typed MCP `RequestId` | Normal request/response, id echoed back on the reply. |
 | **Present, unsupported type** (boolean, array, object, fractional number) | MCP defines `RequestId` as `string \| number`; JSON-RPC 2.0 also says numbers `SHOULD NOT` be fractional. Neither a valid request id nor a notification. | `invalid_request` JSON-RPC error with the sender's id echoed verbatim. `tools/call` is rejected before any authz/query/audit work — same reasoning as the null case. |
+| **Longer than 4 KiB**, of any type | Every answer repeats the id, outside what its caller is charged for ([03 §Resource safety](03-mcp-tools.md#resource-safety)). | `invalid_request` JSON-RPC error with `"id": null`, before any other work. |
 
 The distinction lives in `RequestId` (`Absent` / `Null` / `Present`, with `Present` validated by `is_invalid_type`) and is applied once, in `transport/mcp_handler.rs`, before the request is routed to stateless dispatch, to `tools/list` (whose hints follow a service account's grants, [03](03-mcp-tools.md#handshake-and-tool-metadata)) or to `tools/call`.
 

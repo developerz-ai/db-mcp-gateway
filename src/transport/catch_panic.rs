@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use futures::FutureExt;
 use serde_json::{Value, json};
 
-use super::admin::error::AdminError;
+use super::admin::{error::AdminError, no_store};
 use super::request_id::GatewayRequestId;
 use crate::mcp::jsonrpc::{self, ErrorObject};
 
@@ -31,9 +31,8 @@ pub(super) async fn catch_panic(req: Request, next: Next) -> Response {
             tracing::error!(%request_id, path, "handler panicked; answering 500");
             metrics::counter!("handler_panics_total", "layer" => "http").increment(1);
             if path.starts_with("/admin/") {
-                return AdminError::internal()
-                    .with_request_id(request_id.to_string())
-                    .into_response();
+                let error = AdminError::internal().with_request_id(request_id.to_string());
+                return no_store(error.into_response()).await;
             }
             internal_error(request_id)
         }

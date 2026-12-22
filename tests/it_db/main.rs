@@ -22,6 +22,7 @@ mod common;
 mod adapter_registry_concurrency;
 mod adapter_registry_open_races;
 mod admin_actor_row;
+mod admin_answers_e2e;
 mod admin_audit_calls_e2e;
 mod admin_batch_e2e;
 mod admin_databases_e2e;

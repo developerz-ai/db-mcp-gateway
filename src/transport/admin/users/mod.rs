@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::auth::SessionStore;
 use crate::auth::session::is_service_subject;
 use crate::authz::PermissionsCache;
+use crate::authz::patch::present;
 use crate::state::permissions::{PermissionsRepo, PermissionsUser};
 
 use super::error::AdminError;
@@ -110,11 +111,11 @@ pub struct UpdateUserRequest {
     /// differs.
     #[serde(default)]
     pub expected_updated_at: Option<DateTime<Utc>>,
-    #[serde(default, rename = "id")]
-    pub _id: IgnoredAny,
-    /// The user's own, as `GET` answers it ([`same_subject`]).
-    #[serde(default)]
-    pub user_sub: Option<String>,
+    /// The user's own, these two: `null` is a value like any other.
+    #[serde(default, deserialize_with = "present")]
+    pub id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    pub user_sub: Option<Option<String>>,
     #[serde(default, rename = "created_at")]
     pub _created_at: IgnoredAny,
     #[serde(default, rename = "updated_at")]
@@ -132,7 +133,7 @@ fn same_subject(
     if body
         .user_sub
         .as_ref()
-        .is_none_or(|sub| *sub == user.user_sub)
+        .is_none_or(|sub| sub.as_ref() == Some(&user.user_sub))
     {
         return Ok(());
     }

@@ -7,6 +7,7 @@ use super::*;
 use crate::audit::drain::DetachedTasks;
 use crate::audit::stream::StreamSinks;
 use crate::auth::{IdentityKind, SessionId};
+use crate::exec::answer_memory::Full;
 use crate::tools::RequestContext;
 use crate::tools::audit_dispatch::{AuditHeader, AuditStore, Upstream, audit_dispatch};
 
@@ -144,6 +145,27 @@ async fn a_changed_account_cap_resizes_the_pool() {
     );
     let raised = held_permits(&limiter, "service:fleet", Some(2)).await;
     assert_eq!(raised.len(), 2, "the raised cap admits two new requests");
+}
+
+/// What an answer from before the reload still takes of its caller's memory is
+/// not forgotten when nothing newer is in flight and others need the room.
+#[tokio::test]
+async fn a_share_outlives_a_reload_of_the_cap_while_an_answer_has_some_of_it() {
+    const BUDGET: usize = 1024 * 1024;
+    let limiter = ConcurrencyLimiter::with_limits(100, 1, 1).with_answer_memory(BUDGET);
+    let answer_for = async |cap| {
+        let permit = limiter.try_identity("service:fleet", Some(cap)).await;
+        limiter.answers.call(&permit.expect("a place").answers)
+    };
+    let unread = answer_for(1).await;
+    unread.hold(BUDGET / 4).expect("room");
+    drop(answer_for(2).await);
+    drop(limiter.try_identity("alice", None).await);
+
+    let next = answer_for(2).await.hold(BUDGET / 4);
+    assert_eq!(next, Err(Full::Caller), "the rest of the half is less");
+    drop(unread);
+    assert_eq!(answer_for(2).await.hold(BUDGET / 4), Ok(()));
 }
 
 async fn held_permits(

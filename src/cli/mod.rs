@@ -150,7 +150,7 @@ impl Cli {
 /// Run one CLI command to completion on its own small runtime.
 pub fn run(tool: Tool) -> ExitCode {
     let code = match tool {
-        Tool::Check(args) => check::run(&args),
+        Tool::Check(args) => block_on(check::run(args)),
         Tool::Healthcheck => block_on(healthcheck::run()),
         Tool::Command(command) => run_command(command),
     };

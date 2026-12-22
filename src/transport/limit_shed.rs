@@ -1,11 +1,14 @@
 //! The answers [`super::enforce`] gives: a shed request's rejection and an
 //! admitted MCP request's budget headers.
 
+use std::fmt::Display;
+
 use axum::Json;
 use axum::extract::Request;
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::ShedScope;
@@ -87,8 +90,8 @@ pub(super) fn limited(req: &Request, scope: ShedScope, mcp: bool) -> Response {
 /// memory for, as the answer to a shed request. Its audit row says so.
 pub(in crate::transport) fn no_memory(
     full: Full,
-    body: &JsonRpcResponse,
-    request_id: GatewayRequestId,
+    body: &impl Serialize,
+    request_id: impl Display,
 ) -> Response {
     let (status, scope) = match full {
         Full::Caller => (StatusCode::TOO_MANY_REQUESTS, "answers_identity"),
@@ -98,6 +101,20 @@ pub(in crate::transport) fn no_memory(
     metrics::counter!("requests_shed_total", "scope" => scope).increment(1);
     let retry_after = [(RETRY_AFTER, HeaderValue::from(RETRY_AFTER_S))];
     (status, retry_after, Json(body)).into_response()
+}
+
+/// [`no_memory`] for the admin API, in the shape of every shed request there.
+/// Nothing was told yet, so no audit row says that it was.
+pub(in crate::transport) fn no_memory_for_admin(full: Full, request_id: &str) -> Response {
+    let (category, code) = match full {
+        Full::Caller => ("rate_limited", "concurrency_limit_exceeded"),
+        Full::Process => ("overloaded", "service_overloaded"),
+    };
+    let body = json!({
+        "error": { "category": category, "code": code },
+        "request_id": request_id,
+    });
+    no_memory(full, &body, request_id)
 }
 
 fn shed_message(scope: ShedScope) -> String {

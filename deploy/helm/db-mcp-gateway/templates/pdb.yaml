@@ -6,19 +6,14 @@ metadata:
   labels:
     {{- include "gateway.labels" . | nindent 4 }}
 spec:
-  {{- /* A floor the replicas only just meet refuses every eviction, and the
-  node drain waits for ever: then let one pod go at a time. A percentage is
-  rounded up to whole pods, as Kubernetes does. */}}
+  {{- /* The default of 1 with a single replica refuses every eviction, and the
+  node drain waits for ever. Any other value is the operator's own. */}}
   {{- $replicas := int .Values.replicaCount }}
   {{- if (.Values.autoscaling).enabled }}
   {{- $replicas = int .Values.autoscaling.minReplicas }}
   {{- end }}
   {{- $minAvailable := .Values.podDisruptionBudget.minAvailable }}
-  {{- $floor := int $minAvailable }}
-  {{- if hasSuffix "%" (toString $minAvailable) }}
-  {{- $floor = int (div (add (mul (trimSuffix "%" $minAvailable | int) $replicas) 99) 100) }}
-  {{- end }}
-  {{- if ge $floor $replicas }}
+  {{- if and (eq $replicas 1) (eq (toString $minAvailable) "1") }}
   maxUnavailable: 1
   {{- else }}
   minAvailable: {{ $minAvailable }}

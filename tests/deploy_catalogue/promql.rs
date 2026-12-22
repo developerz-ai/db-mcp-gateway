@@ -35,6 +35,10 @@ fn series_labels(name: &str) -> Option<BTreeSet<&'static str>> {
     if name == "ALERTS" {
         return Some(ALERTS_LABELS.iter().copied().collect());
     }
+    // A colon marks what a rule records, here with target labels only.
+    if name.contains(':') && crate::rules().iter().any(|rule| rule["record"] == name) {
+        return Some(BTreeSet::new());
+    }
     let lookup = |base: &str| CATALOGUE.iter().find(|m| m.name == base);
     if let Some(metric) = lookup(name).filter(|m| m.kind != Kind::Histogram) {
         return Some(metric.labels.iter().copied().collect());
@@ -178,5 +182,6 @@ mod tests {
         );
         assert!(check_promql("max_over_time(pool_size[15m:30s])", &outcomes).is_empty());
         assert_eq!(check_promql(r#"ALERTS{db="a"}"#, &outcomes).len(), 1);
+        assert_eq!(check_promql("service:not_recorded", &outcomes).len(), 1);
     }
 }

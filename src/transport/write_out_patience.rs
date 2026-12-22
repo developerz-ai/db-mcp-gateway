@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::exec::answer_memory::LARGEST_ANSWER_BYTES;
 use crate::transport::bounds::MCP_TIMEOUT;
 
 /// How long a client may take.
@@ -17,7 +18,10 @@ pub struct Deadlines {
     pub bytes_per_second: u32,
     /// HTTP/2: for the connection to end once one of its streams has stalled.
     /// A proxy may carry other callers' streams on it. They are left the time
-    /// the slowest request may take, while new ones go to a new connection.
+    /// the slowest request may take and the largest answer to be read, while
+    /// new ones go to a new connection. The stalled one cannot be ended alone:
+    /// hyper asks its body for nothing, not even for an error to reset it
+    /// with, until the client grants it window again.
     pub wind_down: Duration,
 }
 
@@ -25,11 +29,15 @@ impl Default for Deadlines {
     /// 64 KiB a second is slower than any link an agent works over: what this
     /// ends is a client that does not read.
     fn default() -> Self {
-        Self {
+        let mut deadlines = Self {
             stall: Duration::from_secs(30),
             bytes_per_second: 64 * 1024,
             wind_down: MCP_TIMEOUT,
-        }
+        };
+        let mut largest = Patience::new(deadlines);
+        largest.handed_over(LARGEST_ANSWER_BYTES);
+        deadlines.wind_down += largest.left;
+        deadlines
     }
 }
 

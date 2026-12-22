@@ -4,6 +4,8 @@
 use tokio::io::AsyncRead;
 
 use super::*;
+use crate::exec::adapter::MAX_RESULT_BYTES;
+use crate::transport::bounds::MCP_TIMEOUT;
 
 const DATA: u8 = 0;
 const HEADERS: u8 = 1;
@@ -102,6 +104,19 @@ async fn a_stalled_http2_stream_gives_back_its_answer_and_harms_no_other() {
     }
     while within("the end", next_frame(&mut stream)).await.is_some() {}
     within("the places back", until_admitted(server.addr)).await;
+}
+
+/// The other one may only just have been called, and its answer be the largest
+/// there is, read as slowly as is allowed.
+#[test]
+fn a_connection_outlasts_the_slowest_other_answer_on_it() {
+    let Deadlines {
+        stall,
+        bytes_per_second,
+        wind_down,
+    } = Deadlines::default();
+    let read = Duration::from_secs(MAX_RESULT_BYTES as u64 / u64::from(bytes_per_second));
+    assert!(wind_down > MCP_TIMEOUT + stall + read, "{wind_down:?}");
 }
 
 /// The login routes have no caller to hold an answer against. With their one

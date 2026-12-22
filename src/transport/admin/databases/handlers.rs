@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Extension, Path, State};
 use axum::http::{StatusCode, Uri};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
 use crate::audit::permissions::{PermissionsAuditAction as Action, PermissionsAuditTargetType};
@@ -12,13 +12,14 @@ use crate::state::permissions::PermissionsChange;
 use crate::state::permissions::pg::{databases, grants};
 
 use super::super::audited_tx::AuditedTx;
+use super::super::charged;
 use super::super::error::AdminError;
 use super::super::middleware::AdminActor;
 use super::super::page_query::PageQuery;
 use super::super::payload::{database_payload, grant_payload};
 use super::super::validation::{
     check_unchanged, declared_database, declared_server, internal, invalid_body, invalid_id,
-    not_found, routing_name, store_error,
+    not_found, routing_name, same_id, store_error,
 };
 use super::validation::{map_duplicate_database_error, parse_db_type};
 use super::{CreateDatabaseRequest, DatabaseResponse, DatabasesState, UpdateDatabaseRequest};
@@ -55,16 +56,15 @@ pub async fn list(
     State(state): State<DatabasesState>,
     Extension(actor): Extension<AdminActor>,
     uri: Uri,
-) -> Result<Json<Vec<DatabaseResponse>>, AdminError> {
+) -> Result<Response, AdminError> {
     let page = PageQuery::read(&uri, &actor.request_id)?;
     let databases = state
         .repo
         .list_databases(page)
         .await
         .map_err(|err| internal("list_databases", err, &actor.request_id))?;
-    Ok(Json(
-        databases.into_iter().map(DatabaseResponse::from).collect(),
-    ))
+    let databases: Vec<_> = databases.into_iter().map(DatabaseResponse::from).collect();
+    Ok(charged(&databases, &actor.request_id).unwrap_or_else(|refused| *refused))
 }
 
 pub async fn get_one(
@@ -92,6 +92,7 @@ pub async fn patch(
     let rid = actor.request_id.as_str();
     let Path(id) = id.map_err(|_| invalid_id("database", rid))?;
     let Json(body) = body.map_err(|rejection| invalid_body(&rejection, rid))?;
+    same_id(body.id, id, rid)?;
     if body.server.is_none() && body.db_name.is_none() && body.db_type.is_none() {
         return Err(AdminError::invalid(
             "PATCH body must set at least one of server, db_name, db_type",

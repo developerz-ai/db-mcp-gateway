@@ -32,8 +32,10 @@ fn samples(schema: &Value) -> Vec<Value> {
     vec![sample]
 }
 
-/// As many as the property with the most alternatives has.
+/// As many as the property with the most alternatives has. A client that checks
+/// its body against the document is told of an unknown key there as well.
 fn objects(schema: &Value) -> Vec<Value> {
+    assert_eq!(schema["additionalProperties"], false, "open: {schema}");
     let properties = schema["properties"].as_object().into_iter().flatten();
     let properties: Vec<(&String, Vec<Value>)> = properties
         .map(|(name, schema)| (name, samples(schema)))
@@ -76,9 +78,11 @@ fn with_an_unknown_key(body: &Value) -> Vec<Value> {
 }
 
 fn is_closed<T: DeserializeOwned>(name: &str) {
-    for mut body in samples(&schema(name)) {
-        // The one part that is read past, whatever is in it.
-        body.as_object_mut().expect("an object").remove("unusable");
+    let mut schema = schema(name);
+    // The one part that is read past, whatever is in it.
+    let properties = schema["properties"].as_object_mut();
+    properties.expect("a body of fields").remove("unusable");
+    for body in samples(&schema) {
         if let Err(refused) = serde_json::from_value::<T>(body.clone()) {
             panic!("{name}: {refused}: {body}");
         }

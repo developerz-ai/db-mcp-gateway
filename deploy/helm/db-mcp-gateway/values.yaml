@@ -29,9 +29,10 @@ config: |
   permissions: []
 
 # Check `config` before it is rolled out: a hook Job runs the release's own
-# image with `--check`, the same environment and the same `secretMounts`. A key
-# this image does not know, a reference that does not resolve or a missing
-# secret then fails `helm upgrade` instead of the new pods. So does a mistake
+# image with `--check`, the same environment, the same `secretMounts` and the TLS
+# Secret, if it is there yet. A key this image does not know, a reference that
+# does not resolve, a missing secret or a certificate that does not load then
+# fails `helm upgrade` instead of the new pods. So does a mistake
 # that a pod still boots with, and logs as a `WARN`, until 3.0 refuses it: a
 # release that runs can fail its next upgrade once this is on. Run `--check` on
 # its config first. Off by default: it adds a pod to every install and upgrade.
@@ -91,9 +92,8 @@ tls:
 workerThreads: 4
 
 # Anything else the gateway reads (website/docs/deployment/quickstart.md env
-# table): plain values or valueFrom refs. TOKIO_WORKER_THREADS here replaces
-# `workerThreads`; any other name the chart sets itself is refused, since
-# Kubernetes would let the second entry win.
+# table): plain values or valueFrom refs. A name the chart sets itself is
+# replaced by the entry here.
 extraEnv: []
 #  - name: TRUSTED_PROXIES
 #    value: 10.0.0.0/8
@@ -151,8 +151,6 @@ resources:
     # (spec 03, Resource safety).
     memory: 512Mi
 
-# Neither of the next two sections may be null. To leave a field to the
-# platform (OpenShift picks `runAsUser` and `fsGroup`), set that field to null.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -178,9 +176,8 @@ affinity: {}
 topologySpreadConstraints: []
 priorityClassName: ""
 
-# A `minAvailable` (a number or a percentage) that needs every replica would
-# block every node drain, as 1 does with a single replica: the budget then
-# allows one eviction at a time instead.
+# With a single replica `minAvailable: 1` would block every node drain: there the
+# budget says `maxUnavailable: 1` instead. Any other value is used as given.
 podDisruptionBudget:
   enabled: true
   minAvailable: 1

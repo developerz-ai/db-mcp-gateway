@@ -611,6 +611,12 @@ async fn patch_attempting_to_change_target_is_rejected() {
         json!({ "user_id": Uuid::new_v4() }),
         json!({ "server": "prod" }),
         json!({ "db_name_wildcard": true }),
+        // Another grant of this user on this database.
+        json!({ "id": Uuid::new_v4() }),
+        json!({ "id": null }),
+        json!({ "database_id": null }),
+        json!({ "user_id": null }),
+        json!({ "db_name_wildcard": null }),
     ] {
         let mut body = moved;
         body["action"] = json!("schema_read");
@@ -625,6 +631,7 @@ async fn patch_attempting_to_change_target_is_rejected() {
     let request = client().get(&grant).bearer_auth(&jwt);
     let mut body: Value = request.send().await.unwrap().json().await.unwrap();
     assert_eq!(body["action"], "query_read");
+    body["server"] = json!(null); // As it is: a wildcard has one.
     body["constraints"]["row_limit"] = json!(7);
     let (status, answer) = send(body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");

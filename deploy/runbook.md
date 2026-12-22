@@ -20,11 +20,11 @@ Every agent-facing error carries a `request_id`; it matches `audit_calls.request
 
 **Means.** The gateway keeps refusing calls: it cannot write their audit rows, and audit is synchronous (MUST #4), so nobody gets an answer. A refusal alone raises only [GatewayAuditWriteFailed](#gatewayauditwritefailed). This one pages when the refusal is not a stall that has passed, for one deployment (`job`, `namespace`, `service`), because either
 - the reaper has committed nothing for 4m, or never has: it works on the same state DB every 60 s, so the state DB is unreachable or wedged, or its role lost a right on the audit tables; or
-- most calls were refused over more than about 90 s within 15m, whichever tools and pods they hit: the state DB answers but takes no audit row (a full disk). A call that was answered has its row, so single refusals among answered calls do not page. On a gateway with hardly any calls two refusals minutes apart can be most of them.
+- most calls have been refused for more than about 90 s, whichever tools and pods they hit: the state DB answers but takes no audit row (a full disk). A call that was answered has its row, so single refusals among answered calls do not page, nor do two bursts with answered calls between them. On a gateway with hardly any calls two refusals minutes apart can be most of them.
 
-It pages 3m to 6m into an outage, with at least one refused call. It clears
+It pages 3m to 7m into an outage, with at least one refused call. It clears
 - in the first case when the reaper commits again, however long that takes, unless Prometheus itself was away for more than 5m in between: then it can clear too early. Refusals stop long before that: about 35 s into the outage `/readyz` has taken the pods out of the Service, and callers get the ingress's 503 instead. So no new refusals does not mean it is over;
-- in the second case 15m after the last refusal. With little traffic that is not proof either: make a call.
+- in the second case once most calls are answered again, or 15m after the last refusal while nobody calls. That is no proof: make a call.
 
 **Does not cover.**
 - An outage that starts while nobody calls: no call is refused before the pods leave the Service. [GatewayStateDbPoolWait](#gatewaystatedbpoolwait) and then [GatewayAuditReaperStale](#gatewayauditreaperstale) warn.
@@ -61,7 +61,7 @@ It pages 3m to 6m into an outage, with at least one refused call. It clears
 
 **First checks.** Whether it is over: `/readyz`, and `state_db_pool_acquire_wait_seconds` around the time. Then what stalled the state DB: a failover, a checkpoint or autovacuum, a noisy neighbour, a network change. The gateway logs `slow statement` lines with `store: "gateway"` for every state DB statement over 1 s.
 
-**Fixes.** None on the gateway for a single stall: callers may retry. Repeated ones: move the state DB to storage or a node with headroom. Otherwise as [GatewayAuditUnavailable](#gatewayauditunavailable).
+**Fixes.** None on the gateway for a single stall. Callers may repeat a read. A write may be in the target already: where the answer carries `write: applied` or `unknown`, or says to check the target, they look there first ([`audit_unavailable`](#audit_unavailable)). Repeated stalls: move the state DB to storage or a node with headroom. Otherwise as [GatewayAuditUnavailable](#gatewayauditunavailable).
 
 ### GatewayAuditWriteSlow
 
@@ -156,7 +156,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 ### GatewayRequestsShed
 
-**Means.** Requests shed for 10 minutes, by a concurrency cap or for lack of memory for their answer (`requests_shed_total{scope}`): `global` = `MAX_CONCURRENT_REQUESTS` (agents see `service_overloaded`), `identity` = `MAX_CONCURRENT_PER_IDENTITY` (agents see `rate_limited`), `oauth` = the login routes' cap. Shed requests write no audit row, but for two scopes: `answers_identity` and `answers_global` are reads that ran and found no memory for their answer (`ANSWER_MEMORY_MIB`), audited as `unavailable`.
+**Means.** Requests shed for 10 minutes, by a concurrency cap or for lack of memory for their answer (`requests_shed_total{scope}`): `global` = `MAX_CONCURRENT_REQUESTS` (agents see `service_overloaded`), `identity` = `MAX_CONCURRENT_PER_IDENTITY` (agents see `rate_limited`), `oauth` = the login routes' cap. Shed requests write no audit row, but for two scopes: `answers_identity` and `answers_global` are reads that ran and found no memory for their answer (`ANSWER_MEMORY_MIB`), audited as `unavailable`. An admin list, export or diff refused for the same reason counts there too, with no row.
 
 **First checks.** Which scope; for `identity`, the caller with the most in-flight calls (`select user_email, count(*) from audit_calls where occurred_at > now() - interval '10 minutes' group by 1 order by 2 desc`); slow queries holding slots (`query_duration_seconds`).
 
@@ -208,7 +208,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 ### GatewayStateDbPoolWait
 
-**Means.** Of the connections the gateway takes from a state DB pool to try it, one every 15 s the way a request takes one, for 5 minutes half took over 1 s (`state_db_pool_acquire_wait_seconds`; the acquire timeout is 5 s), or more than half did not come (`state_db_pool_acquire_failures_total`: timed out, or refused at once). Every call waits on the `request` pool for its session and its audit row, so all of them are slow, and refused with `audit_unavailable` once the wait passes 5 s or no connection is given. An image before 2.10 exports neither series: this cannot fire for it, and [GatewayOlderThanRules](#gatewayolderthanrules) does not name it.
+**Means.** Of the connections the gateway takes from a state DB pool to try it, one every 15 s the way a request takes one, for 5 minutes more than half either took over 1 s (`state_db_pool_acquire_wait_seconds`; the acquire timeout is 5 s) or did not come (`state_db_pool_acquire_failures_total`: timed out, or refused at once). Every call waits on the `request` pool for its session and its audit row, so all of them are slow, and refused with `audit_unavailable` once the wait passes 5 s or no connection is given. An image before 2.10 exports neither series: this cannot fire for it, and [GatewayOlderThanRules](#gatewayolderthanrules) does not name it.
 
 **First checks.**
 - Which of the two: `rate(state_db_pool_acquire_failures_total[5m])` above 0 with short waits is a state DB that refuses. A password that was changed there and not in `STATE_DB_URL`, a name that no longer resolves, a certificate that no longer verifies: `class` in the gateway's `ERROR` and `WARN` lines says which (`database/28P01`, `io/…`, `tls`). Connections opened before that go on working until the pool replaces them, within half an hour.

@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Extension, Path, State};
 use axum::http::{StatusCode, Uri};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
 use crate::audit::permissions::{PermissionsAuditAction as Action, PermissionsAuditTargetType};
@@ -16,12 +16,13 @@ use crate::state::permissions::PermissionsChange;
 use crate::state::permissions::pg::{grants, users};
 
 use super::super::audited_tx::AuditedTx;
+use super::super::charged;
 use super::super::error::AdminError;
 use super::super::middleware::AdminActor;
 use super::super::page_query::PageQuery;
 use super::super::payload::{grant_payload, user_payload};
 use super::super::validation::{
-    check_unchanged, internal, invalid_body, invalid_id, not_found, store_error,
+    check_unchanged, internal, invalid_body, invalid_id, not_found, same_id, store_error,
 };
 use super::{CreateUserRequest, UpdateUserRequest, UserResponse, UsersState};
 use super::{same_subject, sso_subject, valid_email, validate_groups};
@@ -84,14 +85,15 @@ pub async fn list(
     State(state): State<UsersState>,
     Extension(actor): Extension<AdminActor>,
     uri: Uri,
-) -> Result<Json<Vec<UserResponse>>, AdminError> {
+) -> Result<Response, AdminError> {
     let page = PageQuery::read(&uri, &actor.request_id)?;
     let users = state
         .repo
         .list_users(page)
         .await
         .map_err(|err| internal("list_users", err, &actor.request_id))?;
-    Ok(Json(users.into_iter().map(UserResponse::from).collect()))
+    let users: Vec<_> = users.into_iter().map(UserResponse::from).collect();
+    Ok(charged(&users, &actor.request_id).unwrap_or_else(|refused| *refused))
 }
 
 pub async fn get_one(
@@ -119,6 +121,7 @@ pub async fn patch(
     let rid = actor.request_id.as_str();
     let Path(id) = id.map_err(|_| invalid_id("user", rid))?;
     let Json(body) = body.map_err(|rejection| invalid_body(&rejection, rid))?;
+    same_id(body.id, id, rid)?;
     if body.user_email.is_none() && body.groups.is_none() {
         return Err(
             AdminError::invalid("PATCH body must set at least one of user_email, groups")

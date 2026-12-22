@@ -17,8 +17,7 @@ use db_mcp_gateway::config::reload::ReloadTargets;
 use db_mcp_gateway::config::{Config, TlsConfig};
 use db_mcp_gateway::transport::{self, AppState};
 
-use super::boot_error::BindError;
-use super::settings::Settings;
+use super::settings::{Settings, gateway_bind};
 use super::{Hangups, spawn_reload_on_sighup};
 
 /// Headroom past the request ceiling so a request that runs right up to the
@@ -191,16 +190,13 @@ pub(crate) async fn serve(
         signalled.cancelled().await;
         handle_for_signal.graceful_shutdown(Some(DRAIN_WINDOW));
     });
-    // Bound here, not by the server: the lines below say "listening", and a
-    // taken port must fail before they are logged.
-    let listener = tokio::net::TcpListener::bind(config.bind)
-        .await
+    // Listening before the lines below say so. The backlog is the one the
+    // standard library asks for.
+    let listener = settings
+        .socket
+        .listen(128)
         .and_then(tokio::net::TcpListener::into_std)
-        .map_err(|source| BindError {
-            var: "GATEWAY_BIND",
-            addr: config.bind,
-            source,
-        })?;
+        .map_err(|err| gateway_bind(config.bind, err))?;
 
     match settings.tls {
         Some((cert_path, rustls)) => {

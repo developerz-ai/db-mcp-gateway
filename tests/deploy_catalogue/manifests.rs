@@ -162,23 +162,45 @@ fn the_rendered_chart_keeps_the_probe_contract() {
     }
 }
 
-/// A budget that needs every replica there is blocks every node drain.
+/// Values that 2.x has rendered since before the chart named a health port: the
+/// entry stands once, and the probes ask a port that surely answers them.
+#[test]
+fn extra_env_replaces_what_the_chart_sets() {
+    let bind = "extraEnv[0].name=METRICS_BIND,extraEnv[0].value=127.0.0.1:9191";
+    let Some(manifests) = rendered("full-values.yaml", &[bind]) else {
+        return;
+    };
+    let pod = &of_kind(&manifests, "Deployment")["spec"]["template"]["spec"];
+    let gateway = &pod["containers"][0];
+    let env = gateway["env"].as_array().unwrap();
+    let binds: Vec<_> = env.iter().filter(|e| e["name"] == "METRICS_BIND").collect();
+    assert_eq!(binds.len(), 1, "{binds:?}");
+    assert_eq!(binds[0]["value"], "127.0.0.1:9191");
+    for probe in ["startupProbe", "livenessProbe"] {
+        let asked = serde_json::json!({"path": "/healthz", "port": "gateway", "scheme": "HTTPS"});
+        assert_eq!(gateway[probe]["httpGet"], asked, "{probe}");
+    }
+}
+
+/// The default floor needs every replica where there is one, and would block
+/// every node drain. A floor the operator chose is kept, whatever it blocks.
 #[test]
 fn one_replica_can_always_be_evicted() {
-    let budget = yaml("deploy/kustomize/base/pdb.yaml");
-    assert_eq!(budget["spec"]["maxUnavailable"], 1);
-    assert!(budget["spec"]["minAvailable"].is_null());
+    // Two replicas, and the field that overlays of 2.x patch.
+    let base = yaml("deploy/kustomize/base/pdb.yaml");
+    assert_eq!(base["spec"]["minAvailable"], 1);
     const FLOOR: &str = "podDisruptionBudget.minAvailable";
     for (replicas, floor, kept) in [
         ("replicaCount=1", "1", false),
         ("replicaCount=2", "1", true),
-        ("replicaCount=2", "2", false),
-        ("replicaCount=3", "2", true),
-        ("replicaCount=2", "50%", true),
-        // Two pods, as Kubernetes rounds up.
-        ("replicaCount=2", "75%", false),
-        ("replicaCount=4", "75%", true),
-        ("autoscaling.enabled=true,replicaCount=9", "2", false),
+        ("replicaCount=2", "2", true),
+        ("replicaCount=1", "100%", true),
+        (
+            "autoscaling.enabled=true,autoscaling.minReplicas=1",
+            "1",
+            false,
+        ),
+        ("autoscaling.enabled=true,replicaCount=1", "1", true),
     ] {
         let set = format!("{replicas},{FLOOR}={floor}");
         let Some(manifests) = rendered("plain-http-values.yaml", &[set.as_str()]) else {
@@ -199,7 +221,10 @@ fn one_replica_can_always_be_evicted() {
 /// it must never be sent the gateway's traffic.
 #[test]
 fn the_config_check_runs_what_the_deployment_runs() {
-    let Some(manifests) = rendered("full-values.yaml", &["configCheck.enabled=true"]) else {
+    // As long as a name may be, and what it would be cut to for the check.
+    let name = format!("fullnameOverride={}-config-check", "a".repeat(50));
+    let set = ["configCheck.enabled=true", name.as_str()];
+    let Some(manifests) = rendered("full-values.yaml", &set) else {
         return;
     };
     let job = of_kind(&manifests, "Job");
@@ -212,12 +237,15 @@ fn the_config_check_runs_what_the_deployment_runs() {
     }
     let mounts = |container: &Value| -> Vec<Value> {
         let mounts = container["volumeMounts"].as_array().unwrap();
-        // The TLS Secret may not exist before the install, and `--check`
-        // does not read it; `/tmp` is scratch space.
-        let skipped = |mount: &Value| mount["name"] == "tls" || mount["name"] == "tmp";
-        mounts.iter().filter(|m| !skipped(m)).cloned().collect()
+        // `/tmp` is scratch space.
+        let kept = mounts.iter().filter(|mount| mount["name"] != "tmp");
+        kept.cloned().collect()
     };
     assert_eq!(mounts(check), mounts(gateway));
+    // cert-manager writes the TLS Secret only once the release is installed.
+    let volumes = job["spec"]["template"]["spec"]["volumes"].as_array();
+    let tls = volumes.unwrap().iter().find(|v| v["name"] == "tls");
+    assert_eq!(tls.unwrap()["secret"]["optional"], true);
     let config = |name: &Value| {
         let maps = manifests.iter().filter(|doc| doc["kind"] == "ConfigMap");
         let map = maps.clone().find(|doc| doc["metadata"]["name"] == *name);
@@ -227,6 +255,7 @@ fn the_config_check_runs_what_the_deployment_runs() {
         workload["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"].clone()
     };
     assert_eq!(config(&volume(job)), config(&volume(deployment)));
+    assert_ne!(volume(job), volume(deployment), "the hook deletes its own");
 
     let labels = &job["spec"]["template"]["metadata"]["labels"];
     let selector = deployment["spec"]["selector"]["matchLabels"]

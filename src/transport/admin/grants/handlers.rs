@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
 use crate::audit::permissions::{PermissionsAuditAction as Action, PermissionsAuditTargetType};
@@ -12,12 +12,13 @@ use crate::state::permissions::PermissionsChange;
 use crate::state::permissions::pg::{grants, users};
 
 use super::super::audited_tx::AuditedTx;
+use super::super::charged;
 use super::super::error::AdminError;
 use super::super::middleware::AdminActor;
 use super::super::page_query::invalid_query;
 use super::super::payload::grant_payload;
 use super::super::validation::{
-    check_unchanged, internal, invalid_body, invalid_id, not_found, store_error,
+    check_unchanged, internal, invalid_body, invalid_id, not_found, same_id, store_error,
 };
 use super::validation::{
     constraints_to_json, future_expiry, map_create_grant_error, parse_action, parse_grant_target,
@@ -72,14 +73,15 @@ pub async fn list(
     State(state): State<GrantsState>,
     Extension(actor): Extension<AdminActor>,
     query: Result<Query<ListGrantsQuery>, QueryRejection>,
-) -> Result<Json<Vec<GrantResponse>>, AdminError> {
+) -> Result<Response, AdminError> {
     let Query(query) = query.map_err(|_| invalid_query(&actor.request_id))?;
     let grants = state
         .repo
         .list_grants(query.user_id, query.database_id, query.to_page())
         .await
         .map_err(|err| internal("list_grants", err, &actor.request_id))?;
-    Ok(Json(grants.into_iter().map(GrantResponse::from).collect()))
+    let grants: Vec<_> = grants.into_iter().map(GrantResponse::from).collect();
+    Ok(charged(&grants, &actor.request_id).unwrap_or_else(|refused| *refused))
 }
 
 pub async fn get_one(
@@ -110,6 +112,7 @@ pub async fn patch(
     let rid = actor.request_id.as_str();
     let Path(id) = id.map_err(|_| invalid_id("grant", rid))?;
     let Json(body) = body.map_err(|rejection| invalid_body(&rejection, rid))?;
+    same_id(body.id, id, rid)?;
     let patch = body.constraints.clone().unwrap_or_default();
     if body.action.is_none() && patch.is_empty() && body.expires_at.is_none() {
         return Err(AdminError::invalid(

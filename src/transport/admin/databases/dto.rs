@@ -11,6 +11,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::authz::patch::present;
 use crate::state::permissions::PermissionsDatabase;
 
 /// Public response shape. The storage struct never carries credentials by
@@ -67,8 +68,9 @@ pub struct UpdateDatabaseRequest {
     /// differs.
     #[serde(default)]
     pub expected_updated_at: Option<DateTime<Utc>>,
-    #[serde(default, rename = "id")]
-    pub _id: IgnoredAny,
+    /// The row's own: `null` is a value like any other.
+    #[serde(default, deserialize_with = "present")]
+    pub id: Option<Option<Uuid>>,
     #[serde(default, rename = "created_at")]
     pub _created_at: IgnoredAny,
     #[serde(default, rename = "updated_at")]

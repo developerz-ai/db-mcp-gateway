@@ -176,7 +176,7 @@ fn every_alert_and_outcome_has_a_runbook_section() {
         .map(slug)
         .collect();
     let mut alerts = BTreeSet::new();
-    for rule in rules() {
+    for rule in rules().iter().filter(|rule| rule["record"].is_null()) {
         let alert = rule["alert"].as_str().expect("alert name");
         let url = rule["annotations"]["runbook_url"]
             .as_str()

@@ -1120,7 +1120,7 @@ tests:
   - interval: 30s
     input_series:
       # The state DB answers, and sweeps, but takes no audit row: a call every
-      # 2m30s is refused, five in all. Paged after the second; gone 15m after the
+      # 2m30s is refused, five in all. Paged after the third; gone 15m after the
       # last.
       - series: 'build_info{version="1",git_sha="x",job="gw",namespace="ns",service="a",instance="a1"}'
         values: '1x400'
@@ -1137,7 +1137,7 @@ tests:
       - eval_time: 13m
         alertname: GatewayAuditUnavailable
         exp_alerts: []
-      - eval_time: 15m
+      - eval_time: 16m
         alertname: GatewayAuditUnavailable
         exp_alerts:
           - exp_labels: { severity: critical, job: gw, namespace: ns, service: a }
@@ -1512,11 +1512,11 @@ tests:
         exp_alerts: []
   - interval: 15s
     input_series:
-      # Median of the probed state DB wait. A stall of two probes in 5m is not
-      # an alert; waits that stay over 1 s are, after 5m.
-      - series: 'state_db_pool_acquire_wait_seconds_bucket{job="gw",namespace="ns",service="a",pool="request",le="0.01"}'
+      # The probed state DB wait. A stall of two probes in 5m is not an alert;
+      # waits that stay over 1 s are, after 5m.
+      - series: 'state_db_pool_acquire_wait_seconds_bucket{job="gw",namespace="ns",service="a",pool="request",le="1"}'
         values: '0+1x40 40 40 41+1x37 78x80'
-      - series: 'state_db_pool_acquire_wait_seconds_bucket{job="gw",namespace="ns",service="a",pool="request",le="2.5"}'
+      - series: 'state_db_pool_acquire_wait_seconds_bucket{job="gw",namespace="ns",service="a",pool="request",le="5"}'
         values: '0+1x40 40 40 41+1x37 79+1x79'
       - series: 'state_db_pool_acquire_wait_seconds_bucket{job="gw",namespace="ns",service="a",pool="request",le="+Inf"}'
         values: '0+1x160'
@@ -1541,9 +1541,9 @@ tests:
       # password was changed). Nobody waits, so the histogram stands still, and
       # leaves the scrape later on; the failures tell. Three of them in a row on
       # another pool are a blip.
-      - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="request",le="0.01",job="gw",namespace="ns",service="a",instance="a1"}'
+      - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="request",le="1",job="gw",namespace="ns",service="a",instance="a1"}'
         values: '0+1x40 40x60 stale'
-      - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="request",le="2.5",job="gw",namespace="ns",service="a",instance="a1"}'
+      - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="request",le="5",job="gw",namespace="ns",service="a",instance="a1"}'
         values: '0+1x40 40x60 stale'
       - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="request",le="+Inf",job="gw",namespace="ns",service="a",instance="a1"}'
         values: '0+1x40 40x60 stale'
@@ -1574,6 +1574,75 @@ tests:
               summary: State DB pool request hands out connections late or not at all.
               description: 'Half of the connections the gateway takes from it to try it, one every 15 s, came after more than 1 s or not at all. Every call waits on the request pool for its session and its audit row, for 5 s at most; the audit reaper and the other sweeps wait on the background one.'
               runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaystatedbpoolwait
+  - interval: 15s
+    input_series:
+      # Of 20 tries on `request` 8 were refused at once, 6 were late and 6 in
+      # time (in Prometheus 3's spelling): most of them, though neither kind is.
+      # On `background` 8 timed out, which both series count, and 12 were in time.
+      - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="request",le="1.0",job="gw",namespace="ns",service="a"}'
+        values: '0+0.3x160'
+      - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="request",le="5.0",job="gw",namespace="ns",service="a"}'
+        values: '0+0.6x160'
+      - series: 'state_db_pool_acquire_failures_total{pool="request",job="gw",namespace="ns",service="a"}'
+        values: '0+0.4x160'
+      - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="background",le="1",job="gw",namespace="ns",service="a"}'
+        values: '0+0.6x160'
+      - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="background",le="5",job="gw",namespace="ns",service="a"}'
+        values: '0+0.6x160'
+      - series: 'state_db_pool_acquire_wait_seconds_bucket{pool="background",le="+Inf",job="gw",namespace="ns",service="a"}'
+        values: '0+1x160'
+      - series: 'state_db_pool_acquire_failures_total{pool="background",job="gw",namespace="ns",service="a"}'
+        values: '0+0.4x160'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: GatewayStateDbPoolWait
+        exp_alerts:
+          - exp_labels: { severity: warning, job: gw, namespace: ns, service: a, pool: request }
+            exp_annotations:
+              summary: State DB pool request hands out connections late or not at all.
+              description: 'Half of the connections the gateway takes from it to try it, one every 15 s, came after more than 1 s or not at all. Every call waits on the request pool for its session and its audit row, for 5 s at most; the audit reaper and the other sweeps wait on the background one.'
+              runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaystatedbpoolwait
+  - interval: 30s
+    input_series:
+      # Two bursts of refusals, at 10m and 20m, on `a`: its calls were answered
+      # between them, so neither is part of an outage. `b` is quiet: one call
+      # answered, then one refused every 6m. The second of those pages.
+      - series: 'build_info{version="1",git_sha="x",job="gw",namespace="ns",service="a",instance="a1"}'
+        values: '1x80'
+      - series: 'audit_reaper_last_success_timestamp{job="gw",namespace="ns",service="a",instance="a1"}'
+        values: '0+30x80'
+      - series: 'tool_calls{tool="run_query",outcome="success",access="read",job="gw",namespace="ns",service="a",instance="a1"}'
+        values: '0+1x20 20x2 21+1x15 36x40'
+      - series: 'tool_calls{tool="run_query",outcome="audit_unavailable",access="read",job="gw",namespace="ns",service="a",instance="a1"}'
+        values: '0x20 1 2 3 3x15 4 5 6 6x37'
+      - series: 'build_info{version="1",git_sha="x",job="gw",namespace="ns",service="b",instance="b1"}'
+        values: '1x80'
+      - series: 'audit_reaper_last_success_timestamp{job="gw",namespace="ns",service="b",instance="b1"}'
+        values: '0+30x80'
+      - series: 'tool_calls{tool="run_query",outcome="success",access="read",job="gw",namespace="ns",service="b",instance="b1"}'
+        values: '0x15 1x64'
+      - series: 'tool_calls{tool="run_query",outcome="audit_unavailable",access="read",job="gw",namespace="ns",service="b",instance="b1"}'
+        values: '0x19 1x11 2x11 3x36'
+    alert_rule_test:
+      - eval_time: 13m
+        alertname: GatewayAuditUnavailable
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: GatewayAuditUnavailable
+        exp_alerts:
+          - exp_labels: { severity: critical, job: gw, namespace: ns, service: b }
+            exp_annotations:
+              summary: The gateway keeps refusing calls because it cannot write their audit rows.
+              description: 'Audit is synchronous (MUST #4), so calls are answered audit_unavailable while the state DB does not take their rows, and it has not recovered.'
+              runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewayauditunavailable
+      - eval_time: 24m
+        alertname: GatewayAuditUnavailable
+        exp_alerts:
+          - exp_labels: { severity: critical, job: gw, namespace: ns, service: b }
+            exp_annotations:
+              summary: The gateway keeps refusing calls because it cannot write their audit rows.
+              description: 'Audit is synchronous (MUST #4), so calls are answered audit_unavailable while the state DB does not take their rows, and it has not recovered.'
+              runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewayauditunavailable
   - interval: 30s
     input_series:
       # A call every 30 s. Three of them, minutes apart, lost their audit row; all

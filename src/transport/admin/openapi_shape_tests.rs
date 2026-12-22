@@ -85,11 +85,13 @@ fn every_request_body_reads_exactly_the_documented_fields() {
         ("DocumentGrant", body_fields::<DocGrant>()),
         ("Subject", body_fields::<SubjectDoc>()),
         ("Constraints", body_fields::<Constraints>()),
-        ("Constraints", body_fields::<ConstraintsPatch>()),
+        ("ConstraintsPatch", body_fields::<ConstraintsPatch>()),
     ] {
         assert_eq!(read, keys(&schema(name)["properties"]), "{name}");
         assert_eq!(schema(name)["additionalProperties"], false, "{name}");
     }
+    let patch = &schema("UpdateGrant")["properties"]["constraints"];
+    assert_eq!(patch["$ref"], "#/components/schemas/ConstraintsPatch");
 }
 
 /// An explanation names the actions its request takes, and the grants behind it

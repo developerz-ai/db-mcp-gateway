@@ -27,16 +27,15 @@ trap 'rm -rf "$work"' EXIT
 tool() { docker run --rm --network=none -v "$PWD/deploy:/deploy:ro" "$@"; }
 
 # What the chart must refuse: each `--set` on top of full-values.yaml has to
-# fail in the chart's own `fail`/`required` or its values.schema.json, not for
-# another reason. Every other top-level key may be null, Helm's way to drop a
-# default and what `--reuse-values` makes of a key the last release did not have.
+# fail in the chart's own `fail`/`required` or its values.schema.json, by the
+# name of that very key. Every other top-level key may be null, Helm's way to
+# drop a default and what `--reuse-values` makes of a key the last release did
+# not have.
 REFUSED=(
   networkPolicy.ingress.gatewayFrom=null
   networkPolicy.ingress.gatewayFrom=all
   tls.certManager.dnsNames=null
-  {image,config,secrets,oidc,stateDb,tls,service,metrics,probes,networkPolicy}'=null'
-  {podSecurityContext,securityContext,networkPolicy.enabled,tls.enabled}'=null'
-  'extraEnv[0].name=METRICS_BIND'
+  {image,config,secrets,oidc,stateDb,tls,tls.enabled,service,metrics,probes,networkPolicy}'=null'
   {workerThreads,terminationGracePeriodSeconds}'=null'
 )
 
@@ -63,8 +62,11 @@ for value in "${REFUSED[@]}"; do
     echo "the chart rendered with --set $value; it must refuse it" >&2
     exit 1
   fi
-  if ! grep -Eq 'execution error at|^- .* is required' "$work/refusal"; then
-    echo "--set $value failed, but not in the chart's own check:" >&2
+  key=${value%%=*}
+  section='(root)'
+  [[ $key != *.* ]] || section=${key%.*}
+  if ! grep -qF -e "): $key:" -e "): $key must " -e "- $section: ${key##*.} is required" "$work/refusal"; then
+    echo "--set $value failed, but not in the chart's own check of $key:" >&2
     cat "$work/refusal" >&2
     exit 1
   fi

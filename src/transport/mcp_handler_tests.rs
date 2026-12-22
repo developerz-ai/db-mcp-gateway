@@ -54,6 +54,20 @@ fn invalid_request_echoes_a_recoverable_id() {
     }
 }
 
+/// Of whatever type: each would come back with every answer.
+#[test]
+fn an_id_that_is_too_long_is_refused_and_not_repeated() {
+    let body = |id: Value| json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string();
+    // Two bytes are its quotes.
+    let longest = "x".repeat(MAX_ID_BYTES - 2);
+    assert!(parse(body(json!(longest)).as_bytes()).is_ok());
+    for id in [json!(format!("{longest}x")), json!([longest])] {
+        let value = parse_err(&body(id));
+        assert_eq!(value["error"]["code"], INVALID_REQUEST, "{value}");
+        assert_eq!(value["id"], Value::Null);
+    }
+}
+
 #[test]
 fn absent_id_is_a_notification() {
     let id = id_of(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));

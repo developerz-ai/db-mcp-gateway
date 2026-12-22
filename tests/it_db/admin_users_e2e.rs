@@ -469,11 +469,17 @@ async fn admin_patches_user_audit_carries_before_and_after() {
     // Another user's body on this id: the ids were mixed up, nobody gets the
     // groups.
     let audited = latest_audit_for_target(&h.pool, target_id).await;
-    let mixed_up = json!({ "user_sub": admin_sub, "groups": ["admins"] });
-    let resp = send(&mixed_up).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let refused: Value = resp.json().await.unwrap();
-    assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    for mut mixed_up in [
+        json!({ "user_sub": admin_sub }),
+        json!({ "user_sub": null }),
+        json!({ "id": Uuid::new_v4() }),
+    ] {
+        mixed_up["groups"] = json!(["admins"]);
+        let resp = send(&mixed_up).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{mixed_up}");
+        let refused: Value = resp.json().await.unwrap();
+        assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    }
     let request = client().get(&user).bearer_auth(&jwt);
     let unchanged: Value = request.send().await.unwrap().json().await.unwrap();
     assert_eq!(unchanged, changed);

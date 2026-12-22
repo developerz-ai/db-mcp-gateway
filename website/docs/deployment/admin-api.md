@@ -81,14 +81,14 @@ A request refused before it reaches the admin API — by the bearer check or a [
 | HTTP | `category` | When |
 |---|---|---|
 | 401 | `unauthenticated` | No session token, or one that is invalid, expired or revoked (`code` says which). Sign in again at `login_url` |
-| 429 | `rate_limited` | Too many of your requests in flight. `Retry-After: 1` |
-| 503 | `overloaded` | The gateway is at its concurrency cap. `Retry-After: 1` |
+| 429 | `rate_limited` | Too many of your requests in flight, or no memory left of your share (`ANSWER_MEMORY_MIB`) for a list, an export or a diff, which changed nothing. `Retry-After: 1` |
+| 503 | `overloaded` | The gateway is at its concurrency cap, or has no memory left for a list, an export or a diff. `Retry-After: 1` |
 | 503 | `unavailable` | The state DB could not say whether the session is valid. `Retry-After: 5`; signing in again does not help |
 | 500 | `internal` | The state DB answered the session check with an error of its own. Look it up in the logs by the request id |
 
 ## Pagination
 
-`GET` on `/users`, `/databases` and `/grants` takes `?limit=&offset=`. `limit` defaults to `100` and is clamped to `1..=1000`; `offset` defaults to `0`. The body is a bare JSON array — no total, no cursor. Advance `offset` by the number of rows received, and stop when a page comes back shorter than the **clamped** limit (`min(limit, 1000)`): a `limit=2000` request returns at most 1000 rows, and a full 1000-row page is not the end. On `/users` and `/databases` an unknown query parameter is ignored, with a `WARN` log line that names it, so watch for a misspelt `offset`: it returns the first page for ever. 3.0 will refuse it. On `/grants` and `/audit/calls`, where a misspelt filter would answer everyone's rows, it is `400 invalid_request` already. Order is stable: users and grants by `(created_at, id)`, databases by `(server, db_name)`.
+`GET` on `/users`, `/databases` and `/grants` takes `?limit=&offset=`. `limit` defaults to `100` and is clamped to `1..=1000`; `offset` defaults to `0`. The body is a bare JSON array — no total, no cursor. Advance `offset` by the number of rows received, and stop when a page comes back shorter than the **clamped** limit (`min(limit, 1000)`): a `limit=2000` request returns at most 1000 rows, and a full 1000-row page is not the end. On `/users` and `/databases` an unknown query parameter is ignored, with a `WARN` log line that counts it but does not repeat it, as it could be a pasted credential, so watch for a misspelt `offset`: it returns the first page for ever. 3.0 will refuse it. On `/grants` and `/audit/calls`, where a misspelt filter would answer everyone's rows, it is `400 invalid_request` already. Order is stable: users and grants by `(created_at, id)`, databases by `(server, db_name)`.
 
 ## Optimistic concurrency
 
@@ -132,7 +132,7 @@ SELECT ts, actor_email, action, before, after
 
 ## Endpoints
 
-All paths are under `/admin/v1`. Request and response bodies are JSON (except the NDJSON audit stream). `Content-Type: application/json` is required on POST/PATCH. The machine-readable contract is `GET /admin/v1/openapi.json` (OpenAPI 3.1, admin-gated like every other route); tests hold it equal to the mounted routes, the fields each body and query reads, the rows answered and the error codes. Every request body is closed: an unknown field is `400 invalid_request`, so a misspelt `groups` or `expected_updated_at` never turns into a write without it. The fields `GET` answers are known, so its answer can be edited and sent back with `PATCH`; those nobody may set (`id`, `created_at`, `updated_at`, `expired`) are ignored. What says whose row it is, a user's `user_sub` or a grant's `user_id` and target, must be the row's own: anything else is `400 invalid_request` and changes nothing, since the id in the path is then not the row you mean. `updated_at` is not a precondition: `expected_updated_at` is.
+All paths are under `/admin/v1`. Request and response bodies are JSON (except the NDJSON audit stream). `Content-Type: application/json` is required on POST/PATCH. The machine-readable contract is `GET /admin/v1/openapi.json` (OpenAPI 3.1, admin-gated like every other route); tests hold it equal to the mounted routes, the fields each body and query reads, the rows answered and the error codes. Every request body is closed: an unknown field is `400 invalid_request`, so a misspelt `groups` or `expected_updated_at` never turns into a write without it. The fields `GET` answers are known, so its answer can be edited and sent back with `PATCH`; those nobody may set (`created_at`, `updated_at`, `expired`) are ignored. What says which row it is, its `id`, a user's `user_sub` or a grant's `user_id` and target, must be the row's own: anything else, `null` included where the row has a value, is `400 invalid_request` and changes nothing, since the id in the path is then not the row you mean. `updated_at` is not a precondition: `expected_updated_at` is.
 
 ### Users
 
