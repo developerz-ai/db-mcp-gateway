@@ -48,7 +48,7 @@ jobs:
         run: |
           ./benchmarks/gateway_overhead.sh \
             --reference "$(cat benchmarks/baselines/reference-commit)" \
-            --queries 8000 --out "$OUT"
+            --out "$OUT"
       - name: keep the result
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -65,7 +65,7 @@ DB_NAME=app
 RESOURCE_SAMPLE_MS=1000
 MYSQL_REJECTION=0
 REFERENCE=""
-ROUNDS=20
+ROUNDS=100
 
 # The bench YAML declares both targets; the harness picks the one it measures
 # via `--server`.
@@ -126,9 +126,11 @@ Options:
                             refused at boot, reported in its own section
   --reference REF           Compare this checkout's gateway with commit REF's,
                             interleaved on this host, instead of measuring the
-                            overhead. One instance, no --mysql-rejection
+                            overhead. One instance, no --mysql-rejection.
+                            --queries counts the lone caller's requests;
+                            --concurrent sizes the crowd
   --rounds N                Rounds --queries is spread over in a --reference
-                            run (default: 20, at least 6)
+                            run (default: 100, at least 6)
   -h, --help                Print this help and exit
 
 Backends:
@@ -355,8 +357,9 @@ export TLS_DISABLED=1
 export RUST_LOG="${RUST_LOG:-warn}"
 
 echo "-- building release gateway + harness"
-cargo build --release --quiet
-cargo build --release --quiet --features bench-harness --bin bench-harness
+# One command, so the library is compiled and link-optimised once: the feature
+# only switches the harness binary on, no gateway code depends on it.
+cargo build --release --quiet --features bench-harness --bin db-mcp-gateway --bin bench-harness
 
 if [[ -n "$REFERENCE" ]]; then
   # A shallow CI checkout has only its own commit.

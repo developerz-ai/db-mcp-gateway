@@ -176,8 +176,10 @@ struct Cli {
     #[arg(long)]
     reference: Option<String>,
 
-    /// Paired mode: how many rounds `--queries` is spread over.
-    #[arg(long, default_value_t = 20)]
+    /// Paired mode: how many rounds the lone caller's `--queries` are spread
+    /// over. Many short rounds beat few long ones: a burst of host noise then
+    /// ruins a few rounds, not a tenth of the run.
+    #[arg(long, default_value_t = 100)]
     rounds: u32,
 }
 
@@ -443,8 +445,6 @@ async fn run_paired(
         environment,
         cli.reference.clone().unwrap_or_default(),
         effective_config(cli, plan),
-        cli.rounds,
-        paired::requests_per_round(plan, cli.rounds),
         compared,
         peak_rss,
     );

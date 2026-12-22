@@ -44,7 +44,7 @@ whatever it started. A stack that was already running is left alone.
 | `--resource-sample-ms N` | `1000` | Interval between gateway resource samples |
 | `--mysql-rejection` | off | Also verify the `kind: mysql` boot-time rejection |
 | `--reference REF` | — | Compare with the gateway built from commit, tag or branch `REF` instead of measuring the overhead |
-| `--rounds N` | `20` | How many rounds `--queries` is spread over in a `--reference` run (at least 6) |
+| `--rounds N` | `100` | How many rounds the lone caller's `--queries` are spread over in a `--reference` run (at least 6) |
 | `-h`, `--help` | — | Usage; exits 0 |
 
 `--database` keeps its original meaning: a **backend** selector, not a
@@ -204,56 +204,83 @@ Deliberately absent, because a single host cannot answer them honestly:
 than the commit in `baselines/reference-commit`. Both gateways are built and
 measured in the same job on the same machine, and only their ratio is judged.
 
+**What it catches.** The smallest slowdown it reliably catches is 10% of what
+the gateway adds to a lone caller's call: 0.4 ms where that is 4 ms. A pass
+rules out 15% with 95% confidence on each runner that passed. Below 5% it nearly
+always stays green, and between 5% and 10% it can go either way. One more round trip on a
+runner's loopback is about 0.2 ms, so it can slip through: that takes an exact
+count, not a stopwatch.
+
 **Why never a stored number.** `ubuntu-latest` is a mix of CPU models. The
 same gateway added 4.5 ms to a point lookup at p50 on one of them and 7.6 ms
 on another in the same week. The gate used to compare those milliseconds with
 one stored run: whether it was green said which machines it had been given.
 
+**Why one caller.** Eight callers in a closed loop queue, for a CI runner's
+four CPUs and for the target pool's four connections. There a call takes
+`callers / throughput`, whatever it waited for, and extra waiting only shortens
+the queue. The first paired gate measured that way and passed a build that
+slept 5 ms in every call on two runners of three. So the gate drives two loads:
+
+| Load | Shapes | Judged | Shows |
+|---|---|---|---|
+| `--concurrent` callers (8), 40 rounds of 200 requests per build | the first | mean latency, which is throughput inverted | calls that take turns: a lock costs a lone caller nothing |
+| then one caller, 100 rounds of 20 requests per build | all | what the gateway adds over the direct path, p50 and p95 | extra work or waiting in a call |
+
+The crowd goes first because it fills the connection pools the lone caller
+then rotates through. On one connection per build, the same code once stayed 3%
+apart on the aggregate from the first round to the last, which no number of
+rounds averages out.
+
 **How a run measures.** Both gateways are up at once, each on a throwaway
-state database. Each of the 20 rounds measures the direct path, then the two
-builds in mirrored order (`R C C R`, next round `C R R C`), so a host that
-drifts during a round drifts under both. A round yields one ratio per
-percentile: what the candidate adds over the direct path, divided by what the
-reference adds.
+state database. Each round measures the direct path, then the two builds in
+mirrored order (`R C C R`, next round `C R R C`), so a host that drifts during
+a round drifts under both. A round yields one ratio per figure.
 
 **How it decides** (`harness/verdict.rs`), from the median ratio and its 95%
 sign-test interval:
 
 | Interval | Verdict |
 |---|---|
-| entirely above 1.20, the noise floor | `regressed` |
-| entirely below 1.50, the regression it must catch | `pass` |
-| anything else | `inconclusive`: too noisy to rule a 50% regression out |
+| entirely above 1.05, the noise floor | `regressed` |
+| entirely below 1.15, the slowdown it must catch | `pass` |
+| anything else | `inconclusive`: too noisy to rule a 15% slowdown out |
 
-- A failed candidate request, or a peak RSS above the noise floor, is a
-  regression whatever the latencies say.
-- p50 must reach a conclusion on every shape, p95 on `point_lookup` only.
-  Under a scan or an aggregate the database's own tail is as wide as what the
-  gateway adds, so an open question there is reported and does not block. A
-  proven p95 regression counts on every shape.
+- A failed candidate request, or a peak RSS more than 20% up, is a regression
+  whatever the latencies say.
+- An open question at p95 is reported and does not block: the tail of one
+  round is a single request. A proven p95 regression counts.
 - Three runners measure. The gate is green only when two of the three pass.
   `REGRESSION` and `NO VERDICT` are both red and say so: the second means
   measure again, not find the slow commit.
+- A green gate still says `PASS, BUT SLOWER` and names the figure when one
+  runner called a regression, or two measured the same figure as slower by
+  less than the gate acts on.
 
-**Where 1.20 comes from.** The raw samples of 13 weekly legs on seven CPU
-models, each cut into alternating blocks and judged as if they were two builds
-(10 rounds, 100 requests per build and round, far fewer than the gate uses):
+**What it said about real binaries**, one run each on a shared 8-CPU host at
+load 7 to 12, `e3dccdf` against builds of the same commit that wait or lock
+just before the target call. Added p50 for one caller, candidate/reference:
 
-| Replay, per leg | pass | inconclusive | regressed |
+| Candidate | point_lookup | range_scan | aggregate | 8 callers, mean | Verdict |
+|---|---|---|---|---|---|
+| the same code (6 runs) | 0.98 – 1.01 | 0.99 – 1.01 | 0.95 – 1.01 | 0.97 – 1.02 | pass, 6 of 6 |
+| one more state-DB query (+0.3 to 0.5 ms) | 1.13 | 1.08 | 1.11 | 1.05 | regressed |
+| `sleep(1 ms)`, which waits about 2 (+2.2 to 2.4 ms) | 1.55 | 1.54 | 1.50 | 1.07 | regressed |
+| `sleep(5 ms)` (+6.4 to 6.7 ms) | 2.66 | 2.42 | 2.50 | 1.38 | regressed |
+| one global lock around the target call | 1.01 | 1.01 | 1.00 | 1.85 | regressed |
+
+**How often it is red for nothing.** Resampling the rounds of the six same-code
+runs, with a fixed delay added to every candidate call:
+
+| Every call slower by, of the added latency | One runner says `regressed` | Gate says `REGRESSION` | Gate not green |
 |---|---|---|---|
-| the same build against itself | 12 | 1 | 0 |
-| the same, with every overhead scaled by 1.5 | 0 | 0 | 13 |
+| 0% | 0.2% | under 0.1% | 0.1% |
+| 5% | 14% | 6% | 7% |
+| 8% | 93% | 98.7% | 98.8% |
+| 10% | 99.7% | over 99.9% | over 99.9% |
 
-**How often it is red for nothing.** With one leg in 13 undecided, two of
-three fail to pass in 1.7% of weeks; 13 legs cannot rule out up to 24%.
-Resampling the same legs at the gate's 20 rounds gives about 0.1% when `main`
-is as fast as the reference and 2.5% when it is 10% slower, nearly always as
-`NO VERDICT`. If it shows up more often than that, add rounds or queries
-before touching a threshold.
-
-The median p50 ratio of a build against itself stayed within 0.92 and 1.10;
-the floor is twice that distance. Scaled samples show that the decision rule
-separates the two cases, not that a slower binary was measured.
+Those are that host's figures. If CI runners turn out noisier, raise `--rounds`
+or `--queries` before touching a threshold.
 
 **Moving the reference** is a decision, not maintenance: a new
 `reference-commit` accepts everything the gateway got slower by since the old
@@ -261,7 +288,7 @@ one. Do it in the PR that makes an intended performance change, with the
 before and after of a `--reference` run in its description.
 
 `load_gate.test.sh` covers the 2-of-3 decision, the harness's unit tests the
-measurement order and the verdict.
+two loads, the measurement order and the verdict.
 
 ## Adding a query shape
 

@@ -2,10 +2,21 @@
 //!
 //! The load gate's question is "did this build get slower than that one", and
 //! two runs on two machines cannot answer it. Here both gateways are up at
-//! once, each on its own state database, and every round measures the direct
-//! path and then both builds in mirrored order (`R C C R`, next round
-//! `C R R C`), so a host that speeds up or slows down during a round does it
-//! to both. [`crate::verdict`] turns the per-round ratios into a verdict.
+//! once, each on its own state database, and every round measures both in
+//! mirrored order (`R C C R`, next round `C R R C`), so a host that speeds up
+//! or slows down during a round does it to both. [`crate::verdict`] turns the
+//! per-round ratios into a verdict.
+//!
+//! Two loads, because each hides what the other shows:
+//!
+//! - **One caller**, on every shape: what a call costs when nothing queues.
+//!   This is where waiting shows. Callers that queue for a CPU or a pooled
+//!   connection do not see it: they get their answer after `callers /
+//!   throughput` whatever the call waited for, so an extra 5 ms of waiting
+//!   only shortens the queue.
+//! - **A crowd**, on the first shape: how long the gateway takes per call when
+//!   it is kept busy. A lock that makes calls take turns costs one caller
+//!   nothing and shows only here.
 
 use std::sync::Arc;
 
@@ -15,8 +26,16 @@ use crate::driver::{self, Path, PhaseResult, Plan};
 use crate::env::Environment;
 use crate::report::EffectiveConfig;
 use crate::stats::Summary;
-use crate::verdict::{MIN_ROUNDS, NOISE_FLOOR, REGRESSION, RatioEstimate, Verdict};
+use crate::verdict::{LIMIT, MIN_ROUNDS, NOISE_FLOOR, RatioEstimate, Verdict};
 use crate::workload::Shape;
+
+/// The crowd's rounds and requests per build and round: enough for an
+/// interval as tight as the lone caller's, in about 20 s on a CI runner.
+const CROWD_ROUNDS: u32 = 40;
+const CROWD_REQUESTS: u64 = 200;
+/// Peak memory moves by up to 10% between runs of one build and has no
+/// interval, so its limit sits well above that.
+const RSS_LIMIT: f64 = 1.20;
 
 /// The three paths of a round.
 pub struct Paths {
@@ -32,27 +51,38 @@ pub struct Pids {
     pub candidate: u32,
 }
 
+/// One load on the gateways.
+#[derive(Debug, Clone, Copy)]
+struct Load {
+    callers: u32,
+    rounds: u32,
+    /// Per path and round; each build's are split over two blocks.
+    requests: u64,
+    warmup: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct PairedReport {
     pub environment: Environment,
     /// What the reference gateway was built from, as the runner named it.
     pub reference: String,
     pub effective_config: EffectiveConfig,
-    pub rounds: u32,
-    /// Requests per path in one round; each build's are split over two blocks.
-    pub requests_per_round: u64,
     /// The thresholds this verdict was reached with ([`crate::verdict`]).
     pub noise_floor: f64,
-    pub regression: f64,
+    pub limit: f64,
     pub shapes: Vec<ShapeComparison>,
     pub peak_rss: PeakRss,
     pub verdict: Verdict,
 }
 
+/// One shape under one load.
 #[derive(Debug, Serialize)]
 pub struct ShapeComparison {
     pub shape: Shape,
-    pub overhead: Vec<Comparison>,
+    pub callers: u32,
+    /// Requests per path in one round.
+    pub requests_per_round: u64,
+    pub comparisons: Vec<Comparison>,
     pub reference_errors: u64,
     pub candidate_errors: u64,
     pub first_error: Option<String>,
@@ -60,11 +90,11 @@ pub struct ShapeComparison {
     pub rounds: Vec<Round>,
 }
 
-/// One percentile of what the gateway adds, reference against candidate.
+/// One figure, reference against candidate.
 #[derive(Debug, Serialize)]
 pub struct Comparison {
-    pub percentile: &'static str,
-    /// Medians over the rounds of (gateway - direct) at this percentile.
+    pub metric: Metric,
+    /// Medians over the rounds.
     pub reference_ms: f64,
     pub candidate_ms: f64,
     /// Candidate/reference, per round. `None`: too few usable rounds.
@@ -73,6 +103,33 @@ pub struct Comparison {
     /// Whether an open question here keeps the run from passing. A proven
     /// regression always counts.
     pub must_conclude: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Metric {
+    /// What the gateway adds over the direct path at p50.
+    AddedP50,
+    /// The same at p95. The tail of one round is a request or two, so it is
+    /// too wide to have to conclude; when it does, it counts.
+    AddedP95,
+    /// Mean latency. With a fixed number of callers and no pause between
+    /// calls it is inversely proportional to throughput.
+    Mean,
+}
+
+impl Metric {
+    fn of(self, side: &Summary, direct: &Summary) -> f64 {
+        match self {
+            Metric::AddedP50 => side.p50_ms - direct.p50_ms,
+            Metric::AddedP95 => side.p95_ms - direct.p95_ms,
+            Metric::Mean => side.mean_ms,
+        }
+    }
+
+    fn must_conclude(self) -> bool {
+        self != Metric::AddedP95
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,26 +148,43 @@ pub struct PeakRss {
     pub verdict: Verdict,
 }
 
-/// Measure every shape. `plan.requests` is the total per path and shape,
-/// spread evenly over `rounds`.
+/// Measure the first shape with `plan`'s callers, then every shape with one.
+/// `plan.requests` is the lone caller's total per path and shape, spread
+/// evenly over `rounds`.
+///
+/// The crowd goes first because it opens every connection the gateways' pools
+/// allow, and the pools hand them out in turn. On a pool with one connection a
+/// lone caller measures that one server process for the whole run, an offset
+/// that more rounds do not average out.
 pub async fn measure(
     paths: &Paths,
     shapes: &[Shape],
     plan: Plan,
     rounds: u32,
 ) -> Result<Vec<ShapeComparison>, String> {
-    let block = Plan {
-        requests: requests_per_round(plan, rounds) / 2,
-        ..plan
+    let alone = Load {
+        callers: 1,
+        rounds,
+        requests: (plan.requests / u64::from(rounds.max(1)) / 2).max(1) * 2,
+        warmup: plan.warmup,
     };
-    let mut compared = Vec::with_capacity(shapes.len());
-    for &shape in shapes {
-        eprintln!("── {} ── {}", shape.name(), shape.description());
-        for path in [&paths.direct, &paths.reference, &paths.candidate] {
-            driver::warm_up(Arc::clone(path), shape, plan).await;
-        }
-        let shape = compare_shape(paths, shape, block, rounds).await?;
-        for c in &shape.overhead {
+    let crowd = Load {
+        callers: plan.concurrency,
+        rounds: CROWD_ROUNDS,
+        requests: CROWD_REQUESTS,
+        warmup: plan.warmup,
+    };
+    let loads = shapes
+        .first()
+        .map(|&shape| (shape, crowd))
+        .into_iter()
+        .chain(shapes.iter().map(|&shape| (shape, alone)));
+
+    let mut compared = Vec::with_capacity(shapes.len() + 1);
+    for (shape, load) in loads {
+        eprintln!("── {} ── {} caller(s)", shape.name(), load.callers);
+        let shape = compare_shape(paths, shape, load).await?;
+        for c in &shape.comparisons {
             eprintln!("  {}", c.line());
         }
         compared.push(shape);
@@ -118,26 +192,26 @@ pub async fn measure(
     Ok(compared)
 }
 
-/// Even, so both builds get two equal blocks.
-pub fn requests_per_round(plan: Plan, rounds: u32) -> u64 {
-    (plan.requests / u64::from(rounds.max(1)) / 2).max(1) * 2
-}
-
-async fn compare_shape(
-    paths: &Paths,
-    shape: Shape,
-    block: Plan,
-    rounds: u32,
-) -> Result<ShapeComparison, String> {
+async fn compare_shape(paths: &Paths, shape: Shape, load: Load) -> Result<ShapeComparison, String> {
+    let block = Plan {
+        concurrency: load.callers,
+        requests: load.requests / 2,
+        warmup: load.warmup,
+    };
+    for path in [&paths.direct, &paths.reference, &paths.candidate] {
+        driver::warm_up(Arc::clone(path), shape, block).await;
+    }
     let mut comparison = ShapeComparison {
         shape,
-        overhead: Vec::new(),
+        callers: load.callers,
+        requests_per_round: load.requests,
+        comparisons: Vec::new(),
         reference_errors: 0,
         candidate_errors: 0,
         first_error: None,
-        rounds: Vec::with_capacity(rounds as usize),
+        rounds: Vec::with_capacity(load.rounds as usize),
     };
-    for round in 0..rounds {
+    for round in 0..load.rounds {
         let run = |path: &Arc<dyn Path>| driver::run_block(Arc::clone(path), shape, block);
         let (reference, candidate) = (&paths.reference, &paths.candidate);
         let direct = [run(&paths.direct).await?, run(&paths.direct).await?];
@@ -163,7 +237,15 @@ async fn compare_shape(
             candidate: pooled(candidate)?,
         });
     }
-    comparison.overhead = compare_rounds(shape, &comparison.rounds);
+    let metrics: &[Metric] = if load.callers == 1 {
+        &[Metric::AddedP50, Metric::AddedP95]
+    } else {
+        &[Metric::Mean]
+    };
+    comparison.comparisons = metrics
+        .iter()
+        .map(|&metric| Comparison::of(metric, &comparison.rounds))
+        .collect();
     Ok(comparison)
 }
 
@@ -176,28 +258,16 @@ fn pooled(blocks: [PhaseResult; 2]) -> Result<Summary, String> {
     Summary::from_samples(samples).ok_or_else(|| "a round completed no request".to_string())
 }
 
-/// The comparisons of one shape. p95 must reach a conclusion only where the
-/// gateway is most of the measurement: under a scan or an aggregate the
-/// database's own tail is as wide as what the gateway adds, and the
-/// difference of the two tails swings by more than any limit worth setting.
-fn compare_rounds(shape: Shape, rounds: &[Round]) -> Vec<Comparison> {
-    let p95_must_conclude = shape == Shape::PointLookup;
-    vec![
-        Comparison::of("p50", rounds, |s| s.p50_ms, true),
-        Comparison::of("p95", rounds, |s| s.p95_ms, p95_must_conclude),
-    ]
-}
-
 impl Comparison {
-    fn of(
-        percentile: &'static str,
-        rounds: &[Round],
-        at: impl Fn(&Summary) -> f64,
-        must_conclude: bool,
-    ) -> Self {
-        let added = |side: &Summary, round: &Round| at(side) - at(&round.direct);
-        let reference: Vec<f64> = rounds.iter().map(|r| added(&r.reference, r)).collect();
-        let candidate: Vec<f64> = rounds.iter().map(|r| added(&r.candidate, r)).collect();
+    fn of(metric: Metric, rounds: &[Round]) -> Self {
+        let side = |pick: fn(&Round) -> &Summary| -> Vec<f64> {
+            rounds
+                .iter()
+                .map(|round| metric.of(pick(round), &round.direct))
+                .collect()
+        };
+        let reference = side(|round| &round.reference);
+        let candidate = side(|round| &round.candidate);
         // A reference that added nothing measurable has no ratio.
         let ratios: Vec<f64> = reference
             .iter()
@@ -206,12 +276,12 @@ impl Comparison {
             .collect();
         let ratio = RatioEstimate::from_ratios(&ratios);
         Comparison {
-            percentile,
+            metric,
             reference_ms: median(reference),
             candidate_ms: median(candidate),
             ratio,
             verdict: ratio.map_or(Verdict::Inconclusive, |r| r.verdict()),
-            must_conclude,
+            must_conclude: metric.must_conclude(),
         }
     }
 
@@ -228,8 +298,8 @@ impl Comparison {
             format!("{:.2}x [{:.2}, {:.2}]", r.median, r.low, r.high)
         });
         format!(
-            "{} overhead {:.2}ms -> {:.2}ms, {ratio}: {:?}",
-            self.percentile, self.reference_ms, self.candidate_ms, self.verdict
+            "{:?} {:.2}ms -> {:.2}ms, {ratio}: {:?}",
+            self.metric, self.reference_ms, self.candidate_ms, self.verdict
         )
     }
 }
@@ -243,8 +313,6 @@ fn median(mut values: Vec<f64>) -> f64 {
 }
 
 impl PeakRss {
-    /// One number per process, so no interval: it moves by about 3% between
-    /// runs of one build, and the noise floor is far above that.
     pub fn of(pids: Pids) -> Result<Self, String> {
         let read = |pid: u32| {
             driver::peak_rss_bytes(pid).ok_or_else(|| format!("cannot read VmHWM of pid {pid}"))
@@ -258,7 +326,7 @@ impl PeakRss {
             reference_bytes,
             candidate_bytes,
             ratio,
-            verdict: if ratio > NOISE_FLOOR {
+            verdict: if ratio > RSS_LIMIT {
                 Verdict::Regressed
             } else {
                 Verdict::Pass
@@ -279,7 +347,7 @@ fn shape_verdict(shape: &ShapeComparison) -> Verdict {
     };
     Verdict::worst(
         shape
-            .overhead
+            .comparisons
             .iter()
             .map(Comparison::counted)
             .chain([errors]),
@@ -291,8 +359,6 @@ impl PairedReport {
         environment: Environment,
         reference: String,
         effective_config: EffectiveConfig,
-        rounds: u32,
-        requests_per_round: u64,
         shapes: Vec<ShapeComparison>,
         peak_rss: PeakRss,
     ) -> Self {
@@ -301,10 +367,8 @@ impl PairedReport {
             environment,
             reference,
             effective_config,
-            rounds,
-            requests_per_round,
             noise_floor: NOISE_FLOOR,
-            regression: REGRESSION,
+            limit: LIMIT,
             shapes,
             peak_rss,
             verdict,

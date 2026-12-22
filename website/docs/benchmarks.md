@@ -391,13 +391,14 @@ and 7.6 ms on another in the same week. To ask whether one version is slower
 than another, measure both on one host, interleaved:
 
 ```bash
-./benchmarks/gateway_overhead.sh --reference v2.9.0 --queries 8000 --out result.json
+./benchmarks/gateway_overhead.sh --reference v2.9.0 --out result.json
 ./benchmarks/load_gate.sh result.json
 ```
 
 The first command builds this checkout and the reference and measures both; the
-second prints the ratio of what each adds, with its 95% interval, and exits
-non-zero unless the comparison passed. The project's weekly load gate runs
+second prints the ratio of what each adds for a single caller, with its 95%
+interval, and exits non-zero unless the comparison passed. A single caller,
+because on a saturated host the queue hides added waiting. The project's weekly load gate runs
 exactly this on three runners. How it decides is in
 [`benchmarks/README.md`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/benchmarks/README.md)
 under "Load gate".
