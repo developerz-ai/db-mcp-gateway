@@ -413,7 +413,17 @@ async fn an_explain_is_read_as_postgres_reads_it() {
         });
         let outcome = body["code"].as_str().unwrap_or("success");
         assert_audit_outcome(&booted.state_db, &booted.user_sub, "explain", outcome, sql).await;
-        if ours.is_some() != taken || (taken && ours != theirs) {
+        // That a statement is missing before the `;` is left to Postgres.
+        let code = match sql {
+            "EXPLAIN ANALYZE; SELECT 1" => "syntax_error",
+            _ => "forbidden_sql",
+        };
+        let right = if taken {
+            ours.is_some() && ours == theirs
+        } else {
+            outcome == code
+        };
+        if !right {
             wrong.push(format!("{sql:?}: {theirs:?}, taken as {ours:?}: {body}"));
         }
     }

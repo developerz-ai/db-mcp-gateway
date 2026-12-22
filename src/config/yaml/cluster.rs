@@ -194,7 +194,7 @@ pub(super) fn validate_named_grant(
             "permission {subject} `{action}` grant {what}"
         )))
     };
-    if matches!(grant.server.trim(), "" | "*") {
+    if grant.server.trim().is_empty() || grant.server == "*" {
         return fail("must name one server; a wildcard never covers it".into());
     }
     if let Some(servers) = servers {
