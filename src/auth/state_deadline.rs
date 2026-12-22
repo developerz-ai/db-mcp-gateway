@@ -17,9 +17,12 @@ const STEP_DEADLINE: Duration = Duration::from_secs(4);
 /// connections, so a slow sweep gives its own back and the next run tries again.
 const SWEEP_DEADLINE: Duration = Duration::from_secs(15);
 /// How long to go on asking what became of a COMMIT that was not answered.
-/// `/token` has taken four steps by then, and the router answers a bare `504`
-/// at 60 s.
-pub(super) const SETTLE_DEADLINE: Duration = Duration::from_secs(40);
+pub(super) const SETTLE_DEADLINE: Duration = Duration::from_secs(35);
+/// The longest `/token` can wait for the state DB: reading the code, promoting
+/// the client, writing the grant, its COMMIT, and what became of that.
+/// `transport::bounds` does not build unless the route allows for it.
+pub(crate) const REDEMPTION_BUDGET: Duration =
+    Duration::from_secs(4 * STEP_DEADLINE.as_secs() + SETTLE_DEADLINE.as_secs());
 
 /// Run one step a client is waiting on. Nothing in `step` says whether a write
 /// it had already sent took effect, as with any lost reply.
@@ -72,11 +75,5 @@ mod tests {
     #[test]
     fn the_steps_around_the_idp_leave_the_callback_time_to_answer() {
         assert!(2 * STEP_DEADLINE < Duration::from_secs(10));
-    }
-
-    /// Reading the code, promoting the client, writing the grant, its COMMIT.
-    #[test]
-    fn a_redemption_learns_its_outcome_before_the_router_gives_up() {
-        assert!(4 * STEP_DEADLINE + SETTLE_DEADLINE < Duration::from_secs(60));
     }
 }

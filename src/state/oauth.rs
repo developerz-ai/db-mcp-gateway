@@ -17,6 +17,7 @@ use uuid::Uuid;
 mod auth_codes;
 mod clients;
 mod login_flows;
+mod start;
 
 pub use auth_codes::{
     AuthCodeRow, NewAuthCode, delete_expired_auth_codes, insert_auth_code_capped, take_auth_code,
@@ -29,6 +30,7 @@ pub use login_flows::{
     ConsentCaps, ConsentRow, NewConsent, delete_expired_login_flows, insert_consent, insert_flow,
     take_consent, take_flow,
 };
+pub(crate) use start::{begin, connection};
 
 /// A refresh-token row to upsert. `token_hash` is the SHA-256 of the bearer
 /// value — the raw token never reaches the DB.

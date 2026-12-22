@@ -91,7 +91,12 @@ pub enum GuardError {
     /// A write inside a query, by its keyword.
     WriteInReadPath(Placed<&'static str>),
     SelectInto,
+    /// Of a read, which the explain tool may run.
     ExplainAnalyze,
+    /// Of a data write, which nothing may run to see its plan.
+    ExplainAnalyzeWrite,
+    /// A `SHOW` to be explained.
+    ExplainShow,
     UnicodeEscapedIdentifier(Option<SqlLocation>),
     /// Text two lexers read differently, by the way to write it plainly.
     AmbiguousTokens(Placed<&'static str>),

@@ -31,6 +31,7 @@ pub(super) async fn commit_pair(
     minted: &Minted,
     revoked: &[SessionId],
 ) -> Result<(), AuthError> {
+    sessions.committing(revoked).await;
     if let Err(unanswered) = bounded(tx.commit()).await {
         let look = tokio::time::timeout(SETTLE_DEADLINE, landed(pool, minted));
         let landed = look.await.unwrap_or_else(|_| {
@@ -54,7 +55,7 @@ async fn landed(pool: &PgPool, minted: &Minted) -> bool {
     let token_hash = hash_secret(&minted.refresh_token);
     loop {
         let look = bounded(async {
-            let mut tx = pool.begin().await?;
+            let mut tx = db::begin(pool).await?;
             ping(&mut tx).await?;
             db::lock_subject(&mut *tx, &minted.session.user_sub).await?;
             db::live_chain(&mut *tx, &token_hash).await

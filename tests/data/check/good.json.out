@@ -1,0 +1,23 @@
+{
+  "gateway_version": "<version>",
+  "git_sha": "unknown",
+  "config": "tests/data/check/good.yaml",
+  "valid": true,
+  "secrets_resolved": false,
+  "errors": [],
+  "warnings": [],
+  "secret_refs": [
+    {
+      "used_by": "servers[prod].databases[app].password",
+      "env": "CHECK_APP_RO_PASSWORD"
+    },
+    {
+      "used_by": "servers[prod].databases[app].write_password",
+      "file": "/nonexistent/check-fixture/app-rw"
+    },
+    {
+      "used_by": "servers[cache].databases[0].password",
+      "env": "CHECK_CACHE_PASSWORD"
+    }
+  ]
+}

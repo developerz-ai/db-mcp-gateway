@@ -54,7 +54,7 @@ impl RefreshTokens {
         };
         let session = new_session(&identity, session_ttl, None);
         let write = async {
-            let mut tx = pool.begin().await?;
+            let mut tx = db::begin(pool).await?;
             db::lock_subject(&mut *tx, &identity.sub).await?;
             self.write_fresh_chain(&mut tx, &identity, &refresh_token, &session)
                 .await?;
@@ -100,7 +100,7 @@ impl RefreshTokens {
         let identity = &code.identity;
         let session = new_session(identity, session_ttl, None);
         let write = async {
-            let mut tx = pool.begin().await?;
+            let mut tx = db::begin(pool).await?;
             db::lock_subject(&mut *tx, &identity.sub).await?;
             if db::take_auth_code(&mut *tx, code.hash()).await?.is_none() {
                 return Ok(None);
@@ -140,7 +140,7 @@ impl RefreshTokens {
             }
             return Ok(true);
         };
-        bounded(async { Self::revoke_in(sessions, pool.begin().await?, presented).await }).await
+        bounded(async { Self::revoke_in(sessions, db::begin(pool).await?, presented).await }).await
     }
 
     /// Logout: revoke every session of `sub` and drop every refresh chain, in
@@ -156,17 +156,15 @@ impl RefreshTokens {
             self.purge_for_sub(sub).await;
             return Ok(revoked);
         };
-        let revoked = bounded(async {
-            let mut tx = pool.begin().await?;
+        bounded(async {
+            let mut tx = db::begin(pool).await?;
             db::lock_subject(&mut *tx, sub).await?;
             let revoked = SessionStore::revoke_all_for_sub_in(&mut tx, sub).await?;
             db::delete_refresh_tokens_for_sub(&mut *tx, sub).await?;
-            tx.commit().await?;
-            Ok::<_, AuthError>(revoked)
+            sessions.commit_revoke(tx, &revoked).await?;
+            Ok(revoked.len())
         })
-        .await?;
-        sessions.committed(None, &revoked).await;
-        Ok(revoked.len())
+        .await
     }
 
     /// The memory backend's mint (tests only): no transaction to lose.

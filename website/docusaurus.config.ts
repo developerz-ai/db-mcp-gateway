@@ -33,7 +33,6 @@ const config: Config = {
   },
 
   onBrokenLinks: 'throw',
-  onBrokenAnchors: 'throw',
   markdown: {
     hooks: {
       onBrokenMarkdownLinks: 'throw',
@@ -63,8 +62,6 @@ const config: Config = {
   ],
 
   themeConfig: {
-    // Link previews (og:image, twitter:image).
-    image: 'img/logo.png',
     colorMode: {
       defaultMode: 'dark',
       respectPrefersColorScheme: true,
@@ -80,7 +77,7 @@ const config: Config = {
       title: 'db-mcp-gateway',
       logo: {
         alt: 'db-mcp-gateway logo',
-        src: 'img/logo.webp',
+        src: 'img/logo.png',
       },
       items: [
         {

@@ -5,7 +5,7 @@ use metrics::counter;
 use sqlx::PgPool;
 
 use crate::audit::drain::DetachedTasks;
-use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
+use crate::audit::intent::{ACCESS_NOT_KNOWN, WRITE_MAY_HAVE_COMMITTED};
 use crate::audit::stream::StreamSinks;
 use crate::audit::{self, AuditRow, OutcomeCode};
 use crate::exec::Access;
@@ -151,35 +151,28 @@ impl Drop for CancelledAuditGuard {
 /// A dispatch dropped mid-work may have been dropped mid-commit. The work
 /// that knew its access is gone, so ask the intent it committed.
 async fn note_write_access(pool: &PgPool, row: &mut AuditRow) {
+    let Some(note) = access_note(pool, &row.request_id).await else {
+        return;
+    };
     let message = row.error_message.as_deref().unwrap_or(DISCONNECTED);
-    row.error_message = Some(flag_if_write(pool, &row.request_id, message).await);
+    row.error_message = Some(format!("{message} ({note})"));
 }
 
-/// `message`, flagged as possibly committed when the intent of `request_id`
-/// recorded write access — for work that ended without saying how far it
-/// got.
-async fn flag_if_write(pool: &PgPool, request_id: &str, message: &str) -> String {
-    if intent_wrote(pool, request_id).await {
-        format!("{message} ({WRITE_MAY_HAVE_COMMITTED})")
-    } else {
-        message.to_string()
-    }
-}
-
-/// Whether the intent of `request_id` recorded write access. A failed
-/// lookup answers `false`; the row is still written, without the access.
-pub(super) async fn intent_wrote(pool: &PgPool, request_id: &str) -> bool {
+/// What the row of a call that ended without saying how far it got must say
+/// about its access. Nothing for a read, or a call that never reached its
+/// target.
+pub(super) async fn access_note(pool: &PgPool, request_id: &str) -> Option<&'static str> {
     match audit::intent::access_of(pool, request_id).await {
-        Ok(Some(Access::ReadWrite)) => true,
-        Ok(Some(Access::ReadOnly) | None) => false,
+        Ok(Some(Access::ReadWrite)) => Some(WRITE_MAY_HAVE_COMMITTED),
+        Ok(Some(Access::ReadOnly) | None) => None,
         Err(err) => {
             tracing::warn!(
                 %err,
                 class = %err.class(),
                 request_id,
-                "intent access lookup failed; row carries no access"
+                "intent access lookup failed; the row says so"
             );
-            false
+            Some(ACCESS_NOT_KNOWN)
         }
     }
 }

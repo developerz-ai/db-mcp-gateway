@@ -12,7 +12,7 @@ use crate::config::secret::SecretError;
 
 /// Appended to `invalid configuration`; empty when nothing safe is known.
 pub(super) fn parse_detail(error: &Error) -> String {
-    match error.without_snippet() {
+    match innermost(error) {
         Error::SerdeUnknownVariant { expected, .. } => unknown("value", expected),
         Error::SerdeUnknownField { expected, .. } => unknown("key", expected),
         Error::SerdeMissingField { field, .. } => format!(" (`{field}` is required here)"),
@@ -25,6 +25,17 @@ pub(super) fn parse_detail(error: &Error) -> String {
         Error::Message { msg, .. } => our_message(msg),
         _ => String::new(),
     }
+}
+
+/// The error of the value itself: one read through an alias (`*name`) comes
+/// wrapped in where the alias and its anchor stand.
+fn innermost(mut error: &Error) -> &Error {
+    while let Error::AliasError { error: inner, .. } | Error::WithSnippet { error: inner, .. } =
+        error
+    {
+        error = inner;
+    }
+    error
 }
 
 /// A refusal the schema worded itself. Matched whole against ours, and ours is

@@ -20,12 +20,13 @@ use db_mcp_gateway::audit::{self, AuditRow, CallIntent, OutcomeCode};
 use db_mcp_gateway::exec::Access;
 use db_mcp_gateway::state;
 use db_mcp_gateway::state::permissions::pg::notify::{self, Liveness};
-use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
-use tokio::time::timeout;
+use sqlx::{Connection, PgConnection, PgPool};
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 const ONE: NonZeroU32 = NonZeroU32::new(1).expect("1 is non-zero");
+const TWO: NonZeroU32 = NonZeroU32::new(2).expect("2 is non-zero");
 
 fn user() -> String {
     format!("stall-{}", Uuid::new_v4().simple())
@@ -199,10 +200,88 @@ async fn a_connection_that_died_in_use_gives_its_slot_back() {
     proxy.drop_silently();
     drop(in_use);
 
-    timeout(Duration::from_secs(4), pool.acquire())
+    let acquired = pool.acquire().await;
+    acquired.expect("a new connection takes the slot before the caller's wait is over");
+}
+
+/// While an index on `audit_calls` is built, every audit write waits for its
+/// lock. The gateway gives a try up; the backend behind it has to end as well,
+/// or each try leaves one behind, beyond what the pool may have.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn audit_writes_that_wait_for_a_lock_leave_no_backend_behind() {
+    let scratch = ScratchDatabase::create().await;
+    let pool = state::connect(&scratch.url, TWO).await.expect("migrates");
+    let mut direct = PgConnection::connect(&scratch.url).await.unwrap();
+    let mut building = PgConnection::connect(&scratch.url).await.unwrap();
+    sqlx::raw_sql("BEGIN; LOCK TABLE audit_calls, audit_call_intents IN SHARE MODE")
+        .execute(&mut building)
         .await
-        .expect("the slot is free well before a caller's acquire timeout")
-        .expect("a new connection takes it");
+        .unwrap();
+    let (logs, _guard) = capture_logs();
+
+    let request_id = Uuid::new_v4();
+    let writes = tokio::spawn({
+        let (pool, row) = (pool.clone(), completion(request_id, "stall-lock"));
+        async move {
+            let intent = intent(request_id, "stall-lock");
+            tokio::join!(
+                audit::intent::record(&pool, &intent),
+                audit::log(&pool, &row)
+            )
+        }
+    });
+    eventually("both writes try again", || async {
+        logs.contains("did not serve a call") && logs.contains("audit intent write failed")
+    })
+    .await;
+    for _ in 0..10 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&mut direct)
+        .await
+        .unwrap();
+        assert!(waiting <= i64::from(TWO.get()), "{waiting} for a pool of 2");
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    building.close().await.unwrap();
+    let (intent, completion) = writes.await.expect("no panic");
+    intent.expect("the intent commits once the lock is free");
+    completion.expect("and so does the completion");
+    direct.close().await.unwrap();
+    pool.close().await;
+    scratch.drop_database().await;
+}
+
+/// A disconnected write's row says whether it may have committed, which its
+/// intent knows. The pooled connections have died without a word. The lookup
+/// gives the one it met up like an audit write does, with most of its 15 s
+/// left for a new one.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn the_lookup_of_an_intents_access_replaces_silent_connections() {
+    let (proxy, direct) = (StallProxy::start().await, state_pool().await);
+    let request_id = Uuid::new_v4();
+    let user = user();
+    audit::intent::record(&direct, &intent(request_id, &user))
+        .await
+        .expect("intent commits");
+    let pool = state::connect(&proxy.url(&state_db_url()), TWO)
+        .await
+        .expect("connects through the proxy");
+    drop((pool.acquire().await.unwrap(), pool.acquire().await.unwrap()));
+    eventually("both are idle", || async { pool.num_idle() == 2 }).await;
+
+    proxy.drop_silently();
+    let request_id = request_id.to_string();
+    let access = audit::intent::access_of(&pool, &request_id);
+    let access = timeout(Duration::from_secs(10), access)
+        .await
+        .expect("one silent connection takes 5 s of the lookup's time");
+    assert_eq!(access.expect("answered"), Some(Access::ReadOnly));
 }
 
 /// A sweep that finds no connection within the pool's acquire timeout tries

@@ -3,7 +3,7 @@
 //! can hold the list against what the deployment mounts, and see a missing
 //! one before a pod does.
 
-use db_mcp_gateway::config::{ConfigFile, Password};
+use db_mcp_gateway::config::{ConfigFile, Password, shown};
 use serde::Serialize;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -27,8 +27,8 @@ pub(super) fn collect(config: &ConfigFile) -> Vec<SecretRef> {
     let mut refs = Vec::new();
     let mut add = |used_by: String, password: &Password| {
         let source = match password {
-            Password::EnvVar(name) => Source::Env(name.clone()),
-            Password::File(path) => Source::File(path.display().to_string()),
+            Password::EnvVar(name) => Source::Env(shown(name).to_owned()),
+            Password::File(path) => Source::File(shown(&path.to_string_lossy()).to_owned()),
             Password::Literal(_) | Password::SecretBackend { .. } => return,
         };
         refs.push(SecretRef { used_by, source });
@@ -48,12 +48,10 @@ pub(super) fn collect(config: &ConfigFile) -> Vec<SecretRef> {
             );
         }
     }
-    for account in &config.service_accounts {
+    for (at, account) in config.service_accounts.iter().enumerate() {
+        let label = account.label(at);
         for (index, token) in account.tokens.iter().enumerate() {
-            add(
-                format!("service_accounts[{}].tokens[{index}]", account.name),
-                token,
-            );
+            add(format!("service_accounts[{label}].tokens[{index}]"), token);
         }
     }
     refs

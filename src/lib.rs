@@ -10,6 +10,7 @@ pub mod authz;
 pub mod config;
 pub mod exec;
 pub mod mcp;
+mod pg_error;
 pub mod scrub;
 pub mod state;
 pub mod tools;

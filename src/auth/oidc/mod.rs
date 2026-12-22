@@ -211,7 +211,10 @@ impl OidcClient {
             return Ok(doc);
         }
         let doc = refetch
-            .run(discovery::fetch(&self.http, &self.issuer))
+            .run(
+                DEFAULT_IDP_TIMEOUT,
+                discovery::fetch(&self.http, &self.issuer),
+            )
             .await?;
         *self.discovery.write().await = Some((doc.clone(), Instant::now()));
         Ok(doc)

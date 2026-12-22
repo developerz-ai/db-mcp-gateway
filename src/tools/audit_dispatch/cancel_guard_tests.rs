@@ -166,6 +166,19 @@ async fn closed_pool() -> PgPool {
     pool
 }
 
+/// Silence about the access says that nothing was written. A guard that could
+/// not ask says that instead.
+#[tokio::test]
+async fn an_access_that_could_not_be_read_is_not_passed_over() {
+    let mut row = row();
+    row.error_message = Some(DISCONNECTED.to_string());
+    note_write_access(&closed_pool().await, &mut row).await;
+    assert_eq!(
+        row.error_message,
+        Some(format!("{DISCONNECTED} ({ACCESS_NOT_KNOWN})"))
+    );
+}
+
 /// A failed fallback write holds `audit_failure_recent{kind="fallback"}`.
 /// Nothing else in this binary marks it.
 #[tokio::test]

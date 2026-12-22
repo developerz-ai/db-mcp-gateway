@@ -6,8 +6,11 @@
 #   bin/dev up           start the default services (state-db, target-db, target-mongo,
 #                        target-redis, target-dragonfly, permissions-mysql) and wait for health;
 #                        the profiles `yugabyte` (target-yugabyte) and `idp` (dex) stay off
-#   bin/dev down        stop and remove containers
+#   bin/dev down         stop and remove containers; named volumes, the databases', stay
 #   bin/dev reset        down + remove volumes (fresh DBs)
+#   bin/dev clean [--all]  give back the disk that builds hold: snapshot slots
+#                        nobody used for an hour (--all: every one not running),
+#                        and the gateway's own builds in target/debug
 #   bin/dev logs [svc]   follow logs
 #   bin/dev psql state   psql into state-db
 #   bin/dev psql target  psql into target-db
@@ -46,8 +49,16 @@ COMPOSE=(docker compose -f "${DBMCP_COMPOSE_FILE:-docker-compose.dev.yml}")
 
 case "${1:-up}" in
   up)    "${COMPOSE[@]}" up -d --wait ;;
-  down)  "${COMPOSE[@]}" down ;;
+  # `down` alone leaves the volumes without a name behind, a set for each `up`
+  # that no later one finds again; `rm --volumes` takes those and no named one.
+  down)  "${COMPOSE[@]}" rm --stop --force --volumes && "${COMPOSE[@]}" down ;;
   reset) "${COMPOSE[@]}" down -v ;;
+  clean)
+    shift
+    # shellcheck source=bin/lib/disk.sh
+    . bin/lib/disk.sh
+    disk_clean "$@"
+    ;;
   # "$@" not "${@:-}": with no service argument the latter expands to a single
   # empty string, so bare `bin/dev logs` ran `logs -f ""` → "no such service".
   logs)  shift; "${COMPOSE[@]}" logs -f "$@" ;;
@@ -90,5 +101,5 @@ case "${1:-up}" in
       -p"${PERMISSIONS_MYSQL_PASSWORD:-permissions-dev-only}" \
       "${PERMISSIONS_MYSQL_DB:-permissions}"
     ;;
-  *) echo "usage: bin/dev {status [path...]|up|down|reset|logs [svc]|ps|psql state|psql target|ysqlsh|mongosh|mysql}" >&2; exit 2 ;;
+  *) echo "usage: bin/dev {status [path...]|up|down|reset|clean [--all]|logs [svc]|ps|psql state|psql target|ysqlsh|mongosh|mysql}" >&2; exit 2 ;;
 esac

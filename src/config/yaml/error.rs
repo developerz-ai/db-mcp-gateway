@@ -48,7 +48,8 @@ pub enum ConfigFileError {
     /// config read from a file has a position to give.
     #[error("{position}: {error}")]
     At {
-        /// `path:line:column`.
+        /// `path:line:column`, then the entry where the message may have to
+        /// hold its name back ([`super::faults::Place::entry`]).
         position: String,
         error: Box<ConfigFileError>,
     },

@@ -225,3 +225,29 @@ async fn a_waiter_takes_a_read_started_after_it_arrived() {
         Cached::Miss
     ));
 }
+
+/// A revoke whose COMMIT has been sent: whatever a lookup reads meanwhile may
+/// be overtaken by it, so nothing is served from memory until it is settled.
+#[tokio::test]
+async fn a_doubted_session_is_never_served_or_cached() {
+    let cache = cache(3600, 16);
+    let id = identity();
+    let sid = id.session_id;
+    let (now, read_at) = (Utc::now(), Instant::now());
+    cache.insert(id.clone(), expires_in(3600), read_at).await;
+    assert!(matches!(cache.get(sid, now).await, Cached::Live(_)));
+
+    cache.doubt(&[sid]).await;
+    assert!(matches!(cache.get(sid, now).await, Cached::Miss));
+    cache.insert(id, expires_in(3600), Instant::now()).await;
+    assert!(matches!(cache.get(sid, now).await, Cached::Miss));
+    cache.sweep().await;
+    assert_eq!(cache.len().await, 1, "the doubt outlives a sweep");
+
+    cache.tombstone(sid, Inactive::Revoked).await;
+    cache.doubt(&[sid]).await;
+    assert!(
+        matches!(cache.get(sid, now).await, Cached::Gone(Inactive::Revoked)),
+        "what is settled stays settled"
+    );
+}

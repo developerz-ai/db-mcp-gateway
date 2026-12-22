@@ -155,7 +155,7 @@ async fn state_db_answers(pool: &PgPool) -> bool {
 
 /// Ask on a connection taken without queueing behind request traffic. A pool
 /// at its size limit with none idle is busy serving queries, or still waiting
-/// for every one of them to open: only a connection of the probe's own tells.
+/// for every one of them to open: a connection of the probe's own tells.
 async fn ping_state_db(pool: &PgPool) -> Result<(), sqlx::Error> {
     if let Some(mut idle) = pool.try_acquire() {
         let answer = tokio::time::timeout(ANSWER_WITHIN, crate::state::ping(&mut idle)).await;
@@ -168,14 +168,14 @@ async fn ping_state_db(pool: &PgPool) -> Result<(), sqlx::Error> {
         drop(idle.detach());
     }
     if pool.size() >= pool.options().get_max_connections() {
-        let mut own = match pool.connect_options().connect().await {
-            // No room for one more: it is up, and serves the ones it has.
-            Err(sqlx::Error::Database(full)) if full.code().as_deref() == Some("53300") => {
-                return Ok(());
-            }
-            opened => opened?,
-        };
-        return crate::state::ping(&mut own).await;
+        match pool.connect_options().connect().await {
+            Ok(mut own) => return crate::state::ping(&mut own).await,
+            // No room for one more. The server is up, but the pool may be
+            // refused just the same: only a connection it has tells, and a
+            // pool that serves queries has one free again in moments.
+            Err(sqlx::Error::Database(full)) if full.code().as_deref() == Some("53300") => {}
+            Err(err) => return Err(err),
+        }
     }
     let mut fresh = pool.acquire().await?;
     crate::state::ping(&mut fresh).await

@@ -6,7 +6,7 @@ use jsonwebtoken::Validation;
 use super::helpers::claim_is_true;
 use super::jwks::{self, JwksCache, Probe};
 use super::refetch::Refetch;
-use super::{OidcClient, VerifiedIdentity, discovery::get_json, groups};
+use super::{DEFAULT_IDP_TIMEOUT, OidcClient, VerifiedIdentity, discovery::get_json, groups};
 use crate::auth::errors::AuthError;
 use crate::auth::session::is_service_subject;
 
@@ -90,7 +90,7 @@ impl OidcClient {
             return Ok(key);
         }
         let jwks = refetch
-            .run(async {
+            .run(DEFAULT_IDP_TIMEOUT, async {
                 let discovery = self.discover().await?;
                 get_json(&self.http, &discovery.jwks_uri).await
             })

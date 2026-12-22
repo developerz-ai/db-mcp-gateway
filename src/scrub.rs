@@ -3,17 +3,18 @@
 //! the binary). Built once per process by [`shared`]; the boot calls it first
 //! and refuses to start when it cannot be built.
 
-mod benign;
 mod patterns;
 #[cfg(test)]
 mod tests;
 
 use std::sync::LazyLock;
 
+use base64::Engine as _;
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 
-use benign::Benign;
 use patterns::SENSITIVE_JSON_KEYS;
 
 /// Sentinel substituted for every detected secret.
@@ -38,29 +39,9 @@ pub struct ScrubberError {
 /// branch on at send time.
 #[derive(Debug)]
 pub struct Scrubber {
+    basic: Regex,
     /// Applied in order; each replaces only the secret portion of its match.
-    passes: Vec<Pass>,
-}
-
-#[derive(Debug)]
-struct Pass {
-    pattern: Regex,
-    replacement: String,
-    benign: Benign,
-}
-
-impl Pass {
-    fn apply(&self, text: &str) -> String {
-        let masked = self.pattern.replace_all(text, |found: &Captures<'_>| {
-            if (self.benign)(text, found) {
-                return found[0].to_owned();
-            }
-            let mut masked = String::new();
-            found.expand(&self.replacement, &mut masked);
-            masked
-        });
-        masked.into_owned()
-    }
+    passes: Vec<(Regex, String)>,
 }
 
 impl Scrubber {
@@ -70,82 +51,59 @@ impl Scrubber {
     /// dependency defect, surfaced at boot, which calls [`shared`] first.
     pub fn new() -> Result<Self, ScrubberError> {
         let whole = REDACTED;
-        let after_1 = &format!("${{1}}{REDACTED}");
+        // Of the groups before the secret only those that matched are there.
         let after_key = &format!("${{1}}${{2}}${{3}}{REDACTED}");
         let userinfo = &format!("${{1}}{REDACTED}@");
-        let bare = &format!("${{1}}{REDACTED}@${{3}}");
         let env = &format!("${{1}}={REDACTED}");
         // Self-identifying tokens go first so they are caught wherever they
         // sit; then URL userinfo, so `dsn: postgres://u:p@h` loses `u:p` even
         // though `dsn:` also matches a later pass; then the env-name
         // allowlist (whole value); then secrets named by a keyword.
-        let passes: [(&'static str, &str, &str, Benign); 15] = [
-            ("BASIC", patterns::BASIC, after_1, benign::basic_word),
-            ("PEM_KEY", patterns::PEM_KEY, whole, benign::never),
-            (
-                "SERVICE_TOKEN",
-                patterns::SERVICE_TOKEN,
-                whole,
-                benign::never,
-            ),
-            ("JWT", patterns::JWT, whole, benign::never),
-            ("BEARER", patterns::BEARER, after_1, benign::never),
-            (
-                "URL_CREDS",
-                patterns::URL_CREDS,
-                userinfo,
-                benign::port_and_query,
-            ),
-            (
-                "ENCODED_URL_CREDS",
-                patterns::ENCODED_URL_CREDS,
-                userinfo,
-                benign::never,
-            ),
-            (
-                "SQL_PASSWORD",
-                patterns::SQL_PASSWORD,
-                after_1,
-                benign::never,
-            ),
-            ("SENSITIVE_KEY", patterns::SENSITIVE_KEY, env, benign::never),
-            (
-                "AUTHORIZATION",
-                patterns::AUTHORIZATION,
-                after_key,
-                benign::never,
-            ),
-            ("COOKIE", patterns::COOKIE, after_key, benign::never),
-            ("SECRET", patterns::SECRET, after_key, benign::never),
-            ("FLAG", patterns::FLAG, after_1, benign::prose),
-            ("REDIS_AUTH", patterns::REDIS_AUTH, after_1, benign::prose),
-            (
-                "BARE_CREDS",
-                patterns::BARE_CREDS,
-                bare,
-                benign::name_at_domain,
-            ),
+        let passes = [
+            ("PEM_KEY", patterns::PEM_KEY, whole),
+            ("SERVICE_TOKEN", patterns::SERVICE_TOKEN, whole),
+            ("JWT", patterns::JWT, whole),
+            ("BEARER", patterns::BEARER, after_key),
+            ("URL_CREDS", patterns::URL_CREDS, userinfo),
+            ("ENCODED_URL_CREDS", patterns::ENCODED_URL_CREDS, userinfo),
+            ("SQL_PASSWORD", patterns::SQL_PASSWORD, after_key),
+            ("SENSITIVE_KEY", patterns::SENSITIVE_KEY, env),
+            ("AUTHORIZATION", patterns::AUTHORIZATION, after_key),
+            ("COOKIE", patterns::COOKIE, after_key),
+            ("SECRET", patterns::SECRET, after_key),
+            ("FLAG", patterns::FLAG, after_key),
+            ("REDIS_AUTH", patterns::REDIS_AUTH, after_key),
+            ("BARE_CREDS", patterns::BARE_CREDS, userinfo),
         ];
         let compiled = passes
             .into_iter()
-            .map(|(name, pattern, replacement, benign)| {
-                Ok(Pass {
-                    pattern: compile(name, pattern)?,
-                    replacement: replacement.to_owned(),
-                    benign,
-                })
-            });
+            .map(|(name, pattern, replacement)| {
+                Ok((compile(name, pattern)?, replacement.to_owned()))
+            })
+            .collect::<Result<_, ScrubberError>>()?;
         Ok(Self {
-            passes: compiled.collect::<Result<_, ScrubberError>>()?,
+            basic: compile("BASIC", patterns::BASIC)?,
+            passes: compiled,
         })
     }
 
     /// Redact credentials in `s`. Text that matches nothing comes back
     /// byte-identical.
     pub fn scrub_str(&self, s: &str) -> String {
+        let basic = self.basic.replace_all(s, |found: &Captures<'_>| {
+            if is_basic_credential(&found[2]) {
+                format!("{}{REDACTED}", &found[1])
+            } else {
+                found[0].to_owned()
+            }
+        });
         self.passes
             .iter()
-            .fold(s.to_owned(), |text, pass| pass.apply(&text))
+            .fold(basic.into_owned(), |text, (pattern, replacement)| {
+                pattern
+                    .replace_all(&text, replacement.as_str())
+                    .into_owned()
+            })
     }
 
     /// Redact a JSON tree: the whole value under a sensitive key, every other
@@ -184,6 +142,29 @@ fn is_sensitive_key(key: &str) -> bool {
         || SENSITIVE_JSON_KEYS
             .iter()
             .any(|needle| normalized.contains(needle))
+}
+
+/// Whether `encoded` is the `user:password` of HTTP Basic auth, and not the
+/// second word of "basic authentication": in either base64 alphabet, padded or
+/// not, and also when a log line cut it short.
+fn is_basic_credential(encoded: &str) -> bool {
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let mut standard = encoded
+        .trim_end_matches('=')
+        .replace('-', "+")
+        .replace('_', "/");
+    // One leftover digit encodes no byte: the rest still decodes without it.
+    if standard.len() % 4 == 1 {
+        standard.pop();
+    }
+    LENIENT
+        .decode(standard)
+        .is_ok_and(|credential| credential.contains(&b':'))
 }
 
 /// Replace every string and number beneath `value` with the sentinel. The

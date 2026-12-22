@@ -22,25 +22,13 @@
 
 把数据库 URL 交给 agent，这个凭据就会出现在笔记本电脑上、配置文件里、shell 历史里，以及 agent 随手回显出来的任何地方。要轮换它，就得先把每一份副本都找出来。而且它跑的每一条查询，都记不到任何人名下。
 
-**db-mcp-gateway 替你保管凭据。** 它是一个自托管的 MCP server，团队部署一次即可。开发者只要把 agent 指向一个 URL。网关通过你们现有的 SSO 验证人，通过服务令牌验证无人值守的 agent，按经过 pull request 评审的权限逐条检查查询，并在返回任何结果之前，先提交一条只追加（append-only）的审计记录。
+**db-mcp-gateway 替你保管凭据。** 它是一个自托管的 MCP server，团队部署一次即可。开发者只要把 agent 指向一个 URL。网关通过你们现有的 SSO 验证用户，或通过服务令牌验证服务账号，按经过 pull request 评审的权限逐条检查查询，并在返回任何结果之前，先提交一条只追加（append-only）的审计记录。
 
 ## 拒绝本身就是产品
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/denial-demo.gif" alt="真实运行的网关：query_read 组里的 service:demo-bot 读取 customers，随后同一账号的 INSERT 被判为 forbidden_sql 并拒绝；两次调用都在响应返回之前写入了 audit_calls 记录。" width="720">
 </p>
-
-## 试用
-
-只需要 Docker。下面的命令会启动一个网关和一个小型演示商店数据库，只监听 `127.0.0.1`：
-
-```bash
-git clone https://github.com/developerz-ai/db-mcp-gateway && cd db-mcp-gateway/examples/demo
-docker compose up -d --wait
-docker compose run --rm ready   # 打印可直接粘贴的 `claude mcp add` 命令
-```
-
-然后让 Claude 查询最近的 5 个订单。[快速上手](website/docs/deployment/quickstart.md#run-it-locally)里有用 `curl` 完成同样操作的方法、它留下的审计记录、浏览器登录，以及如何接入你自己的数据库。
 
 ## 安装
 
@@ -50,7 +38,7 @@ docker compose run --rm ready   # 打印可直接粘贴的 `claude mcp add` 命�
 docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.9.1
 ```
 
-镜像公开发布在 GHCR，拉取无需认证。支持多架构（`linux/amd64`、`linux/arm64`）；发布的就是 CI 构建并测试过的那个镜像，并用 cosign 签名。`:latest` 始终指向最新版本；生产环境请固定版本号。兼容性策略见 [`website/docs/deployment/releasing.md`](website/docs/deployment/releasing.md)，部署见 [`website/docs/deployment/quickstart.md`](website/docs/deployment/quickstart.md)。
+镜像公开发布在 GHCR，拉取无需认证。支持多架构（`linux/amd64`、`linux/arm64`），从 `v*` git tag 可复现地构建。`:latest` 始终指向最新版本；生产环境请固定版本号。兼容性策略见 [`website/docs/deployment/releasing.md`](website/docs/deployment/releasing.md)，部署见 [`website/docs/deployment/quickstart.md`](website/docs/deployment/quickstart.md)。
 
 客户端的配置就这么一步：
 
@@ -83,7 +71,7 @@ claude mcp add --transport http db-gateway --scope project https://db.internal.a
 
 `server.kind` 设为 `mysql` 或 `mssql` 时，网关会直接拒绝启动，而不是正常启动后让每条查询都失败。这样配置写错在部署时就能发现，不用等用户撞上。MySQL 和 MSSQL 的查询适配器已列入路线图。写入（`query_write`）只在 Postgres 协议的目标上提供；Mongo 和 Redis 无论授权如何都保持只读，Redis 的 key 范围限制由 ACL 用户负责（[multi-db](website/docs/usage/multi-db.md)）。
 
-**性能：** 实测数据和测试工具（harness，可在自己的硬件上重复测量）见 [website/docs/benchmarks.md](website/docs/benchmarks.md)，原始运行记录在 [`benchmarks/results/`](benchmarks/results/) 下。
+**性能：** 实测数据发布在 [website/docs/benchmarks.md](website/docs/benchmarks.md)，原始运行记录提交在 [`benchmarks/results/`](benchmarks/results/) 下，另外附带测试工具（harness），你可以在自己的硬件上[亲自测量](website/docs/benchmarks.md)。
 
 ---
 
@@ -94,7 +82,7 @@ claude mcp add --transport http db-gateway --scope project https://db.internal.a
 - **默认只读，写入按授权单独开启**：每个数据库使用最小权限的角色；`query_write` 授权允许写数据（INSERT/UPDATE/DELETE），但从不允许改 schema。语句超时和行数上限在数据库层*和*网关层同时生效。
 - **权限写在 YAML 里**：按 组 × 服务器 × 数据库 × 操作 配置，每条授权可以带约束（`require_reason`、`row_limit`、`statement_timeout_ms`）。表和 schema 级别的范围限制由目标库的角色负责，不归授权管。权限通过 PR 评审，git 本身就提供完整的变更历史。
 - **同步审计日志**：记录身份、SQL、提供的理由、行数、耗时和结果。审计写入在响应发出*之前*提交；写入失败，请求就失败。日志保存在网关的 Postgres 里，TTL 可配置，每小时清理一次；也可以选配 `stdout`/`syslog` 流式输出，接入现有的日志管道或 SIEM。归档到对象存储和 OTLP 流式输出属于[路线图第 4 阶段](website/docs/initial-idea/11-roadmap.md)，尚未发布。
-- **部署很朴素**：`docker pull`、一个 YAML 文件，再加一个存放网关自身状态的 Postgres。agent 查询的数据库就是你们现有的数据库。不需要额外运维 agent 运行时、查询构建器或凭据保险库。
+- **部署很朴素**：`docker pull`、一个 YAML 文件，再加一个存放网关自身状态的 Postgres。agent 查询的数据库就是你们现有的数据库；[本地快速上手](website/docs/deployment/quickstart.md#run-it-locally)还会顺带起一个用完即弃的目标库，不连任何真实数据也能端到端试用。不需要额外运维 agent 运行时、查询构建器或凭据保险库。
 
 [完整功能文档 →](website/docs/features.md)
 
@@ -138,7 +126,6 @@ claude mcp add --transport http db-gateway --scope project https://db.internal.a
 |---|---|
 | 想了解这是什么 | [`website/docs/initial-idea/01-overview.md`](website/docs/initial-idea/01-overview.md) |
 | 是开发者，所在组织已经部署了它 | [`website/docs/usage/first-query.md`](website/docs/usage/first-query.md)（5 分钟上手）→ [`website/docs/usage/claude-code.md`](website/docs/usage/claude-code.md)（参考） |
-| 运行无人值守的 agent | [`website/docs/usage/headless-agents.md`](website/docs/usage/headless-agents.md)（服务令牌，以及应写进 agent 提示词的规则） |
 | 是负责部署的平台 / SRE | [`website/docs/deployment/quickstart.md`](website/docs/deployment/quickstart.md) → [IdP 指南](website/docs/deployment/idp/okta.md)、[目标库角色](website/docs/deployment/target-roles.md)、[运维](website/docs/deployment/operations.md) |
 | 要把它接入非 Claude 的 MCP 客户端 | [`website/docs/usage/other-agents.md`](website/docs/usage/other-agents.md) |
 | 要发布新版本 | [`website/docs/deployment/releasing.md`](website/docs/deployment/releasing.md) |
@@ -170,7 +157,7 @@ db-mcp-gateway 由 AI 维护：由 [developerz.ai](https://developerz.ai) 负责
 | 收到什么 | 怎么处理 |
 |---|---|
 | issue | 分诊；缺少复现步骤时会要求补充；确认是真 bug 的会修复并发版 |
-| pull request | 由 developerz.ai 的 reviewer 评审，推动到 `gate`（唯一的必需检查，涵盖 `fmt`、`clippy`、`test`、`audit` 和其余 CI 任务）通过，然后合并 |
+| pull request | 经过评审（CodeRabbit 和 developerz.ai 的 reviewer），推动到 `fmt`、`clippy`、`test`、`audit` 全部通过，然后合并 |
 | 涉及安全评审路径（auth、authz、audit、exec、tools、state、secrets）的 pull request | 打上 `security review required` 标签，只有强制的安全审查没有遗留问题时才合并 |
 | Dependabot | 推动到全部通过并合并；每次版本升级都要等上游发布满 14 天（安全更新除外） |
 | 外部人员对 CI、发版或发布自动化的改动 | 拒绝：发布镜像的流水线由项目成员维护 |

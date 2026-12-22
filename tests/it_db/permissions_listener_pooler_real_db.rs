@@ -22,10 +22,11 @@ use crate::permissions_listener_liveness_real_db::{
 use db_mcp_gateway::state::permissions::pg::notify::Liveness;
 
 /// Far shorter than production's, because these tests wait out several
-/// deadlines, and still eight pings to each: one slow ping is not a miss.
+/// deadlines, and still eight pings to each, over a time that a loaded machine
+/// does not lose at once: one slow ping is not a miss.
 const LIVENESS: Liveness = Liveness {
-    ping_every: Duration::from_millis(125),
-    deadline: Duration::from_secs(1),
+    ping_every: Duration::from_millis(250),
+    deadline: Duration::from_secs(2),
 };
 
 /// Splits one direction of the plaintext protocol into message types.

@@ -39,7 +39,8 @@ impl RawConfigFile {
     /// Items convert here rather than in serde: a parse error drops its
     /// message (it could quote the file), these keep it. Every item that does
     /// not convert is a fault of its own, so a mount missing under several
-    /// servers is one abort, not one per boot.
+    /// servers is one abort, not one per boot. The checks across items need all
+    /// of them, so they report in the abort after this one.
     pub(super) fn into_config(self) -> Result<ConfigFile, Faults> {
         let mut faults = Faults::default();
         let servers = convert(self.servers, Place::Server, Server::try_from, &mut faults);

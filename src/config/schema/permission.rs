@@ -5,6 +5,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, de};
 
+use super::super::shown::Name;
 use super::{Action, Constraints, GrantScope};
 
 /// Who a `permissions:` block applies to. YAML names exactly one of `group:`
@@ -32,11 +33,12 @@ impl Subject {
 }
 
 /// `group `ops`` / `user `sub-1`` — the noun boot errors name a block by.
+/// One that looks like a credential is held back ([`Name`]).
 impl fmt::Display for Subject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Group(name) => write!(f, "group `{name}`"),
-            Self::User(name) => write!(f, "user `{name}`"),
+            Self::Group(name) => write!(f, "group {}", Name(name)),
+            Self::User(name) => write!(f, "user {}", Name(name)),
         }
     }
 }
@@ -141,6 +143,20 @@ fn expiry<'de, D: Deserializer<'de>>(de: D) -> Result<Option<DateTime<Utc>>, D::
 }
 
 impl Grant {
+    /// What the grant is on, for an operator: "`prod`/`app`", or "`prod`
+    /// (namespaces `web`, `api`)" for a cluster grant.
+    pub fn target(&self) -> String {
+        let server = Name(&self.server);
+        match &self.scope {
+            None => format!("{server}/{}", Name(&self.database)),
+            Some(GrantScope::ClusterWide) => format!("{server} (cluster wide)"),
+            Some(GrantScope::Namespaces(names)) => {
+                let names: Vec<String> = names.iter().map(|ns| Name(ns).to_string()).collect();
+                format!("{server} (namespaces {})", names.join(", "))
+            }
+        }
+    }
+
     /// A non-expiring grant with no `except:` and no profile.
     pub fn new(server: &str, database: &str, action: Action, constraints: Constraints) -> Self {
         Self {

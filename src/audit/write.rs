@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crate::state::stall::{insist, is_connection_lost};
+use crate::state::stall::{insist, is_connection_lost, is_lock_not_available};
 
 use super::{AUDIT_WRITE_TIMEOUT, AuditError};
 
@@ -13,10 +13,11 @@ const INTENT_TRIES: u32 = 3;
 const INTENT_PAUSE: Duration = Duration::from_millis(100);
 
 /// Run `insert` until the intent is committed. Nothing has run yet and the
-/// caller can send the call again, so only a lost connection is tried again,
-/// and not for long. `insert` must write the same primary key every time: a
-/// try whose answer was lost may have committed, and the next one then finds
-/// its own row there, which is the row this call was asked to write.
+/// caller can send the call again, so only a lost connection, or a lock on the
+/// table that outlasted a try, is tried again, and not for long. `insert` must
+/// write the same primary key every time: a try whose answer was lost may have
+/// committed, and the next one then finds its own row there, which is the row
+/// this call was asked to write.
 pub(super) async fn commit_intent<F, Fut>(mut insert: F) -> Result<(), AuditError>
 where
     F: FnMut() -> Fut,
@@ -27,11 +28,14 @@ where
         loop {
             match insert().await {
                 Err(err) if tried > 1 && is_duplicate(&err) => return Ok(()),
-                Err(err) if tried < INTENT_TRIES && is_connection_lost(&err) => {
+                Err(err)
+                    if tried < INTENT_TRIES
+                        && (is_connection_lost(&err) || is_lock_not_available(&err)) =>
+                {
                     tracing::warn!(
                         class = %crate::state::connect_error_class(&err),
                         tried,
-                        "audit intent write failed; trying another connection"
+                        "audit intent write failed; trying again"
                     );
                     tokio::time::sleep(INTENT_PAUSE).await;
                     tried += 1;

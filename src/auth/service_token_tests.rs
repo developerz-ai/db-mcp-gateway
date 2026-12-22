@@ -166,6 +166,32 @@ fn unresolved_reference_is_a_boot_error_without_material() {
     }
 }
 
+/// Half a token pasted under `name:` has the shape of a name. The error goes to
+/// the boot log, so it gives the account's place in the list instead.
+#[test]
+fn no_error_repeats_a_name_that_looks_like_a_credential() {
+    let pasted = "0123456789abcdef".repeat(2);
+    let good = account("ci-bot", "svc-ci", &good_token("a"));
+    let mut unresolved = account(&pasted, "svc-ci", "");
+    unresolved.tokens = vec![Password::EnvVar(format!(
+        "DB_MCP_SVC_TEST_{}",
+        uuid::Uuid::new_v4().simple()
+    ))];
+    let weak = account(&pasted, "svc-ci", "too short");
+    let duplicate = account(&pasted, "svc-ci", &good_token("a"));
+    for (broken, rule) in [
+        (unresolved, "does not resolve"),
+        (weak, "lowercase hexadecimal"),
+        (duplicate, "the same token value"),
+    ] {
+        let err = ServiceTokenStore::from_config(&[good.clone(), broken]).expect_err(rule);
+        let rendered = format!("{err} {err:?}");
+        assert!(rendered.contains(rule), "{rendered}");
+        assert!(rendered.contains("`1`"), "{rendered}");
+        assert!(!rendered.contains(&pasted), "{rendered}");
+    }
+}
+
 /// Defends the no-creds-in-Debug rule: the store and its entries must
 /// never render token material.
 #[test]

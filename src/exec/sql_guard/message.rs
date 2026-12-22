@@ -25,6 +25,8 @@ impl GuardError {
             Self::WriteInReadPath(write) => format!("`{}` inside a query", write.part).into(),
             Self::SelectInto => "`SELECT ... INTO`".into(),
             Self::ExplainAnalyze => "`EXPLAIN ANALYZE`".into(),
+            Self::ExplainAnalyzeWrite => "`EXPLAIN ANALYZE` of a write".into(),
+            Self::ExplainShow => "`EXPLAIN` of a `SHOW`".into(),
             Self::UnicodeEscapedIdentifier(_) => "a Unicode-escaped identifier (U&\"…\")".into(),
             Self::AmbiguousTokens(_) => "the SQL text is ambiguous".into(),
             Self::TooComplex { limit, what } => {
@@ -77,6 +79,12 @@ impl GuardError {
                 .into(),
             Self::ExplainAnalyze => " is not allowed in `sql`: it executes the statement; call \
                  the explain tool with `analyze: true`, or drop ANALYZE for the plan alone"
+                .into(),
+            Self::ExplainAnalyzeWrite => " is not allowed, whatever the grant: it executes the \
+                 write; drop ANALYZE for the plan alone"
+                .into(),
+            Self::ExplainShow => " is not allowed: a setting has no plan; send the SHOW by \
+                 itself with run_query"
                 .into(),
             Self::UnicodeEscapedIdentifier(_) => {
                 " is not allowed: spell the identifier plainly".into()

@@ -8,7 +8,7 @@ use std::path::Path;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 
-use super::schema::{LoggingBlock, Permission, Server, ServiceAccount};
+use super::schema::{Grant, LoggingBlock, Permission, Server, ServiceAccount, Subject};
 use super::secret::{SecretError, SiteSecretError};
 use outline::Outline;
 use raw::RawConfigFile;
@@ -190,22 +190,29 @@ impl ConfigFile {
         Self::parse(text, Some(path))
     }
 
+    /// Every YAML grant with where it stands, `permissions[0].grants[2]`, and
+    /// whose it is.
+    pub fn yaml_grants(&self) -> impl Iterator<Item = (String, &Subject, &Grant)> {
+        let blocks = self.permissions.iter().enumerate();
+        blocks.flat_map(|(at, block)| {
+            let grants = block.grants.iter().enumerate();
+            grants.map(move |(index, grant)| {
+                let entry = format!("permissions[{at}].grants[{index}]");
+                (entry, &block.subject, grant)
+            })
+        })
+    }
+
     /// One line per YAML grant that gives nothing any more at `now`.
     pub fn expired_grants(&self, now: DateTime<Utc>) -> Vec<String> {
-        let grants = self.permissions.iter().flat_map(|block| {
-            block
-                .grants
-                .iter()
-                .map(move |grant| (&block.subject, grant))
-        });
-        grants
-            .filter(|(_, grant)| !grant.is_live_at(now))
-            .filter_map(|(subject, grant)| {
+        self.yaml_grants()
+            .filter(|(_, _, grant)| !grant.is_live_at(now))
+            .filter_map(|(entry, subject, grant)| {
                 Some(format!(
-                    "permission {subject} `{}` grant on `{}` expired at {} and gives nothing; \
-                     remove it or renew its `expires_at`",
+                    "{entry}: permission {subject} `{}` grant on {} expired at {} and gives \
+                     nothing; remove it or renew its `expires_at`",
                     grant.action.as_str(),
-                    grant.server,
+                    grant.target(),
                     grant.expires_at?.to_rfc3339_opts(SecondsFormat::Secs, true),
                 ))
             })

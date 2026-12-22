@@ -35,17 +35,6 @@ pub(super) fn needs_quotes(spelled: &str) -> String {
     format!("an unquoted name is read in lower case: write {spelled}")
 }
 
-/// `name` as SQL would name it: quoted unless it reads the same bare.
-pub(super) fn spell(name: &str) -> String {
-    let bare = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '$');
-    let starts_bare = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
-    if starts_bare && name.chars().all(bare) {
-        name.to_owned()
-    } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,16 +46,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_is_quoted_when_it_would_not_read_the_same_bare() {
-        for (name, spelled) in [
-            ("a_1$", "a_1$"),
-            ("Name", r#""Name""#),
-            ("1a", r#""1a""#),
-            (r#"a"b"#, r#""a""b""#),
-            ("", r#""""#),
-        ] {
-            assert_eq!(spell(name), spelled);
-        }
+    fn a_name_that_lost_its_capitals_is_told_from_another() {
         assert!(folded("userid", r#"o."userId""#) && !folded("user_id", r#""userId""#));
         assert!(!folded("userid", "userid"));
     }

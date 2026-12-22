@@ -24,11 +24,10 @@ function HomepageHeader(): ReactNode {
       <div className="container">
         <img
           className={styles.heroLogo}
-          src={useBaseUrl('/img/logo.webp')}
+          src={useBaseUrl('/img/logo.png')}
           alt=""
           aria-hidden="true"
           width={160}
-          height={135}
         />
         <Heading as="h1" className="hero__title">
           db-mcp-gateway
@@ -57,7 +56,7 @@ function HomepageHeader(): ReactNode {
 export default function Home(): ReactNode {
   return (
     <Layout
-      title="Audited database access for AI agents"
+      title="db-mcp-gateway · SSO-gated, audited DB access for AI agents"
       description="Self-hosted MCP gateway. Give AI agents audited, SSO-gated database access without ever handing out a database URL. Rust, single Docker image, YAML permissions reviewed by PR.">
       <HomepageHeader />
       <main>

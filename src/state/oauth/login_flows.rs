@@ -5,6 +5,8 @@
 use sqlx::types::Json;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 
+use super::begin;
+
 /// Insert a pending login, first evicting the soonest-expiring flows so the
 /// table stays under `cap`: `/authorize` is unauthenticated, so refusing at
 /// the cap would let a flood block every real login. An advisory lock held to
@@ -17,7 +19,7 @@ pub async fn insert_flow(
     ttl: chrono::Duration,
     cap: i64,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin(pool).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('oauth_pending_flows', 0))")
         .execute(&mut *tx)
         .await?;

@@ -112,7 +112,8 @@ pub async fn consent(
     if !csrf_matches {
         tracing::warn!(%request_id, "consent submission with a mismatched CSRF token; flow discarded");
     }
-    // Spent either way: a wrong token gets no second guess.
+    // Spent either way: a wrong token ends the flow, and whoever sent it
+    // cannot come back with another.
     match auth.flows.take_consent(&form.consent_id).await {
         Ok(Some(_)) if csrf_matches => redirect_with_error(auth, &pending.bridge, "access_denied"),
         Ok(_) => consent_rejected(&page),

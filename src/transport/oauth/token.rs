@@ -92,7 +92,8 @@ async fn token_authorization_code(state: &OAuthState, form: TokenForm) -> Respon
         Err(_) => return state_unavailable(),
     };
     if let Some(refusal) = mismatch(&form, verifier, &entry) {
-        // Spent all the same, so a stolen code is no use for guessing the rest.
+        // Spent all the same: whoever sent this cannot come back with a
+        // better guess.
         return match auth.codes.take(code).await {
             Ok(_) => refusal,
             Err(_) => state_unavailable(),

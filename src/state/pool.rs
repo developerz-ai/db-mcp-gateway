@@ -20,8 +20,14 @@ use super::{StateDbError, connect_error_class, stall};
 /// the background pool runs batched prunes and reaper sweeps and gets 60 s.
 /// Both end a session left idle inside a transaction after 30 s, so it cannot
 /// hold row locks against the next writer.
-pub(super) const REQUEST_SESSION_SQL: &str =
-    "SET statement_timeout = '10s'; SET idle_in_transaction_session_timeout = '30s'";
+///
+/// A request waits 4.5 s for a lock. This side gives an audit write up after
+/// 5 s and closes its connection, which a backend asleep on a lock does not
+/// notice: during an index build on `audit_calls` every try left one behind,
+/// and the server held two or three times the pool's size. Above the 4 s a
+/// login step gets, so that such a step still ends as an unusable state DB.
+pub(super) const REQUEST_SESSION_SQL: &str = "SET statement_timeout = '10s'; \
+     SET lock_timeout = '4500ms'; SET idle_in_transaction_session_timeout = '30s'";
 const BACKGROUND_SESSION_SQL: &str =
     "SET statement_timeout = '60s'; SET idle_in_transaction_session_timeout = '30s'";
 /// Background work (pruner, fence sweep, reaper) is sequential and low-rate;
@@ -56,9 +62,9 @@ pub(super) async fn open_pg(
     timeout: Duration,
 ) -> Result<PgPool, StateDbError> {
     let options = PgConnectOptions::from_str(url).map_err(StateDbError::Connect)?;
-    let met_standby = Arc::default();
+    let refusals = Arc::<Refusals>::default();
     let opening =
-        pg_options(max_connections, session_sql, Arc::clone(&met_standby)).connect_with(options);
+        pg_options(max_connections, session_sql, Arc::clone(&refusals)).connect_with(options);
     let err = match tokio::time::timeout(timeout, opening).await {
         Ok(Ok(pool)) => return Ok(pool),
         Ok(Err(err)) => err,
@@ -67,7 +73,7 @@ pub(super) async fn open_pg(
     // The driver replaces a refused connection until the time is up, and then
     // says no more than that.
     let only_a_standby =
-        matches!(err, sqlx::Error::PoolTimedOut) && met_standby.load(Ordering::Relaxed);
+        matches!(err, sqlx::Error::PoolTimedOut) && refusals.read_only.load(Ordering::Relaxed);
     Err(StateDbError::Connect(if only_a_standby {
         read_only()
     } else {
@@ -82,22 +88,25 @@ pub async fn connect_background(url: &str) -> Result<PgPool, StateDbError> {
     open_pg(url, size, session_sql, ACQUIRE_TIMEOUT).await
 }
 
-/// `met_standby`: whether the last new connection to answer was turned away
-/// for reaching a server that takes no writes.
+/// What became of a pool's new connections since the last one that was let in.
+#[derive(Debug, Default)]
+struct Refusals {
+    logged: AtomicBool,
+    /// The last one to answer reached a server that takes no writes.
+    read_only: AtomicBool,
+}
+
 fn pg_options(
     max_connections: u32,
     session_sql: &'static str,
-    met_standby: Arc<AtomicBool>,
+    refusals: Arc<Refusals>,
 ) -> PgPoolOptions {
     bounded_checks(PgPoolOptions::new(), |conn| Box::pin(ping(conn)))
         .max_connections(max_connections)
         .acquire_timeout(ACQUIRE_TIMEOUT)
         .after_connect(move |conn, _meta| {
-            let met_standby = Arc::clone(&met_standby);
-            Box::pin(async move {
-                conn.execute(session_sql).await?;
-                admit(conn, &met_standby).await
-            })
+            let refusals = Arc::clone(&refusals);
+            Box::pin(async move { admit(conn, session_sql, &refusals).await })
         })
 }
 
@@ -107,16 +116,28 @@ fn pg_options(
 /// not unknown, one it still knows may be revoked. On an `Err` the driver
 /// connects again until the caller's acquire timeout, so a short failover
 /// costs a wait, and a longer one an answer: unavailable.
-async fn admit(conn: &mut PgConnection, met_standby: &AtomicBool) -> Result<(), sqlx::Error> {
-    let answer = ping(conn).await;
+///
+/// The driver tries up to a hundred times a second and logs each refusal as an
+/// `ERROR`, which the default log filter leaves out; here is the one line for
+/// each pool and failover.
+async fn admit(
+    conn: &mut PgConnection,
+    session_sql: &'static str,
+    refusals: &Refusals,
+) -> Result<(), sqlx::Error> {
+    let answer = match conn.execute(session_sql).await {
+        Ok(_) => ping(conn).await,
+        Err(err) => Err(err),
+    };
+    let read_only = answer.as_ref().is_err_and(is_read_only);
+    refusals.read_only.store(read_only, Ordering::Relaxed);
     match &answer {
-        Ok(()) => met_standby.store(false, Ordering::Relaxed),
-        // The first of many: one line for each pool and failover.
-        Err(err) if is_read_only(err) && !met_standby.swap(true, Ordering::Relaxed) => {
+        Ok(()) => refusals.logged.store(false, Ordering::Relaxed),
+        Err(err) if !refusals.logged.swap(true, Ordering::Relaxed) => {
             tracing::warn!(
                 error_class = %connect_error_class(err),
-                "the state DB's address leads to a server that takes no writes; trying again until \
-                 it leads to one that does"
+                "the state DB's address leads to a server that takes no writes, or none that \
+                 answers; trying again until it leads to one that does"
             );
         }
         Err(_) => {}

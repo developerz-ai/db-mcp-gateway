@@ -23,6 +23,10 @@
 //! A revoked/expired/missing session never becomes valid again, so a tombstone
 //! can't wrongly reject anyone.
 //!
+//! A revoke whose COMMIT is under way is neither: it may land without this
+//! replica ever hearing of it. [`SessionCache::doubt`] leaves such a session to
+//! the state DB alone until a tombstone settles it.
+//!
 //! Bounded growth: a full cache stops admitting new live entries (the lookup
 //! still succeeds from the DB) instead of scanning the map under the write
 //! lock; the GC task's [`SessionCache::sweep`] reclaims stale entries.
@@ -83,6 +87,20 @@ enum Entry {
         until: Instant,
         reason: Inactive,
     },
+    /// See [`SessionCache::doubt`].
+    Doubtful {
+        until: Instant,
+    },
+}
+
+impl Entry {
+    /// Whether this entry still bars a live one from taking its place.
+    fn bars_caching(&self) -> bool {
+        match self {
+            Self::Live { .. } => false,
+            Self::Tombstone { until, .. } | Self::Doubtful { until } => Instant::now() < *until,
+        }
+    }
 }
 
 /// Why a session can no longer authenticate. None of these ever reverts.
@@ -155,7 +173,7 @@ impl SessionCache {
             Some(Entry::Tombstone { until, reason }) if Instant::now() < *until => {
                 Cached::Gone(*reason)
             }
-            Some(Entry::Tombstone { .. }) => Cached::Miss,
+            Some(Entry::Tombstone { .. } | Entry::Doubtful { .. }) => Cached::Miss,
             Some(Entry::Live { expires_at, .. }) if *expires_at <= now => {
                 Cached::Gone(Inactive::Expired)
             }
@@ -166,13 +184,14 @@ impl SessionCache {
         }
     }
 
-    /// Cache an active session whose DB read started at `read_at`. Refused when a live tombstone holds the id (a
-    /// revoke raced this lookup) or when the cache is full of other entries.
+    /// Cache an active session whose DB read started at `read_at`. Refused
+    /// when a tombstone or a doubt holds the id (a revoke raced this lookup)
+    /// or when the cache is full of other entries.
     pub async fn insert(&self, identity: Identity, expires_at: DateTime<Utc>, read_at: Instant) {
         let id = identity.session_id;
         let mut map = self.inner.write().await;
         match map.get(&id) {
-            Some(Entry::Tombstone { until, .. }) if Instant::now() < *until => return,
+            Some(held) if held.bars_caching() => return,
             Some(_) => {}
             None if map.len() >= self.max_entries => {
                 tracing::debug!("session cache at capacity; serving uncached");
@@ -200,14 +219,29 @@ impl SessionCache {
             .insert(id, Entry::Tombstone { until, reason });
     }
 
+    /// A revoke of `ids` is about to be committed. Until [`Self::tombstone`]
+    /// settles one, or for a tombstone's lifetime if nothing does, every
+    /// lookup reads the state DB and none is cached: a read that finds the
+    /// session live may have overtaken a COMMIT that lands after it.
+    pub async fn doubt(&self, ids: &[SessionId]) {
+        let until = Instant::now() + self.tombstone_lifetime;
+        let mut map = self.inner.write().await;
+        for id in ids {
+            let settled =
+                matches!(map.get(id), Some(e @ Entry::Tombstone { .. }) if e.bars_caching());
+            if !settled {
+                map.insert(*id, Entry::Doubtful { until });
+            }
+        }
+    }
+
     /// Drop stale live entries, lapsed tombstones and the flights of lookups
     /// that were dropped before they could end them. Called by the GC task.
     pub async fn sweep(&self) {
-        let now = Instant::now();
         let ttl = self.ttl;
         self.inner.write().await.retain(|_, entry| match entry {
             Entry::Live { read_at, .. } => read_at.elapsed() < ttl,
-            Entry::Tombstone { until, .. } => now < *until,
+            Entry::Tombstone { .. } | Entry::Doubtful { .. } => entry.bars_caching(),
         });
         let mut flights = self.flights.lock().await;
         flights.retain(|_, flight| Arc::strong_count(flight) > 1);
