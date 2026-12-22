@@ -102,18 +102,16 @@ pub fn outcome_from_exec_error(
     let owned;
     let (code, message): (OutcomeCode, &str) = match err {
         ExecError::Timeout => (OutcomeCode::Timeout, messages.timeout),
-        // Another call of the same identity cancelled this one (`cancel_query`).
-        ExecError::Cancelled => (
-            OutcomeCode::Cancelled,
-            "query was cancelled by cancel_query",
-        ),
+        // By another call of the same identity (`cancel_query`), or by whoever
+        // killed the operation on the target.
+        ExecError::Cancelled => (OutcomeCode::Cancelled, "query was cancelled on the server"),
         ExecError::Connection | ExecError::Unavailable => {
             (OutcomeCode::Unavailable, "target database is unreachable")
         }
         // Only a write's commit yields this, so the write note always applies.
         ExecError::CommitIndeterminate => {
             owned = format!(
-                "connection lost during commit; the write may or may not have been applied \
+                "the commit was not confirmed; the write may or may not have been applied \
                  ({WRITE_MAY_HAVE_COMMITTED})"
             );
             (OutcomeCode::Unavailable, owned.as_str())

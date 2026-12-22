@@ -85,9 +85,11 @@ pub(super) fn identity(item: &Reply) -> Vec<u8> {
     }
 }
 
-/// Refuse `SUNION`/`SINTER`/`SDIFF` whose result could exceed `row_limit`:
-/// the `SCARD` sum (union), minimum (intersection) or first set (difference)
-/// bounds the result, and Redis cannot cut these replies short.
+/// Refuse `SUNION`/`SINTER`/`SDIFF` whose result could exceed `row_limit` or
+/// the byte budget: Redis cannot cut these replies short. Every set (union),
+/// the smallest (intersection) or the first (difference) bounds the result,
+/// by its `SCARD` and then by the memory it takes, a little more than its
+/// members' own bytes.
 pub(super) async fn ensure_set_algebra_fits(
     conn: &mut MultiplexedConnection,
     name: &'static str,
@@ -102,16 +104,53 @@ pub(super) async fn ensure_set_algebra_fits(
         pipe.cmd("SCARD").arg(key);
     }
     let sizes: Vec<i64> = pipe.query_async(conn).await?;
-    let bound = match name {
-        "SUNION" => sizes.iter().fold(0_i64, |sum, n| sum.saturating_add(*n)),
-        "SINTER" => sizes.iter().copied().min().unwrap_or(0),
-        _ => sizes.first().copied().unwrap_or(0),
-    };
-    if bound > i64::from(row_limit) {
+    let mut bounding: Vec<(&String, i64)> = keys.iter().zip(sizes).collect();
+    match name {
+        "SUNION" => {}
+        "SINTER" => {
+            bounding.sort_by_key(|(_, size)| *size);
+            bounding.truncate(1);
+        }
+        _ => bounding.truncate(1),
+    }
+    let members = total(bounding.iter().map(|(_, size)| *size));
+    if members > i64::from(row_limit) {
         return Err(BoundError::Refused(format!(
-            "`{name}` could return up to {bound} members, past this call's row limit of \
+            "`{name}` could return up to {members} members, past this call's row limit of \
              {row_limit}; read the sets with SSCAN, or count with SINTERCARD"
         )));
     }
+    // Only now: the server walks every member it weighs (`SAMPLES 0`), and
+    // these are within the row limit.
+    let mut pipe = redis::pipe();
+    for (key, _) in bounding {
+        pipe.cmd("MEMORY")
+            .arg("USAGE")
+            .arg(key)
+            .arg("SAMPLES")
+            .arg(0);
+    }
+    let weights: Vec<Option<i64>> = match pipe.query_async(conn).await {
+        Ok(weights) => weights,
+        // Not allowed to the role, or not offered by the server.
+        Err(err) if matches!(err.code(), Some("NOPERM" | "ERR")) => {
+            return Err(BoundError::Refused(format!(
+                "`{name}` cannot be cut short, and the server does not tell the database role how \
+                 large its sets are (MEMORY USAGE); read them with SSCAN"
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let bytes = total(weights.into_iter().flatten());
+    if bytes > byte_budget() {
+        return Err(BoundError::Refused(format!(
+            "`{name}` could return all of {bytes} bytes of members, too large for any answer \
+             (32 MiB); read the sets with SSCAN, or count with SINTERCARD"
+        )));
+    }
     Ok(())
+}
+
+fn total(numbers: impl Iterator<Item = i64>) -> i64 {
+    numbers.fold(0, i64::saturating_add)
 }

@@ -80,8 +80,9 @@ pub(super) const fn buffer(bytes: usize) -> usize {
 pub(super) fn object_buffers(keys: usize) -> (usize, usize) {
     /// A hash, a key and a value.
     const ENTRY: usize = size_of::<u64>() + size_of::<String>() + NODE;
-    /// The control bytes past one for each place.
-    const GROUP: usize = 16;
+    /// The control bytes past one for each place: as many as hashbrown looks
+    /// at in one step, which is 16 with SSE2 and 8 on everything else.
+    const GROUP: usize = if cfg!(target_feature = "sse2") { 16 } else { 8 };
     let places = match keys {
         0 => return (0, 0),
         1..=3 => 4,

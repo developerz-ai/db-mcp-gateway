@@ -20,7 +20,7 @@ use super::cancel_pool::cancel_pool_size;
 use super::config::{connect_options, resolve_password, with_password};
 use super::error::{Origin, log_discarded};
 use super::pool_metrics::{self, sqlx_sample};
-use super::release::{pin_lexing, reset_on_release};
+use super::release::{pin_lexing, ping_on_release, reset_on_release};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TierKind {
@@ -109,6 +109,7 @@ impl Tier {
             .min_connections(0)
             .idle_timeout(sizing.idle_timeout)
             .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+            .after_release(ping_on_release)
             .connect_lazy_with(opts);
         let tier = Arc::new(Self {
             kind,

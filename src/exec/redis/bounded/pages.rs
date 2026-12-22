@@ -95,10 +95,11 @@ pub(super) async fn page(
     // than asked: aiming a little under the room saves asking twice.
     let aim = room.rows - (room.rows / 32).max(4).min(room.rows / 4);
     let target = if filtered { asked } else { asked.min(aim) };
-    // Only a hash carries values, which can weigh anything.
+    // What a collection holds can weigh anything. A key's name is taken to be
+    // short, so that a search of the keyspace goes by the thousand.
     let ceiling = |seen: i64| match command.name {
-        "HSCAN" => heaviest_count(seen),
-        _ => MAX_SCAN_COUNT.into(),
+        "SCAN" => MAX_SCAN_COUNT.into(),
+        _ => heaviest_count(seen),
     };
     let mut count = target.min(ceiling(0));
     let mut resumed = Resume::parse(&args[cursor_at]);

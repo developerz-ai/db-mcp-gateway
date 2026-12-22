@@ -333,42 +333,42 @@ async fn the_opening_counts_against_the_calls_time() {
     let relay = Relay::start().await;
     let a = relay.adapter().await;
     let ms = Duration::from_millis;
-    // 1 s for the statement, so 1.5 s for the call.
-    let call = async |delay| {
+    // The call has half a second more than its statement.
+    let call = async |statement_timeout_ms, delay| {
         relay.delay(Delay::default());
         relay.settled().await;
         relay.delay(delay);
         let select = ExecQuery {
-            statement_timeout_ms: Some(1_000),
+            statement_timeout_ms: Some(statement_timeout_ms),
             ..query("SELECT 1", Access::ReadOnly)
         };
         let started = Instant::now();
         (a.execute(select).await, started.elapsed())
     };
 
-    // A healthy target 200 ms away: five round trips.
-    let (distant, _) = call(Delay {
+    // A healthy target 200 ms away: five round trips, 1 s of 3.5.
+    let distant = Delay {
         opening: ms(200),
         other: ms(200),
-    })
-    .await;
-    // One that is slow to open: 1.7 s in all.
-    let (slow, _) = call(Delay {
-        opening: ms(900),
-        other: ms(200),
-    })
-    .await;
+    };
+    let (distant, _) = call(3_000, distant).await;
+    // One that is slow to open: 1.2 s, and 2.4 s for the rest.
+    let slow = Delay {
+        opening: ms(1_200),
+        other: ms(600),
+    };
+    let (slow, _) = call(3_000, slow).await;
     // A pooler in transaction mode with no server connection to give.
-    let (queued, waited) = call(Delay {
+    let queued = Delay {
         opening: ms(10_000),
         other: Duration::ZERO,
-    })
-    .await;
+    };
+    let (queued, waited) = call(1_000, queued).await;
 
     assert_eq!(distant.expect("a healthy call").rows.len(), 1);
     assert!(matches!(slow, Err(ExecError::Timeout)), "{slow:?}");
     assert!(matches!(queued, Err(ExecError::Unavailable)), "{queued:?}");
-    // Once in the queue on the idle connection, once on a new one.
+    // 1.5 s in the queue on the idle connection, and again on a new one.
     assert!(waited < ms(4_500), "queued for {waited:?}");
 }
 
@@ -425,4 +425,46 @@ async fn a_cut_read_is_rolled_back_however_it_ends() {
         .collect();
     assert_eq!(cut, [false, true, true]);
     assert_eq!(told, ["whole", "last"]);
+}
+
+/// Between two round trips of a call its backend is idle in transaction, and
+/// Postgres ignores a cancel. `cancel_query` waits for the statement, and what
+/// it then answers is so.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_cancel_between_two_round_trips_stops_the_call() {
+    let relay = Relay::start().await;
+    let a = relay.adapter().await;
+    let replica = Relay::start().await.adapter().await;
+    let owner = sqlx::PgPool::connect(&owner_url())
+        .await
+        .expect("target-db reachable; run `bin/dev up`");
+    relay.settled().await;
+    relay.delay(Delay {
+        opening: Duration::ZERO,
+        other: Duration::from_millis(250),
+    });
+    let sleeps = query("SELECT pg_sleep(8)", Access::ReadOnly);
+    let request_id = sleeps.request_id;
+    let cancel = async {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let between: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE state = 'idle in transaction' AND position($1 in application_name) > 0)",
+            )
+            .bind(request_id.simple().to_string())
+            .fetch_one(&owner)
+            .await
+            .expect("activity");
+            if between {
+                return replica.cancel_request(request_id).await;
+            }
+            assert!(Instant::now() < deadline, "never between two round trips");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (answer, cancelled) = tokio::join!(a.execute(sleeps), cancel);
+    assert!(matches!(cancelled, Ok(true)), "{cancelled:?}");
+    assert!(matches!(answer, Err(ExecError::Cancelled)), "{answer:?}");
 }

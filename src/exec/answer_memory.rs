@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::adapter::MAX_RESULT_BYTES;
+use pool::{Pool, swap};
 
 const MIB: usize = 1024 * 1024;
 
@@ -35,44 +36,6 @@ const UNCOUNTED_BYTES: usize = 64 * 1024;
 /// been written: copies, beside what is left of the answer itself.
 pub const SENT_AHEAD_BYTES: usize = 256 * 1024;
 
-#[derive(Debug)]
-struct Pool {
-    taken: AtomicUsize,
-    cap: usize,
-}
-
-impl Pool {
-    fn new(cap: usize) -> Arc<Self> {
-        Arc::new(Self {
-            taken: AtomicUsize::new(0),
-            cap,
-        })
-    }
-
-    /// Have `after` bytes instead of `before` or, where there is no room for
-    /// that, `refused`; whether there was. All in one step: of two calls that
-    /// each hold what the other is short of, the second finds it free.
-    fn swap(&self, before: usize, after: usize, refused: usize) -> bool {
-        let mut taken = self.taken.load(Ordering::Acquire);
-        loop {
-            let others = taken - before;
-            let fits = others.saturating_add(after) <= self.cap;
-            let now = others + if fits { after } else { refused };
-            match self
-                .taken
-                .compare_exchange_weak(taken, now, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return fits,
-                Err(seen) => taken = seen,
-            }
-        }
-    }
-
-    fn give_back(&self, bytes: usize) {
-        self.taken.fetch_sub(bytes, Ordering::AcqRel);
-    }
-}
-
 /// The process's budget; a clone is the same one.
 #[derive(Debug, Clone)]
 pub struct AnswerBudget(Arc<Pool>);
@@ -83,12 +46,12 @@ pub struct AnswerShare(Arc<Pool>);
 
 impl AnswerBudget {
     pub fn new(bytes: usize) -> Self {
-        Self(Pool::new(bytes))
+        Self(Arc::new(Pool::new(bytes)))
     }
 
     /// Half of the budget.
     pub fn share(&self) -> AnswerShare {
-        AnswerShare(Pool::new(self.0.cap / 2))
+        AnswerShare(Arc::new(Pool::new(self.0.cap() / 2)))
     }
 
     /// The account of one call by the caller `share` belongs to.
@@ -190,23 +153,16 @@ impl AnswerMemory {
         self.0.held.load(Ordering::Acquire)
     }
 
-    /// Hold `bytes` in all, or `refused` where there is no room for them. The
-    /// caller's share is asked first: one that has used it up takes nothing
-    /// from the others, not even for a moment.
+    /// Hold `bytes` in all, or `refused` where there is no room for them.
     fn swap(&self, bytes: usize, refused: usize) -> Result<(), Full> {
         let Account {
             process, caller, ..
         } = &*self.0;
         let (before, after) = (counted(self.held()), counted(bytes));
-        let left = counted(refused);
-        let swapped = if !caller.swap(before, after, left) {
-            process.swap(before, left, left);
-            Err(Full::Caller)
-        } else if !process.swap(before, after, left) {
-            caller.swap(after, left, left);
-            Err(Full::Process)
-        } else {
+        let swapped = if before == after {
             Ok(())
+        } else {
+            swap(caller, process, before, after, counted(refused))
         };
         let held = if swapped.is_ok() { bytes } else { refused };
         self.0.held.store(held, Ordering::Release);
@@ -260,11 +216,15 @@ impl Checkpoint {
 impl Drop for Account {
     fn drop(&mut self) {
         let held = counted(*self.held.get_mut());
-        self.process.give_back(held);
-        self.caller.give_back(held);
+        if held > 0 {
+            // Never refused: it takes nothing.
+            let _ = swap(&self.caller, &self.process, held, 0, 0);
+        }
     }
 }
 
+#[path = "answer_memory_pool.rs"]
+mod pool;
 #[cfg(test)]
 #[path = "answer_memory_tests.rs"]
 mod tests;

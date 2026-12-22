@@ -2,10 +2,9 @@
 
 use base64::Engine as _;
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
-use proptest::prelude::*;
 
 use super::secret;
-use crate::scrub::{REDACTED, Scrubber, shared};
+use crate::scrub::{REDACTED, Scrubber};
 
 /// Every form, each with the substrings that must not survive.
 fn forms() -> Vec<(String, Vec<String>)> {
@@ -73,6 +72,11 @@ fn forms() -> Vec<(String, Vec<String>)> {
         one(format!("password[0]={s}")),
         one(format!("passwords[0][1]: {s}")),
         one(format!(r#"sent {{"passwordText":"{s}"}}"#)),
+        // One value ends in, or holds, the name of the next.
+        one(format!(r#"{{"password":null,"token": "a {s}"}}"#)),
+        one(format!("Password=x;Token='a {s}'")),
+        one(format!("password:,secret: {s}")),
+        one(format!("CONNECTION 'host=db password=''a {s}'' user=app'")),
         // Assignments and literals of other languages.
         one(format!("password => 'a {s}'")),
         one(format!("password := 'a {s}'")),
@@ -93,6 +97,9 @@ fn forms() -> Vec<(String, Vec<String>)> {
         one(format!("[\n  \"AUTH\",\n  \"app\",\n  \"a {s}\"\n]")),
         one(format!(r#"sent [\"AUTH\" , \"app\" , \"a {s}\"]"#)),
         one(format!("AUTH is {s}")),
+        // A user name that another pattern masks.
+        one(format!("[\n  \"AUTH\",\n  \"password=x\",\n  \"a {s}\"\n]")),
+        one(format!("[\n  \"AUTH\",\n  \"a:b@c\",\n  \"a {s}\"\n]")),
         // Role DDL.
         one(format!("ALTER ROLE app PASSWORD '{s}'")),
         one(format!("ALTER ROLE app PASSWORD 'a'\n  '{s}' LOGIN")),
@@ -161,6 +168,13 @@ fn forms() -> Vec<(String, Vec<String>)> {
         one(format!("authorization=Token {s}")),
         one(format!("authorization: Bearer%20{s}")),
         one(format!("url=/x?h=Bearer%20{s}")),
+        one(format!(
+            r#"Authorization: Digest realm="a", x+ext=1, response="{s}""#
+        )),
+        one(format!("Authorization: Digest a=\"b\"; !? c d {s}")),
+        one(format!("Authorization: \"a\" b, {s}")),
+        one(format!("Authorization: Digest a=b,\r\n  response={s}")),
+        one(format!("Cookie: a=\"x y\"; b=c ; session={s}")),
         one(format!("Cookie: theme=dark; session={s}; lang=en")),
         one(format!("set-cookie: sid={s}; Path=/; HttpOnly")),
         (
@@ -173,80 +187,41 @@ fn forms() -> Vec<(String, Vec<String>)> {
 #[test]
 fn no_form_gets_a_credential_past_the_masker() {
     let scrubber = Scrubber::new().expect("patterns compile");
-    let leaks: Vec<String> = forms()
-        .into_iter()
-        .filter_map(|(text, secrets)| {
+    let mut leaks = Vec::new();
+    for (form, secrets) in forms() {
+        // Wherever it starts, and inside a string, and that inside another.
+        let mut texts = vec![form.clone()];
+        for before in ["\n", "\t", "(", ";", "line\n  "] {
+            let text = format!("{before}{form}");
+            let sent = serde_json::json!([text]).to_string();
+            let logged = serde_json::json!([sent]).to_string();
+            texts.extend([text, sent, logged]);
+        }
+        for text in texts {
             let out = scrubber.scrub_str(&text);
             let leaked = secrets.iter().any(|secret| out.contains(secret.as_str()));
-            (leaked || !out.contains(REDACTED)).then(|| format!("{text:?} -> {out:?}"))
-        })
-        .collect();
+            if leaked || !out.contains(REDACTED) {
+                leaks.push(format!("{text} -> {out}"));
+            }
+        }
+    }
     assert!(leaks.is_empty(), "leaked:\n{}", leaks.join("\n"));
 }
 
-/// Half of it only what quotes, escapes, separates or closes.
-const NOISE: &str = r#"[!-~]{0,6}|[\\'"$@/:;,=%#?&|<>(){}\[\]]{0,6}"#;
-
-proptest! {
-    /// Any printable password without a space, in each shape a DSN takes, and
-    /// with one where the shape has quotes. The `nested` ones are JSON-encoded,
-    /// then carried in a string, or in a string in a string.
-    #[test]
-    fn no_password_survives_in_a_dsn(
-        noise in NOISE,
-        tail in NOISE,
-    ) {
-        let s = secret();
-        let password = format!("{noise}{s}{tail}");
-        let quoted = password.replace('\\', r"\\").replace('\'', r"\'");
-        let json = serde_json::json!({ "password": password }).to_string();
-        let nested = serde_json::Value::String(json.clone()).to_string();
-        let spaced = serde_json::json!({ "password": format!("a {password} b"), "n": 1 }).to_string();
-        let nested_spaced = serde_json::Value::String(spaced).to_string();
-        let nested_twice = serde_json::Value::String(nested_spaced.clone()).to_string();
-        let auth = serde_json::json!(["AUTH", "app", format!("a {password}")]);
-        let pretty_auth = serde_json::to_string_pretty(&auth).expect("a list");
-        let doubled = password.replace('\'', "''");
-        let double_quoted = password.replace('\\', r"\\").replace('"', r#"\""#);
-        // `app://…/…@host` is a URL whose path holds an `@`: nothing tells it
-        // from a bare `user:password@host`.
-        let bare = if password.replace('\\', "").starts_with("//") { &s } else { &password };
-        // `--password --x` is two flags.
-        let argument = if password.starts_with('-') { &s } else { &password };
-        let scrubber = shared().expect("patterns compile");
-        for text in [
-            format!("connect postgres://app:{password}@db.internal/app failed"),
-            format!("dial app:{bare}@tcp(db.internal:3306)/app"),
-            format!("proxy app:{bare}@db.internal:6432 refused"),
-            format!("host=db password={password} dbname=app"),
-            format!("host=db password='{quoted}' dbname=app"),
-            format!("password: {password}"),
-            format!("sent {json} to it"),
-            format!("sent {nested} to it"),
-            format!("sent {nested_spaced} to it"),
-            format!("sent {nested_twice} to it"),
-            format!("sent {pretty_auth} to it"),
-            format!("dial user:{bare}@db.example.com refused"),
-            format!("GET http://app:{password}@es.example.com:9200/x"),
-            format!("password: |\n  first\n\n  a {password}\nhost: db"),
-            format!("ALTER ROLE app PASSWORD 'first'\n  '{doubled}' LOGIN"),
-            format!("Authorization: Digest realm = \"a b\" , response = \"{double_quoted}\""),
-            format!("ALTER ROLE app PASSWORD '{doubled}' LOGIN"),
-            format!("ALTER ROLE app PASSWORD E'{quoted}'"),
-            format!("ALTER ROLE app PASSWORD $${password}$$"),
-            format!("CREATE USER app IDENTIFIED BY '{quoted}'"),
-            format!("CREATE USER app IDENTIFIED BY \"{double_quoted}\""),
-            format!("CREATE USER app IDENTIFIED VIA x USING '{quoted}'"),
-            format!("dial app:{bare}@db.internal refused"),
-            format!("password => '{quoted}'"),
-            format!("password := {password}"),
-            format!("Target {{ password: Some(\"a {double_quoted}\"), n: 1 }}"),
-            format!("Authorization: Digest username=\"a b\", response=\"{double_quoted}\""),
-            format!("psql --password {argument} -h db"),
-            format!("sent AUTH app {password} to it"),
-        ] {
+/// No pattern takes away what another knows a secret by.
+#[test]
+fn no_form_hides_the_one_behind_it() {
+    let scrubber = Scrubber::new().expect("patterns compile");
+    let forms = forms();
+    let mut leaks = Vec::new();
+    for (first, _) in &forms {
+        for (second, secrets) in &forms {
+            let text = format!("{first} {second}");
             let out = scrubber.scrub_str(&text);
-            prop_assert!(!out.contains(&s), "{} -> {}", text, out);
+            if secrets.iter().any(|secret| out.contains(secret.as_str())) {
+                leaks.push(format!("{text:?} -> {out:?}"));
+            }
         }
     }
+    assert!(leaks.is_empty(), "leaked:\n{}", leaks.join("\n"));
 }

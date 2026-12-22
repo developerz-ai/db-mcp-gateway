@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use super::super::super::super::rejection::DbRejection;
 use super::super::lookup::MAX_COLUMNS;
 use super::super::statement::tests::{SOON, refused_at_mark};
 use super::*;
@@ -37,7 +38,7 @@ fn enum_column(source: usize, name: &str, labels: &str) -> Entry {
         spelled: spell(name),
         name: name.to_owned(),
         data_type: "order_status".to_owned(),
-        labels: Some(labels.to_owned()),
+        labels: Some(labels.split(", ").map(str::to_owned).collect()),
     })
 }
 
@@ -85,13 +86,13 @@ fn joined() -> Vec<Entry> {
 
 fn told(trouble: &Trouble, sql: &str, found: &[Entry]) -> (Vec<String>, String) {
     let advice = advise(trouble, &refused_at_mark(sql), found);
-    (advice.near_misses, advice.hint)
+    (advice.near_misses, advice.hints.join("; "))
 }
 
 #[test]
 fn a_guess_is_answered_from_the_table_it_was_asked_of() {
     let (near, hint) = told(&no_column(Some("o"), "created_on"), JOINED, &joined());
-    assert_eq!(near, ["created_at"]);
+    assert_eq!(near, ["o.created_at"]);
     assert_eq!(hint, "o has id, user_id, total, created_at");
     // Nothing is near: the table's columns are the answer.
     let (near, hint) = told(&no_column(Some("o"), "placed"), JOINED, &joined());
@@ -102,7 +103,7 @@ fn a_guess_is_answered_from_the_table_it_was_asked_of() {
 #[test]
 fn one_letter_off_is_answered_by_the_name_alone() {
     let (near, hint) = told(&no_column(Some("u"), "emial"), JOINED, &joined());
-    assert_eq!((near, hint), (vec!["email".to_owned()], String::new()));
+    assert_eq!((near, hint), (vec!["u.email".to_owned()], String::new()));
     // Two, or a short name, could be another's.
     let (_, hint) = told(&no_column(Some("u"), "idd"), JOINED, &joined());
     assert!(hint.starts_with("u has id"), "{hint}");
@@ -117,16 +118,38 @@ fn a_column_of_the_other_table_is_offered_by_that_tables_name() {
 #[test]
 fn a_name_that_lost_its_capitals_is_offered_quoted() {
     let (near, hint) = told(&no_column(None, "username"), JOINED, &joined());
-    assert_eq!(near, [r#""userName""#]);
+    assert_eq!(near, [r#"u."userName""#]);
     assert_eq!(
         hint,
-        r#"an unquoted name is read in lower case: write "userName""#
+        r#"an unquoted name is read in lower case: write u."userName""#
     );
     let missing = no_relation(None, "lineitems");
     let found = [named(r#"app."LineItems""#), named("orders")];
     let (near, hint) = told(&missing, "SELECT 1 FROM @LineItems", &found);
     assert_eq!(near, [r#"app."LineItems""#]);
     assert!(hint.ends_with(r#"write app."LineItems""#), "{hint}");
+}
+
+/// Bare it is right for a query that reads one table: of several another can
+/// have it too, one hidden from the role or one no catalog lists.
+#[test]
+fn a_column_is_named_with_its_table_when_several_are_read() {
+    let found = [column(0, "email", "text")];
+    for (sql, name) in [
+        ("SELECT @emial FROM users", "email"),
+        ("UPDATE users u SET @emial = 1", "email"),
+        ("SELECT @emial FROM users u, orders", "u.email"),
+        (
+            "SELECT @emial FROM users, generate_series(1, 2)",
+            "users.email",
+        ),
+    ] {
+        assert_eq!(
+            told(&no_column(None, "emial"), sql, &found).0,
+            [name],
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -188,37 +211,22 @@ fn a_qualifier_that_was_not_read_is_answered_by_nothing() {
     assert_eq!(told(&no_column(None, "emial"), sql, &[]), nothing);
 }
 
-/// A table around the query is offered by its name there, and says nothing of
-/// what a bare name in the query is.
-#[test]
-fn a_table_of_the_query_around_is_named_by_its_alias() {
-    let sql = "SELECT 1 FROM orders o WHERE EXISTS (SELECT 1 FROM app.users WHERE @x)";
-    let found = [
-        column(0, "email", "text"),
-        column(1, "user_id", "uuid"),
-        column(1, "total", "bigint"),
-    ];
-    let (near, hint) = told(&no_column(None, "user_idd"), sql, &found);
-    assert_eq!((near, hint), (vec!["o.user_id".to_owned()], String::new()));
-    let total = |chain: &[&str]| {
-        Trouble::Mismatch(Operands {
-            names: vec![chain.iter().map(|name| typed(name)).collect()],
-            param: false,
-        })
-    };
-    assert_eq!(
-        told(&total(&["o", "total"]), sql, &found).1,
-        "o.total is bigint"
-    );
-    assert_eq!(told(&total(&["total"]), sql, &found).1, "");
-}
-
+/// All it could mean, or nothing: one told alone is taken for the one meant.
 #[test]
 fn an_ambiguous_column_is_offered_from_each_table() {
     let ambiguous = Trouble::Ambiguous {
         name: "id".to_owned(),
     };
     assert_eq!(told(&ambiguous, JOINED, &joined()).0, ["o.id", "u.id"]);
+    // The table around the query was not a choice, but would be read.
+    let sql = "SELECT 1 FROM orders o WHERE EXISTS (SELECT 1 FROM a JOIN b ON true WHERE @id = 1)";
+    let ids = [column(0, "id", "int"), column(1, "id", "int")];
+    assert_eq!(told(&ambiguous, sql, &ids).0, ["a.id", "b.id"]);
+    // One the role does not see, or that is in no catalog.
+    let nothing = (Vec::new(), String::new());
+    assert_eq!(told(&ambiguous, JOINED, &ids[..1]), nothing);
+    let sql = "WITH r AS (SELECT 1 AS id) SELECT @id FROM a, b, r";
+    assert_eq!(told(&ambiguous, sql, &ids), nothing);
 }
 
 #[test]
@@ -235,7 +243,7 @@ fn a_missing_from_entry_is_answered_by_the_from_list() {
     assert_eq!(near, [r#""order""#]);
     assert_eq!(hint, r#"FROM names: "order", users"#);
     // It is there, but not for a join's condition: the server tells that.
-    let sql = "SELECT 1 FROM a, b JOIN c ON @a.x = c.x";
+    let sql = "SELECT 1 FROM a WHERE @a.x = 1";
     assert_eq!(told(&not_in_from("a"), sql, &[]), (vec![], String::new()));
 }
 
@@ -255,6 +263,20 @@ fn a_relation_nothing_is_near_to_gets_the_list_when_it_is_short() {
     let found = [listed("orders"), listed("invoice"), named("invoice")];
     let answer = (vec!["invoice".to_owned()], String::new());
     assert_eq!(told(&missing, sql, &found), answer);
+}
+
+#[test]
+fn a_cte_is_as_near_as_a_table() {
+    let found = [named("recent_orders"), named("recants"), listed("orders")];
+    let sql = r#"WITH recent AS (SELECT 1), "Recents" AS (SELECT 1) SELECT 1 FROM @recnt"#;
+    let (near, _) = told(&no_relation(None, "recnt"), sql, &found);
+    assert_eq!(near, ["recent", r#""Recents""#, "recants"]);
+    // It has no schema, and one defined later is no table yet.
+    let sql = "WITH a AS (SELECT 1 FROM @app.recnt), recent AS (SELECT 1) SELECT 1";
+    for schema in [Some("app"), None] {
+        let (near, _) = told(&no_relation(schema, "recnt"), sql, &found);
+        assert_eq!(near, ["recants"]);
+    }
 }
 
 #[test]
@@ -344,4 +366,40 @@ fn a_whole_answer_is_worded_at_once() {
     let took = started.elapsed();
     println!("{MAX_COLUMNS} columns worded in {took:?}");
     assert!(took < SOON && near.len() == 5, "{took:?}: {near:?}");
+}
+
+/// Four wide tables: as many names as there is room for, each of them whole.
+#[test]
+fn a_long_answer_is_cut_between_names_and_says_so() {
+    let sql = "SELECT @placed FROM t0, t1, t2, t3";
+    let found: Vec<Entry> = (0..4 * 60)
+        .map(|at| column(at % 4, &format!("customer_{at:03}"), "text"))
+        .collect();
+    let advice = advise(&no_column(None, "placed"), &refused_at_mark(sql), &found);
+    let hint = DbRejection::new("42703", "m", "app")
+        .with_advice(&advice.hints, "app")
+        .hint()
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let tables: Vec<&str> = hint.split("; ").collect();
+    assert_eq!(tables.len(), 4, "{hint}");
+    for told in tables {
+        let (_, names) = told.split_once(" has ").expect("its columns");
+        let names = names.strip_suffix(" and more").expect("what is left out");
+        assert!(names.split(", ").count() > 20, "{names}");
+        assert!(
+            names
+                .split(", ")
+                .all(|name| name.len() == "customer_000".len())
+        );
+    }
+    // So are an enum's labels.
+    let labels: Vec<String> = (0..=MAX_LISTED).map(|at| format!("'l{at}'")).collect();
+    let found = [enum_column(0, "status", &labels.join(", "))];
+    let trouble = Trouble::BadLiteral(Operands {
+        names: vec![vec![typed("status")]],
+        param: false,
+    });
+    let (_, hint) = told(&trouble, "SELECT @1 FROM t", &found);
+    assert!(hint.ends_with("'l39' and more"), "{hint}");
 }

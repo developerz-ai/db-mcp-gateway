@@ -12,10 +12,12 @@
 
 use std::time::Duration;
 
-use sqlx::{Executor, PgConnection, Row};
+use futures::TryStreamExt;
+use sqlx::postgres::PgRow;
+use sqlx::{Either, Executor, PgConnection, Row};
 
 use super::super::cancel::BackendTag;
-use super::names::MAX_LISTED;
+use super::names::{MAX_LISTED, MAX_NEAR_MISSES};
 use super::nearby::Object;
 use super::scan::Name;
 use super::statement::Source;
@@ -40,6 +42,8 @@ const RELATION: Object = Object {
     name: "c.relname",
     visible: "pg_table_is_visible(oid)",
     privilege: "has_any_column_privilege(oid, 'SELECT, INSERT, UPDATE, REFERENCES')",
+    // One of a name in every schema there is of a kind: as many as are told.
+    alike: MAX_NEAR_MISSES,
 };
 
 /// Those a statement would call, not the ones behind an operator or a type.
@@ -53,6 +57,8 @@ const FUNCTION: Object = Object {
     name: "c.proname",
     visible: "pg_function_is_visible(oid)",
     privilege: "has_function_privilege(oid, 'EXECUTE')",
+    // They are told by the name alone, which all its overloads have.
+    alike: 1,
 };
 
 /// One entry of the catalog.
@@ -84,8 +90,9 @@ pub(super) struct Column {
     pub(super) spelled: String,
     pub(super) name: String,
     pub(super) data_type: String,
-    /// An enum's labels, each quoted, in their order.
-    pub(super) labels: Option<String>,
+    /// An enum's labels, each quoted, in their order: one more than a list has
+    /// room for at most.
+    pub(super) labels: Option<Vec<String>>,
 }
 
 /// The relations named like `typed`, and those `schema` — or without one the
@@ -108,41 +115,40 @@ pub(super) fn relations(schema: Option<&str>, typed: &str) -> Vec<String> {
     vec![near, listed.usable(&candidates, MAX_LISTED + 1)]
 }
 
-/// Every signature of the functions named `typed`, and the functions named
-/// like it, for when the role may call none of the former.
-pub(super) fn functions(typed: &str) -> Vec<String> {
-    let Some(name) = literal(typed) else {
-        return Vec::new();
-    };
-    let signatures = format!(
+/// Every signature of the functions named `typed`.
+pub(super) fn signatures(typed: &str) -> Option<String> {
+    let name = literal(typed)?;
+    Some(format!(
         "SELECT 'signature', '', oid::regprocedure::text, '', '', NULL::text \
          FROM pg_proc WHERE proname = {name} AND prokind <> 'p' \
            AND has_schema_privilege(pronamespace, 'USAGE') \
            AND has_function_privilege(oid, 'EXECUTE') \
          ORDER BY 3 LIMIT 100"
-    );
-    let near = FUNCTION.named_like(None, typed);
-    [signatures].into_iter().chain(near).collect()
+    ))
 }
 
-/// The columns of `sources`, each resolved by the search path as the
-/// statement's own names are. `None` when no name of them can be asked.
+/// The functions named like `typed`, for when there is none of that name.
+pub(super) fn functions(typed: &str) -> Option<String> {
+    FUNCTION.named_like(None, typed)
+}
+
+/// The columns of `sources`. `None` when no name of them can be asked.
 pub(super) fn columns(sources: &[Source]) -> Option<String> {
     let listed: Vec<String> = sources
         .iter()
         .enumerate()
         .filter_map(|(at, source)| {
-            let relation = regclass(source.relation.as_ref()?)?;
-            Some(format!("({at}, to_regclass({relation}))"))
+            let relation = resolved(source.relation.as_ref()?)?;
+            Some(format!("({at}, {relation})"))
         })
         .collect();
     (!listed.is_empty()).then(|| {
         format!(
             "SELECT 'column', s.at::text, quote_ident(a.attname), a.attname::text, \
                format_type(a.atttypid, a.atttypmod), \
-               (SELECT string_agg(l.label, ', ') FROM (SELECT quote_literal(e.enumlabel) AS label \
+               (SELECT array_agg(l.label) FROM (SELECT quote_literal(e.enumlabel) AS label \
                   FROM pg_enum e WHERE e.enumtypid IN (t.oid, t.typelem) \
-                  ORDER BY e.enumsortorder LIMIT 50) l) \
+                  ORDER BY e.enumsortorder LIMIT {MAX_LISTED} + 1) l) \
              FROM (VALUES {}) AS s(at, relation) \
                JOIN pg_attribute a ON a.attrelid = s.relation JOIN pg_type t ON t.oid = a.atttypid \
              WHERE a.attnum > 0 AND NOT a.attisdropped \
@@ -153,50 +159,83 @@ pub(super) fn columns(sources: &[Source]) -> Option<String> {
     })
 }
 
-/// Ask `queries` in one message. Several statements in one simple query run
-/// as one transaction of their own, which ends with it whatever happens in
-/// it: nothing is left for the connection's next user.
+/// Ask `queries` in one message, for `found`. Several statements in one simple
+/// query run as one transaction of their own, which ends with it whatever
+/// happens in it: nothing is left for the connection's next user.
+///
+/// An answer is taken once it is whole, and holds whatever becomes of the
+/// next: that one may fail, or take longer than the caller waits.
+///
+/// Unless this role ran the statement, with its `own_path`, that one's search
+/// path is not known here: with none, a name is told with its schema.
 pub(super) async fn ask(
     conn: &mut PgConnection,
     tag: &BackendTag,
+    own_path: bool,
     queries: &[String],
-) -> Result<Vec<Entry>, sqlx::Error> {
+    found: &mut Vec<Entry>,
+) -> Result<(), sqlx::Error> {
+    let path = if own_path {
+        ""
+    } else {
+        "SET LOCAL search_path = ''; "
+    };
     let batch = format!(
         "SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = {LOOKUP_TIMEOUT_MS}; \
-         SET LOCAL application_name = '{tag}'; {}",
+         SET LOCAL application_name = '{tag}'; {path}{}",
         queries.join("; ")
     );
-    let rows = conn.fetch_all(sqlx::AssertSqlSafe(batch)).await?;
-    rows.iter()
-        .map(|row| {
-            let text = |at: usize| row.try_get::<String, _>(at);
-            Ok(match text(0)?.as_str() {
-                "listed" => Entry::Listed(text(2)?),
-                "signature" => Entry::Signature(text(2)?),
-                "column" => Entry::Column(Column {
-                    source: text(1)?.parse().unwrap_or(usize::MAX),
-                    spelled: text(2)?,
-                    name: text(3)?,
-                    data_type: text(4)?,
-                    labels: row.try_get(5)?,
-                }),
-                _ => Entry::Near(Named {
-                    schema: text(1)?,
-                    spelled: text(2)?,
-                    name: text(3)?,
-                }),
-            })
-        })
-        .collect()
+    let mut answers = conn.fetch_many(sqlx::AssertSqlSafe(batch));
+    let mut answer = Vec::new();
+    while let Some(part) = answers.try_next().await? {
+        match part {
+            Either::Right(row) => answer.push(entry(&row)?),
+            Either::Left(_whole) => found.append(&mut answer),
+        }
+    }
+    Ok(())
 }
 
-/// `relation` as the literal `to_regclass` reads it from.
-fn regclass(relation: &[Name]) -> Option<String> {
-    let quoted: Vec<String> = relation
-        .iter()
-        .map(|part| format!("\"{}\"", part.text.replace('"', "\"\"")))
-        .collect();
-    literal(&quoted.join("."))
+fn entry(row: &PgRow) -> Result<Entry, sqlx::Error> {
+    let text = |at: usize| row.try_get::<String, _>(at);
+    Ok(match text(0)?.as_str() {
+        "listed" => Entry::Listed(text(2)?),
+        "signature" => Entry::Signature(text(2)?),
+        "column" => Entry::Column(Column {
+            source: text(1)?.parse().unwrap_or(usize::MAX),
+            spelled: text(2)?,
+            name: text(3)?,
+            data_type: text(4)?,
+            labels: row.try_get(5)?,
+        }),
+        _ => Entry::Near(Named {
+            schema: text(1)?,
+            spelled: text(2)?,
+            name: text(3)?,
+        }),
+    })
+}
+
+/// The `oid` of the table a statement calls `relation`. A bare name is the one
+/// the search path finds or, when that is another role's, the only one of the
+/// name there is.
+fn resolved(relation: &[Name]) -> Option<String> {
+    let tables = "pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND c.relname =";
+    let usable = "has_schema_privilege(n.oid, 'USAGE')";
+    match relation {
+        [schema, table] => Some(format!(
+            "(SELECT c.oid FROM {tables} {} AND n.nspname = {} AND {usable})",
+            literal(&table.text)?,
+            literal(&schema.text)?
+        )),
+        [table] => Some(format!(
+            "coalesce(to_regclass(quote_ident({name}))::oid, \
+               (SELECT min(c.oid) FROM {tables} {name} HAVING count(*) = 1 AND bool_and({usable})))",
+            name = literal(&table.text)?
+        )),
+        _ => None,
+    }
 }
 
 /// `text` as an SQL string, unless it holds a character a string could end
@@ -209,60 +248,5 @@ pub(super) fn literal(text: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use proptest::prelude::*;
-
-    use super::super::scan::tokens;
-    use super::*;
-
-    /// The table `name`, as a statement writes it.
-    fn source(name: &str) -> Source {
-        let names: Vec<Name> = tokens(name)
-            .iter()
-            .filter_map(|token| token.name().cloned())
-            .collect();
-        Source {
-            called: names[0].clone(),
-            relation: Some(names),
-            outer: false,
-        }
-    }
-
-    #[test]
-    fn a_name_that_could_end_its_string_is_not_asked() {
-        for hostile in ["x'; SELECT 1 --", "x\\", "x\n", "\0"] {
-            assert_eq!(columns(&[source(&format!("\"{hostile}\""))]), None);
-            assert!(functions(hostile).is_empty(), "{hostile:?}");
-            assert!(relations(None, hostile).is_empty(), "{hostile:?}");
-            assert!(relations(Some(hostile), "x").is_empty(), "{hostile:?}");
-        }
-        let sources = [source(r#""a'b""#), source(r#"app."My ""T""""#)];
-        let sql = columns(&sources).expect("one of them");
-        assert!(
-            sql.contains(r#"FROM (VALUES (1, to_regclass('"app"."My ""T"""')))"#),
-            "{sql}"
-        );
-    }
-
-    /// Its columns are in no catalog, and a table can have its name.
-    #[test]
-    fn a_source_that_is_no_table_is_not_asked() {
-        let derived = Source {
-            relation: None,
-            ..source("orders")
-        };
-        assert_eq!(columns(&[derived]), None);
-    }
-
-    proptest! {
-        /// Whatever stands between the quotes of a literal, it holds neither
-        /// a quote nor a backslash.
-        #[test]
-        fn a_literal_is_one_string(name in "\\PC{0,20}|['\\\\\"a-z]{0,8}") {
-            if let Some(sql) = literal(&name) {
-                let inner = &sql[1..sql.len() - 1];
-                prop_assert!(!inner.contains(['\'', '\\']), "{}", sql);
-            }
-        }
-    }
-}
+#[path = "lookup_tests.rs"]
+mod tests;

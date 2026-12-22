@@ -228,8 +228,9 @@ servers:
   ahead of use). One connection per in-flight command, so a slow command
   never queues another caller behind it. A connection is reused only after
   a complete reply or a server error reply; a timeout, client disconnect or
-  I/O error closes it. A connection the server closed while idle is
-  replaced once and the command, always a read, run again.
+  I/O error closes it. A command that encounters a connection the server
+  closed while idle fails on that connection; the connection is replaced once
+  and the command, always a read, run again.
 - **Errors.** `WRONGPASS` / `NOAUTH` at connect → `unavailable`, and the
   adapter reconnects with a freshly resolved password on the next call
   (rotation without restart); a certificate that does not verify →
@@ -258,7 +259,7 @@ database index is not `0` (see the security note below the table).
 | `%R~app:*` | **Read-only** access to keys matching `app:*`. `%R~` (Redis 7+) grants read permission only, so even a command that slipped past the gateway's allowlist could not write those keys. Repeat for more patterns; use `%R~*` for the whole keyspace. |
 | `resetchannels` | No Pub/Sub channels — the gateway never subscribes. |
 | `-@all` | Starts from no commands at all. |
-| `+@read` | Adds the read-only command category. It includes `HSCAN` / `SSCAN`, which the gateway uses internally to serve `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` in bounded steps — a hand-written ACL that lists commands one by one must allow them too. |
+| `+@read` | Adds the read-only command category. It includes `HSCAN` / `SSCAN`, which the gateway uses internally to serve `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` in bounded steps — a hand-written ACL that lists commands one by one must allow them too, and beside each read the command that tells its size: `STRLEN` for `GET`, `MGET`, `GETRANGE` and `SUBSTR`; `HSTRLEN` for `HGET` and `HMGET`; `LLEN` for `LRANGE` and `LPOS`; `ZCARD` for `ZRANGE` and `ZREVRANGE`; `SCARD` and `MEMORY USAGE` for `SUNION`, `SINTER` and `SDIFF` ([when each is asked](../usage/multi-db.md#redis-result-shape)). |
 | `-keys` | Removes `KEYS` again (it is in `@read`); it blocks the server for the whole keyspace walk. The gateway refuses it too — this makes the ACL agree. |
 | `-scan -dbsize` (optional) | Removes `SCAN` and `DBSIZE`. Add them when key *names* are sensitive — see below. Leave `HSCAN` / `SSCAN` in place. Agents then cannot list keys and must know them. |
 | `+select` (non-zero DB only) | The gateway selects the configured index on connect; without it a DB other than `0` fails to connect. |

@@ -497,3 +497,110 @@ async fn cancel_query_gets_past_silent_cancel_connections() {
     // Its own link is silent too: it would wait for its answer until the end.
     abort_all(vec![silenced.call]).await;
 }
+
+/// `cancelled: true` is an answer about a statement that ran. A transaction
+/// that stays idle has none, and Postgres ignores a cancel of it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_idle_transaction_is_not_called_cancelled() {
+    let (adapter, _cancels) = adapter().await;
+    let request_id = Uuid::new_v4();
+    let mut idle = monitor().await.begin().await.expect("a transaction");
+    let tag = format!("dbmcp-{}-00000000", request_id.simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL application_name = '{tag}'"
+    )))
+    .execute(&mut *idle)
+    .await
+    .expect("tagged");
+    let cancelled = adapter.cancel_request(request_id).await;
+    assert!(matches!(cancelled, Ok(false)), "{cancelled:?}");
+    let alive: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *idle)
+        .await
+        .expect("nothing was cancelled");
+    assert_eq!(alive, 1);
+}
+
+/// A signal alone stops nothing: it may arrive when the round trip it was
+/// meant for has just ended, and the call goes on to its next. Here the first
+/// is lost for certain, and what is told is still so.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_cancel_that_stopped_nothing_is_sent_again() {
+    let (adapter, _cancels) = adapter().await;
+    let monitor = monitor().await;
+    let request_id = Uuid::new_v4();
+    let marker = format!("lost-signal-{}", Uuid::new_v4().simple());
+    let statement = format!(
+        "BEGIN; SET LOCAL application_name = 'dbmcp-{}-00000000'; \
+         DO $$ BEGIN /* {marker} */ \
+           BEGIN PERFORM pg_sleep(60); EXCEPTION WHEN query_canceled THEN NULL; END; \
+           PERFORM pg_sleep(60); \
+         END $$; COMMIT",
+        request_id.simple()
+    );
+    let runs_on = monitor.clone();
+    let call = tokio::spawn(async move {
+        let run = sqlx::raw_sql(sqlx::AssertSqlSafe(statement));
+        run.execute(&runs_on).await.map(|_done| ())
+    });
+    let by = Instant::now() + CANCELLED_WITHIN;
+    await_asleep(&monitor, &marker, 1, by).await;
+    let cancelled = adapter.cancel_request(request_id).await;
+    assert!(matches!(cancelled, Ok(true)), "{cancelled:?}");
+    let ended = tokio::time::timeout_at(by, call).await.expect("stopped");
+    let err = ended.expect("no panic").expect_err("cancelled");
+    let code = err.as_database_error().and_then(|db| db.code());
+    assert_eq!(code.as_deref(), Some("57014"), "{err}");
+}
+
+/// Every login sees the tags in `pg_stat_activity`, and can set one itself. A
+/// backend that is not the gateway's own must not stand in a cancel's way:
+/// signalling it is refused, and would end the cancel before its turn came.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_copied_tag_does_not_shield_a_statement_from_its_cancel() {
+    pg_target::ensure_read_role().await;
+    let monitor = monitor().await;
+    let by = Instant::now() + CANCELLED_WITHIN;
+    // Before the gateway connects, so it is as a rule listed first.
+    let mut other = monitor.acquire().await.expect("another login");
+    loop {
+        let cancels = DetachedTasks::new();
+        let database = pg_target::writable_database();
+        let adapter = PgAdapter::open(
+            &pg_target::server(),
+            &database,
+            PoolSizing::default(),
+            cancels.clone(),
+        )
+        .await
+        .expect("PgAdapter open");
+        let (marker, sql) = tagged_sleep("copied-tag");
+        let call = tokio::spawn(async move { execute(&adapter, &sql).await });
+        await_asleep(&monitor, &marker, 1, by).await;
+        let copied = "SELECT set_config('application_name', application_name, false) \
+                      FROM pg_stat_activity WHERE wait_event = 'PgSleep' AND position($1 in query) > 0";
+        let tag: String = sqlx::query_scalar(copied)
+            .bind(&marker)
+            .fetch_one(&mut *other)
+            .await
+            .expect("the tag is seen");
+        let listed: Vec<String> = sqlx::query_scalar(
+            "SELECT usename::text FROM pg_stat_activity WHERE application_name = $1",
+        )
+        .bind(&tag)
+        .fetch_all(&monitor)
+        .await
+        .expect("pg_stat_activity lookup");
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        let in_the_way = listed[0] == pg_target::TARGET_USER;
+        abort_all(vec![call]).await;
+        assert_cancelled(&monitor, &marker, &cancels, by).await;
+        if in_the_way {
+            return;
+        }
+        assert!(Instant::now() < by, "never listed before the statement");
+    }
+}

@@ -139,7 +139,7 @@ A blocked operator returns `forbidden_sql` with the operator name; the *values* 
 
 Also `forbidden_sql`: reading a `system.*` collection (`system.profile` holds other sessions' queries), whether the command names it or a `$lookup`, `$graphLookup` or `$unionWith` does, and a stage that names a collection in another database.
 
-A read of a collection that does not exist is an error, not an empty result: `undefined_object`, with the closest names in `near_misses` when the catalog lists them in time. (Mongo itself answers "no documents", which reads like "no data".)
+When a read finds nothing, the gateway looks its collection up by name, for at most a second. If the collection is not there the read is an error, not an empty result: `undefined_object`, with the closest names in `near_misses`. (Mongo itself answers "no documents", which reads like "no data".) If that lookup fails or takes too long, you get Mongo's empty result as it is. If only listing the other names does, the error comes without `near_misses`.
 
 ## Mongo result shape
 
@@ -160,8 +160,10 @@ Types JSON lacks render as extended JSON:
 | `Date(…)` | `{"$date":{"$numberLong":"1781784000000"}}`, milliseconds since 1970 as text. For a readable one, `$project` it through `{"$dateToString":{"date":"$at"}}` |
 | `Decimal128(…)` | `{"$numberDecimal":"123.45"}` |
 | `Double` NaN, ±Infinity | `{"$numberDouble":"NaN"}`, `{"$numberDouble":"Infinity"}`, `{"$numberDouble":"-Infinity"}` — JSON has no number for them; never `null` |
+| `BinData(0, …)`, the generic kind | `[222,173]`, a plain array of its bytes. The one form a filter does not take: there an array is an array, so send `{"$binary":{"base64":"3q0=","subType":"00"}}` |
+| `BinData(4, …)`, a UUID, and every other kind | `{"$binary":{"base64":"…","subType":"04"}}` |
 
-A filter takes the same forms, and for a date also ISO text. A plain string never matches a date or an id:
+A filter takes the same forms but for that one, and for a date also ISO text. A plain string never matches a date or an id:
 
 ```json
 {"find": "users", "filter": {"at": {"$gte": {"$date": "2026-01-01T00:00:00Z"}}, "owner": {"$oid": "507f1f77bcf86cd799439011"}}}
@@ -247,9 +249,20 @@ A `score` is the server's decimal text — `"2.5"`, not `2.5` — so no precisio
 
 - `LRANGE`, `ZRANGE` (index, `BYSCORE`, `BYLEX`, `REV`), `ZREVRANGE*`, `ZRANGEBY*`, `XRANGE` / `XREVRANGE`, `LPOS`: the stop index, `LIMIT` or `COUNT` is clamped to the cap (or appended); past 100 elements, only as many as fit 32 MiB by the weight of the first 100. `LPOS` looks at 100,000 elements at most. When it finds fewer matches than you asked for and the list is longer, it is `forbidden_sql` and names the `LRANGE` that reads on; with a `MAXLEN` of your own (up to 100,000) you get what was found within it. Telling a longer list takes `LLEN`, so an ACL user with `+lpos` and not `+llen` gets that refusal whenever a match is missing: grant `+llen`, or set `MAXLEN`.
 - `HRANDFIELD`, `SRANDMEMBER`, `ZRANDMEMBER`: the count is clamped to the cap, sign kept. An index, `LIMIT` or count that is not a plain integer is `invalid_arguments`.
-- `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`: run as an internal `HSCAN` / `SSCAN` loop that stops at the cap or 32 MiB. Same output shape; `HGETALL` order is scan order. Redis authorizes each of them as the `HSCAN` or `SSCAN` it becomes: a custom ACL must allow those (both are in `+@read`), and one that should keep a hash or set from being read whole must deny those, not `HGETALL`. Every other command is authorized under its own name.
-- `SUNION`, `SINTER`, `SDIFF`: refused `forbidden_sql` when `SCARD` says the result could exceed `row_limit` — read the sets with `SSCAN`, or count with `SINTERCARD`.
-- `GET`, `HGET`, `GETRANGE`, `SUBSTR`: a value over 32 MiB is never fetched — zero rows, `truncated: true`. `MGET`, `HMGET`: at most the cap's worth of keys, and only as many as fit 32 MiB.
+- `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`: run as an internal `HSCAN` / `SSCAN` loop that stops at the cap or 32 MiB. Same output shape; `HGETALL` order is scan order. Redis authorizes each of them as the `HSCAN` or `SSCAN` it becomes: a custom ACL must allow those (both are in `+@read`), and one that should keep a hash or set from being read whole must deny those, not `HGETALL`. Every other command is authorized under its own name, and some need the command that tells their size as well (next table).
+- `SUNION`, `SINTER`, `SDIFF`: refused `forbidden_sql` when `SCARD` says the result could exceed `row_limit`, or `MEMORY USAGE` that the sets behind it (all, the smallest, the first) take more than 32 MiB — read the sets with `SSCAN`, or count with `SINTERCARD`.
+- `GET`, `HGET`, `GETRANGE`, `SUBSTR`: a value over 32 MiB is never fetched. The call is `forbidden_sql` and tells the size; read a long string in parts with `GETRANGE`. `MGET`, `HMGET`: at most the cap's worth of keys, and only as many as fit 32 MiB; when the first value alone does not, the call is refused the same way.
+
+These reads ask for a size first. `+@read` allows all of it; an ACL user whose commands are listed one by one needs the second column too, or the call is `permission_denied` and names a command you did not send:
+
+| You send | Also needed |
+|---|---|
+| `GET`, `GETRANGE`, `SUBSTR`, `MGET` | `STRLEN` |
+| `HGET`, `HMGET` | `HSTRLEN` |
+| `LRANGE` with an index from the end, other than `0 -1` | `LLEN` |
+| `ZRANGE`, `ZREVRANGE` by such an index | `ZCARD` |
+| `SUNION`, `SINTER`, `SDIFF` | `SCARD` and `MEMORY USAGE`; without the latter the call is `forbidden_sql` |
+| `LPOS` without a `MAXLEN` | `LLEN`, when it finds fewer matches than asked for |
 
 A key that grows between the size check and the read is caught by the timeout. A saturated pool (no connection within 5 s) or a refused TLS handshake is `unavailable`.
 
