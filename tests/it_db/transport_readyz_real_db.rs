@@ -115,5 +115,6 @@ async fn a_refused_probe_connection_does_not_unready_a_busy_pod() {
         readyz().await == StatusCode::OK
     })
     .await;
-    assert!(!logs.contains("readyz: state db query failed"));
+    // Nor did the refused probe end in another way than on the pool's connection.
+    assert!(!logs.contains("readyz: state db"));
 }

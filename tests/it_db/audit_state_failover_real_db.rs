@@ -455,9 +455,11 @@ async fn a_session_read_ends_when_the_state_db_falls_silent() {
 async fn an_audit_export_ends_when_the_state_db_falls_silent() {
     let proxy = StallProxy::start().await;
     let h = crate::admin_o10_support::O10::spawn_with(just_used(&proxy).await).await;
+    let (call, user) = (Uuid::new_v4(), format!("export-{}", Uuid::new_v4()));
+    write_completion(&h.pool, call, &user).await.expect("a row");
     let export = async || {
         reqwest::Client::new()
-            .get(format!("{}/admin/v1/audit/calls?limit=1", h.url))
+            .get(format!("{}/admin/v1/audit/calls?user={user}", h.url))
             .bearer_auth(&h.admin)
             .send()
             .await
@@ -475,7 +477,10 @@ async fn an_audit_export_ends_when_the_state_db_falls_silent() {
         assert!(proxy.fault_met());
         let said_so = body.contains("audit stream interrupted");
         assert_eq!(said_so, interrupted, "{body}");
+        let rows = body.matches(&call.to_string()).count();
+        assert_eq!(rows, usize::from(!interrupted), "{body}");
     }
+    delete_audit_calls(&h.pool, &user).await;
     assert_eq!(h.admin_reads("admin.audit_calls").await, 2, "audited");
     h.cleanup().await;
 }

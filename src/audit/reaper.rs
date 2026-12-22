@@ -15,14 +15,13 @@
 //! is ever skipped. It lives in process memory; a restarted replica starts
 //! from the oldest intent and catches up batch by batch, with a pause between
 //! batches that leaves the state DB to live requests. So does one that finds
-//! the state DB's clock behind its cursor. Once a day the cursor goes back a
-//! little ([`ReapCursor::look_back`]).
+//! the state DB's clock behind its cursor, and once a day every replica
+//! ([`ReapCursor::start_over`]).
 
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use chrono::TimeDelta;
 use sqlx::PgPool;
 
 use crate::exec::DEFAULT_STATEMENT_TIMEOUT_MS;
@@ -66,9 +65,8 @@ const REAP_BATCH_ROWS: u32 = 1_000;
 /// How often a replica attempts a sweep.
 pub const REAP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How often a replica goes back over intents it has examined, and how far.
-const LOOK_BACK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
-const LOOK_BACK_BY: TimeDelta = TimeDelta::days(2);
+/// How often a replica examines all intents again.
+const START_OVER_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Opening the target pool and acquiring a connection happen after the intent
 /// is written and are not bounded by the statement ceiling.
@@ -98,13 +96,11 @@ pub struct ReapCursor {
 }
 
 impl ReapCursor {
-    /// Examine the last days' intents again. A state DB that took over with its
-    /// clock behind may have dated one before this position, and its clock may
-    /// be right again before a sweep can see that it was not.
-    pub fn look_back(&mut self) {
-        if let Some(key) = &mut self.after {
-            key.occurred_at -= LOOK_BACK_BY;
-        }
+    /// Go on from the oldest intent. A state DB that took over with its clock
+    /// behind may have dated one before this position, and its clock may be
+    /// right again before a sweep can see that it was not.
+    pub fn start_over(&mut self) {
+        self.after = None;
     }
 }
 
@@ -220,12 +216,12 @@ pub async fn run_streaming(pool: PgPool, sinks: Arc<ArcSwap<StreamSinks>>, tasks
     let mut ticker = tokio::time::interval(REAP_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cursor = ReapCursor::default();
-    let mut looked_back = Instant::now();
+    let mut started_over = Instant::now();
     loop {
         ticker.tick().await;
-        if looked_back.elapsed() >= LOOK_BACK_EVERY {
-            cursor.look_back();
-            looked_back = Instant::now();
+        if started_over.elapsed() >= START_OVER_EVERY {
+            cursor.start_over();
+            started_over = Instant::now();
         }
         let current = sinks.load_full();
         match sweep_report(&pool, REAPER_GRACE, &mut cursor, &current, &tasks).await {

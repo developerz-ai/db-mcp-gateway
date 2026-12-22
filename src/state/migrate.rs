@@ -227,8 +227,17 @@ fn warn_if_schema_ahead(store: &'static str, migrator: &Migrator, newest_applied
 }
 
 #[cfg(test)]
-mod mysql_turn_tests {
+mod turn_tests {
     use super::*;
+
+    /// A lost turn leaves the server at work on a statement whose client is
+    /// gone. In a transaction that comes to nothing, since no `COMMIT` follows;
+    /// outside of one it would change the schema beside the next turn.
+    #[test]
+    fn every_migration_runs_in_a_transaction() {
+        let migrator = sqlx_macros::migrate!("./migrations");
+        assert!(migrator.iter().all(|migration| !migration.no_tx));
+    }
 
     #[tokio::test]
     async fn a_lock_that_never_comes_free_is_given_up() {
