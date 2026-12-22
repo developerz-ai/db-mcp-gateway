@@ -185,6 +185,14 @@ fn a_cut_redis_page_keeps_to_max_bytes_without_its_cursor() {
         assert_eq!(kept == page, cap >= 41, "{cap}: {sent}");
         assert_eq!(sizing.truncated, cap < 41, "{cap}: {sent}");
     }
+    // So does one the adapter had cut before: 11 bytes, and 12 with `null`.
+    let caps = ByteCaps {
+        max_bytes: max_bytes(11),
+        ..ByteCaps::default()
+    };
+    let page = vec![vec![json!("0"), json!("a")]];
+    let (kept, _) = super::shape(page, true, ASKED_10, caps, ServerKind::Redis, &columns);
+    assert!(kept.is_empty(), "{kept:?}");
 }
 
 /// Rows past the byte cut are dropped before their cells are shaped: only

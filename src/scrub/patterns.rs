@@ -75,8 +75,8 @@ pub(super) fn marker() -> String {
         // `PASSWORD 'x'`, `PASSWORD'x'`, `PASSWORD('x')`, `PASSWORD /* … */ 'x'`
         format!(r"(\w*{name}){space}+\(?{space}*{literal}"),
         format!(r"(\w*password\w*)(?:{quote}|\({space}*{literal}|{COMMENT})"),
-        // `token"x"`; not `the token's`, nor `"tokens" does not exist`
-        format!(r#"(\w*{name})\\*"\S"#),
+        // `token"x"`; not `the token's`
+        format!(r#"(\w*{name})\\*""#),
         // `PASSWORD FOR 'u'@'h' = 'x'`
         format!(r"(password{space}+for)\b"),
         // `IDENTIFIED WITH p BY 'x'`; not `identified by its host`

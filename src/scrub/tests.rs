@@ -46,7 +46,6 @@ fn ordinary_text_is_byte_identical() {
         "no pg_hba.conf entry for host \"10.0.0.5\", user \"app\", database \"x\", no encryption",
         "fe_sendauth: no password supplied",
         "permission denied for table tokens",
-        "relation \"public.tokens\" does not exist",
         "Access denied for user 'app'@'10.0.0.5'",
         "Kind: Command failed: Error code 18 (AuthenticationFailed): Authentication failed.",
         "SCRAM failure: Authentication failed.",
@@ -114,6 +113,10 @@ fn the_text_before_a_credential_survives() {
             "GET https://#@example.com 404",
         ),
         ("the --password required here".to_owned(), "the --password#"),
+        (
+            "relation \"public.tokens\" does not exist".to_owned(),
+            "relation \"public.tokens#",
+        ),
         // Values that read like prose or like a sign.
         ("host=db password==".to_owned(), "host=db password=#"),
         ("sent AUTH failed".to_owned(), "sent AUTH#"),

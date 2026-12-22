@@ -96,6 +96,7 @@ const SPELLINGS: &[&str] = &[
     "ALTER ROLE app PASSWORD'§'",
     "ALTER ROLE app PASSWORD' §'",
     r#"bad token"§""#,
+    r#"bad token" §""#,
     "ALTER ROLE app PASSWORD E'§'",
     "ALTER ROLE app PASSWORD U&'§'",
     "CREATE USER app IDENTIFIED BY'§'",
