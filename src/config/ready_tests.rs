@@ -1,0 +1,114 @@
+//! Boot takes the first refusal and `--check` all of them, from one list. The
+//! permissions store's DSN is a variable a developer may have set, so its case
+//! is `tests/it_offline/boot_failure.rs`, which clears the environment.
+
+use super::*;
+
+const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+const NO_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/check/good.yaml");
+
+fn config(yaml: &str) -> ConfigFile {
+    ConfigFile::from_yaml_str(yaml).unwrap_or_else(|err| panic!("{err}\n{yaml}"))
+}
+
+fn tls_sink(ca_file: &str) -> String {
+    format!(
+        "{{ kind: syslog, host: siem, port: 6514, transport: tls, ca_file: {ca_file} }}, \
+         {{ kind: stdout }}"
+    )
+}
+
+/// `accounts` as `(name, token)`, in a group that exists.
+fn accounts(accounts: &[(&str, &str)]) -> String {
+    let mut yaml = "permissions: [{ group: ci }]\nservice_accounts:\n".to_owned();
+    for (name, token) in accounts {
+        yaml += &format!("  - {{ name: {name}, group: ci, token: '{token}' }}\n");
+    }
+    yaml
+}
+
+fn good_token() -> String {
+    format!("dbmcp_svc_{}", "0123456789abcdef".repeat(4))
+}
+
+fn lines(refused: &[ConfigLoadError]) -> Vec<String> {
+    refused.iter().flat_map(ConfigLoadError::lines).collect()
+}
+
+#[test]
+fn a_config_with_nothing_wrong_is_ready_with_all_that_is_made_of_it() {
+    let yaml = accounts(&[("bot", &good_token())])
+        + &format!("logging: {{ stream: [{}] }}\n", tls_sink(CA));
+    let ready = Ready::of(config(&yaml)).expect("ready");
+    let bot = ready.service_tokens.authenticate(&good_token());
+    assert_eq!(bot.expect("the token").user_sub, "service:bot");
+    assert!(ready.permissions_dsn.is_none(), "the state DB is the store");
+    let (_, refused) = Ready::check(config(&yaml), Secrets::Resolve);
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// Whatever keeps boot from serving, the check says too, in the same words.
+#[test]
+fn boot_and_the_check_refuse_the_same() {
+    let token = good_token();
+    for (yaml, says) in [
+        (
+            accounts(&[("bot", "${ENV:READY_TEST_UNSET}")]),
+            "service_accounts[bot].tokens[0]",
+        ),
+        (accounts(&[("bot", "weak")]), "service account `bot`"),
+        (
+            accounts(&[("bot", &token), ("other", &token)]),
+            "`bot` and `other` resolve to the same token",
+        ),
+        (
+            format!("logging: {{ stream: [{}] }}\n", tls_sink("/nonexistent/ca")),
+            "logging.stream[0]: syslog CA file `/nonexistent/ca` could not be read: No such file",
+        ),
+        (
+            format!("logging: {{ stream: [{}] }}\n", tls_sink(NO_PEM)),
+            "holds no PEM certificate",
+        ),
+    ] {
+        let boot = Ready::of(config(&yaml)).expect_err(&yaml).lines();
+        let (_, refused) = Ready::check(config(&yaml), Secrets::Resolve);
+        assert_eq!(lines(&refused), boot, "{yaml}");
+        assert_eq!(boot.len(), 1, "{boot:?}");
+        assert!(boot[0].contains(says), "{says:?} not in {boot:?}");
+    }
+}
+
+/// One run shows all of it, and a token that does not resolve only once.
+#[test]
+fn the_check_reports_every_step_and_leaves_out_what_needs_a_secret() {
+    let token = good_token();
+    let yaml = accounts(&[
+        ("unset", "${ENV:READY_TEST_UNSET}"),
+        ("weak", "weak"),
+        ("bot", &token),
+        ("twin", &token),
+    ]) + &format!(
+        "logging: {{ stream: [{}, {}] }}\n",
+        tls_sink("/nonexistent/a"),
+        tls_sink("/nonexistent/b")
+    );
+    let (_, refused) = Ready::check(config(&yaml), Secrets::Resolve);
+    let told = lines(&refused);
+    let sinks = ["logging.stream[0]", "logging.stream[2]"];
+    let expected = [
+        "service_accounts[unset].tokens[0]",
+        "service account `weak`",
+        "service accounts `bot` and `twin`",
+    ];
+    assert_eq!(told.len(), expected.len() + sinks.len(), "{told:#?}");
+    for (line, says) in told.iter().zip(expected.iter().chain(&sinks)) {
+        assert!(line.contains(says), "{says:?} not in {line:?}");
+    }
+
+    let (_, refused) = Ready::check(config(&yaml), Secrets::Skip);
+    let told = lines(&refused);
+    assert_eq!(told.len(), sinks.len(), "{told:#?}");
+    for (line, says) in told.iter().zip(sinks) {
+        assert!(line.contains(says), "{says:?} not in {line:?}");
+    }
+}

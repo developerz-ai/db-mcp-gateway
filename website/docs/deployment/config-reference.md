@@ -19,9 +19,11 @@ Boot-time validation (issue #16):
 - Errors are reported together, each with the `file:line:column` of the server,
   database, grant, account or sink it is about: first every entry that cannot be
   read by itself (a missing `ca_file`, an unknown profile, an account without a
-  token), then, once those are fixed, everything else. Every unresolved secret ref is named by its site
+  token), then, once those are fixed, everything else in the file. Every unresolved
+  secret ref is named by its site
   (`servers[prod].databases[app].write_password (write tier)`), its path or
-  variable and the cause, never its value.
+  variable and the cause, never its value; after those come a service token of the
+  wrong shape or used twice, and a syslog sink's `ca_file` that holds no CA.
 - A mistake that a released 2.x boots with is a `WARN` at boot and at each
   reload, and an error only in `--check`, until 3.0 refuses it: other keys on a
   `kind: stdout` sink, `session_max_age_secs: 0`, white space around
@@ -228,9 +230,8 @@ servers:
   ahead of use). One connection per in-flight command, so a slow command
   never queues another caller behind it. A connection is reused only after
   a complete reply or a server error reply; a timeout, client disconnect or
-  I/O error closes it. A command that encounters a connection the server
-  closed while idle fails on that connection; the connection is replaced once
-  and the command, always a read, run again.
+  I/O error closes it. A connection the server closed while idle is
+  replaced once and the command, always a read, run again.
 - **Errors.** `WRONGPASS` / `NOAUTH` at connect → `unavailable`, and the
   adapter reconnects with a freshly resolved password on the next call
   (rotation without restart); a certificate that does not verify →

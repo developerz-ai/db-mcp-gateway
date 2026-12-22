@@ -146,7 +146,13 @@ pub(in crate::tools) fn shape(
         .min(MAX_RESULT_BYTES);
     // A cursor that was cut leads nowhere, or to where the page began.
     let whole = usize::from(is_scan_page(kind, columns));
-    let (keep, cells_truncated) = fit_rows(&mut rows, caps.max_cell_bytes, whole, byte_cap);
+    let (keep, cells_truncated) = fit_rows(
+        &mut rows,
+        exec_truncated,
+        caps.max_cell_bytes,
+        whole,
+        byte_cap,
+    );
     let byte_capped = keep < rows.len();
     rows.truncate(keep);
     // Rows run out at the row limit only when every row was kept; otherwise
@@ -194,28 +200,42 @@ fn hint(by: TruncatedBy, kind: ServerKind) -> String {
 /// JSON array still fits in `cap` bytes. Stops at the first row that does
 /// not fit, so no row past the cut is ever shaped — a wide result with a
 /// tiny `max_cell_bytes` builds markers for the rows it returns, not for all
-/// of them. How many leading rows fit, and the cells replaced in them.
+/// of them. How many leading rows fit, and the cells replaced in them. A
+/// result that is cut, here or before (`truncated`), has to fit with `null`
+/// for its `whole` cells, longer than `"0"`.
 fn fit_rows(
     rows: &mut [Vec<Value>],
+    truncated: bool,
     cell_cap: Option<NonZeroU32>,
     whole: usize,
     cap: usize,
 ) -> (usize, usize) {
     // `[` and `]`, then each row plus its separating comma.
     let mut used: usize = 2;
+    let mut longer = 0;
     let mut replaced = 0;
-    let mut keep = rows.len();
+    let mut cut = (0, 0);
     for (index, row) in rows.iter_mut().enumerate() {
         let cells = row.get_mut(whole..).unwrap_or_default();
         let row_replaced = cell_cap.map_or(0, |cell_cap| cap_cells(cells, cell_cap));
         used = used.saturating_add(json_len(row)).saturating_add(1);
         if used > cap + 1 {
-            keep = index;
-            break;
+            return cut;
         }
         replaced += row_replaced;
+        let cursor = row.iter().take(whole).map(json_len);
+        longer += cursor
+            .map(|bytes| 4_usize.saturating_sub(bytes))
+            .sum::<usize>();
+        if used + longer <= cap + 1 {
+            cut = (index + 1, replaced);
+        }
     }
-    (keep, replaced)
+    if truncated {
+        cut
+    } else {
+        (rows.len(), replaced)
+    }
 }
 
 /// Replace every cell of `row` whose JSON is longer than `cap` bytes with

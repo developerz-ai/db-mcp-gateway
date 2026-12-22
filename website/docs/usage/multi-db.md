@@ -161,7 +161,7 @@ Types JSON lacks render as extended JSON:
 | `Decimal128(…)` | `{"$numberDecimal":"123.45"}` |
 | `Double` NaN, ±Infinity | `{"$numberDouble":"NaN"}`, `{"$numberDouble":"Infinity"}`, `{"$numberDouble":"-Infinity"}` — JSON has no number for them; never `null` |
 | `BinData(0, …)`, the generic kind | `[222,173]`, a plain array of its bytes. The one form a filter does not take: there an array is an array, so send `{"$binary":{"base64":"3q0=","subType":"00"}}` |
-| `BinData(4, …)`, a UUID, and every other kind | `{"$binary":{"base64":"…","subType":"04"}}` |
+| `BinData` of any other kind | `{"$binary":{"base64":"…","subType":"04"}}`, with the value's own subtype; `04` is a UUID |
 
 A filter takes the same forms but for that one, and for a date also ISO text. A plain string never matches a date or an id:
 

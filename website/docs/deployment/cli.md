@@ -26,9 +26,16 @@ db-mcp-gateway --config config.yml --check --no-secrets  # CI: no secrets needed
 db-mcp-gateway --config - --check --json < config.yml    # from stdin, as one JSON object
 ```
 
-Parses and validates the file and reports the errors together, not just the first, as boot does: every entry that cannot be read by itself, or, when there is none, everything the other rules find. Without `--no-secrets` it also resolves every `${ENV:…}` / `${FILE:…}` reference and reports each failure with its site — `servers[prod].databases[app].write_password (write tier)`, `service_accounts[ci-bot].tokens[0]`. With `--no-secrets` the references are left unresolved, so a CI job can validate the committed YAML with none of the production secrets. Exit `0` when there is no error (warnings allowed), `1` otherwise.
+Parses and validates the file and reports the errors together, not just the first, as boot does: every entry that cannot be read by itself, or, when there is none, everything the other rules find. When there is no such error it takes the steps boot takes with the config, from the same list, and reports every one that fails:
 
-It also runs the environment parsing boot does, through boot's own parsers — the listener and metrics binds, `MCP_PATH`, the concurrency caps and `STATE_DB_POOL_SIZE`, the retention and cache TTLs, `TLS_DISABLED` and `ALLOW_INSECURE_SIGNING_KEY`, `SESSION_TTL_HOURS` / `REFRESH_TTL_DAYS`, the login options (`OIDC_SCOPES`, `OIDC_GROUPS_PREFIX`, `OIDC_TOKEN_AUTH_METHOD`, `GROUPS_MAX_AGE`, `GATEWAY_SUPPORT_CONTACT`), `TRUSTED_PROXIES`, `MCP_ALLOWED_ORIGINS`, `PG_CANCEL_POOL_SIZE` and `STATE_DB_CONNECT_TIMEOUT_SECONDS` — and reports every variable **set** to a value boot would refuse, by name only, never the value: `error: environment variable GROUPS_MAX_AGE: boot refuses its value`. `--no-secrets` does not skip this; it skips only secret resolution. A required variable left unset (`OIDC_ISSUER`, `OIDC_CLIENT_ID`, the TLS cert and key paths) and a cert or key file that is not readable where `--check` runs are not reported: CI runs `--check` without the deployment's environment and volumes, and boot still refuses them. The strength of `SESSION_SIGNING_KEY` is a secret's property and is checked only at boot.
+- every `${ENV:…}` / `${FILE:…}` reference resolves; a failure names its site — `servers[prod].databases[app].write_password (write tier)`, `service_accounts[ci-bot].tokens[0]`;
+- every service token is one `mint-service-token` makes, and no two are the same;
+- `PERMISSIONS_DB_DSN` is set, with `permissions_store.driver: mysql`;
+- the `ca_file` of every `logging.stream` syslog sink holds a CA.
+
+`--no-secrets` leaves out the first three, which need a secret's value, and says so, so a CI job can validate the committed YAML with none of the production secrets. Exit `0` when there is no error (warnings allowed), `1` otherwise.
+
+It also runs the environment parsing boot does, through boot's own parsers — the listener and metrics binds, `MCP_PATH`, the concurrency caps and `STATE_DB_POOL_SIZE`, the retention and cache TTLs, `TLS_DISABLED` and `ALLOW_INSECURE_SIGNING_KEY`, `SESSION_TTL_HOURS` / `REFRESH_TTL_DAYS`, the login options (`OIDC_SCOPES`, `OIDC_GROUPS_PREFIX`, `OIDC_TOKEN_AUTH_METHOD`, `GROUPS_MAX_AGE`, `GATEWAY_SUPPORT_CONTACT`), `TRUSTED_PROXIES`, `MCP_ALLOWED_ORIGINS`, `PG_CANCEL_POOL_SIZE` and `STATE_DB_CONNECT_TIMEOUT_SECONDS` — and reports every variable **set** to a value boot would refuse, by name only, never the value: `error: environment variable GROUPS_MAX_AGE: boot refuses its value`. `--no-secrets` does not skip this. A required variable left unset (`OIDC_ISSUER`, `OIDC_CLIENT_ID`, the TLS cert and key paths) and a cert or key file that is not readable where `--check` runs are not reported: CI runs `--check` without the deployment's environment and volumes, and boot still refuses them. The strength of `SESSION_SIGNING_KEY` is a secret's property and is checked only at boot.
 
 An error here is not always a failed boot. A mistake that a released 2.x boots with, such as a key a `kind: stdout` sink ignores, is only a `WARN` at boot and at a reload until 3.0 refuses it; `--check` fails on it now, and the message says so ([the list](../initial-idea/08-config.md#refused-from-30)).
 
@@ -43,7 +50,7 @@ Then the **connection budget**: for each target server, the connections one repl
 
 ```text
 config: config.yml
-secrets: not resolved (--no-secrets)
+secrets: not resolved, service tokens not checked (--no-secrets)
 warning: server `prod`: target TLS is encrypted but the server certificate is NOT verified (set `tls: verify_full`)
 warning: env `OIDC_ISUER` is set but the gateway reads no such variable (known: OIDC_ISSUER, OIDC_CLIENT_ID, …)
 connection budget (one replica, every pool full; multiply by replicas):
@@ -87,7 +94,7 @@ yq 'select(.kind == "ConfigMap") | .data["config.yml"] | select(.)' rendered.yam
 }
 ```
 
-The exit code is `--check`'s (`0` valid, `1` not, `3` and no object when stdin could not be read as text). `errors` and `warnings` hold the lines the text output prints after `error:` and `warning:`; the connection budget is in the text output only. `secret_refs` lists every file and environment variable the config needs at boot, names only: hold it against what the deployment mounts, since a file that is not there yet stops boot too. CA files (`tls_ca_file`, a cluster's `ca_file`) are no secrets and are read by the check itself, so mount them at their configured paths (`-v ./ca.crt:/etc/gateway/ca/ca.crt:ro`).
+The exit code is `--check`'s (`0` valid, `1` not, `3` and no object when stdin could not be read as text). `errors` and `warnings` hold the lines the text output prints after `error:` and `warning:`; the connection budget is in the text output only. `secret_refs` lists every secret the config needs at boot by the file or environment variable that holds it (`PERMISSIONS_DB_DSN` too, with `permissions_store.driver: mysql`), names only: hold it against what the deployment mounts, since a file that is not there yet stops boot too. CA files (`tls_ca_file`, a cluster's `ca_file`, the `ca_file` of a syslog sink) are no secrets and are read by the check itself, also with `--no-secrets`, so mount them at their configured paths (`-v ./ca.crt:/etc/gateway/ca/ca.crt:ro`).
 
 ### JSON Schema
 

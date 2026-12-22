@@ -3,14 +3,15 @@
 
 use std::borrow::Cow;
 
+use crate::config::ConfigLoadError;
 use crate::config::secret::{Password, SecretSite, SiteSecretError};
 
-use super::{ConfigFile, ConfigLoadError};
+use super::ConfigFile;
 
 impl ConfigFile {
-    /// What boot and a reload check: tries every reference and reports all
-    /// failures, each naming its server/database/tier.
-    pub fn resolve_all_secrets(&self) -> Result<(), ConfigLoadError> {
+    /// The first step of [`crate::config::Ready`]: tries every reference and
+    /// reports all failures, each naming its server/database/tier.
+    pub(crate) fn resolve_all_secrets(&self) -> Result<(), ConfigLoadError> {
         let errors = self.secret_errors();
         if errors.is_empty() {
             Ok(())

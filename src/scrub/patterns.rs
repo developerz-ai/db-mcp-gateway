@@ -15,10 +15,6 @@ const CODE: &str = r"(?:%(?:25)*|\\+(?:u00|x))";
 /// Where a comment begins that stands between a keyword and its literal.
 const COMMENT: &str = r"(?:--|#|/\*)";
 
-/// What follows a closing quote or bracket. A value opens with something else,
-/// or with some of these and then something else, all without a space.
-const CLOSED: &str = r#",;:.(<)\]}>"'=\-/|\\"#;
-
 /// The one regular expression that looks for a marker. Its groups hold the name
 /// in it; an alternative without a group is no marker. The leftmost match
 /// counts, and of several there the first alternative.
@@ -57,11 +53,6 @@ pub(super) fn marker() -> String {
             "(?:env var |secret (?:file|backend) |malformed secret reference)",
         )
         .into(),
-        r"bearer (?:check failed|refused)\b".into(),
-        r"\b(?-i:AUTH) (?:failed(?:[.:,;)]|\s+(?:for|with|on|to)\b|\s*\z)|<password> called\b)"
-            .into(),
-        // "basic authentication": of a length that padded base64 never has.
-        r"basic\s+(?-i:auth|[A-Za-z](?:[a-z]{4})*[a-z]{0,2})(?:[^\w+/=%:\\-]|\z)".into(),
         names::NO_PASS.into(),
         // A stack frame of the gateway, up to its last part, which may be the
         // target of a log line: `db_mcp_gateway::auth::token: …`.
@@ -72,23 +63,22 @@ pub(super) fn marker() -> String {
         // `Token("x")`, `Token { raw: "x" }`, `tokens["x"]`; not `token(s)`
         format!(r"(\w*{name})(?:{space}*\{{|\((?:[^)s]|s[^)])|\[(?:[^\]\d]|\d+[^\]\d]))"),
         // `("password", "x")`, `["password" "x"]`
-        format!(r"(\w*{name}){quote}(?:{space}|,)+(?:{quote}|[(\[{{])"),
+        format!(r"(\w*{name}|{start}{db_url}){quote}(?:{space}|,)+(?:{quote}|[(\[{{])"),
         // `name: DB_PASSWORD`, then `value: x`
-        format!(r"(\w*{name}){quoted}(?:{space}|[,;])+{quoted}value{quoted}{space}*{sign}"),
-        // `<password>x`, `<password type="y">x`; not `<password> called`
         format!(
-            r"((?:<|{CODE}3c|&lt;)[\w:.-]*{name})(?:{space}[^<>]*)?(?:>|{CODE}3e|&gt;)(?:[{CLOSED}]*[^\s{CLOSED}]|[^<]*<)"
+            r"(\w*{name}|{start}{db_url}){quoted}(?:{space}|[,;])+{quoted}value{quoted}{space}*{sign}"
         ),
-        // `PASSWORD'x'`; not `the "password" field`, nor `the password's`
-        format!(r#"(\w*{name})\\*"[{CLOSED}]*[^\s{CLOSED}]"#),
-        format!(r"(\w*{name})\\*'(?:[{CLOSED}]+[^\s{CLOSED}]|[^\ss{CLOSED}]|s[^\s{CLOSED}])"),
+        // `<password>x`, `<password type="y">x`
+        format!(r"((?:<|{CODE}3c|&lt;)[\w:.-]*{name})(?:{space}|>|{CODE}3e|&gt;)"),
         // `--password x`, also in a list of arguments
         format!(r"((?:--|(?:\B|\\[nrt])-)[\w.-]*{name}){quoted}(?:{space}|,)+"),
-        // `PASSWORD 'x'`, `PASSWORD ('x')`, `PASSWORD /* … */ 'x'`
+        // `PASSWORD 'x'`, `PASSWORD'x'`, `PASSWORD('x')`, `PASSWORD /* … */ 'x'`
         format!(r"(\w*{name}){space}+\(?{space}*{literal}"),
-        format!(r"(\w*password\w*)(?:\({space}*{literal}|{COMMENT})"),
-        // `PASSWORD FOR 'u'@'h' = 'x'`; not `password for user "app"`
-        format!(r"(password{space}+for\b)[^=]*?(?:=|{CODE}3d)"),
+        format!(r"(\w*password\w*)(?:{quote}|\({space}*{literal}|{COMMENT})"),
+        // `token"x"`; not `the token's`
+        format!(r#"(\w*{name})\\*""#),
+        // `PASSWORD FOR 'u'@'h' = 'x'`
+        format!(r"(password{space}+for)\b"),
         // `IDENTIFIED WITH p BY 'x'`; not `identified by its host`
         format!(r"(identified)(?:{space}+`?\w+`?){{0,6}}{space}*{literal}"),
         // Redis' command; in lower case, where the word is common, only as an

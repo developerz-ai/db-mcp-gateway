@@ -1,5 +1,5 @@
 config: tests/data/check/warnings.yaml
-secrets: not resolved (--no-secrets)
+secrets: not resolved, service tokens not checked (--no-secrets)
 warning: server `prod`: target TLS is encrypted but the server certificate is NOT verified (set `tls: verify_full`)
 warning: server `legacy`: target TLS is disabled; credentials and results cross the network in plaintext
 warning: permissions[0].grants[0]: permission group `engineers` grant on `prod`/`app`: `row_limit` has no effect on a `schema_read` grant

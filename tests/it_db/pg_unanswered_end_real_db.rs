@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
-use super::pg_unnamed_statements_real_db::connect_target;
+use super::pg_unnamed_statements_real_db::{Frames, connect_target};
 use crate::common::audit::{find_audit, latest_audit};
 use crate::common::gateway::{LoggedInGateway, spawn_logged_in};
 use crate::common::idp::MockUser;
@@ -117,6 +117,7 @@ impl Relay {
 
     async fn serve(mut client: TcpStream, armed: impl Fn(&[u8]) -> Option<Then>) {
         let mut server = connect_target(&client).await;
+        let mut frames = Frames::from_client();
         let (mut asked, mut answered) = (vec![0u8; 65536], vec![0u8; 65536]);
         loop {
             tokio::select! {
@@ -125,7 +126,8 @@ impl Relay {
                     if server.write_all(&asked[..n]).await.is_err() {
                         return;
                     }
-                    match armed(&asked[..n]) {
+                    let sent = frames.feed(&asked[..n]);
+                    match sent.iter().find_map(|frame| armed(&frame.raw)) {
                         None => {}
                         Some(Then::HangUp) => return,
                         Some(Then::Silence) => {
@@ -403,6 +405,27 @@ async fn a_commit_still_at_work_is_cancelled() {
     let late = a.execute(query(&write, Access::ReadWrite, late_id)).await;
     counter.await_commit(late_id, false).await;
 
+    // Cancelled when its statement's time is over and its own is not yet.
+    counter
+        .run(format!(
+            "CREATE OR REPLACE FUNCTION {table}_wait() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(0.4); \
+             RAISE EXCEPTION 'cancelled' USING ERRCODE = 'query_canceled'; END $$"
+        ))
+        .await;
+    let give_up_at = Instant::now() + Duration::from_secs(30);
+    let between = loop {
+        let brief = ExecQuery {
+            statement_timeout_ms: Some(300),
+            ..query(&write, Access::ReadWrite, Uuid::new_v4())
+        };
+        match a.execute(brief).await {
+            // The answer came too late to be read: no measure.
+            Err(ExecError::CommitIndeterminate) if Instant::now() < give_up_at => {}
+            answer => break answer,
+        }
+    };
+
     let x = counter.x().await;
     counter
         .run(format!("DROP FUNCTION {}_wait() CASCADE", counter.table))
@@ -417,7 +440,8 @@ async fn a_commit_still_at_work_is_cancelled() {
         matches!(late, Err(ExecError::CommitIndeterminate)),
         "{late:?}"
     );
-    assert_eq!(x, 0, "the cancel undid both");
+    assert!(matches!(between, Err(ExecError::Cancelled)), "{between:?}");
+    assert_eq!(x, 0, "the cancel undid them");
 }
 
 /// The rows of a cut read are complete before its transaction ends. When that
@@ -455,6 +479,24 @@ async fn a_cut_read_keeps_its_rows_when_its_end_is_not_answered() {
         assert!(next.is_ok(), "after {label}: {next:?}");
         assert!(took < Duration::from_secs(2), "after {label}: {took:?}");
     }
+}
+
+/// `cancel_query` waits for an answer no longer than for a statement: 3 s on
+/// each of the two tiers.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_cancel_request_that_is_not_answered_ends_in_time() {
+    let relay = Relay::start().await;
+    let a = adapter(relay.port, 1).await;
+    relay.arm("pg_cancel_backend", Then::Silence);
+    let started = Instant::now();
+    let unanswered = a.cancel_request(Uuid::new_v4()).await;
+    let took = started.elapsed();
+    assert!(
+        matches!(unanswered, Err(ExecError::Timeout)),
+        "{unanswered:?}"
+    );
+    assert!(took < Duration::from_secs(8), "waited {took:?}");
 }
 
 /// A cancel that is given up on while its connection is silent does not keep

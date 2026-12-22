@@ -108,8 +108,8 @@ fn error_position(db: &dyn DatabaseError) -> Option<usize> {
 /// (`XX`, which does not say how far the commit got), a pooler answered,
 /// whatever its code (a refused login included: it is the pooler's, on its
 /// way back to the server) — leaves the commit's fate unknown, which the
-/// caller must not report as "nothing happened". A cancel or timeout is
-/// unknown to every caller as it is.
+/// caller must not report as "nothing happened". A `57014` is a cancel, for
+/// `statement_timeout` does not run here, and unknown to every caller as it is.
 pub(super) fn classify_commit(
     err: sqlx::Error,
     access: Access,
@@ -132,6 +132,7 @@ pub(super) fn classify_commit(
         {
             ExecError::CommitIndeterminate
         }
+        ExecError::Timeout => ExecError::Cancelled,
         other => other,
     }
 }

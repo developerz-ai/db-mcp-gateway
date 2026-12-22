@@ -4,30 +4,9 @@
 use super::syslog::{MAX_MESSAGE_BYTES, TRUNCATION_MARKER, format_rfc5424, message};
 use super::*;
 use crate::audit::OutcomeCode;
-use std::sync::{Arc, Mutex};
+use crate::log_capture::BufWriter;
 use std::time::Duration;
-use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
-
-#[derive(Clone, Default)]
-struct BufWriter(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for BufWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for BufWriter {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
 
 fn sample_row() -> AuditRow {
     AuditRow {
@@ -82,7 +61,7 @@ fn stdout_sink_emits_audit_stream_event_with_row_fields() {
             .send(&sample_row(), &DetachedTasks::new());
     });
 
-    let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let output = buf.contents();
     assert!(output.contains("audit_stream"), "{output}");
     assert!(output.contains("req-stream-1"), "{output}");
     assert!(output.contains("run_query"), "{output}");
@@ -119,7 +98,7 @@ fn stdout_sink_emits_every_spec_07_field() {
             .send(&row, &DetachedTasks::new());
     });
 
-    let raw = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let raw = buf.contents();
     let line = raw.lines().next().expect("subscriber emitted a line");
     let log: serde_json::Value = serde_json::from_str(line)
         .unwrap_or_else(|err| panic!("event is not JSON: {err}\nline: {line}"));

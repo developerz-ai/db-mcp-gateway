@@ -13,7 +13,7 @@ use db_mcp_gateway::auth::oauth::{
 };
 use db_mcp_gateway::auth::{AuthConfig, LoginOptions, OidcClient, ServiceTokenStore, SessionStore};
 use db_mcp_gateway::authz::PermissionsCache;
-use db_mcp_gateway::config::{AdminConfig, AdminGroup, Config, ConfigFile};
+use db_mcp_gateway::config::{AdminConfig, AdminGroup, Config, ConfigFile, Ready};
 use db_mcp_gateway::state::permissions::PermissionsRepo;
 use db_mcp_gateway::transport::{self, AppState};
 use serde_json::Value;
@@ -229,8 +229,11 @@ impl GatewayBuilder {
         if let Some(admin) = self.admin {
             config_file.admin = admin;
         }
-        let service_tokens = ServiceTokenStore::from_config(&config_file.service_accounts)
-            .expect("fixture tokens satisfy the boot rules");
+        let Ready {
+            config: config_file,
+            service_tokens,
+            ..
+        } = Ready::of(config_file).expect("fixture satisfies the boot rules");
         let mut auth = auth_facade(&pool, &auth_config, self.refresh, service_tokens);
         auth.codes = self.codes;
         auth.oidc = OidcClient::with_options(auth_config.clone(), self.login_options)

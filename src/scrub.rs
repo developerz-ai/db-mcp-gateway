@@ -67,12 +67,10 @@ impl Scrubber {
         let logins = self.logins.iter().flat_map(|login| login.captures_iter(s));
         let logins =
             logins.filter_map(|found| Some(found.get(1)?.end()..found.name("end")?.start()));
-        // Up to three characters more than the name, so that `password: ` reads
-        // like one, and no more: a value can begin with the same.
+        // One sign right behind the name stays; a second one is the value.
         let marked = self.first_marker(s).map(|marker| {
-            let behind = s[marker.start..].bytes().take(3);
-            let sign = behind.take_while(|byte| b" =:\"'".contains(byte)).count();
-            marker.start + sign..s.len()
+            let sign = s[marker.start..].starts_with(['=', ':']);
+            marker.start + usize::from(sign)..s.len()
         });
         let marked = marked.filter(|value| !s[value.clone()].trim().is_empty());
         let tokens = self.token.find_iter(s).map(|token| token.range());
@@ -99,8 +97,16 @@ impl Scrubber {
             }
             Value::Object(map) => {
                 let is_value = |key: &str| key.eq_ignore_ascii_case("value");
+                // Whatever the label's own field is called; the `type` of an
+                // exception is none.
+                let is_label = |key: &str| !is_value(key) && !key.eq_ignore_ascii_case("type");
                 let named = map.keys().any(|key| is_value(key))
-                    && map.values().any(|member| self.marks_the_next(member));
+                    && map.iter().any(|(key, name)| {
+                        is_label(key)
+                            && name
+                                .as_str()
+                                .is_some_and(|name| self.is_sensitive_key(name))
+                    });
                 let scrubbed: Map<String, Value> = std::mem::take(map)
                     .into_iter()
                     .map(|(key, mut v)| {

@@ -6,7 +6,7 @@
 use super::lookup::{Column, Entry, Named};
 use super::names::{MAX_LISTED, folded, list, nearest, needs_quotes};
 use super::nearness::Typed;
-use super::scan::Name;
+use super::scan::{Name, Token};
 use super::statement::{Source, Statement};
 use super::trouble::{Operands, Trouble};
 
@@ -23,7 +23,16 @@ pub(super) struct Advice {
 
 pub(super) fn advise(trouble: &Trouble, statement: &Statement, found: &[Entry]) -> Advice {
     let catalog = Catalog { statement, found };
+    // `USING` and `NATURAL` merge columns: a bare name can mean the merged one.
+    // That of a `DELETE` has no parenthesis behind it, and merges nothing.
+    let merges =
+        |pair: &[Token]| pair[0].is("natural") || pair[0].is("using") && pair[1].is_symbol('(');
     match trouble {
+        Trouble::Ambiguous { .. } | Trouble::NoColumn { of: None, .. }
+            if statement.tokens.windows(2).any(merges) =>
+        {
+            Advice::default()
+        }
         Trouble::NoRelation { schema, name } => catalog.relation(schema.as_deref(), name),
         Trouble::NotInFrom { called } => catalog.not_in_from(called),
         Trouble::NoColumn { of, name } => catalog.column(of.as_deref(), name),

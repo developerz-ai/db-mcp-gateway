@@ -16,9 +16,9 @@ pub(super) fn check_statement_shape(
 ) -> Result<(), GuardError> {
     match (stmt, access) {
         (Statement::Query(_), _) => Ok(()),
-        // Reads one setting, as `current_setting` does: no function runs, no
-        // lock is taken, nothing changes, and Postgres refuses a setting the
-        // role may not see. What may follow the word is `tokens`' to check.
+        // Reads one setting, as `current_setting` does, or `ALL`: no function
+        // runs, no lock is taken, nothing changes, and Postgres holds back a
+        // setting the role may not see. What may follow the word is `tokens`' to check.
         (Statement::ShowVariable { .. }, _) => Ok(()),
         // Data writes are admitted under ReadWrite; the visitor still walks
         // their read positions for denied functions and writable-CTE hazards.
@@ -47,10 +47,11 @@ fn check_on_insert(on: Option<&OnInsert>) -> Result<(), GuardError> {
 /// the statement they are about. `explained`: the gateway will add one itself.
 ///
 /// `ANALYZE`, in either spelling, executes the wrapped statement, so it is
-/// refused whatever that is; only what the caller is told differs.
+/// refused whatever that is; only what the caller, at its `access`, is told
+/// differs.
 pub(super) fn unwrap_explain<'s>(
     mut statement: &'s Statement,
-    mut explained: bool,
+    (access, mut explained): (Access, bool),
     opens_with: &'static str,
 ) -> Result<&'s Statement, GuardError> {
     let mut analyzed = false;
@@ -72,8 +73,9 @@ pub(super) fn unwrap_explain<'s>(
     if !analyzed {
         return Ok(statement);
     }
-    // What no grant runs is told so; the rest, how to get its plan.
-    check_statement_shape(statement, Access::ReadWrite, opens_with)?;
+    // What this caller may not run is told so: without ANALYZE it would be
+    // refused too. The rest is told how to get its plan.
+    check_statement_shape(statement, access, opens_with)?;
     Err(match required_access(statement) {
         Access::ReadOnly => GuardError::ExplainAnalyze,
         Access::ReadWrite => GuardError::ExplainAnalyzeWrite,

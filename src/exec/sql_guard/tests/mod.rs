@@ -61,7 +61,7 @@ impl From<GuardError> for Refusal {
             GuardError::TooMuchWork { limit } => Self::TooMuchWork { limit },
             GuardError::DeniedRelation(name) => Self::DeniedRelation(name.part),
             GuardError::DeniedFunction(call) => match call.part {
-                Call::Named(name) => Self::DeniedFunction(name),
+                Call::Named(name) | Call::OrAlias(name) => Self::DeniedFunction(name),
                 Call::AfterADot(name) => Self::DeniedAttribute(name),
             },
         }

@@ -85,6 +85,21 @@ pub(super) fn identity(item: &Reply) -> Vec<u8> {
     }
 }
 
+/// Members weighed for one call: the server walks each one (`SAMPLES 0`).
+const WEIGHED_MEMBERS: i64 = 100_000;
+
+/// The smallest of `sets`, as many as hold no more than `most` members
+/// together. All of a union do; of an intersection each one is a bound.
+fn to_weigh(mut sets: Vec<(&String, i64)>, most: i64) -> Vec<&String> {
+    sets.sort_by_key(|(_, size)| *size);
+    let mut members = 0_i64;
+    let sets = sets.into_iter().take_while(|(_, size)| {
+        members = members.saturating_add(*size);
+        members <= most
+    });
+    sets.map(|(key, _)| key).collect()
+}
+
 /// Refuse `SUNION`/`SINTER`/`SDIFF` whose result could exceed `row_limit` or
 /// the byte budget: Redis cannot cut these replies short. Every set (union),
 /// the smallest (intersection) or the first (difference) bounds the result,
@@ -99,31 +114,35 @@ pub(super) async fn ensure_set_algebra_fits(
     if keys.is_empty() {
         return Ok(());
     }
+    let mut keys: Vec<&String> = keys.iter().collect();
+    if name == "SDIFF" {
+        keys.truncate(1);
+    }
+    // A set named twice is in the result once.
+    keys.sort_unstable();
+    keys.dedup();
+    let bound = |numbers: &[i64]| match name {
+        "SINTER" => numbers.iter().copied().min().unwrap_or(0),
+        _ => numbers.iter().fold(0_i64, |sum, n| sum.saturating_add(*n)),
+    };
     let mut pipe = redis::pipe();
-    for key in keys {
+    for key in &keys {
         pipe.cmd("SCARD").arg(key);
     }
     let sizes: Vec<i64> = pipe.query_async(conn).await?;
-    let mut bounding: Vec<(&String, i64)> = keys.iter().zip(sizes).collect();
-    match name {
-        "SUNION" => {}
-        "SINTER" => {
-            bounding.sort_by_key(|(_, size)| *size);
-            bounding.truncate(1);
-        }
-        _ => bounding.truncate(1),
-    }
-    let members = total(bounding.iter().map(|(_, size)| *size));
+    let members = bound(&sizes);
     if members > i64::from(row_limit) {
         return Err(BoundError::Refused(format!(
             "`{name}` could return up to {members} members, past this call's row limit of \
              {row_limit}; read the sets with SSCAN, or count with SINTERCARD"
         )));
     }
-    // Only now: the server walks every member it weighs (`SAMPLES 0`), and
-    // these are within the row limit.
+    if members == 0 {
+        return Ok(());
+    }
     let mut pipe = redis::pipe();
-    for (key, _) in bounding {
+    let sets = keys.into_iter().zip(sizes).collect();
+    for key in to_weigh(sets, WEIGHED_MEMBERS.max(i64::from(row_limit))) {
         pipe.cmd("MEMORY")
             .arg("USAGE")
             .arg(key)
@@ -141,7 +160,9 @@ pub(super) async fn ensure_set_algebra_fits(
         }
         Err(err) => return Err(err.into()),
     };
-    let bytes = total(weights.into_iter().flatten());
+    // A set that is not there weighs nothing.
+    let weights: Vec<i64> = weights.into_iter().map(Option::unwrap_or_default).collect();
+    let bytes = bound(&weights);
     if bytes > byte_budget() {
         return Err(BoundError::Refused(format!(
             "`{name}` could return all of {bytes} bytes of members, too large for any answer \
@@ -151,6 +172,15 @@ pub(super) async fn ensure_set_algebra_fits(
     Ok(())
 }
 
-fn total(numbers: impl Iterator<Item = i64>) -> i64 {
-    numbers.fold(0, i64::saturating_add)
+#[cfg(test)]
+mod tests {
+    use super::to_weigh;
+
+    #[test]
+    fn the_smallest_sets_are_weighed_up_to_so_many_members() {
+        let keys = ["a", "b", "c", "d"].map(str::to_owned);
+        let sets = |sizes: [i64; 4]| keys.iter().zip(sizes).collect();
+        assert_eq!(to_weigh(sets([60, 0, 50, 50]), 100), ["b", "c", "d"]);
+        assert_eq!(to_weigh(sets([100, 100, 100, 100]), 100), ["a"]);
+    }
 }

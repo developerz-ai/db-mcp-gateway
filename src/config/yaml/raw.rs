@@ -87,14 +87,14 @@ fn permissions(
     profiles: &ConstraintProfiles,
     faults: &mut Faults,
 ) -> Vec<Permission> {
-    let blocks = specs.len();
-    let mut permissions = convert(specs, Place::Permission, Permission::try_from, faults);
-    // A block that did not convert is gone, so the ones after it no longer
-    // sit at their own index; the file is refused already.
-    if permissions.len() < blocks {
-        return permissions;
-    }
-    for (index, permission) in permissions.iter_mut().enumerate() {
+    let mut permissions = Vec::with_capacity(specs.len());
+    // Block by block: one that does not convert is left out, and those after it
+    // still report their profiles at their own index.
+    for (index, spec) in specs.into_iter().enumerate() {
+        let converted = Permission::try_from(spec).map_err(ConfigFileError::Invalid);
+        let Some(mut permission) = faults.keep(Place::Permission(index), converted) else {
+            continue;
+        };
         // Group names and user subjects are compared to IdP claims verbatim;
         // stray YAML whitespace would make a block silently match nobody.
         permission.subject.trim();
@@ -105,6 +105,7 @@ fn permissions(
                 folded.map_err(ConfigFileError::Invalid),
             );
         }
+        permissions.push(permission);
     }
     permissions
 }

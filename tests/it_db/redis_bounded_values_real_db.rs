@@ -64,6 +64,14 @@ async fn set_algebra_past_the_byte_budget_is_refused() {
             admin_cmd(&mut side, &["SADD", &heavy, &format!("{n}{value}")]).await;
         }
         admin_cmd(&mut side, &["SADD", &light, "a", "b"]).await;
+        // Twice these are past the budget, and once they are not; more than
+        // the heavy ones, and lighter.
+        let (half, many) = (unique_key("shalf"), unique_key("smany"));
+        for n in 0..20 {
+            admin_cmd(&mut side, &["SADD", &half, &format!("{n}{value}")]).await;
+        }
+        let members: Vec<String> = (0..60).map(|n| n.to_string()).collect();
+        seed(&mut side, &["SADD", &many], &members).await;
 
         let algebra = async |name: &str, x: &str, y: &str| {
             run(&a, &format!(r#"["{name}","{x}","{y}"]"#), 1_000).await
@@ -76,7 +84,9 @@ async fn set_algebra_past_the_byte_budget_is_refused() {
         // Bounded by the light one.
         let inter = algebra("SINTER", &heavy, &light).await;
         let diff = algebra("SDIFF", &light, &heavy).await;
-        delete_keys(&mut side, &[&heavy, &light]).await;
+        let fewer_but_heavy = algebra("SINTER", &heavy, &many).await;
+        let twice = algebra("SUNION", &half, &half).await;
+        delete_keys(&mut side, &[&heavy, &light, &half, &many]).await;
 
         for (name, result) in refused {
             let what = format!("{}: {name}", flavor.name());
@@ -89,6 +99,9 @@ async fn set_algebra_past_the_byte_budget_is_refused() {
         }
         assert!(inter.expect("the light set bounds it").rows.is_empty());
         assert_eq!(diff.expect("the light set bounds it").rows.len(), 2);
+        let none = fewer_but_heavy.expect("the lightest set bounds it");
+        assert!(none.rows.is_empty());
+        assert_eq!(twice.expect("one set, named twice").rows.len(), 20);
     }
 }
 
