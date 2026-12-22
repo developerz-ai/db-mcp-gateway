@@ -199,7 +199,7 @@ services:
   # Privileged because it runs its own containerd; no volume, so every new
   # container is a fresh cluster.
   target-k3s:
-    image: rancher/k3s:v1.34.3-k3s1@sha256:71abd3a56f57884c62732e0e0d87606052cb5f8555b7db7e8e33c04570b8175c
+    image: rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956
     profiles: ["k8s"]
     privileged: true
     command: ["server", "--disable=traefik,servicelb,local-storage", "--disable-network-policy", "--disable-helm-controller", "--tls-san=127.0.0.1"]
