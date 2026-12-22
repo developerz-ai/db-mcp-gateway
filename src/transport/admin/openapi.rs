@@ -1,6 +1,7 @@
 //! `GET /admin/v1/openapi.json` — the hand-written OpenAPI 3.1 document of
 //! this API. Static: `openapi_tests` holds it equal to the mounted routes
-//! in both directions, so it cannot drift from the router.
+//! in both directions, `openapi_shape_tests` to the fields, codes and
+//! refusals the code answers, so it cannot drift from either.
 
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
@@ -16,6 +17,9 @@ pub async fn document() -> Response {
     response
 }
 
+#[cfg(test)]
+#[path = "openapi_shape_tests.rs"]
+mod shape_tests;
 #[cfg(test)]
 #[path = "openapi_tests.rs"]
 mod tests;

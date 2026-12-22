@@ -22,9 +22,10 @@ use tracing_subscriber::util::SubscriberInitExt;
 /// state DB's pools say it once, by its class (`state::pool`).
 const DEFAULT_FILTER: &str = "info,sqlx::query=warn,sqlx_core::pool::inner=off";
 /// Spec 07 §Stream: the stdout audit sink is an export, not a log level choice.
-/// Pinned on top of any `RUST_LOG`, so `RUST_LOG=warn` or `off` cannot
-/// silence it.
-const ALWAYS_ON: [&str; 1] = ["audit_stream=info"];
+/// `boot` carries the one record of why the gateway did not start. Both are
+/// pinned on top of any `RUST_LOG`, so `RUST_LOG=warn` or `off` cannot
+/// silence them.
+const ALWAYS_ON: [&str; 2] = ["audit_stream=info", "boot=error"];
 const DROPPED_LINES_SAMPLE: Duration = Duration::from_secs(15);
 
 /// Install the global JSON-per-line stdout subscriber for Loki (see

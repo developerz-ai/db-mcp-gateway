@@ -6,11 +6,37 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::authz::ConstraintsPatch;
 use crate::config::Constraints;
-use crate::state::permissions::{GrantAction, GrantTarget, RepoError};
+use crate::state::permissions::{GrantAction, GrantTarget, PermissionsGrant, RepoError};
 
 use super::super::error::AdminError;
 use super::super::validation::{declared_server, store_error, trimmed_non_empty};
-use super::dto::CreateGrantRequest;
+use super::dto::{CreateGrantRequest, UpdateGrantRequest};
+
+/// A PATCH may name the grant's owner and target, but only as they are.
+pub(super) fn unmoved(
+    body: &UpdateGrantRequest,
+    grant: &PermissionsGrant,
+    request_id: &str,
+) -> Result<(), AdminError> {
+    let (server, database_id, wildcard) = grant.target.columns();
+    let moved = body.user_id.is_some_and(|id| id != Some(grant.user_id))
+        || body.database_id.is_some_and(|id| id != database_id)
+        || body
+            .server
+            .as_ref()
+            .is_some_and(|name| name.as_deref() != server)
+        || body
+            .db_name_wildcard
+            .is_some_and(|all| all != Some(wildcard));
+    if !moved {
+        return Ok(());
+    }
+    Err(AdminError::invalid(
+        "a grant keeps its user_id and target (database_id, server, db_name_wildcard); delete it \
+         and create another",
+    )
+    .with_request_id(request_id))
+}
 
 /// Parse the request body's target fields into a `GrantTarget`, rejecting
 /// every illegal combination the storage XOR CHECK would later catch.
@@ -102,11 +128,27 @@ pub(super) fn future_expiry(
 ) -> Result<(), AdminError> {
     match expires_at {
         Some(at) if at <= Utc::now() => Err(AdminError::invalid(
-            "expires_at must be in the future (omit it, or PATCH it to null, to never expire)",
+            "expires_at must be in the future; null is for a grant that never expires",
         )
         .with_request_id(request_id)),
         _ => Ok(()),
     }
+}
+
+/// What a PATCH merges onto: the merge must start from what the resolver
+/// enforces today. A stored object the schema can't read is refused, not
+/// overwritten, or a cap nobody can read would be lifted without a word.
+pub(super) fn readable_constraints(
+    grant: &PermissionsGrant,
+    request_id: &str,
+) -> Result<Constraints, AdminError> {
+    serde_json::from_value(grant.constraints.clone()).map_err(|_| {
+        AdminError::invalid(
+            "the constraints stored with this grant cannot be read, so there is nothing to \
+             merge into; delete the grant and create it again",
+        )
+        .with_request_id(request_id)
+    })
 }
 
 /// The JSONB layout the resolver reads back — identical whether the grant

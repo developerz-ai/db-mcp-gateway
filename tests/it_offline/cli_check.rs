@@ -245,9 +245,9 @@ fn boot_reports_every_config_error_at_once() {
         &[("TLS_DISABLED", "true")],
     );
     assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("7 config errors"), "{stderr}");
-    assert!(!stderr.contains("S3cr3t"), "{stderr}");
+    let log = stdout(&output);
+    assert!(log.contains("7 config errors"), "{log}");
+    assert!(!log.contains("S3cr3t"), "{log}");
 }
 
 #[test]
@@ -313,6 +313,42 @@ fn valid_environment_leaves_the_output_unchanged() {
     let (code, out) = check("good", &["--no-secrets"], &env);
     assert_golden("good.no-secrets", &out);
     assert_eq!(code, 0, "{out}");
+}
+
+/// The pair is loaded as boot loads it. CI has neither file: that is said, and
+/// is no error; a Secret with one of the two is.
+#[test]
+fn the_served_certificate_is_loaded_where_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let [cert, key] = ["tls.crt", "tls.key"].map(|name| dir.path().join(name));
+    let config = format!("{FIXTURES}/good.yaml");
+    let checked = || {
+        let env = [
+            ("TLS_CERT_PATH", cert.to_str().unwrap()),
+            ("TLS_KEY_PATH", key.to_str().unwrap()),
+        ];
+        let output = gateway(&["--config", &config, "--check", "--no-secrets"], &env);
+        let lines = stdout(&output);
+        let mut lines = lines.lines().filter(|line| line.contains("TLS_CERT_PATH"));
+        (output.status.code(), lines.next().map(str::to_owned))
+    };
+    let (code, line) = checked();
+    assert_eq!(code, Some(0));
+    assert!(line.unwrap().starts_with("warning: "));
+
+    let pair = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    std::fs::write(&cert, pair.cert.pem()).unwrap();
+    let (code, line) = checked();
+    assert_eq!(code, Some(1));
+    assert!(line.unwrap().contains("tls.key"));
+
+    std::fs::write(&key, pair.signing_key.serialize_pem()).unwrap();
+    assert_eq!(checked(), (Some(0), None));
+
+    std::fs::write(&cert, "-----BEGIN CERTIFICATE-----\nnot base64\n").unwrap();
+    let (code, line) = checked();
+    assert_eq!(code, Some(1));
+    assert!(line.unwrap().starts_with("error: "));
 }
 
 /// Required-but-unset settings belong to the deployment, not to the value

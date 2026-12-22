@@ -141,6 +141,18 @@ fn a_caller_with_nothing_else_in_flight_is_never_refused() {
     assert_eq!(taken(&budget.0), 0);
 }
 
+/// Nothing else bounds an admin's export.
+#[test]
+fn an_uncapped_answer_is_charged_all_it_is() {
+    let budget = AnswerBudget::new(DEFAULT_ANSWER_MEMORY_BYTES);
+    let call = budget.uncapped(&budget.share());
+    let held = LARGEST_ANSWER_BYTES + 5 * MIB;
+    call.hold(held).expect("less than half");
+    let charged = held + SENT_AHEAD_BYTES - UNCOUNTED_BYTES;
+    assert_eq!(taken(&budget.0), charged);
+    assert_eq!(call.hold(60 * MIB), Err(Full::Caller));
+}
+
 /// The charge falls with the answer, but not below what is on its way.
 #[test]
 fn an_answer_being_sent_is_charged_for_what_is_left_of_it() {

@@ -281,7 +281,8 @@ permissions:
 # max_concurrent_requests (optional, default: MAX_CONCURRENT_PER_IDENTITY, 16):
 #   in-flight cap for this token, replacing the per-identity cap so a fleet of
 #   agents behind one token is not throttled as one user. The global cap
-#   (MAX_CONCURRENT_REQUESTS) still applies. Non-zero.
+#   (MAX_CONCURRENT_REQUESTS) still applies. Non-zero. For the memory of their
+#   answers the fleet stays one caller, with half of ANSWER_MEMORY_MIB.
 # require_upstream (optional, default false): reject calls without the
 #   `x-dbmcp-run-id` and `x-dbmcp-on-behalf-of` headers. Those headers are
 #   claimed by the caller, stored on the audit row, never verified and never

@@ -2,7 +2,7 @@
 //! it ([`Ready`]; with `--no-secrets`, those that need no secret's value)
 //! without booting, then print every error, every warning and the connection
 //! budget. Exit 0 when there is no error, 1 otherwise. The environment boot
-//! parses is checked too ([`boot_env`]).
+//! parses is checked too, and the certificate it names ([`boot_env`]).
 //!
 //! Every line is built from the schema's own field names and the config's
 //! names (servers, databases, groups, env var names) — never a secret value.
@@ -25,6 +25,7 @@ pub use budget::{cancel_pool_size, server_budget};
 pub use warnings::tls_warnings;
 
 use super::{CheckArgs, CliError, EXIT_FAILED, EXIT_OK};
+use boot_env::Certificate;
 use secret_refs::SecretRef;
 
 /// What `--check` found. Printed as text, or whole as JSON (`--json`): the
@@ -44,8 +45,8 @@ struct Report {
     parsed: Option<ConfigFile>,
 }
 
-pub fn run(args: &CheckArgs) -> Result<u8, CliError> {
-    let report = check(args)?;
+pub async fn run(args: CheckArgs) -> Result<u8, CliError> {
+    let report = check(&args).await?;
     if args.json {
         let json = serde_json::to_string_pretty(&report)
             .map_err(|err| CliError::Invalid(format!("could not render the report: {err}")))?;
@@ -56,7 +57,7 @@ pub fn run(args: &CheckArgs) -> Result<u8, CliError> {
     Ok(if report.valid { EXIT_OK } else { EXIT_FAILED })
 }
 
-fn check(args: &CheckArgs) -> Result<Report, CliError> {
+async fn check(args: &CheckArgs) -> Result<Report, CliError> {
     let mut report = Report {
         gateway_version: env!("CARGO_PKG_VERSION"),
         git_sha: crate::startup::git_sha(),
@@ -91,6 +92,16 @@ fn check(args: &CheckArgs) -> Result<Report, CliError> {
         Err(err) => report.errors = err.into_list().iter().map(ToString::to_string).collect(),
     }
     report.errors.extend(env_errors());
+    match boot_env::served_certificate().await {
+        Certificate::Fine => {}
+        Certificate::Absent => report.warnings.push(
+            "TLS_CERT_PATH and TLS_KEY_PATH name no file here: the certificate is not checked"
+                .to_owned(),
+        ),
+        Certificate::Refused(cause) => report
+            .errors
+            .push(format!("TLS_CERT_PATH and TLS_KEY_PATH: {cause}")),
+    }
     report.valid = report.errors.is_empty();
     Ok(report)
 }
@@ -153,8 +164,8 @@ mod tests {
     use super::*;
 
     /// As a server, a database, or the file itself, there or not.
-    #[test]
-    fn a_token_pasted_as_a_name_is_not_in_the_report() {
+    #[tokio::test]
+    async fn a_token_pasted_as_a_name_is_not_in_the_report() {
         let token = format!("dbmcp_svc_{}", "0123456789abcdef".repeat(4));
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(&token);
@@ -173,12 +184,12 @@ mod tests {
         );
         std::fs::write(&file, yaml).unwrap();
         for (config, refs) in [(file, 2), (PathBuf::from(&token), 0)] {
-            let report = check(&CheckArgs {
+            let args = CheckArgs {
                 config,
                 no_secrets: true,
                 json: true,
-            });
-            let report = report.unwrap();
+            };
+            let report = check(&args).await.unwrap();
             assert_eq!(report.secret_refs.len(), refs, "{:?}", report.errors);
             let json = serde_json::to_string(&report).unwrap();
             assert!(!json.contains(&token), "{json}");

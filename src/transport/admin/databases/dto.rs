@@ -7,9 +7,11 @@
 //! Headline acceptance criterion from #53 — CLAUDE.md non-negotiable #1.
 
 use chrono::{DateTime, Utc};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::authz::patch::present;
 use crate::state::permissions::PermissionsDatabase;
 
 /// Public response shape. The storage struct never carries credentials by
@@ -50,7 +52,9 @@ pub struct CreateDatabaseRequest {
     pub db_type: String,
 }
 
-/// Partial-update DTO. Same `deny_unknown_fields` discipline as create.
+/// Partial-update DTO. Same `deny_unknown_fields` discipline as create; what
+/// `GET` answers and nobody may set is read and ignored, so that its answer
+/// can be edited and sent back.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateDatabaseRequest {
@@ -64,4 +68,11 @@ pub struct UpdateDatabaseRequest {
     /// differs.
     #[serde(default)]
     pub expected_updated_at: Option<DateTime<Utc>>,
+    /// The row's own: `null` is a value like any other.
+    #[serde(default, deserialize_with = "present")]
+    pub id: Option<Option<Uuid>>,
+    #[serde(default, rename = "created_at")]
+    pub _created_at: IgnoredAny,
+    #[serde(default, rename = "updated_at")]
+    pub _updated_at: IgnoredAny,
 }

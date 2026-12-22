@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::super::super::stall;
 use super::super::{DbType, Page, PermissionsDatabase, RepoError};
-use super::rows::{DATABASE_COLUMNS, database_from_row};
+use super::rows::{DATABASE_COLUMNS, charged, database_from_row, row_bytes};
 
 pub(super) async fn get_database(
     pool: &PgPool,
@@ -35,15 +35,18 @@ pub(super) async fn list_databases(
         "SELECT {DATABASE_COLUMNS} FROM permissions_databases WHERE deleted_at IS NULL \
          ORDER BY server, db_name LIMIT $1 OFFSET $2"
     );
-    let rows = stall::read(pool, |mut conn| async move {
-        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+    stall::read(pool, |mut conn| async move {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(page.limit())
             .bind(page.offset())
-            .fetch_all(&mut *conn)
-            .await
+            .fetch(&mut *conn);
+        charged(rows, database_from_row, database_bytes).await
     })
-    .await?;
-    rows.iter().map(database_from_row).collect()
+    .await?
+}
+
+pub(super) fn database_bytes(database: &PermissionsDatabase) -> usize {
+    row_bytes::<PermissionsDatabase>([&database.server, &database.db_name])
 }
 
 pub async fn tx_create_database(

@@ -28,6 +28,19 @@ config: |
   servers: []
   permissions: []
 
+# Check `config` before it is rolled out: a hook Job runs the release's own
+# image with `--check`, the same environment, the same `secretMounts` and the TLS
+# Secret (cert-manager's may still be missing: that is a warning). A key this
+# image does not know, a reference that does not resolve, a missing secret or a
+# certificate that does not load then fails `helm upgrade` instead of the new
+# pods. So does a mistake that a pod still boots with, and logs as a `WARN`,
+# until 3.0 refuses it: a release that runs can fail its next upgrade once this
+# is on. Run `--check` on its config first. Off by default: it adds a pod to
+# every install and upgrade. (Argo CD runs it as a PreSync hook.)
+configCheck:
+  enabled: false
+  timeoutSeconds: 120
+
 # Existing Secret holding the gateway's own secrets as env vars. Required keys:
 # the state DB URL and the session signing key (≥ 32 bytes, the same on every
 # replica). The OIDC client secret key is read when present.
@@ -51,9 +64,10 @@ oidc:
   # https://<public host>/auth/callback — the same on every replica.
   redirectUrl: ""
 
-# Boot retries an unreachable state DB this long, then exits. The listener
-# binds only afterwards, so the startupProbe gets this budget plus
-# `startupMarginSeconds` (migrations, TLS load).
+# Boot retries an unreachable state DB this long, then exits; the pod is not
+# ready until it is reached and migrated. The startupProbe allows this plus
+# `startupMarginSeconds`, but passes as soon as the metrics listener is up,
+# which is before the state DB, so no migration runs into it.
 stateDb:
   connectTimeoutSeconds: 60
 startupMarginSeconds: 60
@@ -78,7 +92,8 @@ tls:
 workerThreads: 4
 
 # Anything else the gateway reads (website/docs/deployment/quickstart.md env
-# table): plain values or valueFrom refs.
+# table): plain values or valueFrom refs. A name the chart sets itself is
+# replaced by the entry here.
 extraEnv: []
 #  - name: TRUSTED_PROXIES
 #    value: 10.0.0.0/8
@@ -104,9 +119,9 @@ metrics:
     labels: {}
 
 # Shutdown: the gateway drains requests 80 s, detached audit writes 20 s and
-# its state-DB pools 2 × 10 s = 120 s after SIGTERM. The preStop sleep runs
-# first so endpoints drop the pod before it stops accepting work. The chart
-# refuses a grace period below 120 + preStopSleepSeconds.
+# its state-DB pools 10 s = 110 s after SIGTERM, plus 10 s to spare. The
+# preStop sleep runs first so endpoints drop the pod before it stops accepting
+# work. The chart refuses a grace period below 120 + preStopSleepSeconds.
 terminationGracePeriodSeconds: 130
 preStopSleepSeconds: 10
 
@@ -115,10 +130,13 @@ probes:
     periodSeconds: 10
     timeoutSeconds: 3
     failureThreshold: 3
+  # 20 s of failures, after the 15 s `/readyz` itself waits out. The state DB is
+  # every replica's, so a shorter stall of it would take all of them out of the
+  # Service at once: an outage in place of slow calls. A pod that is shutting down leaves it without this probe.
   readiness:
     periodSeconds: 5
     timeoutSeconds: 3
-    failureThreshold: 2
+    failureThreshold: 4
   startup:
     periodSeconds: 5
     timeoutSeconds: 3
@@ -128,8 +146,13 @@ resources:
     cpu: 100m
     memory: 128Mi
   limits:
+    # Sized for ANSWER_MEMORY_MIB=96 and one Postgres database with a pool of 4
+    # and no `write_role`, which opens a second pool: raise it with any of them
+    # (spec 03, Resource safety).
     memory: 512Mi
 
+# `null` for either section leaves it out, for a platform that fills it in
+# (OpenShift). Anywhere else the pods then run without these limits.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -155,9 +178,11 @@ affinity: {}
 topologySpreadConstraints: []
 priorityClassName: ""
 
+# Unset, `minAvailable` is 1, or with a single replica `maxUnavailable: 1`, since
+# a floor of 1 would block every node drain there. A value set here is used as given.
 podDisruptionBudget:
   enabled: true
-  minAvailable: 1
+  # minAvailable: 1
 
 autoscaling:
   enabled: false

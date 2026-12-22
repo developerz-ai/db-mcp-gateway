@@ -10,9 +10,13 @@
 //!   no session identity, so sharing the gated budget would let anonymous
 //!   traffic (stalled bodies, an `/authorize` flood) take `/mcp` down.
 //!
-//! Permits are held for the request's lifetime and released when the response
-//! future completes or is dropped (client disconnect, timeout). Every shed
-//! logs, counts `requests_shed_total{scope}` and carries `Retry-After: 1`.
+//! Permits are held until nothing of the request is left ([`InFlight`]): its
+//! answer has been written to the client, or was given up ([`write_out`]), and
+//! the audit work of a dropped call is done. A caller that reads no answer, or
+//! hangs up on every call, stays inside its cap. On the OAuth routes, where
+//! anybody may do that, a permit ends with the handler, and only the time to
+//! read the answer is bounded. Every shed logs, counts
+//! `requests_shed_total{scope}` and carries `Retry-After: 1`.
 //! On the MCP endpoint the shed body is a JSON-RPC error and every
 //! identity-capped answer carries the caller's budget headers (spec 03
 //! §Resource safety).
@@ -21,11 +25,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
+use axum::http::header::RETRY_AFTER;
 use axum::middleware::Next;
 use axum::response::Response;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
+use super::write_out::{self, Connection, Deadlines, Held};
 use crate::auth::{Identity, ServicePolicy};
+use crate::exec::answer_memory::{AnswerBudget, AnswerShare, DEFAULT_ANSWER_MEMORY_BYTES};
+use crate::mcp::in_flight::InFlight;
+pub(super) use shed::no_memory;
 use shed::{insert_budget, limited};
 
 /// Soft ceiling on tracked identities. `user_sub` values come from the SSO IdP,
@@ -63,27 +72,33 @@ impl ShedScope {
 struct IdentityPool {
     permits: Arc<Semaphore>,
     cap: usize,
+    /// Its share of the memory for answers.
+    answers: AnswerShare,
 }
 
 impl IdentityPool {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, answers: AnswerShare) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(cap)),
             cap,
+            answers,
         }
     }
 
+    /// Also when its cap changed: what was let in under the old one takes no
+    /// permit here, and may still have its share of the memory.
     fn is_idle(&self) -> bool {
-        self.permits.available_permits() >= self.cap
+        self.permits.available_permits() >= self.cap && !self.answers.in_use()
     }
 }
 
 /// A per-identity permit and the budget it was taken from.
 #[derive(Debug)]
 struct IdentityPermit {
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     limit: usize,
     remaining: usize,
+    answers: AnswerShare,
 }
 
 /// Holds the global and per-identity permit pools for one budget.
@@ -96,6 +111,8 @@ pub struct ConcurrencyLimiter {
     max_tracked: usize,
     /// Requests to this path are MCP: shed as JSON-RPC, budget in headers.
     mcp_path: Option<String>,
+    deadlines: Deadlines,
+    answers: AnswerBudget,
 }
 
 impl ConcurrencyLimiter {
@@ -123,6 +140,8 @@ impl ConcurrencyLimiter {
             per_identity_limit: per_identity,
             max_tracked,
             mcp_path: None,
+            deadlines: Deadlines::default(),
+            answers: AnswerBudget::new(DEFAULT_ANSWER_MEMORY_BYTES),
         }
     }
 
@@ -133,6 +152,19 @@ impl ConcurrencyLimiter {
             mcp_path: Some(path.to_owned()),
             ..self
         }
+    }
+
+    /// Let all answers of these requests together take `bytes` of memory.
+    pub fn with_answer_memory(self, bytes: usize) -> Self {
+        Self {
+            answers: AnswerBudget::new(bytes),
+            ..self
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_deadlines(self, deadlines: Deadlines) -> Self {
+        Self { deadlines, ..self }
     }
 
     fn is_mcp(&self, req: &Request) -> bool {
@@ -171,18 +203,19 @@ impl ConcurrencyLimiter {
         }
         let pool = map
             .entry(user_sub.to_owned())
-            .or_insert_with(|| IdentityPool::new(cap));
+            .or_insert_with(|| IdentityPool::new(cap, self.answers.share()));
         if pool.cap != cap {
             // The account's cap changed on a reload. Permits already out on
             // the old pool finish there; new requests count against the new
             // cap from now on.
-            *pool = IdentityPool::new(cap);
+            *pool = IdentityPool::new(cap, pool.answers.clone());
         }
         let permit = pool.permits.clone().try_acquire_owned().ok()?;
         Some(IdentityPermit {
-            _permit: permit,
+            permit,
             limit: cap,
             remaining: pool.permits.available_permits(),
+            answers: pool.answers.clone(),
         })
     }
 }
@@ -196,13 +229,11 @@ pub async fn enforce(
     next: Next,
 ) -> Response {
     // Global first: a cheap check that sheds saturation before touching the
-    // per-identity map. Held until this fn returns (response buffered) or the
-    // task is dropped on disconnect.
-    let Some(_global) = limiter.try_global() else {
+    // per-identity map.
+    let Some(global) = limiter.try_global() else {
         return limited(&req, limiter.global_scope, limiter.is_mcp(&req));
     };
 
-    // `_per_identity` is held for the same lifetime as `_global`.
     let account_cap = req
         .extensions()
         .get::<ServicePolicy>()
@@ -222,11 +253,35 @@ pub async fn enforce(
     };
 
     let report_budget = limiter.is_mcp(&req);
-    let mut response = next.run(req).await;
-    if let Some(permit) = per_identity.as_ref().filter(|_| report_budget) {
-        insert_budget(&mut response, permit.limit, permit.remaining);
+    let budget = per_identity.as_ref().map(|p| (p.limit, p.remaining));
+    let connection = Connection::of(&req);
+    // Only a tool's answer has a cap of its own.
+    let memory = per_identity.as_ref().map(|p| match report_budget {
+        true => limiter.answers.call(&p.answers),
+        false => limiter.answers.uncapped(&p.answers),
+    });
+    let held = Held {
+        request: InFlight::new((global, per_identity.map(|p| p.permit))),
+        memory: memory.clone(),
+    };
+    let answered = held.request.clone().scope(next.run(req));
+    let mut response = match memory {
+        Some(memory) => memory.scope(answered).await,
+        None => answered.await,
+    };
+    // Not on an answer there was no memory for, the one here that says when to
+    // come back: it is not for want of a place.
+    let report_budget = report_budget && !response.headers().contains_key(RETRY_AFTER);
+    if let Some((limit, remaining)) = budget.filter(|_| report_budget) {
+        insert_budget(&mut response, limit, remaining);
     }
-    response
+    if limiter.global_scope == ShedScope::Oauth {
+        // No caller to hold an unread answer against: one connection that
+        // reads nothing would take every place here, and nobody could log in.
+        // It is cut off all the same (`write_out::cut_off_unread`).
+        return response;
+    }
+    write_out::hold(response, held, connection, limiter.deadlines)
 }
 
 #[path = "limit_shed.rs"]

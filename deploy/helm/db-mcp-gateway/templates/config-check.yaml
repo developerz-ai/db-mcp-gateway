@@ -1,0 +1,105 @@
+{{- /* The brackets: `--reuse-values` from a release before this section leaves it out. */}}
+{{- if (.Values.configCheck).enabled }}
+{{- /* The hook deletes what has this name. The dot keeps it from being the live
+ConfigMap of any release: that one's name is its Services' too, and they take none. */}}
+{{- $configMap := printf "%s.config-check" (include "gateway.fullname" .) }}
+# Runs `--check` with the release's own image, config, environment and secret
+# mounts before anything of the release changes. If it fails, so does the
+# install or upgrade, and the running pods keep their config.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $configMap }}
+  labels:
+    {{- include "gateway.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-1"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+data:
+  config.yml: |
+    {{- .Values.config | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "gateway.fullname" . | trunc 50 | trimSuffix "-" }}-config-check
+  labels:
+    {{- include "gateway.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    # A failed Job stays until the next attempt, for its log.
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  # A Secret that does not exist leaves the pod waiting for its mount.
+  activeDeadlineSeconds: {{ .Values.configCheck.timeoutSeconds | default 120 }}
+  template:
+    metadata:
+      labels:
+        # No app.kubernetes.io/name: every selector of the chart asks for one, and
+        # no Service may route to this pod.
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: config-check
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: check
+          image: {{ include "gateway.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [--check]
+          terminationMessagePolicy: FallbackToLogsOnError
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            {{- include "gateway.env" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/gateway/config
+              readOnly: true
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/gateway/tls
+              readOnly: true
+            {{- end }}
+            {{- range .Values.secretMounts }}
+            - name: secret-{{ .name }}
+              mountPath: {{ .mountPath }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $configMap }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ include "gateway.tlsSecretName" . }}
+            # cert-manager writes its own only after a first install.
+            optional: {{ .Values.tls.certManager.enabled }}
+        {{- end }}
+        {{- range .Values.secretMounts }}
+        - name: secret-{{ .name }}
+          secret:
+            secretName: {{ .secretName }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

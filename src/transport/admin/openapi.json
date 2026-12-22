@@ -35,7 +35,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -46,7 +46,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         }
@@ -84,7 +93,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -95,7 +104,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -132,7 +150,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -143,7 +161,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -186,7 +213,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -197,7 +224,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -234,7 +270,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -245,7 +281,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -283,7 +328,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -294,7 +339,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -330,7 +384,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -341,7 +395,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -380,7 +443,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -391,7 +454,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -428,7 +500,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -439,7 +511,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -482,7 +563,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -493,7 +574,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -530,7 +620,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -541,7 +631,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -579,7 +678,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -590,7 +689,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -629,7 +737,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -640,7 +748,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -677,7 +794,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -688,7 +805,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -750,7 +876,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -761,7 +887,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -797,7 +932,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -808,7 +943,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -845,7 +989,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -856,7 +1000,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -894,7 +1047,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -905,7 +1058,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Refusal"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -944,7 +1106,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -955,10 +1117,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -994,7 +1162,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -1005,10 +1173,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         }
@@ -1036,7 +1210,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -1047,10 +1221,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -1086,7 +1266,7 @@
             "$ref": "#/components/responses/Error"
           },
           "401": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Refusal"
           },
           "403": {
             "$ref": "#/components/responses/Error"
@@ -1097,10 +1277,16 @@
           "409": {
             "$ref": "#/components/responses/Error"
           },
+          "429": {
+            "$ref": "#/components/responses/Refusal"
+          },
           "500": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/Internal"
           },
           "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -1202,6 +1388,66 @@
             }
           }
         }
+      },
+      "Refusal": {
+        "description": "Refused in front of the admin API, by the bearer check (401, or 503 when the state DB cannot answer it) or a concurrency budget (429, 503), or for want of memory for the answer (429, 503, with a `message` that says what helps). A 429 or 503 carries `Retry-After`.",
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds to wait; on 429 and 503 only.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Refusal"
+            }
+          }
+        }
+      },
+      "Internal": {
+        "description": "The gateway failed: in the admin API, or in the bearer check in front of it.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "$ref": "#/components/schemas/Refusal"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "`audit_unavailable` (the read's `audit_calls` row could not be written), or a refusal in front of the admin API. Carries `Retry-After`.",
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds to wait.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "$ref": "#/components/schemas/Refusal"
+                }
+              ]
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -1229,6 +1475,7 @@
                   "payload_too_large",
                   "conflict",
                   "audit_unavailable",
+                  "timeout",
                   "internal"
                 ]
               },
@@ -1239,6 +1486,46 @@
                 "type": "string"
               }
             }
+          }
+        }
+      },
+      "Refusal": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "category",
+              "code"
+            ],
+            "properties": {
+              "category": {
+                "type": "string",
+                "enum": [
+                  "unauthenticated",
+                  "rate_limited",
+                  "overloaded",
+                  "unavailable",
+                  "internal"
+                ]
+              },
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "login_url": {
+            "type": "string",
+            "description": "On 401: where to sign in."
+          },
+          "request_id": {
+            "type": "string"
           }
         }
       },
@@ -1265,6 +1552,33 @@
           }
         }
       },
+      "ConstraintsPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "require_reason": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "row_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "statement_timeout_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          }
+        },
+        "description": "Merged per key: a key left out keeps its value, null clears it."
+      },
       "Action": {
         "type": "string",
         "enum": [
@@ -1285,6 +1599,8 @@
             "type": "string"
           }
         },
+        "minProperties": 1,
+        "maxProperties": 1,
         "description": "exactly one of group / user"
       },
       "User": {
@@ -1335,8 +1651,24 @@
             "items": {
               "type": "string"
             }
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "readOnly": true
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true
           }
-        }
+        },
+        "description": "Read-only fields are what GET answers: accepted and ignored."
       },
       "UpdateUser": {
         "type": "object",
@@ -1354,8 +1686,28 @@
           "expected_updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "readOnly": true
+          },
+          "user_sub": {
+            "type": "string",
+            "readOnly": true
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true
           }
-        }
+        },
+        "description": "Read-only fields are what GET answers: accepted and ignored. Only `id` and `user_sub` are compared: one that is not the row's answers 400."
       },
       "Database": {
         "type": "object",
@@ -1425,8 +1777,24 @@
           "expected_updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "readOnly": true
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true
           }
-        }
+        },
+        "description": "Read-only fields are what GET answers: accepted and ignored. Only `id` is compared: one that is not the row's answers 400."
       },
       "Grant": {
         "type": "object",
@@ -1533,8 +1901,7 @@
             ]
           },
           "constraints": {
-            "type": "object",
-            "description": "per-key patch; null clears a key"
+            "$ref": "#/components/schemas/ConstraintsPatch"
           },
           "expires_at": {
             "type": [
@@ -1547,8 +1914,52 @@
           "expected_updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "user_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "as it is; another value is refused"
+          },
+          "database_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "has to be the stored value: null for a wildcard grant"
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "has to be the stored value: null for a grant on one database"
+          },
+          "db_name_wildcard": {
+            "type": "boolean",
+            "description": "as it is; another value is refused"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "readOnly": true
+          },
+          "expired": {
+            "type": "boolean",
+            "readOnly": true
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "readOnly": true
           }
-        }
+        },
+        "description": "Read-only fields are what GET answers: accepted and ignored. Only `id` is compared: one that is not the row's answers 400."
       },
       "BatchRequest": {
         "type": "object",
@@ -1710,6 +2121,7 @@
       },
       "DocumentGrant": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
           "subject",
           "server",
@@ -1877,6 +2289,7 @@
       },
       "PermissionsDocument": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
           "grants"
         ],

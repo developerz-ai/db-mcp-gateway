@@ -279,4 +279,6 @@ async fn the_gateway_boots_on_a_verified_state_db_and_on_no_other() {
         "a log line holds the password"
     );
     assert!(!status.success(), "{lines}");
+    // Not `database_unreachable`: the server answered, and was refused.
+    assert!(lines.contains("database_tls_failed"), "{lines}");
 }

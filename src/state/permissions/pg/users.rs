@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::super::super::stall;
 use super::super::{Page, PermissionsUser, RepoError};
-use super::rows::{USER_COLUMNS, user_from_row};
+use super::rows::{USER_COLUMNS, charged, row_bytes, user_from_row};
+use crate::exec::weight::buffer;
 
 pub(super) async fn get_user(
     pool: &PgPool,
@@ -35,15 +36,20 @@ pub(super) async fn list_users(
         "SELECT {USER_COLUMNS} FROM permissions_users WHERE deleted_at IS NULL \
          ORDER BY created_at, id LIMIT $1 OFFSET $2"
     );
-    let rows = stall::read(pool, |mut conn| async move {
-        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+    stall::read(pool, |mut conn| async move {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(page.limit())
             .bind(page.offset())
-            .fetch_all(&mut *conn)
-            .await
+            .fetch(&mut *conn);
+        charged(rows, user_from_row, user_bytes).await
     })
-    .await?;
-    rows.iter().map(user_from_row).collect()
+    .await?
+}
+
+pub(super) fn user_bytes(user: &PermissionsUser) -> usize {
+    let texts = [&user.user_sub, &user.user_email];
+    row_bytes::<PermissionsUser>(texts.into_iter().chain(&user.groups))
+        + buffer(user.groups.capacity() * size_of::<String>())
 }
 
 /// Lock the acting admin's live row, inserting it from the session snapshot

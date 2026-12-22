@@ -3,27 +3,31 @@
 //! Every router gets a whole-request timeout, a request-body deadline and an
 //! explicit body-size limit. A request past its timeout is dropped — for
 //! `/mcp` that is the same path as a client disconnect (target query
-//! cancelled, audit row `cancelled`) — and answered `504`. A body that has not
-//! fully arrived by the deadline fails extraction, which frees the
-//! concurrency permit a slow-loris sender would otherwise pin. The OAuth
-//! routes read the body before taking a permit at all ([`buffer_oauth_body`]).
+//! cancelled, audit row `cancelled`) — and answered `504`, in the error shape
+//! of its routes. A body that has not fully arrived by the deadline fails
+//! extraction, which frees the concurrency permit a slow-loris sender would
+//! otherwise pin. The OAuth routes read the body before taking a permit at all
+//! ([`buffer_oauth_body`]).
 
 use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{DefaultBodyLimit, Request};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
-use axum::middleware::{Next, from_fn};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
-use tower_http::timeout::{RequestBodyDeadlineLayer, TimeoutLayer};
+use serde_json::{Value, json};
+use tower_http::timeout::RequestBodyDeadlineLayer;
 
+use super::admin::error::AdminError;
+use super::request_id::GatewayRequestId;
 use crate::audit::AUDIT_WRITE_TIMEOUT;
 use crate::auth::REDEMPTION_BUDGET;
 use crate::auth::oidc::LOGIN_IDP_BUDGET;
 use crate::exec::DEFAULT_STATEMENT_TIMEOUT_MS;
+use crate::mcp::jsonrpc::{self, ErrorObject, INTERNAL_ERROR};
 use crate::mcp::request_clock;
 
 /// Time for a client to deliver a whole request body.
@@ -32,10 +36,14 @@ const BODY_READ_DEADLINE: Duration = Duration::from_secs(10);
 /// is not a real client.
 const OAUTH_BODY_DEADLINE: Duration = Duration::from_secs(5);
 
-/// `/mcp`: the waits one call can stack in sequence — the caller's pool
-/// share, then a pool connection (both bounded at 5 s by the adapters), the
-/// statement ceiling, the intent and outcome audit writes — plus slack for
-/// the adapters' 0.5 s past the ceiling, authz and serialisation. 75 s.
+/// `/mcp`: the waits one admitted call can stack in sequence — the caller's
+/// pool share, then a pool connection (both bounded at 5 s by the adapters),
+/// the statement ceiling, the intent and outcome audit writes — plus slack for
+/// the adapters' 0.5 s past the ceiling, authz, serialisation and opening the
+/// transaction: one round trip, though a target that never answers may take
+/// 5 s over it. 75 s. Not in the sum: a bearer check and a grant load that a
+/// stalled store draws out first. Counting those too would hold a client for
+/// longer than most of them wait, for a call that has yet to begin.
 pub const MCP_TIMEOUT: Duration = Duration::from_millis(
     DEFAULT_STATEMENT_TIMEOUT_MS as u64
         + CALLER_SLOT_ALLOWANCE.as_millis() as u64
@@ -51,7 +59,7 @@ const SLACK: Duration = Duration::from_secs(5);
 /// OAuth / login routes: `/auth/callback` waits on the IdP — discovery, the
 /// code exchange, a JWKS fetch — which `auth::oidc` bounds as a whole, then
 /// writes the session. The handler has to give up first: it still redirects
-/// the browser back to the client, where this deadline answers a bare `504`.
+/// the browser back to the client, where this deadline can only answer `504`.
 /// 60 s.
 const OAUTH_TIMEOUT: Duration =
     Duration::from_secs(LOGIN_IDP_BUDGET.as_secs() + AFTER_IDP_ALLOWANCE.as_secs());
@@ -78,7 +86,10 @@ const OPEN_BODY_LIMIT: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Bounds {
+    /// The MCP endpoint alone: its errors are JSON-RPC.
     Mcp,
+    /// `/auth/logout`, bearer-gated like the MCP endpoint, but plain HTTP.
+    Logout,
     OAuth,
     Admin,
     Open,
@@ -87,7 +98,7 @@ pub(super) enum Bounds {
 impl Bounds {
     fn timeout(self) -> Duration {
         match self {
-            Self::Mcp => MCP_TIMEOUT,
+            Self::Mcp | Self::Logout => MCP_TIMEOUT,
             Self::OAuth => OAUTH_TIMEOUT,
             Self::Admin => ADMIN_TIMEOUT,
             Self::Open => OPEN_TIMEOUT,
@@ -96,7 +107,7 @@ impl Bounds {
 
     fn body_limit(self) -> usize {
         match self {
-            Self::Mcp => MCP_BODY_LIMIT,
+            Self::Mcp | Self::Logout => MCP_BODY_LIMIT,
             Self::OAuth => OAUTH_BODY_LIMIT,
             Self::Admin => ADMIN_BODY_LIMIT,
             Self::Open => OPEN_BODY_LIMIT,
@@ -109,20 +120,80 @@ impl Bounds {
     where
         S: Clone + Send + Sync + 'static,
     {
+        self.apply_within(self.timeout(), router)
+    }
+
+    fn apply_within<S>(self, limit: Duration, router: Router<S>) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         router
             .layer(DefaultBodyLimit::max(self.body_limit()))
             .layer(RequestBodyDeadlineLayer::new(BODY_READ_DEADLINE))
-            .layer(from_fn(on_the_clock))
-            .layer(TimeoutLayer::with_status_code(
+            .layer(middleware::from_fn_with_state((self, limit), deadline))
+    }
+
+    /// The `504` of a request that ran past [`Self::timeout`].
+    fn timed_out(self, request_id: GatewayRequestId) -> Response {
+        match self {
+            Self::Mcp => {
+                let error = ErrorObject::with_data(
+                    INTERNAL_ERROR,
+                    format!(
+                        "the request ran past {} s and was stopped",
+                        self.timeout().as_secs()
+                    ),
+                    json!({
+                        "code": "timeout",
+                        "request_id": request_id.to_string(),
+                        "retryable": false,
+                        "hint": TIMED_OUT_HINT,
+                    }),
+                );
+                let body = jsonrpc::Response::error(Value::Null, error);
+                (StatusCode::GATEWAY_TIMEOUT, Json(body)).into_response()
+            }
+            // The shape every other refusal of these routes has.
+            Self::Logout | Self::Open => {
+                let body = json!({
+                    "error": { "category": "timeout", "code": "timeout" },
+                    "request_id": request_id.to_string(),
+                });
+                (StatusCode::GATEWAY_TIMEOUT, Json(body)).into_response()
+            }
+            Self::OAuth => oauth_refusal(
                 StatusCode::GATEWAY_TIMEOUT,
-                self.timeout(),
-            ))
+                "temporarily_unavailable",
+                "the request took too long; try again",
+            ),
+            Self::Admin => AdminError::timeout()
+                .with_request_id(request_id.to_string())
+                .into_response(),
+        }
     }
 }
 
-/// Tell the handler when its timeout began: at the outermost layer but one.
-async fn on_the_clock(req: Request, next: Next) -> Response {
-    request_clock::since(tokio::time::Instant::now(), next.run(req)).await
+/// A tool call can only get here by stacking slow waits, and it may be a
+/// write whose commit was on its way.
+const TIMED_OUT_HINT: &str = "if this call writes, check the target state before sending it \
+                              again; otherwise narrow the query";
+
+/// Drop a request that runs past its timeout, and tell the client so: an empty
+/// `504` reads as a broken proxy.
+async fn deadline(
+    State((bounds, limit)): State<(Bounds, Duration)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let request_id = GatewayRequestId::of(&req);
+    let served = request_clock::since(tokio::time::Instant::now(), next.run(req));
+    match tokio::time::timeout(limit, served).await {
+        Ok(response) => response,
+        Err(_elapsed) => {
+            tracing::warn!(%request_id, routes = ?bounds, "request ran past its timeout; dropped");
+            bounds.timed_out(request_id)
+        }
+    }
 }
 
 /// Read the whole body (≤ [`OAUTH_BODY_LIMIT`], within
@@ -138,64 +209,25 @@ pub(super) async fn buffer_oauth_body(req: Request, next: Next) -> Response {
                 .await
         }
         // Over the limit, or the outer body deadline fired first.
-        Ok(Err(_)) => body_refused(
+        Ok(Err(_)) => oauth_refusal(
             StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request",
             "request body too large or unreadable",
         ),
-        Err(_) => body_refused(
+        Err(_) => oauth_refusal(
             StatusCode::REQUEST_TIMEOUT,
+            "invalid_request",
             "request body not received in time",
         ),
     }
 }
 
 /// RFC 6749 §5.2 shape, as the OAuth handlers answer an undecodable body.
-fn body_refused(status: StatusCode, description: &str) -> Response {
-    let body = json!({ "error": "invalid_request", "error_description": description });
+fn oauth_refusal(status: StatusCode, error: &str, description: &str) -> Response {
+    let body = json!({ "error": error, "error_description": description });
     (status, Json(body)).into_response()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::routing::post;
-    use tower::ServiceExt;
-
-    /// A handler counts from where its timeout does, not from its own start.
-    #[tokio::test]
-    async fn a_request_knows_when_its_timeout_began() {
-        let waited = || async {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            request_clock::began().elapsed().as_millis().to_string()
-        };
-        let app = Bounds::Mcp.apply(Router::new().route("/", post(waited)));
-        let request = Request::post("/").body(Body::empty()).unwrap();
-        let response = app.oneshot(request).await.unwrap();
-        let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        let elapsed: u64 = std::str::from_utf8(&body).unwrap().parse().unwrap();
-        assert!(elapsed >= 30, "{elapsed} ms");
-    }
-
-    #[test]
-    fn mcp_timeout_outlasts_every_wait_a_call_stacks() {
-        let statement = Duration::from_millis(u64::from(DEFAULT_STATEMENT_TIMEOUT_MS) + 500);
-        let floor =
-            CALLER_SLOT_ALLOWANCE + POOL_ACQUIRE_ALLOWANCE + statement + 2 * AUDIT_WRITE_TIMEOUT;
-        assert!(MCP_TIMEOUT > floor, "{MCP_TIMEOUT:?} <= {floor:?}");
-    }
-
-    /// Operator docs quote 75 s (and an 80 s drain built on it).
-    #[test]
-    fn mcp_timeout_is_the_documented_75_seconds() {
-        assert_eq!(MCP_TIMEOUT, Duration::from_secs(75));
-    }
-
-    /// The login handler's own IdP budget must run out first, with room for
-    /// the session write, or the router answers the callback with a raw 504.
-    #[test]
-    fn oauth_timeout_outlasts_the_idp_login_budget() {
-        let floor = LOGIN_IDP_BUDGET + Duration::from_secs(5);
-        assert!(OAUTH_TIMEOUT >= floor, "{OAUTH_TIMEOUT:?} < {floor:?}");
-        assert_eq!(OAUTH_TIMEOUT, Duration::from_secs(60));
-    }
-}
+#[path = "bounds_tests.rs"]
+mod tests;

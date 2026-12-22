@@ -16,7 +16,7 @@ use db_mcp_gateway::auth::{
 };
 use db_mcp_gateway::authz::PermissionsCache;
 use db_mcp_gateway::config::{Config, PermissionsDsnMissing, PermissionsStoreDriver, Ready};
-use db_mcp_gateway::exec::{AdapterRegistry, pg};
+use db_mcp_gateway::exec::AdapterRegistry;
 use db_mcp_gateway::state;
 use db_mcp_gateway::state::permissions::PermissionsRepo;
 use db_mcp_gateway::state::permissions::mysql::MysqlPermissionsRepo;
@@ -24,10 +24,10 @@ use db_mcp_gateway::state::permissions::pg::{PgPermissionsRepo, notify};
 use db_mcp_gateway::transport::{AppState, McpState, OAuthState};
 use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::PgPool;
-use sqlx::migrate::MigrateError;
 use sqlx::postgres::PgConnectOptions;
 use tokio_util::sync::CancellationToken;
 
+use super::boot_error::{OwnDb, boot_db_error};
 use super::{Shutdown, metrics};
 
 /// Wire every `AppState` dependency. Moves `ready` and `auth_config` in.
@@ -36,6 +36,7 @@ pub(crate) async fn build_app_state(
     ready: Ready,
     config: &Config,
     auth_config: AuthConfig,
+    login: LoginOptions,
     shutdown: &Shutdown,
     state_db: &PgPool,
 ) -> anyhow::Result<AppState> {
@@ -52,7 +53,7 @@ pub(crate) async fn build_app_state(
             ..SessionCacheConfig::default()
         },
     );
-    let oidc = OidcClient::with_options(auth_config.clone(), LoginOptions::from_env()?)?;
+    let oidc = OidcClient::with_options(auth_config.clone(), login)?;
     // Captured before `auth_config` moves into the facade below.
     let refresh_ttl = auth_config.refresh_ttl;
     // One drain set: detached audit writes and target-side cancels both
@@ -61,18 +62,23 @@ pub(crate) async fn build_app_state(
     let store = (config_file.permissions_store_driver(), permissions_dsn);
     let (permissions_repo, permissions_cache) =
         build_permissions(store, config, state_db, &detached, shutdown).await?;
-    pg::init_cancel_pool_size_from_env()?;
     metrics::preregister::register_targets(&config_file);
     metrics::state_pools::spawn_state_pool_sampler(
         "request",
         state_db.clone(),
         shutdown.finished.clone(),
     );
+    let fence_db = state::fence_pool(state_db);
+    metrics::state_pools::spawn_lazy_pool_sampler(
+        "fence",
+        fence_db.clone(),
+        shutdown.finished.clone(),
+    );
     let mcp = McpState {
         audit_sinks: Arc::new(ArcSwap::from_pointee(audit_sinks)),
         config: Arc::new(ArcSwap::from_pointee(config_file)),
         adapter_registry: AdapterRegistry::with_detached(detached.clone()),
-        fence_db: state::fence_pool(state_db),
+        fence_db,
         state_db: state_db.clone(),
         permissions_cache,
         permissions_repo,
@@ -124,7 +130,7 @@ async fn build_permissions(
             let repo: Arc<dyn PermissionsRepo> = Arc::new(PgPermissionsRepo::new(state_db.clone()));
             let cache = PermissionsCache::new(repo.clone(), ttl).with_detached(detached.clone());
             let listener_db = state::listener_options(&config.state_db.url)
-                .map_err(|err| boot_db_error("permissions listener", err))?;
+                .map_err(|err| boot_db_error(OwnDb::StateListener, err))?;
             spawn_permissions_listener(listener_db, cache.clone(), shutdown.drained.clone());
             Ok((repo, cache))
         }
@@ -180,50 +186,11 @@ async fn connect_mysql_repo(
 ) -> anyhow::Result<Arc<dyn PermissionsRepo>> {
     let pool = state::connect_permissions_mysql(dsn.expose_secret(), config.state_db.pool_size)
         .await
-        .map_err(|err| boot_db_error("mysql permissions store", err))?;
+        .map_err(|err| boot_db_error(OwnDb::MysqlPermissions, err))?;
     tracing::info!(
         pool_size = config.state_db.pool_size,
         "mysql permissions store connected, migrations applied"
     );
     metrics::state_pools::spawn_state_pool_sampler("permissions_mysql", pool.clone(), finished);
     Ok(Arc::new(MysqlPermissionsRepo::new(pool)))
-}
-
-/// Collapse a boot-time database bring-up failure into a credential-free error.
-///
-/// `StateDbError::Connect` wraps a `sqlx::Error` whose `Display` can embed the
-/// DSN — and therefore the password — when the URL is malformed or auth is
-/// rejected. `main` returns `anyhow::Result`, and a returned error is rendered
-/// to stderr through its source chain on process exit, so propagating that
-/// `#[source]` would print the credential. We log the error *type* plus the
-/// credential-free class from [`state::connect_error_class`] (same discipline
-/// as the admin handlers in `transport/admin/`) and return a source-free error
-/// that names the class — `error_type` alone is the constant
-/// `sqlx_core::error::Error`, so it told the operator nothing and made every
-/// distinct boot failure one indistinguishable GlitchTip issue. The class
-/// travels in the returned message for exactly that reason. `Migrate` failures
-/// name only migration versions, never credentials, so they're surfaced in full
-/// for operator debugging, except what the server says to a connection of the
-/// migrator's own: a refused login names host and user. CLAUDE.md
-/// non-negotiable #1.
-pub(super) fn boot_db_error(store: &'static str, err: state::StateDbError) -> anyhow::Error {
-    match err {
-        state::StateDbError::Connect(source) => {
-            let class = state::connect_error_class(&source);
-            tracing::error!(
-                store,
-                error_type = std::any::type_name_of_val(&source),
-                error_class = %class,
-                "boot database bring-up failed at connect"
-            );
-            anyhow::anyhow!("{store}: failed to connect ({class}; DSN withheld)")
-        }
-        state::StateDbError::Migrate(MigrateError::Execute(source)) => {
-            let class = state::connect_error_class(&source);
-            anyhow::anyhow!("{store}: migrations failed ({class}; the server's text withheld)")
-        }
-        state::StateDbError::Migrate(source) => {
-            anyhow::Error::new(source).context(format!("{store}: migrations failed"))
-        }
-    }
 }

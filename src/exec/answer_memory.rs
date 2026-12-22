@@ -1,5 +1,9 @@
-//! What answers hold in memory, counted for each call that has an account: the
-//! adapters charge their rows here, and a charge past the budget is refused.
+//! The memory answers may take, all calls together. An answer is rows while
+//! it is collected, or what a cluster sent, then text, and it stays until the
+//! client has read it. It is charged here before it grows, so a call that
+//! would not fit is refused rather than the process killed. Nothing waits: a
+//! caller that is refused can come back, one that queues would hold what it
+//! already has.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,20 +14,51 @@ use pool::{Pool, swap};
 
 const MIB: usize = 1024 * 1024;
 
-/// The size of a budget nobody sized.
+/// What all answers together may take unless the operator says otherwise. In
+/// a pod of 512 MiB, at worst all at once:
+///
+/// | MiB | |
+/// |---|---|
+/// | 229 | the SQL guard, both of its threads together |
+/// | 40 | the gateway at rest |
+/// | 128 | rows on their way in: one database, 4 connections, 32 MiB a row |
+/// | 96 | answers, and what clusters send for them |
+///
+/// That is 493. The first line is a sum, with each thread at the costliest
+/// statement: `sql_guard/tests/memory.rs` has twelve callers send it at once,
+/// counts 205 for both, and fails past 240, with which all of this still fits.
+/// The third line is the driver's: it buffers a row whole before anything
+/// here sees it, so it grows with every further database whose rows
+/// are that large, and with larger rows (Postgres allows 1 GiB). Not in the
+/// table: request bodies, 1 MiB each at most and 16 for an admin's
+/// `POST /admin/v1/permissions/diff`; the [`UNCOUNTED_BYTES`] of every call;
+/// and what a call holds past [`LARGEST_ANSWER_BYTES`]. A result at the cap
+/// made of one-key objects takes 53 MiB, of nested ones 69; Prometheus'
+/// largest answer 48. Of these there is one for each half, and the row it came
+/// in is 2 MiB, not the 32 it has in the third line.
+///
+/// It holds only while freed buffers go back to the system. Left to itself
+/// glibc comes to keep those under 32 MiB, for each thread, and small ones in
+/// up to 8 heaps for each core; the image sets `MALLOC_MMAP_THRESHOLD_` and
+/// `MALLOC_ARENA_MAX` against that.
 pub const DEFAULT_ANSWER_MEMORY_BYTES: usize = 96 * MIB;
 
-/// What a gateway needs beside answers and rows: the SQL guard's two threads
-/// together (229), and itself at rest (40).
+/// The first two lines of that table, the guard's two threads being one of
+/// them: what a pod needs beside answers and rows.
 pub const BESIDE_ANSWERS_BYTES: usize = (229 + 40) * MIB;
 
-/// The most one call is charged: the rows, or the text made of them, and the
+/// The most a tool call is charged: the rows, or the text made of them, and the
 /// text around them. A call that holds more (tiny values, which take up to
 /// twice what the result cap counts) is charged this much, or it could never
 /// be answered at all.
 const LARGEST_ANSWER_BYTES: usize = MAX_RESULT_BYTES + 8 * MIB;
 
-/// The least that lets a caller with nothing else in flight have any answer:
+/// The most a tool answer is as it is sent. Its text goes out inside a JSON
+/// string, and being JSON itself has nothing in it that takes more than two
+/// bytes there: a quote or a backslash.
+pub(crate) const LARGEST_SENT_BYTES: usize = 2 * LARGEST_ANSWER_BYTES;
+
+/// The least that lets a caller with nothing else in flight have any tool's answer:
 /// each may take half ([`AnswerBudget::share`]).
 pub const MIN_ANSWER_MEMORY_BYTES: usize = 2 * LARGEST_ANSWER_BYTES;
 
@@ -44,21 +79,40 @@ pub struct AnswerBudget(Arc<Pool>);
 #[derive(Debug, Clone)]
 pub struct AnswerShare(Arc<Pool>);
 
+impl AnswerShare {
+    /// Whether a call, or a clone, still has a hold on it.
+    pub fn in_use(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+}
+
 impl AnswerBudget {
     pub fn new(bytes: usize) -> Self {
         Self(Arc::new(Pool::new(bytes)))
     }
 
-    /// Half of the budget.
+    /// Half: a caller that reads none of its answers cannot take the other
+    /// half from everyone else.
     pub fn share(&self) -> AnswerShare {
         AnswerShare(Arc::new(Pool::new(self.0.cap() / 2)))
     }
 
-    /// The account of one call by the caller `share` belongs to.
+    /// The account of one tool call by the caller `share` belongs to.
     pub fn call(&self, share: &AnswerShare) -> AnswerMemory {
+        self.account(share, LARGEST_ANSWER_BYTES)
+    }
+
+    /// The account of a request whose answer no result cap bounds: charged all
+    /// it is, so that one larger than `share` is refused.
+    pub fn uncapped(&self, share: &AnswerShare) -> AnswerMemory {
+        self.account(share, usize::MAX)
+    }
+
+    fn account(&self, share: &AnswerShare, most: usize) -> AnswerMemory {
         AnswerMemory(Arc::new(Account {
             process: self.0.clone(),
             caller: share.0.clone(),
+            most,
             held: AtomicUsize::new(0),
             full: OnceLock::new(),
         }))
@@ -83,6 +137,8 @@ pub struct AnswerMemory(Arc<Account>);
 struct Account {
     process: Arc<Pool>,
     caller: Arc<Pool>,
+    /// What it is charged at most.
+    most: usize,
     held: AtomicUsize,
     full: OnceLock<Full>,
 }
@@ -101,6 +157,11 @@ impl AnswerMemory {
     /// gateway's own work is not counted.
     pub fn current() -> Option<Self> {
         CALL.try_with(Self::clone).ok()
+    }
+
+    /// Have the call being served hold `bytes` more.
+    pub(crate) fn charge(bytes: usize) -> Result<(), Full> {
+        Self::current().map_or(Ok(()), |memory| memory.grow(bytes))
     }
 
     /// Hold `bytes` more.
@@ -155,14 +216,13 @@ impl AnswerMemory {
 
     /// Hold `bytes` in all, or `refused` where there is no room for them.
     fn swap(&self, bytes: usize, refused: usize) -> Result<(), Full> {
-        let Account {
-            process, caller, ..
-        } = &*self.0;
-        let (before, after) = (counted(self.held()), counted(bytes));
+        let account = &*self.0;
+        let (before, after) = (account.counted(self.held()), account.counted(bytes));
         let swapped = if before == after {
             Ok(())
         } else {
-            swap(caller, process, before, after, counted(refused))
+            let refused = account.counted(refused);
+            swap(&account.caller, &account.process, before, after, refused)
         };
         let held = if swapped.is_ok() { bytes } else { refused };
         self.0.held.store(held, Ordering::Release);
@@ -170,16 +230,15 @@ impl AnswerMemory {
     }
 }
 
-/// What a call that holds `bytes` is charged: past what is free, also for the
-/// frames its answer will be sent in.
-fn counted(bytes: usize) -> usize {
-    if bytes <= UNCOUNTED_BYTES {
-        return 0;
+impl Account {
+    /// What a call that holds `bytes` is charged: past what is free, also for
+    /// the frames its answer will be sent in.
+    fn counted(&self, bytes: usize) -> usize {
+        if bytes <= UNCOUNTED_BYTES {
+            return 0;
+        }
+        bytes.saturating_add(SENT_AHEAD_BYTES).min(self.most) - UNCOUNTED_BYTES
     }
-    bytes
-        .saturating_add(SENT_AHEAD_BYTES)
-        .min(LARGEST_ANSWER_BYTES)
-        - UNCOUNTED_BYTES
 }
 
 /// What the call being served held before it read something: where it goes back
@@ -215,7 +274,8 @@ impl Checkpoint {
 
 impl Drop for Account {
     fn drop(&mut self) {
-        let held = counted(*self.held.get_mut());
+        let held = *self.held.get_mut();
+        let held = self.counted(held);
         if held > 0 {
             // Never refused: it takes nothing.
             let _ = swap(&self.caller, &self.process, held, 0, 0);

@@ -227,6 +227,7 @@ async fn metrics_listener_answers_probes_before_boot_completes() {
         "127.0.0.1:0".parse().expect("addr"),
         recorder.handle(),
         probe,
+        ReadDeadlines::default(),
         shutdown.clone(),
     )
     .await

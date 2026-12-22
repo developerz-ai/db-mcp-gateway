@@ -152,6 +152,21 @@ fn slug(heading: &str) -> String {
         .collect()
 }
 
+/// A rule that reads `ALERTS` names an alert by a string nothing else checks:
+/// after a rename it would match nothing, and the page would end mid-outage.
+#[test]
+fn a_rule_that_reads_alerts_reads_its_own() {
+    let alertname = Regex::new(r#"ALERTS\{alertname="(\w+)""#).unwrap();
+    let mut readers = 0;
+    for rule in rules() {
+        for read in alertname.captures_iter(rule["expr"].as_str().expect("expr")) {
+            assert_eq!(rule["alert"], read[1], "{rule}");
+            readers += 1;
+        }
+    }
+    assert_eq!(readers, 1, "GatewayAuditUnavailable holds itself");
+}
+
 #[test]
 fn every_alert_and_outcome_has_a_runbook_section() {
     let runbook = read("deploy/runbook.md");
@@ -161,7 +176,7 @@ fn every_alert_and_outcome_has_a_runbook_section() {
         .map(slug)
         .collect();
     let mut alerts = BTreeSet::new();
-    for rule in rules() {
+    for rule in rules().iter().filter(|rule| rule["record"].is_null()) {
         let alert = rule["alert"].as_str().expect("alert name");
         let url = rule["annotations"]["runbook_url"]
             .as_str()
@@ -210,13 +225,30 @@ fn every_alert_and_outcome_has_a_runbook_section() {
     }
 }
 
+/// The recording rules see what lies between two scrapes only if they run far
+/// more often than either. promtool runs every group at the interval of the
+/// test file, so its cases hold for these only while the two are the same.
 #[test]
-fn promtool_accepts_the_rules() {
-    let docker_up = Command::new("docker")
+fn the_recording_rules_run_as_often_as_their_tests() {
+    let file = yaml("deploy/prometheus/rules.yaml");
+    let tests = yaml("deploy/prometheus/rules.test.yaml");
+    let mut groups = file["groups"].as_array().unwrap().iter();
+    let recording = groups.find(|group| group["rules"][0]["record"].is_string());
+    let interval = &recording.expect("a group of recording rules")["interval"];
+    assert_eq!(*interval, "15s");
+    assert_eq!(*interval, tests["evaluation_interval"]);
+}
+
+fn docker_is_up() -> bool {
+    Command::new("docker")
         .arg("info")
         .output()
-        .is_ok_and(|o| o.status.success());
-    if !docker_up {
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn promtool_accepts_the_rules() {
+    if !docker_is_up() {
         eprintln!("skipping promtool check: docker is not available");
         return;
     }

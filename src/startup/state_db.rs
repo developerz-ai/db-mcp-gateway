@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use db_mcp_gateway::config::Config;
 use db_mcp_gateway::state::{self, StateDbError};
 
-use super::boot::boot_db_error;
+use super::boot_error::{OwnDb, boot_db_error};
 
 const BUDGET_VAR: &str = "STATE_DB_CONNECT_TIMEOUT_SECONDS";
 const DEFAULT_BUDGET: Duration = Duration::from_secs(60);
@@ -53,7 +53,7 @@ pub(crate) async fn connect_state_db(config: &Config) -> anyhow::Result<PgPool> 
     let budget = connect_budget_from_env()?;
     let state_db = retry_connect(budget, |timeout| connect_within(config, timeout))
         .await
-        .map_err(|err| boot_db_error("state DB", err))?;
+        .map_err(|err| boot_db_error(OwnDb::State, err))?;
     tracing::info!(
         pool_size = config.state_db.pool_size,
         "state DB connected, migrations applied"

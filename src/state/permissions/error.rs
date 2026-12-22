@@ -3,6 +3,8 @@
 
 use uuid::Uuid;
 
+use crate::exec::answer_memory::Full;
+
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
     #[error("permissions db query failed")]
@@ -19,6 +21,9 @@ pub enum RepoError {
         database_id: Option<Uuid>,
         wildcard: bool,
     },
+    /// They are more than the call may still hold.
+    #[error("no memory for the rows")]
+    NoMemory(Full),
     #[error("failed to encode groups JSON")]
     EncodeGroups(#[source] serde_json::Error),
     #[error("failed to decode groups JSON")]

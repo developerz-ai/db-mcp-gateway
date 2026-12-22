@@ -117,6 +117,7 @@ pub struct GatewayBuilder {
     db_flows: bool,
     login_options: LoginOptions,
     public_url: Option<String>,
+    answer_memory_bytes: usize,
 }
 
 impl GatewayBuilder {
@@ -133,6 +134,7 @@ impl GatewayBuilder {
             db_flows: false,
             login_options: LoginOptions::default(),
             public_url: None,
+            answer_memory_bytes: Config::default().answer_memory_bytes,
         }
     }
 
@@ -207,6 +209,12 @@ impl GatewayBuilder {
         self
     }
 
+    /// `ANSWER_MEMORY_MIB`, in bytes, and also less than boot would take.
+    pub fn answer_memory(mut self, bytes: usize) -> Self {
+        self.answer_memory_bytes = bytes;
+        self
+    }
+
     pub async fn spawn(self, pool: PgPool) -> TestGateway {
         let (listener, _) = bind().await;
         self.spawn_on(listener, pool)
@@ -256,6 +264,7 @@ impl GatewayBuilder {
 
         let config = Config {
             bind: addr,
+            answer_memory_bytes: self.answer_memory_bytes,
             ..Config::default()
         };
         serve(

@@ -347,6 +347,27 @@ async fn patch_with_dsn_field_is_rejected() {
         "rejected PATCH must not have changed the row's server"
     );
 
+    // What GET answers, sent back whole: only the fields that can change do.
+    let mut row = create;
+    row["db_type"] = json!("mysql");
+    row["created_at"] = json!("2001-01-01T00:00:00Z");
+    let resp = client()
+        .patch(format!("{}/admin/v1/databases/{}", h.base_url, id))
+        .bearer_auth(&jwt)
+        .json(&row)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let changed: Value = resp.json().await.unwrap();
+    assert_eq!(changed["db_type"], "mysql", "{changed}");
+    assert_ne!(changed["created_at"], row["created_at"], "{changed}");
+    // To another row it would do the same.
+    row["id"] = json!(Uuid::new_v4());
+    let patch = client().patch(format!("{}/admin/v1/databases/{id}", h.base_url));
+    let resp = patch.bearer_auth(&jwt).json(&row).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
     h.cleanup().await;
 }
 
@@ -887,9 +908,11 @@ async fn duplicate_server_db_name_is_400_not_500() {
         "error should say what is wrong, got: {err}"
     );
     // The message is built from the caller's own input, never the DB error
-    // string — no constraint/index internals may leak out.
+    // string — no constraint/index internals may leak out. The name is random
+    // and may hold any five digits itself.
+    let said = message.replace(&db_name, "");
     assert!(
-        !message.contains("permissions_databases") && !message.contains("23505"),
+        !said.contains("permissions_databases") && !said.contains("23505"),
         "error leaked DB internals: {err}"
     );
 
@@ -1002,8 +1025,10 @@ async fn patch_renaming_onto_an_existing_pair_is_400_not_500() {
         message.contains("prod") && message.contains(names[0].as_str()),
         "PATCH error must identify the conflicting pair: {err}"
     );
+    // The name is random and may hold any five digits itself.
+    let said = message.replace(names[0].as_str(), "");
     assert!(
-        !message.contains("permissions_databases") && !message.contains("23505"),
+        !said.contains("permissions_databases") && !said.contains("23505"),
         "PATCH error leaked DB internals: {err}"
     );
 

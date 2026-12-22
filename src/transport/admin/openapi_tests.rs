@@ -123,7 +123,7 @@ fn every_mounted_path_is_documented() {
     assert_eq!(mounted, documented, "router paths vs openapi.json paths");
 }
 
-fn keys(value: &Value) -> BTreeSet<String> {
+pub(super) fn keys(value: &Value) -> BTreeSet<String> {
     value
         .as_object()
         .map(|map| map.keys().cloned().collect())

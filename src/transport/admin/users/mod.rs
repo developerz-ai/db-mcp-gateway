@@ -12,6 +12,7 @@ pub use revoke::revoke_sessions;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -19,6 +20,7 @@ use uuid::Uuid;
 use crate::auth::SessionStore;
 use crate::auth::session::is_service_subject;
 use crate::authz::PermissionsCache;
+use crate::authz::patch::present;
 use crate::state::permissions::{PermissionsRepo, PermissionsUser};
 
 use super::error::AdminError;
@@ -77,15 +79,29 @@ impl From<PermissionsUser> for UserResponse {
     }
 }
 
+/// Closed like every admin body: a misspelt `groups` or
+/// `expected_updated_at` is a 400, not a write without it. What `GET` answers
+/// and nobody may set is read and ignored, so that its answer can be edited
+/// and sent back.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateUserRequest {
     pub user_sub: String,
     pub user_email: String,
     #[serde(default)]
     pub groups: Vec<String>,
+    #[serde(default, rename = "id")]
+    pub _id: IgnoredAny,
+    #[serde(default, rename = "created_at")]
+    pub _created_at: IgnoredAny,
+    #[serde(default, rename = "updated_at")]
+    pub _updated_at: IgnoredAny,
 }
 
+/// Closed, and open to a whole `GET` answer, like [`CreateUserRequest`], if it
+/// is this user's.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateUserRequest {
     #[serde(default)]
     pub user_email: Option<String>,
@@ -95,6 +111,36 @@ pub struct UpdateUserRequest {
     /// differs.
     #[serde(default)]
     pub expected_updated_at: Option<DateTime<Utc>>,
+    /// The user's own, these two: `null` is a value like any other.
+    #[serde(default, deserialize_with = "present")]
+    pub id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    pub user_sub: Option<Option<String>>,
+    #[serde(default, rename = "created_at")]
+    pub _created_at: IgnoredAny,
+    #[serde(default, rename = "updated_at")]
+    pub _updated_at: IgnoredAny,
+}
+
+/// A PATCH may name the user's `user_sub`, but only as it is: with another
+/// one the id in the path is not the user the caller means, and the groups
+/// would go to the wrong person.
+fn same_subject(
+    body: &UpdateUserRequest,
+    user: &PermissionsUser,
+    request_id: &str,
+) -> Result<(), AdminError> {
+    if body
+        .user_sub
+        .as_ref()
+        .is_none_or(|sub| sub.as_ref() == Some(&user.user_sub))
+    {
+        return Ok(());
+    }
+    Err(AdminError::invalid(
+        "user_sub is not that of the user with this id; check the id. A user keeps its user_sub",
+    )
+    .with_request_id(request_id))
 }
 
 /// Validate a `user_sub`: non-empty, bounded, and not a YAML service identity
@@ -156,6 +202,29 @@ mod tests {
     fn validate_groups_trims_each_member() {
         let out = validate_groups(&[" eng ".into(), "ops".into()], "req-1").unwrap();
         assert_eq!(out, vec!["eng".to_string(), "ops".to_string()]);
+    }
+
+    #[test]
+    fn a_patch_may_repeat_the_user_sub_but_not_name_another() {
+        let user = PermissionsUser {
+            id: Uuid::nil(),
+            user_sub: "alice".into(),
+            user_email: "alice@example.com".into(),
+            groups: Vec::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+        };
+        let checked = |body: serde_json::Value| {
+            let body: UpdateUserRequest = serde_json::from_value(body).unwrap();
+            same_subject(&body, &user, "r")
+        };
+        assert!(checked(serde_json::json!({ "groups": [] })).is_ok());
+        assert!(checked(serde_json::json!({ "user_sub": "alice" })).is_ok());
+        for other in ["bob", "Alice", " alice", ""] {
+            let refused = checked(serde_json::json!({ "user_sub": other }));
+            assert!(refused.is_err(), "{other:?}");
+        }
     }
 
     #[test]

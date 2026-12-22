@@ -9,6 +9,8 @@ tls:
     issuerRef:
       name: letsencrypt
     dnsNames: [db-gateway.example.com]
+configCheck:
+  enabled: true
 secretMounts:
   - name: prod-app-ro
     secretName: prod-app-ro

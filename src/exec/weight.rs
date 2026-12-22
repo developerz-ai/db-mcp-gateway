@@ -66,7 +66,7 @@ fn own_bytes(value: &Value) -> usize {
 }
 
 /// A buffer as glibc allocates it: 8 bytes more, in steps of 16, at least 32.
-pub(super) const fn buffer(bytes: usize) -> usize {
+pub(crate) const fn buffer(bytes: usize) -> usize {
     match bytes {
         0 => 0,
         1..=24 => 32,

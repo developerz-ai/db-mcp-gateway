@@ -18,7 +18,7 @@ const SLOW: &str = "slow_threshold";
 /// The whole statement, empty when `summary` already holds all of it.
 const STATEMENT: &str = "db.statement";
 const REMEDY: &str = "the gateway's own database answered slowly, not a target: check its load, \
-                      locks and network (runbook: GatewayStateDbPoolSaturated)";
+                      locks and network (runbook: GatewayStateDbPoolWait)";
 
 /// The JSON formatter `E`, with [`annotate`] applied to statement lines. All
 /// other events go straight through.

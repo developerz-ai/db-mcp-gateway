@@ -7,11 +7,18 @@
 //!   env var shipped code reads is in that table;
 //! - every documented `METHOD /path` is mounted with that method, and every
 //!   other documented gateway path is mounted;
-//! - the tool lists name exactly the advertised tools;
-//! - the log contract lists every audit outcome code, and no doc uses a
-//!   retired one;
+//! - the tool lists (both READMEs, the features page, `llms.txt`) name exactly
+//!   the advertised tools, and every documented tool call uses that tool's
+//!   arguments;
+//! - the log contract lists every audit outcome code, no doc uses a retired
+//!   one, and the headless page explains only codes that exist;
 //! - every documented or shipped MCP client URL ends in the MCP path;
-//! - every gateway config under `examples/` parses.
+//! - every gateway config under `examples/` parses, and so does every config
+//!   snippet in the docs;
+//! - every key the config reference documents is in the published JSON Schema;
+//! - every link between the repository's Markdown files, anchors included, and
+//!   every page `llms.txt` lists resolves (the site's own pages are the
+//!   build's and `tests/bin/doc-anchors.test.sh`'s job).
 //!
 //! The metric table is checked against the recorder's rendered output, not
 //! source text: `src/startup/metrics/docs_tests.rs` (a binary unit test, where
@@ -24,14 +31,20 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use db_mcp_gateway::config::ConfigFile;
-use db_mcp_gateway::mcp::protocol::{CLUSTER_TOOLS_LIST, TOOLS_LIST};
+use db_mcp_gateway::config::{ConfigFile, ConfigFileError};
+use db_mcp_gateway::mcp::protocol::{CLUSTER_TOOLS_LIST, TOOLS_LIST, Tool};
 use regex::Regex;
+use serde_json::Value;
 
 /// The default `MCP_PATH`, which every client URL in the docs must carry.
 const MCP_PATH: &str = "/mcp";
 const QUICKSTART: &str = "website/docs/deployment/quickstart.md";
 const LOGGING: &str = "website/docs/deployment/logging.md";
+const CONFIG_REFERENCE: &str = "website/docs/deployment/config-reference.md";
+const HEADLESS: &str = "website/docs/usage/headless-agents.md";
+const LLMS_TXT: &str = "website/static/llms.txt";
+/// The README and its translations: the same install line, pins and tool list.
+const READMES: &[&str] = &["README.md", "README.zh-CN.md"];
 /// Codes that once appeared in docs but were never (or are no longer) emitted.
 const RETIRED_CODES: &[&str] = &["row_limit_exceeded"];
 /// Read only by the `admin` CLI to find its session file, never by the gateway.
@@ -69,9 +82,9 @@ fn files_under(dir: &str, exts: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-/// Every user-facing Markdown page: the site, the README, the examples.
+/// Every user-facing Markdown page: the site, the READMEs, the examples.
 fn docs() -> Vec<(String, String)> {
-    let mut paths = vec![root().join("README.md")];
+    let mut paths: Vec<PathBuf> = READMES.iter().map(|rel| root().join(rel)).collect();
     paths.extend(files_under("website/docs", &["md"]));
     paths.extend(files_under("examples", &["md"]));
     let rel = |p: &Path| p.strip_prefix(root()).unwrap().display().to_string();
@@ -227,7 +240,9 @@ fn pinned_image_version_is_the_crate_version() {
         }
     }
     let install = format!("**v{version} —");
-    assert!(read("README.md").contains(&install), "README install line");
+    for readme in READMES {
+        assert!(read(readme).contains(&install), "{readme} install line");
+    }
 }
 
 /// The gateway image an `image:` value names, unwrapping a `${VAR:-default}`.
@@ -473,32 +488,116 @@ fn shipped_text_drops_block_comments_but_not_strings() {
     );
 }
 
+fn advertised_tools() -> Vec<&'static Tool> {
+    TOOLS_LIST
+        .tools
+        .iter()
+        .chain(&CLUSTER_TOOLS_LIST.tools)
+        .collect()
+}
+
 #[test]
 fn tool_lists_name_the_advertised_tools() {
-    let tools: BTreeSet<String> = [&TOOLS_LIST, &CLUSTER_TOOLS_LIST]
+    let tools: BTreeSet<String> = advertised_tools()
         .iter()
-        .flat_map(|list| &list.tools)
         .map(|tool| tool.name.to_string())
         .collect();
     assert!(tools.len() >= 10, "tools/list shrank: {tools:?}");
-    let readme = read("README.md");
-    let line = readme
-        .lines()
-        .find(|l| l.starts_with("- **MCP tool surface**"))
-        .expect("README tool line");
-    let listed = captures(r"`([a-z0-9_]+)`", line.split(". ").next().unwrap());
-    assert_eq!(listed, tools, "README tool surface drifted");
+    let name = r"`([a-z0-9_]+)`";
+    for readme in READMES {
+        let text = read(readme);
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("- **MCP ") && l.contains("`list_servers`"))
+            .unwrap_or_else(|| panic!("{readme} tool line"));
+        // The first sentence; the Chinese one ends in an ideographic stop.
+        let sentence = line.split(". ").next().unwrap();
+        let sentence = sentence.split('。').next().unwrap();
+        let listed = captures(name, sentence);
+        assert_eq!(listed, tools, "{readme} tool surface drifted");
+    }
 
-    let features = read("website/docs/features.md");
-    let start = features
-        .find("- **Tools included:**")
-        .expect("features tool list");
-    let bullets = &features[start
-        ..features[start..]
-            .find("\n\n")
-            .map_or(features.len(), |e| start + e)];
-    let listed = captures(r"(?m)^\s+- `([a-z0-9_]+)`", bullets);
-    assert_eq!(listed, tools, "features.md tool list drifted");
+    let listed = first_column_names(&read("website/docs/features.md"), "## Tools\n");
+    assert_eq!(listed, tools, "features.md tool table drifted");
+
+    // `- \`schema_read\`: \`describe_schema\`, …`: the tools follow the colon.
+    let llms = read(LLMS_TXT);
+    let start = llms.find("## MCP tools").expect("llms.txt tool list");
+    let listed: BTreeSet<String> = llms[start..]
+        .lines()
+        .skip_while(|l| !l.starts_with("- "))
+        .take_while(|l| l.starts_with("- "))
+        .filter_map(|l| l.split_once(": "))
+        .flat_map(|(_, tools)| captures(name, tools))
+        .collect();
+    assert_eq!(listed, tools, "{LLMS_TXT} tool list drifted");
+}
+
+/// Fenced blocks of one language, their fence's indentation removed.
+fn fenced(text: &str, language: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(usize, Option<String>)> = None;
+    for line in text.lines() {
+        let body = line.trim_start();
+        match &mut open {
+            None if body.starts_with("```") => {
+                let ours = body[3..].trim() == language;
+                open = Some((line.len() - body.len(), ours.then(String::new)));
+            }
+            None => {}
+            Some(_) if body.trim_end() == "```" => {
+                blocks.extend(open.take().and_then(|(_, block)| block));
+            }
+            Some((indent, Some(block))) => {
+                block.push_str(line.get(*indent..).unwrap_or(body));
+                block.push('\n');
+            }
+            Some((_, None)) => {}
+        }
+    }
+    blocks
+}
+
+/// A tool call an agent can copy from the docs must be one the tool accepts:
+/// a tool that exists, with its required arguments and none it does not know.
+#[test]
+fn documented_tool_calls_use_the_tools_arguments() {
+    let mut checked = 0;
+    for (rel, text) in docs() {
+        for block in fenced(&text, "json") {
+            let Ok(call) = serde_json::from_str::<Value>(&block) else {
+                continue; // an abridged answer
+            };
+            let (Some(name), Some(arguments)) =
+                (call["name"].as_str(), call["arguments"].as_object())
+            else {
+                continue;
+            };
+            let tool = advertised_tools()
+                .into_iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{rel}: no tool `{name}`"));
+            for argument in arguments.keys() {
+                assert!(
+                    tool.input_schema["properties"].get(argument).is_some(),
+                    "{rel}: {name} has no argument `{argument}`"
+                );
+            }
+            for required in tool.input_schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let required = required.as_str().unwrap();
+                assert!(
+                    arguments.contains_key(required),
+                    "{rel}: a {name} call lacks `{required}`"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 6, "only {checked} documented tool calls found");
 }
 
 #[test]
@@ -516,6 +615,10 @@ fn outcome_codes_match_the_code() {
     for code in &codes {
         assert!(row.contains(&format!("`{code}`")), "{LOGGING} lacks {code}");
     }
+    let explained = first_column_names(&read(HEADLESS), "### Reading an error\n");
+    assert!(explained.len() >= 8, "{HEADLESS} error table not found");
+    let unknown: Vec<_> = explained.difference(&codes).collect();
+    assert!(unknown.is_empty(), "{HEADLESS} explains {unknown:?}");
     for (rel, text) in docs() {
         for retired in RETIRED_CODES {
             assert!(!text.contains(retired), "{rel} mentions {retired}");
@@ -529,6 +632,7 @@ fn documented_client_urls_end_in_the_mcp_path() {
         r"claude mcp add[^\n]*?\s(https?://\S+)",
         r#""url":\s*"(https?://[^"]+)""#,
         r"(?m)^\s+url:\s*(https?://\S+)",
+        r#"(?m)^url = "(https?://[^"]+)""#,
         r"(?m)^\s+db-gateway\s+(https?://\S+)",
     ];
     let mut checked = 0;
@@ -593,6 +697,167 @@ fn example_gateway_configs_parse() {
     for path in configs {
         if let Err(err) = ConfigFile::from_file(path) {
             panic!("{} does not parse: {err}", path.display());
+        }
+    }
+}
+
+/// A snippet may name a server it does not declare, which only validation of a
+/// whole file can judge; a key or value the parser does not know is an error.
+/// A sketch of keys not built yet (spec 08) says `illustrative` and is skipped.
+#[test]
+fn documented_config_snippets_parse() {
+    let section = Regex::new(
+        r"^(?:gateway|servers|permissions|constraint_profiles|admin|permissions_store|service_accounts|logging):",
+    )
+    .unwrap();
+    let mut checked = 0;
+    for (rel, text) in docs() {
+        for block in fenced(&text, "yaml") {
+            let first = block
+                .lines()
+                .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+            if !first.is_some_and(|l| section.is_match(l)) || block.contains("illustrative") {
+                continue;
+            }
+            checked += 1;
+            if let Err(err @ ConfigFileError::Parse { .. }) = ConfigFile::from_yaml_str(&block) {
+                panic!("{rel}: {err}\n{block}");
+            }
+        }
+    }
+    assert!(checked >= 20, "only {checked} config snippets found");
+}
+
+/// The schema rejects unknown keys, so an editor flags a documented key it
+/// lacks as an error in a config the gateway accepts.
+#[test]
+fn documented_config_keys_are_in_the_published_schema() {
+    let schema: Value =
+        serde_json::from_str(&read("website/static/config.schema.json")).expect("schema is JSON");
+    let reference = read(CONFIG_REFERENCE);
+    for (heading, object) in [
+        ("## Top level\n", &schema),
+        ("## Server\n", &schema["$defs"]["server"]),
+        ("### Kubernetes\n", &schema["$defs"]["kubernetes"]),
+        ("## Database\n", &schema["$defs"]["database"]),
+        ("## Pool\n", &schema["$defs"]["pool"]),
+        ("## Permission\n", &schema["$defs"]["permission"]),
+        ("## Admin\n", &schema["properties"]["admin"]),
+        (
+            "## PermissionsStore\n",
+            &schema["properties"]["permissions_store"],
+        ),
+        ("## ServiceAccount\n", &schema["$defs"]["service_account"]),
+        ("## Logging\n", &schema["properties"]["logging"]),
+        ("## Grant\n", &schema["$defs"]["grant"]),
+        ("## Constraints\n", &schema["$defs"]["constraints"]),
+    ] {
+        let documented = first_column_names(&reference, heading);
+        assert!(!documented.is_empty(), "no keys under {heading:?}");
+        for key in documented {
+            assert!(
+                object["properties"].get(&key).is_some(),
+                "{CONFIG_REFERENCE} {}: `{key}` is not in config.schema.json",
+                heading.trim()
+            );
+        }
+    }
+}
+
+/// GitHub's heading anchors, for the headings this repository writes.
+fn anchors(markdown: &str) -> BTreeSet<String> {
+    let link = Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap();
+    let mut seen = BTreeSet::new();
+    let mut in_code = false;
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+        }
+        let text = line.trim_start_matches('#');
+        if in_code || text.len() == line.len() || !text.starts_with(' ') {
+            continue;
+        }
+        let slug: String = link
+            .replace_all(text.trim(), "$1")
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .map(|c| if c == ' ' { '-' } else { c })
+            .collect();
+        let mut unique = slug.clone();
+        let mut repeat = 0;
+        while !seen.insert(unique.clone()) {
+            repeat += 1;
+            unique = format!("{slug}-{repeat}");
+        }
+    }
+    seen
+}
+
+#[test]
+fn anchors_follow_github() {
+    let doc = "# A `code` title\n## Probes & metrics\n```\n# not a heading\n```\n## [Linked](x.md) one\n## Twice\n## Twice\n";
+    let expected = [
+        "a-code-title",
+        "probes--metrics",
+        "linked-one",
+        "twice",
+        "twice-1",
+    ];
+    assert_eq!(anchors(doc), expected.map(str::to_owned).into());
+}
+
+#[test]
+fn repository_markdown_links_resolve() {
+    let link = Regex::new(r#"(?:\]\(|href=")([^)"\s]+)"#).unwrap();
+    let mut files: Vec<String> = READMES.iter().map(|rel| rel.to_string()).collect();
+    files.extend(["SECURITY.md", "docs/README.md", "examples/README.md"].map(String::from));
+    let mut checked = 0;
+    for rel in files {
+        let text = read(&rel);
+        let from = root().join(&rel);
+        for c in link.captures_iter(&text) {
+            let target = &c[1];
+            if target.contains("://") || target.starts_with("mailto:") {
+                continue;
+            }
+            let (path, anchor) = target.split_once('#').unwrap_or((target, ""));
+            let file = if path.is_empty() {
+                from.clone()
+            } else {
+                from.parent().unwrap().join(path)
+            };
+            assert!(file.exists(), "{rel}: {target} does not exist");
+            if !anchor.is_empty() && file.extension().is_some_and(|e| e == "md") {
+                let page = fs::read_to_string(&file).unwrap();
+                assert!(
+                    anchors(&page).contains(anchor),
+                    "{rel}: {target} names no heading"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 30, "only {checked} repository links found");
+}
+
+/// `llms.txt` is written by hand: its links must exist, and a page added for
+/// users or operators must be in it.
+#[test]
+fn llms_txt_lists_the_pages_that_exist() {
+    let text = read(LLMS_TXT);
+    let listed = captures(
+        r"\(https://raw\.githubusercontent\.com/developerz-ai/db-mcp-gateway/main/([^)]+)\)",
+        &text,
+    );
+    assert!(listed.len() >= 20, "{LLMS_TXT} links not found: {listed:?}");
+    for path in &listed {
+        assert!(root().join(path).is_file(), "{LLMS_TXT}: {path} is gone");
+    }
+    for dir in ["website/docs/usage", "website/docs/deployment"] {
+        for page in files_under(dir, &["md"]) {
+            let rel = page.strip_prefix(root()).unwrap().display().to_string();
+            assert!(listed.contains(&rel), "{LLMS_TXT} does not list {rel}");
         }
     }
 }

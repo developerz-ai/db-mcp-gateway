@@ -16,7 +16,8 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      # 10 s preStop sleep + the gateway's 120 s worst-case drain after SIGTERM.
+      # 10 s preStop sleep + the gateway's 110 s worst-case drain after SIGTERM
+      # + 10 s to spare.
       terminationGracePeriodSeconds: 130
       securityContext:
         runAsNonRoot: true
@@ -28,6 +29,8 @@ spec:
       containers:
         - name: gateway
           image: ghcr.io/developerz-ai/db-mcp-gateway
+          # A failed boot's last log line, cause and remedy, in `kubectl describe pod`.
+          terminationMessagePolicy: FallbackToLogsOnError
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
@@ -72,14 +75,16 @@ spec:
             preStop:
               sleep:
                 seconds: 10
+          # Startup and liveness ask the metrics listener: it answers from the
+          # start of boot, while the gateway port opens only after the state DB
+          # is reached and migrated, however long that takes.
           startupProbe:
-            httpGet: { path: /healthz, port: gateway, scheme: HTTPS }
+            httpGet: { path: /healthz, port: metrics }
             periodSeconds: 5
             timeoutSeconds: 3
-            # 120 s: STATE_DB_CONNECT_TIMEOUT_SECONDS (60) + 60 s margin.
             failureThreshold: 24
           livenessProbe:
-            httpGet: { path: /healthz, port: gateway, scheme: HTTPS }
+            httpGet: { path: /healthz, port: metrics }
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 3
@@ -87,9 +92,14 @@ spec:
             httpGet: { path: /readyz, port: gateway, scheme: HTTPS }
             periodSeconds: 5
             timeoutSeconds: 3
-            failureThreshold: 2
+            # /readyz says 503 once the state DB has not answered for 15 s; four
+            # in a row take the pod out some 15 s later. Every replica shares
+            # that DB, so a short stall must not empty the Service.
+            failureThreshold: 4
           resources:
             requests: { cpu: 100m, memory: 128Mi }
+            # Sized as in the chart's values.yaml: raise it with ANSWER_MEMORY_MIB
+            # and with every further database.
             limits: { memory: 512Mi }
           volumeMounts:
             - { name: config, mountPath: /etc/gateway/config, readOnly: true }

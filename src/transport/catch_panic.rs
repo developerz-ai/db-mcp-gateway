@@ -1,8 +1,9 @@
 //! Last-resort panic boundary for every route. A handler that panics would
 //! otherwise kill its connection task: the client sees a reset, not an
-//! answer. Here it gets `500` with the JSON-RPC `internal` envelope and the
-//! request id. Tool work has its own boundary inside `audit_dispatch`, which
-//! also completes the audit row; this one covers everything around it.
+//! answer. Here it gets `500` with the JSON-RPC `internal` envelope, or the
+//! admin API's own on its routes, and the request id. Tool work has its own
+//! boundary inside `audit_dispatch`, which also completes the audit row; this
+//! one covers everything around it.
 
 use std::panic::AssertUnwindSafe;
 
@@ -14,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use futures::FutureExt;
 use serde_json::{Value, json};
 
+use super::admin::{error::AdminError, no_store};
 use super::request_id::GatewayRequestId;
 use crate::mcp::jsonrpc::{self, ErrorObject};
 
@@ -28,6 +30,10 @@ pub(super) async fn catch_panic(req: Request, next: Next) -> Response {
             // The payload is not logged: it may quote request or target data.
             tracing::error!(%request_id, path, "handler panicked; answering 500");
             metrics::counter!("handler_panics_total", "layer" => "http").increment(1);
+            if path.starts_with("/admin/") {
+                let error = AdminError::internal().with_request_id(request_id.to_string());
+                return no_store(error.into_response()).await;
+            }
             internal_error(request_id)
         }
     }
@@ -57,15 +63,33 @@ mod tests {
         panic!("handler defect")
     }
 
-    #[tokio::test]
-    async fn a_panicking_handler_answers_500_internal_with_the_request_id() {
+    /// What a handler of `path` that panics answers.
+    async fn answer_of(path: &str) -> Response {
         let app = Router::new()
-            .route("/mcp", post(panics))
+            .route(path, post(panics))
             .layer(middleware::from_fn(catch_panic))
             .layer(middleware::from_fn(request_id::assign));
-        let request = Request::post("/mcp").body(Body::empty()).expect("request");
+        let request = Request::post(path).body(Body::empty()).expect("request");
+        app.oneshot(request).await.expect("a response, not a reset")
+    }
 
-        let response = app.oneshot(request).await.expect("a response, not a reset");
+    /// The one shape its document has for a failure of its own.
+    #[tokio::test]
+    async fn a_panicking_admin_handler_answers_as_the_admin_api_does() {
+        let response = answer_of("/admin/v1/users").await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let id = response.headers()[REQUEST_ID_HEADER].clone();
+        let body = to_bytes(response.into_body(), 4096).await.expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("json");
+        let internal = json!({
+            "code": "internal", "message": "internal error", "request_id": id.to_str().unwrap(),
+        });
+        assert_eq!(body, json!({ "error": internal }));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_handler_answers_500_internal_with_the_request_id() {
+        let response = answer_of("/mcp").await;
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let header_id = response.headers()[REQUEST_ID_HEADER]

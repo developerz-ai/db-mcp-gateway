@@ -142,6 +142,17 @@ fn json_lines(rust_log: &str, emit: impl FnOnce()) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Why boot failed is the last thing a quieted log may lose.
+#[test]
+fn a_boot_failure_is_logged_with_logging_off() {
+    let lines = json_lines("off", || {
+        tracing::error!(target: "boot", "gateway failed to start");
+        tracing::error!("anything else");
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["message"], "gateway failed to start");
+}
+
 /// The event sqlx emits (`sqlx_core::logger`) for a statement its summary
 /// holds whole, and for a longer one.
 #[test]

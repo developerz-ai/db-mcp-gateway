@@ -1,4 +1,4 @@
-{{- if .Values.podDisruptionBudget.enabled }}
+{{- if (.Values.podDisruptionBudget).enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -6,7 +6,19 @@ metadata:
   labels:
     {{- include "gateway.labels" . | nindent 4 }}
 spec:
-  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- $replicas := int .Values.replicaCount }}
+  {{- if (.Values.autoscaling).enabled }}
+  {{- $replicas = int .Values.autoscaling.minReplicas }}
+  {{- end }}
+  {{- $minAvailable := .Values.podDisruptionBudget.minAvailable }}
+  {{- if not (kindIs "invalid" $minAvailable) }}
+  minAvailable: {{ $minAvailable }}
+  {{- else if eq $replicas 1 }}
+  {{- /* A floor of 1 would refuse its eviction, and the drain wait for ever. */}}
+  maxUnavailable: 1
+  {{- else }}
+  minAvailable: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "gateway.selectorLabels" . | nindent 6 }}

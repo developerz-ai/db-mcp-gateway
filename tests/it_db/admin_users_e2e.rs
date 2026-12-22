@@ -448,6 +448,54 @@ async fn admin_patches_user_audit_carries_before_and_after() {
     assert_eq!(audit.1.as_ref().unwrap()["user_email"], "old@example.com");
     assert_eq!(audit.2.as_ref().unwrap()["user_email"], "new@example.com");
 
+    // What GET answers, edited and sent back whole; a misspelt field is not
+    // taken for one of its own.
+    let user = format!("{}/admin/v1/users/{}", h.base_url, target_id);
+    let request = client().get(&user).bearer_auth(&jwt);
+    let mut body: Value = request.send().await.unwrap().json().await.unwrap();
+    body["groups"] = json!(["ops"]);
+    let send = async |body: &Value| {
+        let request = client().patch(&user).bearer_auth(&jwt).json(body);
+        request.send().await.unwrap()
+    };
+    let resp = send(&body).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let changed: Value = resp.json().await.unwrap();
+    assert_eq!(changed["groups"], json!(["ops"]));
+    assert_eq!(changed["user_sub"], target_sub);
+    body["group"] = json!(["admins"]);
+    assert_eq!(send(&body).await.status(), StatusCode::BAD_REQUEST);
+
+    // Another user's body on this id: the ids were mixed up, nobody gets the
+    // groups.
+    let audited = latest_audit_for_target(&h.pool, target_id).await;
+    for mut mixed_up in [
+        json!({ "user_sub": admin_sub }),
+        json!({ "user_sub": null }),
+        json!({ "id": Uuid::new_v4() }),
+    ] {
+        mixed_up["groups"] = json!(["admins"]);
+        let resp = send(&mixed_up).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{mixed_up}");
+        let refused: Value = resp.json().await.unwrap();
+        assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    }
+    let request = client().get(&user).bearer_auth(&jwt);
+    let unchanged: Value = request.send().await.unwrap().json().await.unwrap();
+    assert_eq!(unchanged, changed);
+    assert_eq!(latest_audit_for_target(&h.pool, target_id).await, audited);
+
+    // A list ignores a query parameter it does not know (3.0 will not).
+    let page = client()
+        .get(format!("{}/admin/v1/users?limit=1&ofset=5", h.base_url))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let page: Vec<Value> = page.json().await.unwrap();
+    assert_eq!(page.len(), 1);
+
     h.cleanup().await;
 }
 

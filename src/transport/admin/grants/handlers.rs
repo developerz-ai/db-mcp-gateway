@@ -4,25 +4,25 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
 use crate::audit::permissions::{PermissionsAuditAction as Action, PermissionsAuditTargetType};
-use crate::config::Constraints;
 use crate::state::permissions::PermissionsChange;
 use crate::state::permissions::pg::{grants, users};
 
 use super::super::audited_tx::AuditedTx;
+use super::super::charged;
 use super::super::error::AdminError;
 use super::super::middleware::AdminActor;
 use super::super::page_query::invalid_query;
 use super::super::payload::grant_payload;
 use super::super::validation::{
-    check_unchanged, internal, invalid_body, invalid_id, not_found, store_error,
+    check_unchanged, internal, invalid_body, invalid_id, not_found, same_id, store_error,
 };
 use super::validation::{
     constraints_to_json, future_expiry, map_create_grant_error, parse_action, parse_grant_target,
-    positive_bounds, positive_patch_bounds,
+    positive_bounds, positive_patch_bounds, readable_constraints, unmoved,
 };
 use super::{CreateGrantRequest, GrantResponse, GrantsState, ListGrantsQuery, UpdateGrantRequest};
 
@@ -73,14 +73,15 @@ pub async fn list(
     State(state): State<GrantsState>,
     Extension(actor): Extension<AdminActor>,
     query: Result<Query<ListGrantsQuery>, QueryRejection>,
-) -> Result<Json<Vec<GrantResponse>>, AdminError> {
+) -> Result<Response, AdminError> {
     let Query(query) = query.map_err(|_| invalid_query(&actor.request_id))?;
     let grants = state
         .repo
         .list_grants(query.user_id, query.database_id, query.to_page())
         .await
-        .map_err(|err| internal("list_grants", err, &actor.request_id))?;
-    Ok(Json(grants.into_iter().map(GrantResponse::from).collect()))
+        .map_err(|err| store_error("list_grants", err, &actor.request_id))?;
+    let grants: Vec<_> = grants.into_iter().map(GrantResponse::from).collect();
+    charged(grants, &actor.request_id)
 }
 
 pub async fn get_one(
@@ -111,14 +112,14 @@ pub async fn patch(
     let rid = actor.request_id.as_str();
     let Path(id) = id.map_err(|_| invalid_id("grant", rid))?;
     let Json(body) = body.map_err(|rejection| invalid_body(&rejection, rid))?;
-    let patch = body.constraints.unwrap_or_default();
+    same_id(body.id, id, rid)?;
+    let patch = body.constraints.clone().unwrap_or_default();
     if body.action.is_none() && patch.is_empty() && body.expires_at.is_none() {
         return Err(AdminError::invalid(
             "PATCH body must set at least one of action, constraints, expires_at",
         )
         .with_request_id(rid));
     }
-    future_expiry(body.expires_at.flatten(), rid)?;
     let action = body
         .action
         .as_deref()
@@ -131,13 +132,15 @@ pub async fn patch(
         .await
         .map_err(|err| store_error("lock_grant", err, rid))?
         .ok_or_else(|| not_found(rid))?;
+    unmoved(&body, &before, rid)?;
     check_unchanged(body.expected_updated_at, before.updated_at, rid)?;
-    // A stored object the schema can't read is refused, not overwritten:
-    // the merge must start from what the resolver enforces today.
-    let current: Constraints = serde_json::from_value(before.constraints.clone())
-        .map_err(|err| internal("decode constraints", err, rid))?;
-    let merged = constraints_to_json(&patch.apply(&current));
+    let merged = constraints_to_json(&patch.apply(&readable_constraints(&before, rid)?));
     let expires_at = body.expires_at.unwrap_or(before.expires_at);
+    // The stored value is what `GET` answers, so it comes back with any edit
+    // of an expired grant; it re-arms nothing.
+    if expires_at != before.expires_at {
+        future_expiry(expires_at, rid)?;
+    }
     let after = grants::tx_update_grant(atx.tx(), id, action, &merged, expires_at)
         .await
         .map_err(|err| store_error("update_grant", err, rid))?

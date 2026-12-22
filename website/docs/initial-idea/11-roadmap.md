@@ -41,16 +41,16 @@ Phased plan from skeleton to a deployable gateway. Each phase is mergeable indep
 - Streaming sinks (`logging.stream` in YAML): `stdout` and `syslog` **done**
   (#218) — `stdout` emits the full audit row as a `target: "audit_stream"`
   tracing event; `syslog` sends the same row as an RFC 5424 message over
-  UDP, fire-and-forget. `otlp` remains unimplemented; the config parser
-  rejects it.
+  UDP, TCP or TLS, and never delays or fails a request. `otlp` and `kafka`
+  remain unimplemented; the config parser rejects them.
 - S3 / GCS / Azure Blob archive exporter. Not started.
 - SQL capture policies (`full` / `redacted` / `metadata_only`). Not started.
 
 ## Phase 5 — Beyond Postgres (partial — see note)
 
-- MongoDB adapter ✅ done (v0.2.0) — `DbAdapter` trait implemented; run_query wired; describe_schema (collections + indexes) and sample_table added in plan 101. Mongo stays read-only.
+- MongoDB adapter ✅ done (v0.2.0) — `run_query`; `describe_schema` (collections, indexes, sampled fields) and `sample_table` since 2.0. Mongo stays read-only.
 - Redis adapter ✅ done — `kind: redis` for any RESP server (Redis, Dragonfly, Valkey, KeyDB; Redis and Dragonfly CI-tested). Read-only always: deny-by-default command allowlist, `SCAN` `COUNT` clamped, client-side timeout with the connection closed on a cut-off command. Client: `redis` 1.8.1 (`tokio-rustls-comp` only); TLS verifies chain and hostname. `run_query` only — `describe_schema`, `sample_table`, `explain`, `table_stats`, `db_activity`, `cancel_query` answer `unsupported_backend`. Key scoping is the ACL user's job ([06](06-permissions.md)).
-- YugabyteDB (YSQL) ✅ tested as a `kind: postgres` target — prod-proven on 2.25.2.0-b359, and since 2.0.1 the connection reset falls back to `RESET ALL` alone when the server has no advisory locks. A dedicated CI job (`yugabyte`, gating image publishing; locally `bin/test-yugabyte`) runs the Postgres query-path integration suite against it: 92 pass, 2 excluded because YugabyteDB ignores `NOTIFY` (yugabyte-db#1872; the guard's denial of `pg_notify` stays unit-tested), and one large-object sub-case is skipped. Cancellation needs `host` to name a single tserver, not a load balancer ([03](03-mcp-tools.md#cancel_query)).
+- YugabyteDB (YSQL) ✅ tested as a `kind: postgres` target — prod-proven on 2.25.2.0-b359, and since 2.0.1 the connection reset falls back to `RESET ALL` alone when the server has no advisory locks. A dedicated CI job (`yugabyte`, gating image publishing; locally `bin/test-yugabyte`) runs the Postgres query-path integration suite against it; two tests are excluded because YugabyteDB ignores `NOTIFY` (yugabyte-db#1872; the guard's denial of `pg_notify` stays unit-tested), and one large-object sub-case is skipped. Cancellation needs `host` to name a single tserver, not a load balancer ([03](03-mcp-tools.md#cancel_query)).
 - MySQL adapter — **deferred post-1.0**. Config parses and validates, but boot validation rejects the kind (`has_adapter`). See [note below](#mysql--mssql--deferred).
 - MSSQL adapter — **deferred post-1.0**. Same status as MySQL.
 - BigQuery adapter — not started.
@@ -95,6 +95,12 @@ The config parser knows `kind: mysql` and `kind: mssql`, but boot validation rej
 - Per-account `max_concurrent_requests`; `get_query_history` filtered by run id for service identities.
 - `explain` with `analyze: true` for reads; introspection tools `table_stats`, `db_activity`, `cancel_query` ([03](03-mcp-tools.md)).
 - Mongo `describe_schema` (collections + indexes) and `sample_table` (`find` + limit).
+
+## Phase 11 — Fences and clusters ✅ done (2.7 to 2.9)
+
+- Write fences on `run_query`, `advance_fence` ([03](03-mcp-tools.md#write-fences)).
+- `tools/list` hints follow what the service account may do.
+- `kind: kubernetes` servers: bounded reads, logs and metrics held to a namespace, starting a listed CronJob, short-lived cluster tokens and new Secret values ([15](15-clusters-and-minting.md)). A rolling restart is not built yet ([#505](https://github.com/developerz-ai/db-mcp-gateway/issues/505)).
 
 ## Later, maybe never
 

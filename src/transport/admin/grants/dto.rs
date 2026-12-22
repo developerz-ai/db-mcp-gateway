@@ -8,12 +8,13 @@
 //! field, so it can't be logged or echoed.
 
 use chrono::{DateTime, Utc};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
 use crate::authz::ConstraintsPatch;
+use crate::authz::patch::present;
 use crate::config::Constraints;
 use crate::state::permissions::{Page, PermissionsGrant};
 
@@ -50,9 +51,11 @@ pub struct CreateGrantRequest {
 
 /// PATCH only touches the **mutable** fields. The target (Specific vs
 /// Wildcard) is the grant's identity — changing it would functionally be a
-/// different grant. To re-target, callers DELETE then POST. `deny_unknown_fields`
-/// enforces this: attempting to send `database_id`/`server`/`db_name_wildcard`
-/// via PATCH returns `400 invalid_request`.
+/// different grant. To re-target, callers DELETE then POST. The body may repeat
+/// owner and target as they are, so that what `GET` answers can be edited and
+/// sent back; naming others is `400 invalid_request`
+/// ([`super::validation::unmoved`]), or a grant meant to be narrowed would be
+/// answered `200` and stay as wide as it was.
 ///
 /// `constraints` is a per-key patch merged onto the stored object: a key the
 /// body leaves out keeps its value, so a PATCH can never loosen a constraint
@@ -66,12 +69,29 @@ pub struct UpdateGrantRequest {
     pub constraints: Option<ConstraintsPatch>,
     /// Tri-state: absent keeps it, `null` clears it (never expires), a
     /// timestamp sets it.
-    #[serde(default, deserialize_with = "crate::authz::patch::present")]
+    #[serde(default, deserialize_with = "present")]
     pub expires_at: Option<Option<DateTime<Utc>>>,
     /// Optimistic-concurrency precondition: 409 if the row's `updated_at`
     /// differs.
     #[serde(default)]
     pub expected_updated_at: Option<DateTime<Utc>>,
+    /// The grant's own, these five: `null` is a value like any other.
+    #[serde(default, deserialize_with = "present")]
+    pub id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    pub user_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    pub database_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    pub server: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub db_name_wildcard: Option<Option<bool>>,
+    #[serde(default, rename = "expired")]
+    pub _expired: IgnoredAny,
+    #[serde(default, rename = "created_at")]
+    pub _created_at: IgnoredAny,
+    #[serde(default, rename = "updated_at")]
+    pub _updated_at: IgnoredAny,
 }
 
 /// Public response shape. Mirrors `permissions_grants` rows; storage carries

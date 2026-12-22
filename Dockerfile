@@ -108,6 +108,15 @@ ENV DB_MCP_GATEWAY_CONFIG=/etc/gateway/config.yml
 # METRICS_BIND keeps its loopback default: set `0.0.0.0:9090` to scrape, and
 # fence that port to the Prometheus namespace.
 ENV GATEWAY_BIND=0.0.0.0:8443
+
+# glibc raises this threshold up to 32 MiB as large buffers are freed, and from
+# then on keeps such buffers per thread instead of giving them back to the
+# system. ANSWER_MEMORY_MIB (spec 03 §Resource safety) counts on them going back.
+ENV MALLOC_MMAP_THRESHOLD_=1048576
+# Smaller buffers come from heaps that keep what is freed, by default up to
+# eight for every CPU. Many answers of tiny values at once then outgrow a
+# 512 MiB container; with two heaps they do not, for a few percent of latency.
+ENV MALLOC_ARENA_MAX=2
 # The commit this image was built from: `build_info{git_sha}` and `--check
 # --json` read it at run time (src/startup/metrics/loaded.rs). Last, so a new
 # SHA invalidates no layer.

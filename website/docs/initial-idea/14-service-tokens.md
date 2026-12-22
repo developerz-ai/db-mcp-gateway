@@ -148,7 +148,8 @@ not *which run* or *for whom*. Two request headers carry that:
 `max_concurrent_requests` (≥ 1) replaces the per-identity cap (default 16)
 for that token, so a fleet behind one token is not throttled as one user.
 The global cap still applies; a change takes effect on the next request after
-a reload.
+a reload. For the memory of its answers the fleet stays one caller, with half
+of `ANSWER_MEMORY_MIB` ([03 §Resource safety](03-mcp-tools.md#resource-safety)).
 
 ### Scope
 
