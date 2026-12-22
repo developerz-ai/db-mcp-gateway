@@ -975,11 +975,10 @@ jobs:
             mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$1")
             docker buildx imagetools create "${tags[@]}" "$2"
           }
-          # Both at once, as when staging; `wait` carries the first's failure.
-          publish "$GHCR_JSON" "$GHCR_REF" &
-          ghcr_pid=$!
+          # One after the other, unlike staging: production follows DOCR, so its
+          # tags move only once the public image is out.
+          publish "$GHCR_JSON" "$GHCR_REF"
           publish "$DOCR_JSON" "$DOCR_REF"
-          wait "$ghcr_pid"
       - name: inspect
         run: |
           docker buildx imagetools inspect \

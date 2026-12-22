@@ -206,7 +206,8 @@ class ShellTests(Fixture):
 
 
 class BothRegistries(Fixture):
-    """`merge` works on GHCR and DOCR at once: either one failing stops it."""
+    """`merge` stages on GHCR and DOCR at once and publishes on one after the
+    other: either one failing stops it."""
 
     def setUp(self):
         super().setUp()
@@ -226,17 +227,18 @@ class BothRegistries(Fixture):
         script = step("merge", "publish the deployable tags")
         env = {f"{r}_JSON": f'{{"tags":["{r.lower()}.invalid/x:main","{r.lower()}.invalid/x:1"]}}' for r in ("GHCR", "DOCR")}
         env |= {f"{r}_REF": f"{r.lower()}.invalid/x@sha256:0" for r in ("GHCR", "DOCR")}
-        for broken in ("ghcr", "docr"):
-            self.assertNotEqual(self.run_step(script, BROKEN=broken, **env).returncode, 0, broken)
-        open(self.calls, "w").close()
-        result = self.run_step(script, **env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        # Each registry's tags on its own digest. Both run at once: any order.
-        with open(self.calls, encoding="utf-8") as f:
-            self.assertEqual(sorted(f.read().splitlines()), [
-                f"buildx imagetools create -t {r}.invalid/x:main -t {r}.invalid/x:1 {r}.invalid/x@sha256:0"
-                for r in ("docr", "ghcr")
-            ])
+        # Each registry's tags on its own digest. Production rolls out what
+        # DOCR has, so a GHCR that fails leaves DOCR's tags where they were.
+        ghcr, docr = (
+            f"buildx imagetools create -t {r}.invalid/x:main -t {r}.invalid/x:1 {r}.invalid/x@sha256:0"
+            for r in ("ghcr", "docr")
+        )
+        for broken, calls in (("ghcr", [ghcr]), ("docr", [ghcr, docr]), ("", [ghcr, docr])):
+            open(self.calls, "w").close()
+            result = self.run_step(script, BROKEN=broken, **env)
+            self.assertEqual(result.returncode == 0, not broken, result.stderr)
+            with open(self.calls, encoding="utf-8") as f:
+                self.assertEqual(f.read().splitlines(), calls, broken)
 
 
 class ImageLayers(unittest.TestCase):
