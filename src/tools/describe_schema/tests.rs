@@ -52,9 +52,9 @@ fn assemble_groups_by_table_and_decodes_nullable() {
     assert_eq!(tables[1].columns.len(), 1);
 
     // The default shape is exactly what the tool always answered.
-    let (count, text) = render(Detail::Columns, &exec_result, None).unwrap();
-    assert_eq!(count, 2);
-    let rendered: Value = serde_json::from_str(&text).unwrap();
+    let listing = render(Detail::Columns, &exec_result, None, None, None).unwrap();
+    assert_eq!((listing.count, listing.truncated), (2, false));
+    let rendered: Value = serde_json::from_str(&listing.text).unwrap();
     assert_eq!(
         rendered["tables"][0],
         serde_json::json!({ "schema": "public", "name": "users", "columns": [
@@ -63,7 +63,9 @@ fn assemble_groups_by_table_and_decodes_nullable() {
         ]})
     );
     assert_eq!(rendered["truncated"], false);
-    assert!(rendered.get("schemas").is_none(), "{rendered}");
+    for absent in ["schemas", "omitted", "hint"] {
+        assert!(rendered.get(absent).is_none(), "{absent}: {rendered}");
+    }
 
     // Capped scan: the table the cut fell in may be partial, so it goes.
     let capped = ExecResult {
@@ -86,9 +88,16 @@ fn names_and_full_rows_render_one_table_each() {
         rows_affected: None,
     };
     let names = result(vec![vec!["public".into(), "users".into(), "table".into()]]);
-    let (count, text) = render(Detail::Names, &names, Some(vec!["public".into()])).unwrap();
-    assert_eq!(count, 1);
-    let rendered: Value = serde_json::from_str(&text).unwrap();
+    let listing = render(
+        Detail::Names,
+        &names,
+        Some(vec!["public".into()]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(listing.count, 1);
+    let rendered: Value = serde_json::from_str(&listing.text).unwrap();
     assert_eq!(rendered["tables"][0]["kind"], "table");
     assert_eq!(rendered["schemas"], serde_json::json!(["public"]));
 
@@ -103,8 +112,8 @@ fn names_and_full_rows_render_one_table_each() {
         serde_json::json!([]),
         serde_json::json!([]),
     ]]);
-    let (_, text) = render(Detail::Full, &full, None).unwrap();
-    let rendered: Value = serde_json::from_str(&text).unwrap();
+    let listing = render(Detail::Full, &full, None, None, None).unwrap();
+    let rendered: Value = serde_json::from_str(&listing.text).unwrap();
     assert_eq!(rendered["tables"][0]["row_estimate"], 42);
     assert_eq!(
         rendered["tables"][0]["primary_key"],
@@ -112,6 +121,6 @@ fn names_and_full_rows_render_one_table_each() {
     );
     assert!(rendered["tables"][0].get("comment").is_none());
 
-    assert!(render(Detail::Full, &names, None).is_err());
-    assert!(render(Detail::Names, &full, None).is_err());
+    assert!(render(Detail::Full, &names, None, None, None).is_err());
+    assert!(render(Detail::Names, &full, None, None, None).is_err());
 }

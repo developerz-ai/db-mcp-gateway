@@ -2,10 +2,10 @@
 
 use super::*;
 
-/// Schema discovery and the catalog read share one budget: the second read
+/// The catalog read and the schema list share one budget: the second read
 /// gets what the first left, and none left is a timeout.
 #[test]
-fn the_catalog_read_gets_what_schema_discovery_left() {
+fn the_schema_list_gets_what_the_catalog_read_left() {
     assert_eq!(remaining_budget(Some(1_000), 300).ok(), Some(700));
     assert_eq!(remaining_budget(None, 0).ok(), Some(30_000));
     assert_eq!(remaining_budget(Some(90_000), 5_000).ok(), Some(25_000));

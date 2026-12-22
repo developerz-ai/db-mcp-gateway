@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use crate::exec::ExecResult;
 
+use super::super::DATA_NOTICE;
+use super::super::tabular::caps::MaxBytes;
 use super::Detail;
+use super::size::{Completeness, Listed, fit};
 
 #[derive(Debug, Serialize)]
 struct ColumnView {
@@ -46,52 +49,116 @@ struct FullView<'a> {
     indexes: &'a Value,
 }
 
-#[derive(Debug, Serialize)]
-struct Payload<T> {
-    tables: Vec<T>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    schemas: Option<Vec<String>>,
-    /// The catalog scan hit its cap: tables past the cut are missing (at
-    /// `columns`, the table the cut fell in was dropped rather than returned
-    /// with only some of its columns).
-    truncated: bool,
+impl Listed for TableView {
+    fn schema(&self) -> Option<&str> {
+        Some(&self.schema)
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
 }
 
-/// `(tables listed, payload JSON)`, or `Err` when a row is not the shape the
-/// adapter documents.
+impl Listed for NameView<'_> {
+    fn schema(&self) -> Option<&str> {
+        Some(self.schema)
+    }
+
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+impl Listed for FullView<'_> {
+    fn schema(&self) -> Option<&str> {
+        Some(self.schema)
+    }
+
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Payload<T> {
+    /// Set with tables, listed or only named in `omitted` and `hint`: names,
+    /// comments and defaults are the target's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_notice: Option<&'static str>,
+    /// Ahead of the listing, where a client that shows only the head of a
+    /// long result still shows it.
+    #[serde(flatten)]
+    completeness: Completeness,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schemas: Option<Vec<String>>,
+    tables: Vec<T>,
+}
+
+/// A rendered listing.
+#[derive(Debug)]
+pub(super) struct Listing {
+    /// Tables (or collections) in `text`.
+    pub count: usize,
+    pub truncated: bool,
+    /// The payload's JSON.
+    pub text: String,
+}
+
+/// `on_miss`: the hint when nothing matched. `Err` when a row is not the
+/// shape the adapter documents.
 pub(super) fn render(
     detail: Detail,
     result: &ExecResult,
     schemas: Option<Vec<String>>,
-) -> Result<(usize, String), ()> {
-    let truncated = result.truncated;
+    max_bytes: Option<MaxBytes>,
+    on_miss: Option<String>,
+) -> Result<Listing, ()> {
+    let beside = Beside {
+        schemas,
+        on_miss,
+        max_bytes,
+        scan_cut: result.truncated,
+    };
     match detail {
-        Detail::Columns => to_json(assemble_tables(result)?, schemas, truncated),
+        Detail::Columns => to_json(assemble_tables(result)?, beside),
         Detail::Names => {
             let tables: Result<Vec<_>, ()> = result.rows.iter().map(|r| name_view(r)).collect();
-            to_json(tables?, schemas, truncated)
+            to_json(tables?, beside)
         }
         Detail::Full => {
             let tables: Result<Vec<_>, ()> = result.rows.iter().map(|r| full_view(r)).collect();
-            to_json(tables?, schemas, truncated)
+            to_json(tables?, beside)
         }
     }
 }
 
-fn to_json<T: Serialize>(
-    tables: Vec<T>,
+/// What goes with the tables, whatever their shape.
+#[derive(Debug)]
+struct Beside {
     schemas: Option<Vec<String>>,
-    truncated: bool,
-) -> Result<(usize, String), ()> {
-    let count = tables.len();
+    on_miss: Option<String>,
+    max_bytes: Option<MaxBytes>,
+    scan_cut: bool,
+}
+
+fn to_json<T: Serialize + Listed>(mut tables: Vec<T>, beside: Beside) -> Result<Listing, ()> {
+    // Before the cut: what it drops is still named.
+    let data_notice = (!tables.is_empty()).then_some(DATA_NOTICE);
+    let mut completeness = fit(&mut tables, beside.max_bytes, beside.scan_cut);
+    completeness.hint = completeness.hint.or(beside.on_miss);
+    let (count, truncated) = (tables.len(), completeness.truncated);
     let payload = Payload {
+        data_notice,
+        completeness,
+        schemas: beside.schemas,
         tables,
-        schemas,
-        truncated,
     };
-    serde_json::to_string(&payload)
-        .map(|text| (count, text))
-        .map_err(|_| ())
+    let text = serde_json::to_string(&payload).map_err(|_| ())?;
+    Ok(Listing {
+        count,
+        truncated,
+        text,
+    })
 }
 
 fn text(value: &Value) -> Result<&str, ()> {

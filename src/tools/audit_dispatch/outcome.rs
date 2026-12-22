@@ -4,23 +4,19 @@ use serde_json::{Value, json};
 
 use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
 use crate::exec::adapter::effective_timeout_ms;
+use crate::exec::answer_memory::{AnswerMemory, Full};
 use crate::exec::sql_guard::GuardError;
 use crate::exec::{DbRejection, ExecError, ExecResult, RejectionKind};
+use crate::mcp::answer::AnswerText;
 use crate::mcp::jsonrpc::{ErrorObject, INVALID_PARAMS, Response};
-use crate::mcp::protocol::{CallToolResult, TextContent};
 
+use super::next_step::{after_guard, after_rejection};
 use super::types::RejectionDetail;
 use super::{HitLimit, Outcome, OutcomeCode, Reply, WriteState};
 
-/// Build a successful tool result from a JSON-serialised payload string.
-pub fn tool_success(id: Value, text: String) -> Response {
-    Response::result(
-        id,
-        &CallToolResult {
-            content: vec![TextContent::new(text)],
-            is_error: false,
-        },
-    )
+/// Build a successful tool result from its JSON text.
+pub fn tool_success(id: Value, text: impl Into<AnswerText>) -> Response {
+    Response::tool(id, text.into())
 }
 
 /// Shortcut for the common error-outcome shape: a spec 03 tool error the
@@ -102,11 +98,9 @@ pub fn outcome_from_exec_error(
     let owned;
     let (code, message): (OutcomeCode, &str) = match err {
         ExecError::Timeout => (OutcomeCode::Timeout, messages.timeout),
-        // Another call of the same identity cancelled this one (`cancel_query`).
-        ExecError::Cancelled => (
-            OutcomeCode::Cancelled,
-            "query was cancelled by cancel_query",
-        ),
+        // By another call of the same identity (`cancel_query`), or by whoever
+        // killed the operation on the target.
+        ExecError::Cancelled => (OutcomeCode::Cancelled, "query was cancelled on the server"),
         ExecError::Connection | ExecError::Unavailable => {
             (OutcomeCode::Unavailable, "target database is unreachable")
         }
@@ -175,6 +169,7 @@ fn rejection_detail(rejection: &DbRejection) -> RejectionDetail {
         position: rejection.position(),
         db_hint: rejection.hint().map(str::to_owned),
         near_misses: rejection.near_misses().to_vec(),
+        next_step: after_rejection(rejection),
     }
 }
 
@@ -187,6 +182,8 @@ pub(in crate::tools) fn guard_rejected(err: &GuardError) -> Outcome {
     );
     if let Some(location) = err.location() {
         outcome.reply = Reply::Unparsed(location);
+    } else if let Some(next_step) = after_guard(err) {
+        outcome.reply = Reply::Hinted(next_step);
     }
     outcome
 }
@@ -234,10 +231,49 @@ pub(in crate::tools) fn write_state(
     }
 }
 
-/// Shortcut for the success shape with row/truncation metadata.
+/// Shortcut for the success shape with row/truncation metadata, of a call
+/// that changed nothing: one that finds no memory for its answer is refused.
 pub fn success_outcome(
     id: Value,
     text: String,
+    elapsed_ms: Option<i64>,
+    row_count: Option<i64>,
+    truncated: Option<bool>,
+) -> Outcome {
+    if let Some(memory) = AnswerMemory::current() {
+        let held = memory.hold(text.len());
+        if let Some(full) = memory.refused().or(held.err()) {
+            return no_memory(full, elapsed_ms);
+        }
+    }
+    written_outcome(id, text, elapsed_ms, row_count, truncated)
+}
+
+/// What was read cannot be kept. The audit row says that it was read, and that
+/// nothing came of it; a change asks before it makes one.
+pub(in crate::tools) fn no_memory(full: Full, elapsed_ms: Option<i64>) -> Outcome {
+    let message = match full {
+        Full::Caller => {
+            "read, then dropped for lack of memory, and nothing was changed: your answers in \
+             flight use up your share of what the gateway keeps for them"
+        }
+        Full::Process => {
+            "read, then dropped for lack of memory, and nothing was changed: the answers in \
+             flight use up what the gateway keeps for them"
+        }
+    };
+    Outcome {
+        reply: Reply::Overloaded(full),
+        elapsed_ms,
+        ..error_outcome(OutcomeCode::Unavailable, message)
+    }
+}
+
+/// [`success_outcome`] of a call that changed something: never refused, or
+/// the caller would send the change again. The answer has to be small.
+pub(in crate::tools) fn written_outcome(
+    id: Value,
+    text: impl Into<AnswerText>,
     elapsed_ms: Option<i64>,
     row_count: Option<i64>,
     truncated: Option<bool>,

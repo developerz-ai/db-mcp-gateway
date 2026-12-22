@@ -1,8 +1,8 @@
 # Your first query
 
-A 5-minute walkthrough for a new engineer whose org has already deployed the gateway. Start to finish: install Claude Code → sign in → run a real query against a real DB. There's an optional last step for operators who want to peek at the audit row directly — it needs `psql` and state-DB access, so most engineers can stop after step 5.
+A 5-minute walkthrough for a new engineer whose org has already deployed the gateway: add it to Claude Code → sign in → run a real query against a real DB → read your own audit row.
 
-If you're standing the gateway up, you want [../deployment/quickstart.md](../deployment/quickstart.md) instead. If you've already done a first query and want the day-to-day reference, jump back to [claude-code.md](claude-code.md). For MongoDB targets the path is the same — see [multi-db.md](multi-db.md) for what changes at the `sql` field and which commands are allowed.
+No gateway yet, or only want to try one? The [demo](../deployment/quickstart.md#run-it-locally) runs on your machine in a minute. If you've already done a first query and want the day-to-day reference, go to [claude-code.md](claude-code.md). For MongoDB targets the path is the same — see [multi-db.md](multi-db.md) for what changes at the `sql` field and which commands are allowed.
 
 > **Placeholder:** every `https://db.internal.acme.com` below is a stand-in. Your platform team will give you the real one (looks the same, different domain). The MCP endpoint is that origin **plus `/mcp`** — the bare origin has no route and answers `404`.
 
@@ -11,11 +11,11 @@ If you're standing the gateway up, you want [../deployment/quickstart.md](../dep
 | You need | How to check |
 |---|---|
 | Claude Code installed and logged in to your Anthropic account | `claude --version` |
-| Your gateway URL | Ask your platform team — it'll be on the Discord pin or the internal wiki |
+| Your gateway URL | Ask your platform team |
 | An SSO account at your org's IdP | The same login you use for the rest of your internal tools |
 | Membership in at least one group with a grant | Without this you authenticate fine but `list_servers` returns nothing — see [Gotchas](#gotchas) |
 
-That's it. You don't need: a DB password, a VPN profile (unless your gateway is private), or any local DB driver. The optional audit-row peek in step 6 needs `psql` plus operator-granted state-DB access — skip that step if you don't have both.
+That's it. You don't need a DB password or any local DB driver; a VPN only if your gateway is private.
 
 ## 1. Add the gateway as an MCP server
 
@@ -25,13 +25,13 @@ claude mcp add --transport http db-gateway --scope project https://db.internal.a
 
 `--scope project` writes the config into `.mcp.json` in the current repo so your teammates inherit it on `git pull`. Use `--scope user` if it's just for you. Either way nothing sensitive lands in the file — no tokens, no DB info, just the URL. Keep the `/mcp` path: it is where the gateway serves MCP (operators can move it with `MCP_PATH`; then use theirs).
 
-Verify Claude Code picked it up:
+Start `claude` in that repo. A server from a project's `.mcp.json` is held until you approve it once: say yes when asked. Then:
 
 ```text
 /mcp
 ```
 
-You'll see `db-gateway` listed with status `disconnected` or `needs auth`. That's expected — you haven't signed in yet.
+`db-gateway` is listed as needing authentication. That's expected — you haven't signed in yet.
 
 ## 2. First call triggers SSO
 
@@ -41,11 +41,9 @@ Ask the agent anything that needs the gateway:
 What databases can I see through db-gateway?
 ```
 
-The gateway answers Claude Code's first request with `401` and a `WWW-Authenticate` header. Claude Code discovers the gateway's OAuth endpoints from it and tells you to authenticate: run `/mcp`, pick `db-gateway`, choose *Authenticate*, and a browser opens (copy the URL by hand if your terminal can't open one). You'll go through your org's IdP — same flow as logging into any internal app — and then a short consent page on the gateway itself.
+The gateway answers Claude Code's first request with `401` and a `WWW-Authenticate` header. Claude Code discovers the gateway's OAuth endpoints from it and tells you to authenticate: run `/mcp`, pick `db-gateway`, choose *Authenticate*, and a browser opens (copy the URL by hand if your terminal can't open one). You'll go through your org's IdP — same flow as logging into any internal app. From a shell, `claude mcp login db-gateway` does the same (`--no-browser` over SSH).
 
 When the browser lands back, Claude Code stores the token in your system keychain (macOS) or credentials file (Linux/Windows). Ask again and the call goes through.
-
-Expected total time: 10–30 seconds.
 
 ## 3. List what you can reach
 
@@ -109,30 +107,27 @@ Claude: [calls run_query staging/app]
 
 That's it. You ran a real query against a real DB without ever touching a credential.
 
-## 6. (Optional) Read your own audit row
+## 6. Read your own audit row
 
-Every `run_query` call writes a row to the gateway's audit log **before** the result comes back — user, SQL, reason, row count, duration, outcome.
+Every tool call commits a row to the gateway's audit log **before** the result comes back — user, SQL, reason, row count, duration, outcome. Ask for yours:
 
-With the `get_query_history` tool shipped in [#169](https://github.com/developerz-ai/db-mcp-gateway/issues/169), ask your agent to call it for the `(server, database)` you ran against:
-
-```
-get_query_history(server="...", database="...", limit=20)
+```text
+Show my last 5 queries on staging/app from the gateway's history.
 ```
 
-It returns only *your* queries (scoped by the SSO-verified identity — no client-supplied user field). If you can't call it, the operator hasn't granted `history_read` to your group yet; ask the platform team to add one. See [../initial-idea/07-logging-retention.md](../initial-idea/07-logging-retention.md) for the schema and access model.
+The agent calls `get_query_history`, which returns only *your* queries: the identity is the one you signed in with, not an argument. A `forbidden` here means your group has no `history_read` grant (`query_read` does not include it); ask the platform team. See [../initial-idea/07-logging-retention.md](../initial-idea/07-logging-retention.md) for the schema and access model.
 
 ## Gotchas
 
 ### I see no servers
 
-You're authenticated but not a member of any group with a grant. The fix is *not* in this repo or in Claude Code — it's a PR against the gateway's permissions config. Ping the platform team with: "I logged in as `<you@org>`, `list_servers` returns empty. Which group should I be in?"
+You're authenticated but not a member of any group with a grant. The fix is *not* in this repo or in Claude Code — it's a PR against the gateway's permissions config. Ping the platform team with: "I logged in as `<you@org>`, `list_servers` returns empty. Which group should I be in?" `whoami` shows the groups the gateway sees.
+
+**Added to a group just now?** The gateway reads your groups at login and keeps them until you sign in again: `/mcp` → `db-gateway` → *Clear authentication*, then *Authenticate*.
 
 ### The browser popup blocker ate the SSO redirect
 
-Some browsers block window.open() on the first IdP redirect. Two workarounds:
-
-- Copy the login URL Claude Code prints and paste it into a new tab manually.
-- In Claude Code: `/mcp` → *Reconnect* — usually skips the popup and uses your default browser directly.
+Copy the login URL Claude Code prints into a new tab, or run `claude mcp login db-gateway --no-browser` in a shell and open the URL it prints.
 
 ### Corporate proxy / VPN
 
@@ -145,7 +140,7 @@ The gateway itself does not support `--insecure` mode for clients; if cert valid
 
 ### `forbidden` on a query that used to work
 
-Two reasons:
+Ask for `whoami` first: it lists every server, database and action you hold now. A name that does not exist gets the same `forbidden` as one you may not use. Otherwise:
 
 - You were removed from a group. Check with whoever owns the permissions config.
 - The grant was tightened — same group still listed, but the new YAML revoked the action you tried. Permissions are reviewed in git, so `git log` on the config repo tells you when and why.
@@ -190,6 +185,6 @@ Either:
 ## Where to go next
 
 - [claude-code.md](claude-code.md) — full reference for the Claude Code integration (scope flags, removal, pre-configured OAuth)
-- [other-agents.md](other-agents.md) — Cursor, Continue, Claude Desktop
+- [other-agents.md](other-agents.md) — Cursor, VS Code, Codex, Continue, Claude Desktop
 - [../initial-idea/03-mcp-tools.md](../initial-idea/03-mcp-tools.md) — every tool the gateway exposes and what it returns
 - [../initial-idea/06-permissions.md](../initial-idea/06-permissions.md) — exactly how grants are evaluated

@@ -83,6 +83,7 @@ fn act(
         description: format!("{description} Needs cluster_act and the x-dbmcp-run-id header."),
         input_schema: schema(required, properties, ACT_REASON),
         annotations: ToolAnnotations::mutating(true),
+        meta: None,
     }
 }
 
@@ -99,5 +100,6 @@ fn mint(
         description: format!("{description} Needs mint and the x-dbmcp-run-id header."),
         input_schema: schema(required, properties, REASON_DESCRIPTION),
         annotations: ToolAnnotations::mutating(false),
+        meta: None,
     }
 }

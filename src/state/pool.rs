@@ -27,6 +27,11 @@ const BACKGROUND_SESSION_SQL: &str =
 /// Background work (pruner, fence sweep, reaper) is sequential and low-rate;
 /// two connections keep it off the request pool without competing with it.
 const BACKGROUND_POOL_SIZE: u32 = 2;
+/// Fenced writes that may be in flight at once: each keeps a connection until
+/// its target has answered.
+pub const FENCE_POOL_SIZE: u32 = 4;
+/// How many of them may be one caller's.
+pub const FENCE_SHARE: u32 = FENCE_POOL_SIZE - 1;
 /// How long a state-DB caller waits for a pooled connection.
 pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -80,6 +85,16 @@ pub(super) async fn open_pg(
 pub async fn connect_background(url: &str) -> Result<PgPool, StateDbError> {
     let (size, session_sql) = (BACKGROUND_POOL_SIZE, BACKGROUND_SESSION_SQL);
     open_pg(url, size, session_sql, ACQUIRE_TIMEOUT).await
+}
+
+/// The pool for write fences ([`super::fences`]), on the server and with the
+/// session of the `request` pool. Apart from it, because a fenced write keeps
+/// its connection for as long as the target takes: on the request pool, a few
+/// slow ones left nothing for every other caller's audit writes. Opens no
+/// connection before the first fenced call.
+pub fn fence_pool(request: &PgPool) -> PgPool {
+    pg_options(FENCE_POOL_SIZE, REQUEST_SESSION_SQL, Arc::default())
+        .connect_lazy_with((*request.connect_options()).clone())
 }
 
 /// `met_standby`: whether the last new connection to answer was turned away

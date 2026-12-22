@@ -8,6 +8,7 @@ use crate::exec::sql_guard::Access;
 
 use super::ToolCtx;
 use super::audit_dispatch::{AuditHeader, Outcome, OutcomeCode, error_outcome};
+use super::refusal::{Asked, refuse};
 
 /// A configured target the caller holds a grant on, with the merged
 /// constraints of every grant that applies (most restrictive wins).
@@ -20,7 +21,7 @@ pub(super) struct Target<'a> {
 
 /// Resolve `(server, database)` and authorize `action` on it. An unknown
 /// target and a denied one both yield `None`, so a caller cannot probe for
-/// names: the tool answers [`forbidden`] either way.
+/// names: the tool answers [`refuse_target`] either way.
 pub(super) fn resolve_target<'a>(
     ctx: ToolCtx<'a>,
     db_grants: &[Grant],
@@ -48,9 +49,20 @@ pub(super) fn resolve_target<'a>(
     }
 }
 
-/// The one answer for an unknown or unauthorized target.
-pub(super) fn forbidden() -> Outcome {
-    error_outcome(OutcomeCode::Forbidden, "no grants for this server/database")
+/// The answer when `tool` may not run on `(server, database)`; see [`refuse`].
+pub(super) fn refuse_target(
+    ctx: ToolCtx<'_>,
+    db_grants: &[Grant],
+    tool: &'static str,
+    server: &str,
+    database: &str,
+) -> Outcome {
+    let asked = Asked {
+        tool,
+        server,
+        database: Some(database),
+    };
+    refuse(ctx.identity, ctx.config, db_grants, asked)
 }
 
 /// Commit the intent row for a call about to reach `target` — phase one of

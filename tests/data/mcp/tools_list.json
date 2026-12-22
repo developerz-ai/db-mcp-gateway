@@ -3,7 +3,7 @@
     {
       "name": "list_servers",
       "title": "List servers",
-      "description": "List the database servers you may use: logical name, kind (postgres, mongo, redis), description and `databases` — each with the actions, tools and limits your grants give you there. No connection info. Start here.",
+      "description": "List the servers you may use: logical name, kind (postgres, mongo, redis, kubernetes), description and `databases` — each with the actions, tools and limits your grants give you there. A kubernetes server has no databases but `capabilities`: the cluster tools you may call and the namespaces you may name. No connection info. Start here.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -17,7 +17,7 @@
     {
       "name": "list_databases",
       "title": "List databases",
-      "description": "List the databases you may use on `server`, or on every server you can see when `server` is omitted: logical name, description, kind, your actions, whether writes can succeed, the tools that work there and the row/timeout/reason limits your grants enforce. No connection info.",
+      "description": "List the databases you may use on `server`, or on every server you can see when `server` is omitted: logical name, description, kind, your actions, whether writes can succeed, the tools that work there and the row/timeout/reason limits your grants enforce. A kubernetes server has none: see its `capabilities` in list_servers. No connection info.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -65,6 +65,11 @@
             "type": "string",
             "description": "Case-insensitive substring of a table or column name."
           },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 2,
+            "description": "Cap on the JSON size of the listing; tables past it are named in `omitted`."
+          },
           "reason": {
             "type": "string",
             "description": "Why you are making this call; required when the grant sets require_reason."
@@ -79,6 +84,9 @@
       "annotations": {
         "readOnlyHint": true,
         "openWorldHint": false
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 100000
       }
     },
     {
@@ -153,7 +161,8 @@
             "type": "string"
           },
           "sql": {
-            "type": "string"
+            "type": "string",
+            "description": "The bare statement, no EXPLAIN in front."
           },
           "analyze": {
             "type": "boolean",
@@ -180,13 +189,14 @@
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
+        "idempotentHint": true,
         "openWorldHint": false
       }
     },
     {
       "name": "run_query",
       "title": "Run query",
-      "description": "Run one statement under your grants. `sql` depends on the server kind (see its description). Returns columns, rows, truncated, row_limit, elapsed_ms and, for a write, rows_affected. Rows: default 1,000, `limit` up to 100,000, a grant may lower both; a result stops at 32 MiB. When `truncated`, `truncated_by` says which cap hit and `hint` how to page for the rest. Statement timeout 30 s (a grant may lower it). Read-only unless a query_write grant allows one INSERT/UPDATE/DELETE on Postgres; `dry_run: true` runs that write and rolls it back (triggers fire; sequences advance); `fence` refuses a write from a superseded holder. Mongo and Redis are always read-only.",
+      "description": "Run one statement under your grants. `sql` depends on the server kind (see its description). Take table and column names from describe_schema, never from memory. Returns columns, rows, truncated, row_limit, elapsed_ms and, for a write, rows_affected. Rows: default 1,000, `limit` up to 100,000, a grant may lower both; a result stops at 32 MiB. When `truncated`, `truncated_by` says which cap hit and `hint` how to page for the rest. Statement timeout 30 s (a grant may lower it). Read-only unless a query_write grant allows one INSERT/UPDATE/DELETE on Postgres; `dry_run: true` runs that write and rolls it back (triggers fire; sequences advance); `fence` refuses a write from a superseded holder. Mongo and Redis are always read-only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -316,6 +326,7 @@
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
+        "idempotentHint": true,
         "openWorldHint": false
       }
     },
@@ -474,6 +485,7 @@
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
+        "idempotentHint": true,
         "openWorldHint": false
       }
     },

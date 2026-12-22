@@ -37,6 +37,7 @@ fn read(
         description: description.to_owned(),
         input_schema: schema(required, properties, REASON_DESCRIPTION),
         annotations: ToolAnnotations::read_only(),
+        meta: None,
     }
 }
 

@@ -310,6 +310,7 @@ async fn slow_operation_times_out_and_writes_timeout_audit_row() {
             registry: &registry,
             permissions_cache: &permissions_cache,
             state_db: &pool,
+            fence_db: &pool,
             audit_sinks: &sinks.sinks,
             detached: &sinks.tasks,
             request: &ctx,

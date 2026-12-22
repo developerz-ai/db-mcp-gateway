@@ -68,6 +68,7 @@ pub(crate) async fn build_app_state(
         )),
         config: Arc::new(ArcSwap::from_pointee(config_file)),
         adapter_registry: AdapterRegistry::with_detached(detached.clone()),
+        fence_db: state::fence_pool(state_db),
         state_db: state_db.clone(),
         permissions_cache,
         permissions_repo,

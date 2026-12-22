@@ -14,7 +14,9 @@ mod pool;
 pub mod sessions;
 pub(crate) mod stall;
 
-pub use pool::{ACQUIRE_TIMEOUT, connect_background, ping};
+pub use pool::{
+    ACQUIRE_TIMEOUT, FENCE_POOL_SIZE, FENCE_SHARE, connect_background, fence_pool, ping,
+};
 
 use std::num::NonZeroU32;
 use std::str::FromStr;

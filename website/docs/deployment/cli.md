@@ -23,11 +23,14 @@ None of them prints a credential: errors name the field, server, database and ti
 ```bash
 db-mcp-gateway --config config.yml --check               # also resolves every secret ref
 db-mcp-gateway --config config.yml --check --no-secrets  # CI: no secrets needed
+db-mcp-gateway --config - --check --json < config.yml    # from stdin, as one JSON object
 ```
 
 Parses and validates the file and reports **every** error, not just the first (boot does the same: one abort lists them all). Without `--no-secrets` it also resolves every `${ENV:…}` / `${FILE:…}` reference and reports each failure with its site — `servers[prod].databases[app].write_password (write tier)`, `service_accounts[ci-bot].tokens[0]`. With `--no-secrets` the references are left unresolved, so a CI job can validate the committed YAML with none of the production secrets. Exit `0` when there is no error (warnings allowed), `1` otherwise.
 
 It also runs the environment parsing boot does, through boot's own parsers — the listener and metrics binds, `MCP_PATH`, the concurrency caps and `STATE_DB_POOL_SIZE`, the retention and cache TTLs, `TLS_DISABLED` and `ALLOW_INSECURE_SIGNING_KEY`, `SESSION_TTL_HOURS` / `REFRESH_TTL_DAYS`, the login options (`OIDC_SCOPES`, `OIDC_GROUPS_PREFIX`, `OIDC_TOKEN_AUTH_METHOD`, `GROUPS_MAX_AGE`, `GATEWAY_SUPPORT_CONTACT`), `TRUSTED_PROXIES`, `MCP_ALLOWED_ORIGINS`, `PG_CANCEL_POOL_SIZE` and `STATE_DB_CONNECT_TIMEOUT_SECONDS` — and reports every variable **set** to a value boot would refuse, by name only, never the value: `error: environment variable GROUPS_MAX_AGE: boot refuses its value`. `--no-secrets` does not skip this; it skips only secret resolution. A required variable left unset (`OIDC_ISSUER`, `OIDC_CLIENT_ID`, the TLS cert and key paths) and a cert or key file that is not readable where `--check` runs are not reported: CI runs `--check` without the deployment's environment and volumes, and boot still refuses them. The strength of `SESSION_SIGNING_KEY` is a secret's property and is checked only at boot.
+
+An error here is not always a failed boot. A mistake that a released 2.x boots with, such as a key a `kind: stdout` sink ignores, is only a `WARN` at boot and at a reload until 3.0 refuses it; `--check` fails on it now, and the message says so ([the list](../initial-idea/08-config.md#refused-from-30)).
 
 Warnings, which never fail the check:
 
@@ -45,9 +48,47 @@ warning: env `OIDC_ISUER` is set but the gateway reads no such variable (known: 
 connection budget (one replica, every pool full; multiply by replicas):
   prod/app: read 6 + cancel 2, write 6 + cancel 2 = 16
   prod total: 16 — keep below the target's max_connections (`db-mcp-gateway doctor` reads it)
-  state DB: request 10 (STATE_DB_POOL_SIZE) + background 2 + listener 2 = 14
+  state DB: request 10 (STATE_DB_POOL_SIZE) + write fences 4 + background 2 + listener 2 = 18
 result: valid (0 error(s), 2 warning(s))
 ```
+
+### In CI, against the image you deploy
+
+A config is valid for a release, not in general: an image refuses a key or value a later release added, and a pod started with such a config crash-loops. So let the image that will run be the judge, in the pipeline that ships the config. `--config -` reads the config from stdin, and `--json` prints the result as one object:
+
+```bash
+image=ghcr.io/developerz-ai/db-mcp-gateway:X.Y.Z     # the tag the deployment pins
+docker run --rm -i "$image" --config - --check --no-secrets --json < config.yml
+```
+
+With kustomize or Helm, take both from what will be applied, so the two cannot drift apart:
+
+```bash
+kubectl kustomize overlays/production > rendered.yaml       # or: helm template …
+image=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].image' rendered.yaml)
+yq 'select(.kind == "ConfigMap") | .data["config.yml"] | select(.)' rendered.yaml |
+  docker run --rm -i "$image" --config - --check --no-secrets --json
+```
+
+```json
+{
+  "gateway_version": "X.Y.Z",
+  "git_sha": "…",
+  "config": "-",
+  "valid": true,
+  "secrets_resolved": false,
+  "errors": [],
+  "warnings": [],
+  "secret_refs": [
+    { "used_by": "servers[prod].databases[app].password", "file": "/etc/gateway/secrets/prod-app-ro/password" },
+    { "used_by": "service_accounts[ci-bot].tokens[0]", "env": "SERVICE_TOKEN_CI_BOT" }
+  ]
+}
+```
+
+The exit code is `--check`'s (`0` valid, `1` not). `secret_refs` lists every file and environment variable the config needs at boot, names only: hold it against what the deployment mounts, since a file that is not there yet stops boot too. CA files (`tls_ca_file`, a cluster's `ca_file`) are no secrets and are read by the check itself, so mount them at their configured paths (`-v ./ca.crt:/etc/gateway/ca/ca.crt:ro`).
+
+The Helm chart can do the same inside the cluster, secrets included: `configCheck.enabled: true` runs `--check` as a pre-install and pre-upgrade hook with the release's image, environment and `secretMounts`, and a failure stops the upgrade before any pod changes.
 
 ### JSON Schema
 
@@ -99,7 +140,7 @@ db-mcp-gateway grants apply grants.json
 db-mcp-gateway sessions revoke alice@example.com   # or a user_sub, or the user's id
 ```
 
-`POST /admin/v1/users/:id/revoke-sessions`: every live session and refresh chain of that subject, in one audited transaction. The argument is matched against each user's id, `user_sub` and email through `GET /admin/v1/users`; `--by id|sub|email` restricts it to one field, and a value that matches two different users (a UUID-shaped `user_sub` equal to another user's id) is refused until you pass `--by`.
+`POST /admin/v1/users/:id/revoke-sessions`: every live session, refresh chain and login in progress (unanswered consents, unredeemed codes) of that subject, in one audited transaction. The argument is matched against each user's id, `user_sub` and email through `GET /admin/v1/users`; `--by id|sub|email` restricts it to one field, and a value that matches two different users (a UUID-shaped `user_sub` equal to another user's id) is refused until you pass `--by`.
 
 ### `audit query` / `audit export`
 

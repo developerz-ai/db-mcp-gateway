@@ -6,7 +6,8 @@
 //! can be explained only under a `query_write` grant (it is planned as the
 //! write role). `analyze: true` does execute the statement, so it is refused
 //! for anything but a read; the read runs inside the read-only transaction
-//! and the statement timeout.
+//! and the statement timeout. An `EXPLAIN` the caller wrote itself is taken
+//! off first ([`prefix`]); one with `ANALYZE` is `analyze: true`.
 
 use std::time::Instant;
 
@@ -25,7 +26,7 @@ use super::audit_dispatch::{
     run_audited_with_params, success_outcome,
 };
 use super::query_params::parse_params;
-use super::target::{ensure_reason, forbidden, record_intent, resolve_target};
+use super::target::{ensure_reason, record_intent, refuse_target, resolve_target};
 
 const TOOL_NAME: &str = "explain";
 const ERROR_MESSAGES: ToolErrorMessages = ToolErrorMessages {
@@ -52,6 +53,9 @@ pub struct Arguments {
 const ANALYZE_NEEDS_READ: &str =
     "SQL rejected by gateway: `analyze` executes the statement; only a read may be analyzed";
 
+const PREFIX_DROPPED: &str = "the EXPLAIN in `sql` was dropped, this tool adds its own: send the \
+                              bare statement, and `analyze: true` for real timings";
+
 #[derive(Debug, Serialize)]
 struct SuccessPayload {
     /// The Postgres query plan as a JSON value (passed through verbatim from
@@ -62,6 +66,8 @@ struct SuccessPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<PlanSummary>,
     elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
 }
 
 pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
@@ -110,7 +116,7 @@ async fn compute_outcome(
         &args.server,
         &args.database,
     ) else {
-        return forbidden();
+        return refuse_target(ctx, db_grants, TOOL_NAME, &args.server, &args.database);
     };
 
     // Same guard as `run_query`: a grant demanding a reason applies to every
@@ -142,13 +148,15 @@ async fn compute_outcome(
     } else {
         Access::ReadOnly
     };
+    let explained = strip_explain(&args.sql);
+    let analyze = args.analyze || explained.analyze;
     let caller = &ctx.identity.user_sub;
-    let sql = match GuardedSql::parse_async_for(caller, &args.sql, grant_access).await {
+    let sql = match GuardedSql::parse_async_for(caller, &explained.statement, grant_access).await {
         Ok(sql) => sql,
         Err(err) => return guard_rejected(&err),
     };
     let access = sql.required_access();
-    if args.analyze && access != Access::ReadOnly {
+    if analyze && access != Access::ReadOnly {
         return error_outcome(OutcomeCode::ForbiddenSql, ANALYZE_NEEDS_READ);
     }
 
@@ -172,7 +180,7 @@ async fn compute_outcome(
 
     let query = ExplainQuery {
         sql,
-        analyze: args.analyze,
+        analyze,
         statement_timeout_ms: target.constraints.statement_timeout_ms,
         request_id: ctx.request.request_id,
     };
@@ -180,6 +188,7 @@ async fn compute_outcome(
         id,
         adapter.explain_with_params(query, params).await,
         started,
+        explained.had_prefix().then_some(PREFIX_DROPPED),
     );
     if access == Access::ReadWrite {
         // Planned as the write role; plain EXPLAIN changes nothing.
@@ -195,6 +204,7 @@ fn plan_outcome(
     id: Value,
     explained: Result<crate::exec::ExecResult, crate::exec::ExecError>,
     started: Instant,
+    note: Option<&'static str>,
 ) -> Outcome {
     match explained {
         Ok(result) => {
@@ -216,6 +226,7 @@ fn plan_outcome(
                 summary: summarize(&plan),
                 plan,
                 elapsed_ms: result.elapsed_ms,
+                note,
             };
             let text = match serde_json::to_string(&payload) {
                 Ok(t) => t,
@@ -244,6 +255,10 @@ fn extract_plan(result: &crate::exec::ExecResult) -> Result<Value, ()> {
         _ => Err(()),
     }
 }
+
+#[path = "explain_prefix.rs"]
+mod prefix;
+use prefix::strip_explain;
 
 #[path = "explain_summary.rs"]
 mod summary;

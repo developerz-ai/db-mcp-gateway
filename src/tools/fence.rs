@@ -4,11 +4,20 @@
 
 use serde::Deserialize;
 
-use crate::state::fences::{self, Fence, FenceEpoch, FenceError, FenceHold, FenceKey, FenceScope};
+use crate::config::Action;
+use crate::state::fences::{self, Fence, FenceEpoch, FenceError, FenceKey, FenceScope, FenceTurn};
+use crate::state::{FENCE_POOL_SIZE, FENCE_SHARE};
 
 use super::ToolCtx;
-use super::audit_dispatch::{Outcome, OutcomeCode, WriteEffect, WriteState, error_outcome};
-use super::target::Target;
+use super::audit_dispatch::{
+    Outcome, OutcomeCode, Reply, WriteEffect, WriteState, error_outcome, load_grants,
+};
+use super::target::{Target, resolve_target};
+
+const GRANT_ENDED: &str = "your query_write grant on this database ended while the call waited \
+                           for its turn on the fence key; nothing was sent";
+const GRANT_ENDED_HINT: &str = "list_databases says what you may do there now; the gateway \
+                                operator grants access";
 
 /// `fence` as the caller sends it; [`FenceArg::validate`] makes it a [`Fence`].
 #[derive(Debug, Deserialize)]
@@ -38,12 +47,16 @@ impl FenceArg {
     }
 }
 
-/// The fence's row on the target the call resolved to.
-pub(super) fn scope<'a>(target: &'a Target<'_>) -> FenceScope<'a> {
-    FenceScope {
-        server: &target.server.name,
-        database: &target.database.name,
-    }
+/// Record the fence's epoch and reach no target. `Err` is the outcome to
+/// answer. Not counted against the caller's share of the fence pool: workers
+/// often share one service account, and a new holder's call then has to get
+/// past the slow writes of an old one under the same name.
+pub(super) async fn advance(
+    ctx: ToolCtx<'_>,
+    target: &Target<'_>,
+    fence: &Fence,
+) -> Result<(), Box<Outcome>> {
+    Box::pin(record_epoch(ctx, target, fence, None)).await
 }
 
 /// Take the fence's row lock for a write about to reach `target`. `Err` is
@@ -52,25 +65,68 @@ pub(super) async fn hold_for_write(
     ctx: ToolCtx<'_>,
     target: &Target<'_>,
     fence: &Fence,
-) -> Result<FenceHold, Box<Outcome>> {
-    let held = fences::hold(ctx.state_db, scope(target), fence).await;
-    let refused = match held {
-        Ok(Ok(hold)) => return Ok(hold),
+) -> Result<FenceTurn, Box<Outcome>> {
+    let caller = Some(ctx.identity.user_sub.as_str());
+    // On the heap: every call's future has room for this one, and few calls
+    // carry a fence.
+    let held = Box::pin(async {
+        record_epoch(ctx, target, fence, caller).await?;
+        // A higher epoch may land in between: this turn checks again, under
+        // the lock it keeps.
+        take_turn(ctx, target, fence, caller).await
+    });
+    held.await
+        .map_err(|refused: Box<Outcome>| Box::new(not_applied(*refused)))
+}
+
+/// Commit the fence's epoch, unless the grant ended while the call waited its
+/// turn: a caller that may no longer write must not shut others out.
+async fn record_epoch(
+    ctx: ToolCtx<'_>,
+    target: &Target<'_>,
+    fence: &Fence,
+    caller: Option<&str>,
+) -> Result<(), Box<Outcome>> {
+    let turn = take_turn(ctx, target, fence, caller).await?;
+    // Dropping the turn on a refusal rolls it back.
+    still_granted(ctx, target).await?;
+    turn.release()
+        .await
+        .map_err(|err| Box::new(state_failed(ctx, &err)))
+}
+
+async fn take_turn(
+    ctx: ToolCtx<'_>,
+    target: &Target<'_>,
+    fence: &Fence,
+    caller: Option<&str>,
+) -> Result<FenceTurn, Box<Outcome>> {
+    let scope = FenceScope {
+        server: &target.server.name,
+        database: &target.database.name,
+    };
+    let refused = match fences::take_turn(ctx.fence_db, caller, scope, fence).await {
+        Ok(Ok(turn)) => return Ok(turn),
         Ok(Err(stale)) => stale_outcome(fence, stale.recorded),
         Err(err) => state_failed(ctx, &err),
     };
-    Err(Box::new(not_applied(refused)))
+    Err(Box::new(refused))
 }
 
-/// Prove the hold still holds, immediately before the target send. `Err` is
-/// the refusal to answer, and the write MUST NOT be sent.
+/// Prove, immediately before the target send, that the caller may still write
+/// and that the hold still holds. `Err` is the refusal to answer, and the
+/// write MUST NOT be sent.
 pub(super) async fn confirm(
     ctx: ToolCtx<'_>,
-    hold: Option<&mut FenceHold>,
+    target: &Target<'_>,
+    hold: Option<&mut FenceTurn>,
 ) -> Result<(), Box<Outcome>> {
     let Some(hold) = hold else {
         return Ok(());
     };
+    still_granted(ctx, target)
+        .await
+        .map_err(|refused| Box::new(not_applied(*refused)))?;
     hold.confirm().await.map_err(|err| {
         tracing::error!(
             class = %crate::state::connect_error_class(&err),
@@ -84,10 +140,24 @@ pub(super) async fn confirm(
     })
 }
 
+/// A call can wait for its turn on the key as long as a request may last,
+/// and the grant that let it in can be revoked or expire meanwhile. It is
+/// held to what a new call would be; grants that cannot be read allow nothing.
+async fn still_granted(ctx: ToolCtx<'_>, target: &Target<'_>) -> Result<(), Box<Outcome>> {
+    let grants = load_grants(ctx).await?;
+    let (server, database) = (&target.server.name, &target.database.name);
+    if resolve_target(ctx, &grants, Action::QueryWrite, server, database).is_some() {
+        return Ok(());
+    }
+    let mut refused = error_outcome(OutcomeCode::Forbidden, GRANT_ENDED);
+    refused.reply = Reply::Hinted(GRANT_ENDED_HINT);
+    Err(Box::new(refused))
+}
+
 /// Release a hold once the target call is over. The write's outcome stands
 /// either way: a failed commit only ends the lock early, and the epoch was
 /// already committed by the advance before the send.
-pub(super) async fn release(ctx: ToolCtx<'_>, hold: FenceHold) {
+pub(super) async fn release(ctx: ToolCtx<'_>, hold: FenceTurn) {
     if let Err(err) = hold.release().await {
         tracing::warn!(
             class = %crate::state::connect_error_class(&err),
@@ -98,7 +168,7 @@ pub(super) async fn release(ctx: ToolCtx<'_>, hold: FenceHold) {
 }
 
 /// `stale_fence`: a newer holder recorded `recorded`.
-pub(super) fn stale_outcome(fence: &Fence, recorded: FenceEpoch) -> Outcome {
+fn stale_outcome(fence: &Fence, recorded: FenceEpoch) -> Outcome {
     error_outcome(
         OutcomeCode::StaleFence,
         &format!(
@@ -109,8 +179,23 @@ pub(super) fn stale_outcome(fence: &Fence, recorded: FenceEpoch) -> Outcome {
     )
 }
 
-/// The fence store could not answer: transient, nothing was sent.
-pub(super) fn state_failed(ctx: ToolCtx<'_>, err: &sqlx::Error) -> Outcome {
+/// The fence store could not answer: transient, nothing was sent. No free slot
+/// nearly always means other fenced writes: this call's audit row went through
+/// the same server a moment ago.
+fn state_failed(ctx: ToolCtx<'_>, err: &sqlx::Error) -> Outcome {
+    if matches!(err, sqlx::Error::PoolTimedOut) {
+        tracing::warn!(
+            request_id = %ctx.request.request_id,
+            slots = FENCE_POOL_SIZE,
+            per_caller = FENCE_SHARE,
+            "no write-fence slot came free; fenced call refused"
+        );
+        let message = format!(
+            "too many fenced writes are waiting for their targets (at most {FENCE_SHARE} of one \
+             caller's and {FENCE_POOL_SIZE} in all), and none finished within 5 s; nothing was sent"
+        );
+        return error_outcome(OutcomeCode::Unavailable, &message);
+    }
     tracing::error!(
         class = %crate::state::connect_error_class(err),
         request_id = %ctx.request.request_id,

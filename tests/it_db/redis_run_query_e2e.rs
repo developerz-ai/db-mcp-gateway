@@ -216,3 +216,113 @@ async fn every_other_per_database_tool_is_unsupported_backend() {
     }
     f.finish().await;
 }
+
+/// `max_bytes` cuts a page after its cursor was chosen: the cursor is
+/// withheld, and doing what the hint says finds every member.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_scan_page_cut_by_max_bytes_gives_no_cursor_past_the_cut() {
+    let f = Fixture::new().await;
+    for flavor in Flavor::ALL {
+        let mut side = admin(flavor).await;
+        let set = unique_key("bytecap");
+        let members: Vec<String> = (0..300)
+            .map(|i| format!("{i:03}{}", "x".repeat(97)))
+            .collect();
+        let mut argv = vec!["SADD", &set];
+        argv.extend(members.iter().map(String::as_str));
+        admin_cmd(&mut side, &argv).await;
+
+        let (mut seen, mut cursor, mut limit) = (Vec::new(), "0".to_string(), 1_000_usize);
+        let mut cuts = 0;
+        loop {
+            let sql = json!(["SSCAN", set, cursor]).to_string();
+            let body = f
+                .call(
+                    "run_query",
+                    json!({
+                        "server": flavor.name(), "database": DB_INDEX, "sql": sql,
+                        "limit": limit, "max_bytes": 3_000
+                    }),
+                )
+                .await;
+            let page = tool_payload(&body);
+            let rows = page["rows"].as_array().expect("rows");
+            if page["truncated"] == true {
+                cuts += 1;
+                assert!(cuts < 50, "{}: never fits", flavor.name());
+                assert!(rows.iter().all(|row| row[0].is_null()), "{page}");
+                let hint = page["hint"].as_str().expect("hint");
+                assert!(hint.contains(&format!("`limit` {}", rows.len())), "{hint}");
+                limit = rows.len();
+                continue;
+            }
+            seen.extend(
+                rows.iter()
+                    .filter_map(|row| row[1].as_str())
+                    .map(str::to_owned),
+            );
+            cursor = rows[0][0].as_str().expect("a cursor").to_owned();
+            if cursor == "0" {
+                break;
+            }
+        }
+        let audit = f.latest("run_query", flavor.name()).await;
+        delete_keys(&mut side, &[&set]).await;
+
+        assert_eq!(audit.outcome, "success");
+        assert!(cuts > 0, "{}: nothing was cut", flavor.name());
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, members, "{}", flavor.name());
+    }
+    f.finish().await;
+}
+
+/// A `max_cell_bytes` shorter than the cursor cuts cells, not the scan: the
+/// cursor comes whole and leads to the end.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn max_cell_bytes_does_not_stop_a_scan() {
+    let f = Fixture::new().await;
+    for flavor in Flavor::ALL {
+        let name = flavor.name();
+        let mut side = admin(flavor).await;
+        let set = unique_key("cellcap");
+        // Five bytes each as JSON: none is cut.
+        let members: Vec<String> = (0..60).map(|i| format!("m{i:02}")).collect();
+        let mut argv = vec!["SADD", &set];
+        argv.extend(members.iter().map(String::as_str));
+        admin_cmd(&mut side, &argv).await;
+
+        let (mut seen, mut cursor, mut longest) = (Vec::new(), "0".to_string(), 0);
+        for call in 0.. {
+            assert!(call < 200, "{name}: the scan never ends");
+            let sql = json!(["SSCAN", set, cursor]).to_string();
+            let arguments = json!({
+                "server": name, "database": DB_INDEX, "sql": sql, "limit": 7, "max_cell_bytes": 5
+            });
+            let page = tool_payload(&f.call("run_query", arguments).await);
+            for row in page["rows"].as_array().expect("rows") {
+                seen.extend(row[1].as_str().map(str::to_owned));
+            }
+            cursor = page["rows"][0][0]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name}: no cursor in {page}"))
+                .to_owned();
+            longest = longest.max(cursor.len());
+            if cursor == "0" {
+                break;
+            }
+        }
+        let audit = f.latest("run_query", name).await;
+        delete_keys(&mut side, &[&set]).await;
+
+        assert_eq!(audit.outcome, "success");
+        assert!(longest > 5, "{name}: no cursor was longer than the cap");
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, members, "{name}");
+    }
+    f.finish().await;
+}

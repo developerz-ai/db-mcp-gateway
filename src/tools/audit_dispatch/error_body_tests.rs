@@ -128,6 +128,7 @@ fn tool_error_carries_what_the_db_pointed_at() {
         position: Some(8),
         db_hint: Some("Perhaps you meant to reference the column \"t.email\".".into()),
         near_misses: vec!["email".into()],
+        next_step: Some("look at describe_schema"),
     };
     let body = ToolErrorBody {
         detail: ErrorDetail::Rejection(&rejection),
@@ -136,7 +137,7 @@ fn tool_error_carries_what_the_db_pointed_at() {
     let body = body_of(&tool_error(Value::from(1), Uuid::new_v4(), body));
     assert_eq!(body["position"], 8);
     assert!(body["db_hint"].as_str().unwrap().contains("t.email"));
-    assert!(body["hint"].as_str().unwrap().contains("describe_schema"));
+    assert_eq!(body["hint"], "look at describe_schema");
     assert_eq!(body["near_misses"], serde_json::json!(["email"]));
 }
 

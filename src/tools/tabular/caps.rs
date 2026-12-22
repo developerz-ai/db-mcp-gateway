@@ -45,6 +45,12 @@ impl TryFrom<u32> for MaxBytes {
     }
 }
 
+impl MaxBytes {
+    pub(in crate::tools) fn get(self) -> usize {
+        usize::try_from(self.0).unwrap_or(usize::MAX)
+    }
+}
+
 /// The caller's byte caps, both optional.
 #[derive(Debug, Clone, Copy, Default)]
 pub(in crate::tools) struct ByteCaps {
@@ -86,6 +92,54 @@ pub(in crate::tools) struct Sizing {
     /// Cells replaced by the [`CELL_MARKER`] object.
     #[serde(skip_serializing_if = "is_zero")]
     cells_truncated: usize,
+    /// The compact JSON of the rows kept.
+    #[serde(skip)]
+    pub json_bytes: usize,
+}
+
+impl Sizing {
+    /// Rows are missing for lack of memory, of a write that has been made: the
+    /// next step is to read them, and above all not to send it again.
+    pub fn rows_of_a_write_left_out(&mut self) {
+        self.hint = Some(
+            "the statement ran, once: `rows_affected` says what it changed. Rows it returned were \
+             left out, since the gateway has no memory for them now. Read them with a SELECT; \
+             the same statement again would run again"
+                .into(),
+        );
+    }
+
+    /// The cursor of a Redis `SCAN` page is past every row the page held. When
+    /// the byte cap left some out, following it would lose them, so it is not
+    /// given: the caller still has the one it sent.
+    pub fn withhold_cursor(
+        &mut self,
+        kind: ServerKind,
+        columns: &[String],
+        rows: &mut [Vec<Value>],
+    ) {
+        if !is_scan_page(kind, columns) || self.truncated_by != Some(TruncatedBy::ByteCap) {
+            return;
+        }
+        let fits = rows.len();
+        for cursor in rows.iter_mut().filter_map(|row| row.first_mut()) {
+            *cursor = Value::Null;
+        }
+        let smaller = match fits {
+            0 => String::new(),
+            _ => format!("`limit` {fits} or "),
+        };
+        self.hint = Some(format!(
+            "the page hit the byte cap, and its `next_cursor` is past the rows left out, so it is \
+             null here: send the cursor you sent again, with {smaller}a larger `max_bytes`"
+        ));
+    }
+}
+
+/// Whether the first cell of every row is the cursor of a Redis `SCAN` page.
+/// By the backend too: any query may call a column of its own `next_cursor`.
+fn is_scan_page(kind: ServerKind, columns: &[String]) -> bool {
+    kind == ServerKind::Redis && columns.first().is_some_and(|c| c == "next_cursor")
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -100,16 +154,18 @@ pub(in crate::tools) fn shape(
     limit: RowLimit,
     caps: ByteCaps,
     kind: ServerKind,
+    columns: &[String],
 ) -> (Vec<Vec<Value>>, Sizing) {
     let at_row_limit = rows.len() >= usize::try_from(limit.effective).unwrap_or(usize::MAX);
     // The ceiling holds even with no caller cap: shaping can grow a result.
     let byte_cap = caps
         .max_bytes
-        .map_or(MAX_RESULT_BYTES, |cap| {
-            usize::try_from(cap.0).unwrap_or(usize::MAX)
-        })
+        .map_or(MAX_RESULT_BYTES, MaxBytes::get)
         .min(MAX_RESULT_BYTES);
-    let (keep, cells_truncated) = fit_rows(&mut rows, caps.max_cell_bytes, byte_cap);
+    // A cursor that was cut leads nowhere, or to where the page began.
+    let whole = usize::from(is_scan_page(kind, columns));
+    let (keep, cells_truncated, json_bytes) =
+        fit_rows(&mut rows, caps.max_cell_bytes, whole, byte_cap);
     let byte_capped = keep < rows.len();
     rows.truncate(keep);
     // Rows run out at the row limit only when every row was kept; otherwise
@@ -127,6 +183,7 @@ pub(in crate::tools) fn shape(
         truncated_by,
         hint: truncated_by.map(|by| hint(by, kind)),
         cells_truncated,
+        json_bytes,
     };
     (rows, sizing)
 }
@@ -152,34 +209,43 @@ fn hint(by: TruncatedBy, kind: ServerKind) -> String {
     format!("{cause} {paging}")
 }
 
-/// Row by row: cap the row's cells at `cell_cap`, then keep it while the
+/// Row by row: cap the row's cells at `cell_cap`, but for the `whole` first
+/// ones, then keep it while the
 /// JSON array still fits in `cap` bytes. Stops at the first row that does
 /// not fit, so no row past the cut is ever shaped — a wide result with a
 /// tiny `max_cell_bytes` builds markers for the rows it returns, not for all
-/// of them. How many leading rows fit, and the cells replaced in them.
-fn fit_rows(rows: &mut [Vec<Value>], cell_cap: Option<NonZeroU32>, cap: usize) -> (usize, usize) {
+/// of them. How many leading rows fit, the cells replaced in them, and the
+/// bytes of their JSON.
+fn fit_rows(
+    rows: &mut [Vec<Value>],
+    cell_cap: Option<NonZeroU32>,
+    whole: usize,
+    cap: usize,
+) -> (usize, usize, usize) {
     // `[` and `]`, then each row plus its separating comma.
     let mut used: usize = 2;
     let mut replaced = 0;
     let mut keep = rows.len();
     for (index, row) in rows.iter_mut().enumerate() {
-        let row_replaced = cell_cap.map_or(0, |cell_cap| cap_cells(row, cell_cap));
-        used = used.saturating_add(json_len(row)).saturating_add(1);
-        if used > cap + 1 {
+        let cells = row.get_mut(whole..).unwrap_or_default();
+        let row_replaced = cell_cap.map_or(0, |cell_cap| cap_cells(cells, cell_cap));
+        let with_row = used.saturating_add(json_len(row)).saturating_add(1);
+        if with_row > cap + 1 {
             keep = index;
             break;
         }
+        used = with_row;
         replaced += row_replaced;
     }
-    (keep, replaced)
+    (keep, replaced, used)
 }
 
-/// Replace every cell of `row` whose JSON is longer than `cap` bytes with
+/// Replace every one of `cells` whose JSON is longer than `cap` bytes with
 /// the marker object; the count replaced.
-fn cap_cells(row: &mut [Value], cap: NonZeroU32) -> usize {
+fn cap_cells(cells: &mut [Value], cap: NonZeroU32) -> usize {
     let cap = usize::try_from(cap.get()).unwrap_or(usize::MAX);
     let mut replaced = 0;
-    for cell in row {
+    for cell in cells {
         let bytes = json_len(cell);
         if bytes > cap {
             *cell = marker(cell, bytes, cap);
@@ -206,7 +272,7 @@ fn marker(cell: &Value, bytes: usize, cap: usize) -> Value {
 
 /// The length of `value`'s compact JSON, counted without building it. A
 /// value that cannot be serialised weighs `usize::MAX`, past every cap.
-fn json_len(value: &impl Serialize) -> usize {
+pub(in crate::tools) fn json_len(value: &impl Serialize) -> usize {
     let mut counter = ByteCounter(0);
     match serde_json::to_writer(&mut counter, value) {
         Ok(()) => counter.0,

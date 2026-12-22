@@ -54,6 +54,11 @@ impl Conn {
         contains(&self.sent.lock().unwrap(), needle)
     }
 
+    /// The server's answers contained `needle`.
+    pub fn has_heard(&self, needle: &str) -> bool {
+        contains(&self.heard.lock().unwrap(), needle)
+    }
+
     /// The client closed its side.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)

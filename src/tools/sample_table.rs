@@ -34,7 +34,9 @@ use super::audit_dispatch::{
 use super::tabular::caps::{ByteCaps, MaxBytes, RowLimit};
 use super::tabular::columns::project;
 use super::tabular::{RowShaping, rows_outcome};
-use super::target::{effective_row_limit, ensure_reason, forbidden, record_intent, resolve_target};
+use super::target::{
+    effective_row_limit, ensure_reason, record_intent, refuse_target, resolve_target,
+};
 
 const TOOL_NAME: &str = "sample_table";
 const ERROR_MESSAGES: ToolErrorMessages = ToolErrorMessages {
@@ -207,7 +209,7 @@ async fn compute_outcome(
         &args.server,
         &args.database,
     ) else {
-        return forbidden();
+        return refuse_target(ctx, db_grants, TOOL_NAME, &args.server, &args.database);
     };
     if let Some(refused) = refuse_for_kind(id.clone(), target.server.kind, table.table) {
         return refused;

@@ -263,3 +263,69 @@ async fn explain_plans_dml_under_a_write_grant() {
         .await
         .expect("drop scratch table");
 }
+
+/// Agents hand over the `EXPLAIN` they would have typed themselves. It is
+/// planned like the bare statement, keeps the position of an error, and never
+/// becomes a way to run a write.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn the_callers_own_explain_is_taken_off() {
+    common::pg_target::ensure_read_role().await;
+    let booted = boot_gateway_with(WRITE_YAML, "writers").await;
+    let (url, bearer, pool, sub) = (
+        booted.url.as_str(),
+        booted.bearer.as_str(),
+        &booted.state_db,
+        booted.user_sub.as_str(),
+    );
+
+    for (sql, analyzed) in [
+        ("EXPLAIN SELECT 1", false),
+        ("EXPLAIN (FORMAT JSON, COSTS) SELECT 1", false),
+        ("explain analyze SELECT 1", true),
+        ("EXPLAIN (ANALYZE, BUFFERS) SELECT 1", true),
+    ] {
+        let resp = call_explain(url, bearer, sql).await;
+        assert_eq!(resp["result"]["isError"], false, "{sql}: {resp}");
+        let body = payload(&resp);
+        let timed = body["plan"][0]["Plan"]["Actual Total Time"].is_number();
+        assert_eq!(timed, analyzed, "{sql}: {body}");
+        assert!(body["note"].as_str().is_some_and(|n| n.contains("EXPLAIN")));
+        assert_audit_outcome(pool, sub, "explain", "success", sql).await;
+    }
+
+    let resp = call_explain(url, bearer, "EXPLAIN ANALYZE DELETE FROM users").await;
+    assert_eq!(payload(&resp)["code"], "forbidden_sql", "{resp}");
+    assert_audit_outcome(pool, sub, "explain", "forbidden_sql", "ANALYZE DELETE").await;
+
+    let sql = "EXPLAIN SELECT no_such_column FROM pg_class";
+    let body = payload(&call_explain(url, bearer, sql).await);
+    assert_eq!(body["code"], "undefined_object", "{body}");
+    let at = sql.find("no_such_column").unwrap() + 1;
+    assert_eq!(body["position"], at, "{body}");
+    assert_audit_outcome(pool, sub, "explain", "undefined_object", sql).await;
+}
+
+/// A placeholder nobody bound is the other way an agent's `explain` fails:
+/// the hint names `params`, not a table to look up.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_unbound_placeholder_points_at_params() {
+    let booted = boot_gateway().await;
+    let (url, bearer) = (booted.url.as_str(), booted.bearer.as_str());
+    let sql = "SELECT * FROM pg_class WHERE oid = $1::int";
+    let body = payload(&call_explain(url, bearer, sql).await);
+    assert_eq!(body["code"], "syntax_error", "{body}");
+    assert!(
+        body["hint"].as_str().unwrap().contains("`params`"),
+        "{body}"
+    );
+    assert_audit_outcome(
+        &booted.state_db,
+        &booted.user_sub,
+        "explain",
+        "syntax_error",
+        sql,
+    )
+    .await;
+}

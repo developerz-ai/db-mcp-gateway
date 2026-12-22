@@ -20,7 +20,7 @@ The gateway speaks MCP over HTTP. One command:
 claude mcp add --transport http db-gateway https://db.internal.acme.com/mcp
 ```
 
-That's it. Restart Claude Code (or run `/mcp` to verify).
+Start `claude` and run `/mcp` to see it, or `claude mcp list` in a shell.
 
 ### Scope flags
 
@@ -53,11 +53,7 @@ The resulting `.mcp.json`:
 
 ## Sign in
 
-First time you call a gateway tool, Claude Code will hit a `401` and Claude will tell you to run `/mcp`. Do that and follow the browser SSO flow.
-
-```text
-/mcp
-```
+Run `/mcp`, pick `db-gateway`, choose *Authenticate* and follow the browser SSO flow; from a shell, `claude mcp login db-gateway`. A server from a project's `.mcp.json` asks for your approval first.
 
 Tokens are stored in your system keychain (macOS) or credentials file, refreshed automatically until they expire. To start over: `/mcp` → *Clear authentication*.
 
@@ -105,16 +101,7 @@ Beyond queries, ask for:
 
 ## When something requires a reason
 
-Some grants require a reason string (typical for prod). The gateway refuses the call with `reason_required`; Claude Code has no special prompt for it — the agent reads the error and asks you in chat, then retries the call with `reason: "..."` set. That reason ends up in the audit log. Saying the reason up front ("…for SUPPORT-4421") saves the round trip.
-
-The agent's question looks something like:
-
-```text
-The gateway requires a reason for this query against prod.
-What should I tell it? (e.g. "investigating ticket SUPPORT-4421")
-```
-
-Just type the reason. Be specific — *future you*, on an audit review, will thank present you.
+Some grants require a reason string (typical for prod). Say it with the question ("…for SUPPORT-4421") and the agent sends it along; leave it out and the call is refused with `reason_required`, and the agent asks you in chat. It ends up in the audit log word for word ([example](first-query.md#reason_required)).
 
 ## Troubleshooting
 
@@ -151,7 +138,7 @@ claude mcp add --transport http \
 ## See also
 
 - [First-query walkthrough](first-query.md) — 5-minute happy path + the full gotchas list
-- [Other MCP-aware agents](other-agents.md) — Cursor, Continue, etc.
+- [Other MCP-aware agents](other-agents.md) — Cursor, VS Code, Codex, etc.
 - [Headless agents](headless-agents.md) — service tokens, run attribution, read/write tiers
 - [Permissions model](../initial-idea/06-permissions.md) — what `forbidden` actually means
 - [MCP tool surface](../initial-idea/03-mcp-tools.md) — every tool the gateway exposes

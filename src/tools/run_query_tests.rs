@@ -15,10 +15,7 @@ fn a_timed_out_write_says_it_may_have_committed() {
 
 #[test]
 fn a_cancelled_write_says_it_may_have_committed() {
-    let mut outcome = error_outcome(
-        OutcomeCode::Cancelled,
-        "query was cancelled by cancel_query",
-    );
+    let mut outcome = error_outcome(OutcomeCode::Cancelled, "query was cancelled on the server");
     note_indeterminate_write(&mut outcome, false);
     let message = outcome.error_message.unwrap_or_default();
     assert!(message.contains(WRITE_MAY_HAVE_COMMITTED), "{message}");

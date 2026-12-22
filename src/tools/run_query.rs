@@ -27,7 +27,9 @@ use super::fence::{self, FenceArg};
 use super::query_params::{parse_params, unsupported_for};
 use super::tabular::RowShaping;
 use super::tabular::caps::{ByteCaps, MaxBytes, RowLimit};
-use super::target::{effective_row_limit, ensure_reason, forbidden, record_intent, resolve_target};
+use super::target::{
+    effective_row_limit, ensure_reason, record_intent, refuse_target, resolve_target,
+};
 
 const TOOL_NAME: &str = "run_query";
 const ERROR_MESSAGES: ToolErrorMessages = ToolErrorMessages {
@@ -133,7 +135,7 @@ async fn compute_outcome(
         &args.server,
         &args.database,
     ) else {
-        return forbidden();
+        return refuse_target(ctx, db_grants, TOOL_NAME, &args.server, &args.database);
     };
     let (server, database, constraints) = (target.server, target.database, &target.constraints);
 
@@ -248,7 +250,7 @@ async fn compute_outcome(
     let executed = match ctx.registry.get_or_open(server, database).await {
         Ok(adapter) => {
             // Dropping `hold` on a refusal rolls it back.
-            if let Err(refused) = fence::confirm(ctx, hold.as_mut()).await {
+            if let Err(refused) = fence::confirm(ctx, &target, hold.as_mut()).await {
                 return *refused;
             }
             adapter.execute_with_params(query, params).await

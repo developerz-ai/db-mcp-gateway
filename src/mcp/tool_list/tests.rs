@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 
 use crate::mcp::protocol::{
-    GET_QUERY_HISTORY_TOOL, LIST_SERVERS_TOOL, READ_ONLY_TOOLS_LIST, TOOLS_LIST, ToolsListResult,
+    CLUSTER_TOOLS_LIST, GET_QUERY_HISTORY_TOOL, LIST_SERVERS_TOOL, READ_ONLY_TOOLS_LIST,
+    TOOLS_LIST, ToolsListResult,
 };
 
 fn tools(list: &ToolsListResult) -> Vec<Value> {
@@ -50,4 +51,34 @@ fn the_read_only_list_differs_only_in_the_hints_of_the_query_tools() {
         assert_eq!(before, after);
     }
     assert_eq!(changed, [json!("explain"), json!("run_query")]);
+}
+
+/// A client may resend an idempotent call after a dropped connection without
+/// asking, so only a call whose repeat changes nothing may say so — never one
+/// that can write, start a job or mint a credential.
+#[test]
+fn only_a_harmless_repeat_is_marked_idempotent() {
+    let marked: Vec<Value> = [tools(&TOOLS_LIST), tools(&CLUSTER_TOOLS_LIST)]
+        .concat()
+        .into_iter()
+        .filter(|tool| tool["annotations"]["idempotentHint"] == true)
+        .map(|tool| tool["name"].clone())
+        .collect();
+    let harmless = ["explain", "advance_fence", "cancel_query"];
+    assert_eq!(marked, harmless.map(Value::from));
+}
+
+/// Without it Claude Code hands the model a file reference in place of a
+/// schema over 50,000 characters; it ignores a value above 500,000.
+#[test]
+fn describe_schema_asks_to_be_shown_whole() {
+    let tools = tools(&TOOLS_LIST);
+    let schema = tools
+        .iter()
+        .find(|tool| tool["name"] == "describe_schema")
+        .expect("describe_schema advertised");
+    let chars = &schema["_meta"]["anthropic/maxResultSizeChars"];
+    let chars = chars.as_u64().expect("a number");
+    assert!((50_001..=500_000).contains(&chars), "{chars}");
+    assert_eq!(tools.iter().filter(|t| t.get("_meta").is_some()).count(), 1);
 }

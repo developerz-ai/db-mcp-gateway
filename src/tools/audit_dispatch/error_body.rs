@@ -6,11 +6,13 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::mcp::jsonrpc::Response;
+use crate::exec::answer_memory::Full;
+use crate::mcp::jsonrpc::{ErrorObject, Response, SERVER_OVERLOADED};
 use crate::mcp::protocol::{CallToolResult, TextContent};
 
 use crate::exec::sql_guard::SqlLocation;
 
+use super::next_step::UNPARSED;
 use super::types::RejectionDetail;
 use super::{HitLimit, OutcomeCode, Reply, WriteState};
 
@@ -34,17 +36,28 @@ pub(super) enum ErrorDetail<'a> {
     Limit(HitLimit),
     Rejection(&'a RejectionDetail),
     Location(SqlLocation),
-    Hint(&'static str),
+    Hint(&'a str),
 }
 
 impl<'a> ErrorDetail<'a> {
     pub(super) fn of(reply: &'a Reply) -> Self {
         match reply {
-            Reply::Response(_) | Reply::ToolError => Self::None,
+            Reply::Response(_) | Reply::ToolError | Reply::Overloaded(_) => Self::None,
             Reply::LimitHit(limit) => Self::Limit(*limit),
             Reply::Rejected(rejection) => Self::Rejection(rejection),
             Reply::Unparsed(location) => Self::Location(*location),
             Reply::Hinted(hint) => Self::Hint(hint),
+            Reply::Directed(hint) => Self::Hint(hint),
+        }
+    }
+
+    /// The next step this very error has, when it is not its code's usual one.
+    fn next_step(&self) -> Option<&'a str> {
+        match self {
+            Self::Hint(hint) => Some(hint),
+            Self::Rejection(rejection) => rejection.next_step,
+            Self::Location(_) => Some(UNPARSED),
+            Self::None | Self::Limit(_) => None,
         }
     }
 }
@@ -55,12 +68,16 @@ impl<'a> ErrorDetail<'a> {
 /// finds the row. `id` is the client's JSON-RPC id, echoed in the envelope
 /// only. Called only by the chokepoint, the one place that knows both.
 pub(super) fn tool_error(id: Value, request_id: Uuid, body: ToolErrorBody<'_>) -> Response {
+    // What a write left behind outranks advice about the call.
+    let hint = write_hint(body.write)
+        .or(body.detail.next_step())
+        .unwrap_or_else(|| hint(body.code));
     let mut wire = serde_json::json!({
         "request_id": request_id.to_string(),
         "code": body.code.as_str(),
         "message": body.message,
         "retryable": retryable(body.code, body.write),
-        "hint": write_hint(body.write).unwrap_or_else(|| hint(body.code)),
+        "hint": hint,
     });
     if let Some(write) = body.write {
         wire["write"] = serde_json::json!(write);
@@ -69,13 +86,7 @@ pub(super) fn tool_error(id: Value, request_id: Uuid, body: ToolErrorBody<'_>) -
         wire["elapsed_ms"] = serde_json::json!(elapsed_ms);
     }
     match body.detail {
-        ErrorDetail::None => {}
-        // What a write left behind outranks advice about the call.
-        ErrorDetail::Hint(hint) => {
-            if write_hint(body.write).is_none() {
-                wire["hint"] = hint.into();
-            }
-        }
+        ErrorDetail::None | ErrorDetail::Hint(_) => {}
         ErrorDetail::Limit(limit) => wire["limit"] = serde_json::json!(limit),
         ErrorDetail::Location(location) => wire["location"] = serde_json::json!(location),
         ErrorDetail::Rejection(rejection) => {
@@ -97,6 +108,26 @@ pub(super) fn tool_error(id: Value, request_id: Uuid, body: ToolErrorBody<'_>) -
             is_error: true,
         },
     )
+}
+
+/// A read whose answer there is no memory for, in the shape of a request
+/// shed by a concurrency cap (spec 03 §Resource safety). Only ever a read's: a
+/// write is answered without its rows instead ([`super::written_outcome`]).
+pub(super) fn overloaded(id: Value, request_id: Uuid, full: Full, message: &str) -> Response {
+    let (code, category) = match full {
+        Full::Caller => ("concurrency_limit_exceeded", "rate_limited"),
+        Full::Process => ("service_overloaded", "overloaded"),
+    };
+    let data = serde_json::json!({
+        "code": code,
+        "category": category,
+        "retry_after_s": 1,
+        "retryable": true,
+        "request_id": request_id.to_string(),
+        "hint": "read the answers you have open, or ask for less with `limit`, `max_bytes` or \
+                 fewer columns, then call again",
+    });
+    Response::error(id, ErrorObject::with_data(SERVER_OVERLOADED, message, data))
 }
 
 /// Whether the same call, unchanged, may succeed if sent again: only for a
@@ -140,7 +171,10 @@ pub(super) fn hint(code: OutcomeCode) -> &'static str {
         }
         OutcomeCode::UndefinedObject => "check the table and column names with describe_schema",
         OutcomeCode::InvalidArguments => "fix the named argument and call again",
-        OutcomeCode::ReasonRequired => "ask the user why, and call again with `reason`",
+        OutcomeCode::ReasonRequired => {
+            "call again with `reason`: one sentence on why you need this, kept in the audit log; \
+             ask the user if you do not know"
+        }
         OutcomeCode::Timeout => {
             "narrow the query (filter, LIMIT, indexed columns); check its plan with explain"
         }
@@ -151,7 +185,8 @@ pub(super) fn hint(code: OutcomeCode) -> &'static str {
             "transient: call again after a short backoff"
         }
         OutcomeCode::UnsupportedBackend => {
-            "this tool is not offered on this server's kind; use run_query"
+            "this tool is not offered on this server's kind; `tools` in list_databases names \
+             those that are"
         }
         OutcomeCode::Cancelled => "cancel_query stopped this call; call again if still needed",
         OutcomeCode::StaleFence => {

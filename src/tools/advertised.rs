@@ -1,21 +1,22 @@
 //! Which `tools/list` the caller is answered (spec 03 §Handshake and tool
-//! metadata): the read-only hints for a service account that cannot write to
+//! metadata): the read-only hints for a caller that certainly cannot write to
 //! any configured database, the mutating ones for everyone else.
 //!
-//! Service accounts only, because theirs is the one authority known without a
-//! lookup: exactly their YAML group (spec 14). An SSO caller may also hold DB
-//! grants; reading those here would be a permissions-store call with no audit
-//! row, so the list stays cautious instead. Hints, never authz: nothing here
-//! is consulted when a call runs.
+//! Certain means known without a lookup. A service account's authority is its
+//! YAML group (spec 14); a person's is too when the config names no permissions
+//! store; and nobody writes where no database accepts writes. Any other person
+//! may hold DB grants: reading those here would be a permissions-store call
+//! with no audit row, so the list stays cautious instead. Hints, never authz:
+//! nothing here is consulted when a call runs.
 
 use crate::auth::{Identity, IdentityKind};
-use crate::config::ConfigFile;
+use crate::config::{ConfigFile, PermissionsStoreDriver};
 use crate::mcp::protocol::{
     CLUSTER_TOOLS_LIST, READ_ONLY_TOOLS_LIST, TOOLS_LIST, Tool, ToolsListResult, ToolsListView,
 };
 
 use super::capabilities::capabilities;
-use super::list_databases::can_write;
+use super::list_databases::{accepts_writes, can_write};
 
 /// What `identity` is answered: [`advertised`], then the cluster and minting
 /// tools its YAML grants unlock. Those grants live nowhere else, so this is
@@ -34,24 +35,25 @@ pub fn advertised_extra(identity: Option<&Identity>, config: &ConfigFile) -> Too
 /// or wait.
 pub fn advertised(identity: Option<&Identity>, config: &ConfigFile) -> &'static ToolsListResult {
     match identity {
-        Some(caller)
-            if caller.kind == IdentityKind::Service && !writes_anywhere(caller, config) =>
-        {
-            &READ_ONLY_TOOLS_LIST
-        }
+        Some(caller) if !may_write_somewhere(caller, config) => &READ_ONLY_TOOLS_LIST,
         _ => &TOOLS_LIST,
     }
 }
 
-/// Whether `list_databases` / `whoami` would report `writes: true` to this
-/// service account for any configured database. Its DB grants are inert, so
-/// the YAML ones are all of them.
-fn writes_anywhere(caller: &Identity, config: &ConfigFile) -> bool {
+/// `false` only when `list_databases` / `whoami` would report `writes: false`
+/// to this caller for every configured database, whatever a permissions store
+/// may hold.
+fn may_write_somewhere(caller: &Identity, config: &ConfigFile) -> bool {
+    let yaml_is_everything = caller.kind == IdentityKind::Service
+        || config.permissions_store_driver() == PermissionsStoreDriver::YamlOnly;
     config.servers.iter().any(|server| {
-        server
-            .databases
-            .iter()
-            .any(|database| can_write(caller, config, &[], server, database))
+        server.databases.iter().any(|database| {
+            if yaml_is_everything {
+                can_write(caller, config, &[], server, database)
+            } else {
+                accepts_writes(server, database)
+            }
+        })
     })
 }
 
