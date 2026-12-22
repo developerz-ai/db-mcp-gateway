@@ -15,13 +15,15 @@
 #             it_offline guard, or -- bin/test --test it_db <module>:: against
 #             the dev stack)
 # Other agents' uncommitted edits stay out (the scripts in bin/ are HEAD's too:
-# list bin to run a wrapper you changed). The one file they share, tests/it_*/
-# main.rs, comes along when you list a file beside it, with an empty file for
-# each module others are adding. A listed .rs file, or one in a listed directory,
-# that no target compiled fails the default run. A rerun rewrites only the files
-# whose content changed, so cargo rebuilds just those; a new slot starts with the
-# dependencies another build here already compiled. One run per slot at a time
-# (flock): pass --slot to run beside another agent (default: default).
+# list bin to run a wrapper you changed). A new test module in tests/it_* needs
+# only its own file listed: its `mod` line comes from the checkout's main.rs, the
+# one file all agents share. List main.rs too for any other change you made in it;
+# the modules others are adding are then empty. A listed .rs file, or one in a
+# listed directory, that no target compiled fails the default run. A rerun
+# rewrites only the files whose content changed, so cargo rebuilds just those; a
+# new slot starts with the dependencies another build here already compiled. One
+# run per slot at a time (flock): pass --slot to run beside another agent
+# (default: default).
 # A slot unused for two days, or for an hour when less than 20 GB of disk is
 # free, is deleted by the next run of any slot.
 set -euo pipefail
@@ -98,7 +100,7 @@ mkdir -p "$base"
 # The slot first, the machine's ledger second: a run waiting for its slot must
 # not hold memory the ledger could give away. The lock stays with this process
 # (fd 7) through the exec below, so the run under `heavy` does not take it.
-if [[ ${DBMCP_SLOT_HELD:-} != "$slot" ]] && queue_can_flock; then
+if [[ ${DBMCP_SLOT_HELD:-} != "$slot" ]] && command -v flock >/dev/null 2>&1; then
   exec 7>>"$base/lock"
   if ! flock -n 7; then
     echo "queued: snapshot slot '$slot' is in use (--slot NAME runs beside it)" >&2
@@ -152,22 +154,36 @@ slot_git overlay "$root" read-tree HEAD
 # directory.
 slot_git overlay "$root" -c advice.addIgnoredFile=false add --all -- "${files[@]}" || exit 2
 
-# tests/it_*/main.rs is everyone's: each agent adds its `mod` line there. So it is
-# the checkout's, and a module that is neither listed nor in HEAD, which another
-# agent is adding, is an empty file here.
-roots=()
+# tests/it_*/main.rs is everyone's: each agent adds its `mod` line there. Listed,
+# it is the checkout's, and a module that is neither listed nor in HEAD, which
+# another agent is adding, is an empty file here. Otherwise it is HEAD's, plus the
+# lines, attributes and comments included, by which the checkout's declares the
+# listed new modules.
 for main in $(printf '%s\n' "${files[@]}" | sed -nE 's,^(tests/it_[a-z0-9]+)(/.*)?$,\1/main.rs,p' | sort -u); do
-  if [[ -f $main ]]; then roots+=("$main"); fi
-done
-if (( ${#roots[@]} > 0 )); then
-  slot_git overlay "$root" add -- "${roots[@]}"
-  empty=$(slot_git overlay "$root" hash-object -w --stdin < /dev/null)
-  absent=$(slot_git overlay "$root" ls-files --others --exclude-standard -- tests | grep -E '^tests/[^/]+/.*\.rs$' || true)
-  if [[ -n $absent ]]; then
+  group=${main%/main.rs}
+  if ! slot_git overlay "$root" diff-index --cached --quiet HEAD -- "$main"; then
+    empty=$(slot_git overlay "$root" hash-object -w --stdin < /dev/null)
+    absent=$(slot_git overlay "$root" ls-files --others --exclude-standard -- "$group" tests/common | grep '\.rs$' || true)
+    [[ -n $absent ]] || continue
     echo "snapshot-check: empty here, being added by others and not listed: ${absent//$'\n'/ }"
     sed "s/^/100644 $empty\t/" <<< "$absent" | slot_git overlay "$root" update-index --add --index-info
+  elif [[ -f $main ]] && text=$(slot_git overlay "$root" cat-file blob ":$main" 2>/dev/null); then
+    added=$(slot_git overlay "$root" diff-index --cached --name-only --diff-filter=A HEAD -- "$group" \
+      | sed -nE "s,^$group/([a-z0-9_]+)(/mod)?\\.rs\$,\\1,p")
+    lines=$(awk -v names="${added//$'\n'/ }" '
+      BEGIN { split(names, list); for (i in list) wanted[list[i]] }
+      /^(#\[|\/\/([^!]|$))/ { attributes = attributes $0 "\n"; next }
+      /^(pub(\([a-z]+\))? )?mod [a-z0-9_]+;/ {
+        name = $0; sub(/;.*/, "", name); sub(/.* /, "", name)
+        if (NR == FNR) delete wanted[name]
+        else if (name in wanted) printf "%s%s\n", attributes, $0
+      }
+      { attributes = "" }' <(echo "$text") "$main")
+    [[ -n $lines ]] || continue
+    blob=$(printf '%s\n%s\n' "$text" "$lines" | slot_git overlay "$root" hash-object -w --stdin)
+    slot_git overlay "$root" update-index --cacheinfo "100644,$blob,$main"
   fi
-fi
+done
 snapshot=$(slot_git overlay "$root" write-tree)
 [[ -e $base/index ]] || rm -rf "$tree"
 mkdir -p "$tree"
@@ -270,14 +286,15 @@ unrun_groups() {
 }
 # The listed .rs files the clippy run did not read: a new file without its `mod`
 # line builds green and proves nothing. Asked again, cargo compiles nothing and
-# names the artifacts of exactly that run; the dep-info beside each lists what it
-# read, a `#[path]` module spelled through its includer (tests/it_db/../common/x.rs).
+# names the artifacts of exactly that run. Each has its dep-info beside it,
+# libx-<hash>.rmeta in x-<hash>.d; any other `.d` there is an older build's. It
+# spells a `#[path]` module through its includer: tests/it_db/../common/x.rs.
 uncompiled_paths() {
-  local listed unit read_files
+  local listed read_files
   listed=$(slot_git overlay "$root" ls-files -- "${files[@]}" | grep '\.rs$' | sort) || return 0
   read_files=$("${clippy[@]}" --message-format=json -- -D warnings 2>/dev/null \
-    | sed -nE '/"package_id":"path\+file:/ s,.*"filenames":\["([^"]*)/[^/"]*".*,\1,p' \
-    | while IFS= read -r unit; do cat "$unit"/*.d; done \
+    | sed -nE '/"package_id":"path\+file:/ s,.*"filenames":\["([^"]*)".*,\1,p' \
+    | sed -E 's,/lib([^/]*)\.rmeta$,/\1,; s,$,.d,' | tr '\n' '\0' | xargs -0 cat \
     | sed -n 's/:$//p' | sed -E 's,[^/]+/\.\./,,g' | sort -u)
   comm -23 <(echo "$listed") <(echo "$read_files")
 }

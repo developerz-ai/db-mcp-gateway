@@ -85,7 +85,8 @@ __dbmcp_persisted_port() {
 }
 
 # Set variable $1 to $2 in .env. A URL in variable $4 that names this host at the
-# service's previous port $3 moves with it.
+# service's previous port $3 moves with it. The port ends the URL's authority: in
+# `localhost:5434@db.example` it would be a password.
 __dbmcp_write_env_port() {
   local name=$1 port=$2 previous=$3 url=$4 env_tmp env_mode='' line found=0
   [[ ! -L .env ]] || { echo 'refusing symlinked .env' >&2; return 1; }
@@ -100,7 +101,7 @@ __dbmcp_write_env_port() {
         (( ! found )) || continue
         line=$name=$port
         found=1
-      elif [[ -n $url && $line =~ ^($url=[\"\']?[a-z]+://([^/?#]*@)?(localhost|127\.0\.0\.1|\[::1]):)$previous([^0-9].*)?$ ]]; then
+      elif [[ -n $url && $line =~ ^($url=[\"\']?[a-z]+://([^/?#]*@)?(localhost|127\.0\.0\.1|\[::1]):)$previous([/?#\"\'[:space:]].*)?$ ]]; then
         line=${BASH_REMATCH[1]}$port${BASH_REMATCH[4]}
       fi
       if [[ -n $line || -n $contents ]]; then

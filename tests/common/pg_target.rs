@@ -131,7 +131,9 @@ pub async fn writable_adapter() -> PgAdapter {
 /// owner creates in `public` from here on. So a test calls this before it
 /// creates one.
 ///
-/// The first test to come creates it, beside others that run. Nothing here
+/// The first test to come creates it, beside others that run. The role is the
+/// server's and its privileges are the database's, which may have been made
+/// anew since: each is looked for by itself. Nothing here
 /// touches what those create or drop: a `GRANT` on the tables there are, or on
 /// the database, fails them or is failed by them ("tuple concurrently
 /// updated"). `PUBLIC` may connect and use `public` as it is.
@@ -154,6 +156,11 @@ pub async fn ensure_read_role() {
                  DO $$ BEGIN \
                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{READ_ROLE}') THEN \
                      CREATE ROLE {READ_ROLE} LOGIN PASSWORD '{READ_ROLE_PASSWORD}'; \
+                   END IF; \
+                   IF NOT EXISTS (SELECT FROM pg_default_acl d, aclexplode(d.defaclacl) a \
+                       WHERE d.defaclnamespace = 'public'::regnamespace \
+                         AND d.defaclrole = current_user::regrole AND d.defaclobjtype = 'r' \
+                         AND a.grantee = '{READ_ROLE}'::regrole AND a.privilege_type = 'SELECT') THEN \
                      ALTER DEFAULT PRIVILEGES IN SCHEMA public \
                        GRANT SELECT ON TABLES TO {READ_ROLE}; \
                    END IF; \

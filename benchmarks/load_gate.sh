@@ -32,7 +32,7 @@ for result in "$@"; do
     printf 'no result (the measuring run failed)\n\n'
     continue
   fi
-  verdict=$(jq -r 'if .candidate and .reference then .verdict else null end' "$result")
+  verdict=$(jq -r 'if [.candidate, .reference] | all(type == "string" and . != "") then .verdict else null end' "$result")
   case $verdict in
     pass) passed=$((passed + 1)) ;;
     regressed) regressed=$((regressed + 1)) ;;

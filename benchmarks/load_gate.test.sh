@@ -121,8 +121,9 @@ refused 'the same run is given more than once: ok1' ok1 ok1 slow1
 refused 'the same run is given more than once: ok1' ok1 slow1 copy
 # Nor does a result that names no commit, or one without a verdict (an overhead
 # run, a format change).
-for missing in candidate reference verdict; do
-  amend odd ok1 "del(.$missing)"
+for odd in 'del(.candidate)' 'del(.reference)' 'del(.verdict)' '.candidate = ""' '.reference = ""' \
+  '.candidate = 7'; do
+  amend odd ok1 "$odd"
   refused 'has no verdict on two named commits' odd
 done
 

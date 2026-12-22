@@ -50,6 +50,22 @@ wait "$b"
 [[ $(<"$work/log") == $'start A\nend A\nstart B\nend B' ]] || fail "not serialized: $(<"$work/log")"
 wait
 
+# So it does where setpriv is missing or cannot do what the wait asks of it.
+mkdir "$work/no-setpriv"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$work/no-setpriv/setpriv"
+chmod +x "$work/no-setpriv/setpriv"
+: > "$work/log"; touch "$work/hold"
+HOLD="$work/hold" job ./job A &
+wait_for 'start A' "$work/log"
+PATH=$work/no-setpriv:$PATH job ./job B 2> "$work/b.err" &
+b=$!
+for _ in $(seq 100); do [[ -s $work/b.err ]] && break; sleep 0.05; done
+grep -q '^queued: ' "$work/b.err" || fail "without setpriv: $(<"$work/b.err")"
+rm "$work/hold"
+wait "$b" || fail "the wait failed without setpriv: $(<"$work/b.err")"
+[[ $(<"$work/log") == $'start A\nend A\nstart B\nend B' ]] || fail "not serialized without setpriv: $(<"$work/log")"
+wait
+
 # A signal ends the wait at once, not when the holder lets go, and nobody is
 # left behind to take the lock, whether or not the script handles signals.
 cat > "$work/reporting" <<'JOB'

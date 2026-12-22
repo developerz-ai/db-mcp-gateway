@@ -225,7 +225,9 @@ moves 'postgres://app:p@localhost:5434?sslmode=disable' 'postgres://app:p@localh
 moves 'postgres://localhost:5434' 'postgres://localhost:5436'
 moves '"postgres://app@[::1]:5434/app?a=1&b=2"' '"postgres://app@[::1]:5436/app?a=1&b=2"'
 for other in postgres://localhost:54340/app 'postgres://db.example.invalid:5434/app' \
-  'postgres://db.example.invalid/app?host=x@localhost:5434' postgres://notlocalhost:5434/app; do
+  'postgres://db.example.invalid/app?host=x@localhost:5434' postgres://notlocalhost:5434/app \
+  postgres://localhost:5434@db.example.invalid/app postgres://app:localhost:5434@db.example.invalid:5434/app \
+  postgres://localhost:5434x@db.example.invalid/app postgres://localhost:5434,db.example.invalid:5434/app; do
   moves "$other" "$other"
 done
 printf 'PERMISSIONS_DB_DSN=mysql://p:p@db.example.invalid:3307/x\n' > .env

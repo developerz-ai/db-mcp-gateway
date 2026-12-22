@@ -90,6 +90,10 @@ for want in 'missing   rustc: ' 'missing   a state DB on port 5999' 'stack     n
 done
 # Its remedies are safe beside a running check: a slot in use is not deleted.
 grep -qF 'missing   disk: 1 GB free' "$work/out" && ! grep -qF 'rm -rf' "$work/out" || fail "the remedy for a full disk: $(<"$work/out")"
+# A user called localhost, whose password is a number, is no local database.
+(cd "$repo" && PATH="$work/tools:$PATH" STATE_DB_URL=postgres://localhost:5999@db.example.invalid/g STATE_DB_PORT=5433 bin/dev status) > "$work/remote" 2>&1 \
+  || fail "bin/dev status failed: $(<"$work/remote")"
+! grep -qF 5999 "$work/remote" || fail "a remote database reads as a local one: $(<"$work/remote")"
 ! grep -qF 'postgres://' "$work/out" || fail 'status printed a connection string'
 [[ $(git -C "$repo" status --porcelain) == "$before" ]] || fail 'status changed the checkout'
 
