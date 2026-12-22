@@ -32,7 +32,9 @@ echo "$CACHED"
 # `docker buildx imagetools`: `create` fails for the registry in $BROKEN.
 DOCKER = """#!/usr/bin/env bash
 case "$*" in
-  *"imagetools create"*) [[ -z ${BROKEN:-} || $* != *"$BROKEN"* ]] ;;
+  *"imagetools create"*)
+    echo "$*" >> "$CALLS"
+    [[ -z ${BROKEN:-} || $* != *"$BROKEN"* ]] ;;
   *"imagetools inspect ghcr"*) echo '{"digest":"sha256:ghcr"}' ;;
   *"imagetools inspect docr"*) echo '{"digest":"sha256:docr"}' ;;
 esac
@@ -222,12 +224,19 @@ class BothRegistries(Fixture):
 
     def test_publishing(self):
         script = step("merge", "publish the deployable tags")
-        env = {f"{r}_JSON": f'{{"tags":["{r.lower()}.invalid/x:main"]}}' for r in ("GHCR", "DOCR")}
+        env = {f"{r}_JSON": f'{{"tags":["{r.lower()}.invalid/x:main","{r.lower()}.invalid/x:1"]}}' for r in ("GHCR", "DOCR")}
         env |= {f"{r}_REF": f"{r.lower()}.invalid/x@sha256:0" for r in ("GHCR", "DOCR")}
         for broken in ("ghcr", "docr"):
             self.assertNotEqual(self.run_step(script, BROKEN=broken, **env).returncode, 0, broken)
+        open(self.calls, "w").close()
         result = self.run_step(script, **env)
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Each registry's tags on its own digest. Both run at once: any order.
+        with open(self.calls, encoding="utf-8") as f:
+            self.assertEqual(sorted(f.read().splitlines()), [
+                f"buildx imagetools create -t {r}.invalid/x:main -t {r}.invalid/x:1 {r}.invalid/x@sha256:0"
+                for r in ("docr", "ghcr")
+            ])
 
 
 class ImageLayers(unittest.TestCase):
