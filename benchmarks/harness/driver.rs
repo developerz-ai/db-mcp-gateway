@@ -92,7 +92,29 @@ pub async fn run_phase(
     plan: Plan,
 ) -> Result<PhaseResult, String> {
     warm_up(Arc::clone(&path), shape, plan).await;
-    run_block(path, shape, plan).await
+    let label = path.label();
+    // Offset past the warmup range so measured requests do not replay the
+    // exact predicates the warmup just cached.
+    let block = run_block(path, shape, plan, plan.warmup).await?;
+    // `Summary::from_samples` sorts in place, which would destroy the
+    // completion order. The summary is computed from a clone so the raw
+    // samples keep the order they completed in — the order is what
+    // makes a reader able to spot a slow patch in the middle of a run.
+    let summary = Summary::from_samples(block.samples_ms.clone()).ok_or_else(|| {
+        format!(
+            "every request failed on {label} / {}: {}",
+            shape.name(),
+            block.first_error.as_deref().unwrap_or("no error recorded")
+        )
+    })?;
+    Ok(PhaseResult {
+        completed: block.samples_ms.len() as u64,
+        summary,
+        errors: block.errors,
+        first_error: block.first_error,
+        duration_ms: block.duration_ms,
+        samples_ms: block.samples_ms,
+    })
 }
 
 /// Issue the plan's warmup requests and throw the results away.
@@ -102,12 +124,26 @@ pub async fn warm_up(path: Arc<dyn Path>, shape: Shape, plan: Plan) {
     }
 }
 
-/// Run the measured part of `plan` on a path that is already warm.
+/// What one block of requests came to. It may hold no sample at all: whether
+/// that is a verdict or the end of the run is the caller's to say.
+#[derive(Debug)]
+pub struct Block {
+    /// Latencies in global completion order (see [`PhaseResult::samples_ms`]).
+    pub samples_ms: Vec<f64>,
+    pub errors: u64,
+    pub first_error: Option<String>,
+    pub duration_ms: f64,
+}
+
+/// Run the measured part of `plan` on a path that is already warm, as
+/// iterations `first..first + plan.requests`. An error is the driver's own; a
+/// failed request is counted in the [`Block`].
 pub async fn run_block(
     path: Arc<dyn Path>,
     shape: Shape,
     plan: Plan,
-) -> Result<PhaseResult, String> {
+    first: u64,
+) -> Result<Block, String> {
     let counter = Arc::new(AtomicU64::new(0));
     // Global completion sequence: each completed request claims the next
     // value, and the samples are merged on it afterwards. Without the stamp,
@@ -121,9 +157,6 @@ pub async fn run_block(
         let counter = Arc::clone(&counter);
         let completion = Arc::clone(&completion);
         let total = plan.requests;
-        // Offset past the warmup range so measured requests do not replay the
-        // exact predicates the warmup just cached.
-        let offset = plan.warmup;
         workers.push(tokio::spawn(async move {
             let mut samples = Vec::new();
             let mut errors = 0u64;
@@ -133,7 +166,7 @@ pub async fn run_block(
                 if i >= total {
                     break;
                 }
-                match path.run(shape, offset + i).await {
+                match path.run(shape, first + i).await {
                     Ok(ms) => {
                         let order = completion.fetch_add(1, Ordering::Relaxed);
                         samples.push((order, ms));
@@ -173,29 +206,11 @@ pub async fn run_block(
     // Merge on the completion stamp so the published sequence is the global
     // completion order (see `samples_ms`).
     stamped.sort_unstable_by_key(|(order, _)| *order);
-    let all: Vec<f64> = stamped.into_iter().map(|(_, ms)| ms).collect();
-
-    let completed = all.len() as u64;
-    // `Summary::from_samples` sorts in place, which would destroy the
-    // completion order. The summary is computed from a clone so the raw
-    // samples keep the order they completed in — the order is what
-    // makes a reader able to spot a slow patch in the middle of a run.
-    let summary = Summary::from_samples(all.clone()).ok_or_else(|| {
-        format!(
-            "every request failed on {} / {}: {}",
-            path.label(),
-            shape.name(),
-            first_error.as_deref().unwrap_or("no error recorded")
-        )
-    })?;
-
-    Ok(PhaseResult {
-        completed,
-        summary,
+    Ok(Block {
+        samples_ms: stamped.into_iter().map(|(_, ms)| ms).collect(),
         errors,
         first_error,
         duration_ms,
-        samples_ms: all,
     })
 }
 
@@ -550,6 +565,21 @@ mod tests {
         assert_eq!(result.summary.n, 200, "warmup must not enter the sample");
         assert_eq!(result.errors, 0);
         assert_eq!(result.summary.p50_ms, 1.5);
+    }
+
+    #[tokio::test]
+    async fn a_fully_failing_block_still_reports_its_errors() {
+        let plan = Plan {
+            concurrency: 2,
+            requests: 10,
+            warmup: 0,
+        };
+        let block = run_block(Arc::new(AlwaysFails), Shape::Aggregate, plan, 0)
+            .await
+            .expect("failed requests are a result");
+        assert!(block.samples_ms.is_empty());
+        assert_eq!(block.errors, 10);
+        assert!(block.first_error.is_some());
     }
 
     #[tokio::test]

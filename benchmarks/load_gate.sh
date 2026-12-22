@@ -11,9 +11,10 @@
 #
 # Exit 0: a majority passed. Exit 1: a majority regressed, or no majority —
 # the two print different messages, because the second means "measure again",
-# not "find the slow commit". A pass still names what got slower: a figure
-# that one runner calls a regression, or that at least two measured as slower
-# by less than the gate acts on. Requires jq.
+# not "find the slow commit". A pass still names what got worse: failed
+# requests, memory or a figure that one runner calls a regression, or a figure
+# that at least two measured as slower by less than the gate acts on. Requires
+# jq.
 set -euo pipefail
 
 [[ $# -gt 0 ]] || { echo 'usage: load_gate.sh RESULT.json...' >&2; exit 2; }
@@ -38,7 +39,7 @@ for result in "$@"; do
   results+=("$result")
   jq -r '
     def x: if . == null then "?" else (. * 100 | round / 100 | tostring) end;
-    def mib: . / 1048576 | round | tostring;
+    def mib: if . == null then "gone" else "\(. / 1048576 | round) MiB" end;
     "\(.environment.cpu_model), candidate `\(.environment.git_commit[:7])` against reference `\(.reference[:7])`: **\(.verdict)**",
     "",
     "| shape | callers | figure | reference | candidate | ratio | 95% interval | verdict |",
@@ -46,30 +47,42 @@ for result in "$@"; do
     (.shapes[] | "| \(.shape) | \(.callers) |" as $row
       | (.comparisons[]
           | "\($row) \(.metric) | \(.reference_ms | x) ms | \(.candidate_ms | x) ms | \(.ratio.median | x) | \(.ratio.low | x) – \(.ratio.high | x) | \(.verdict)\(if .must_conclude then "" else " (advisory unless regressed)" end) |"),
-        (select(.reference_errors + .candidate_errors > 0)
-          | "\($row) failed requests | \(.reference_errors) | \(.candidate_errors) | | | \(.first_error) |")),
-    (.peak_rss | "| all | | peak RSS | \(.reference_bytes | mib) MiB | \(.candidate_bytes | mib) MiB | \(.ratio | x) | | \(.verdict) |"),
+        (select(.direct_errors + .reference_errors + .candidate_errors > 0)
+          | "\($row) failed requests | \(.reference_errors) (direct path: \(.direct_errors)) | \(.candidate_errors) | | | \(.first_error) |")),
+    (.peak_rss | "| all | | peak RSS | \(.reference_bytes | mib) | \(.candidate_bytes | mib) | \(.ratio | x) | | \(.verdict) |"),
     ""
   ' "$result"
 done
 
-# Figures whose whole interval lies above 1, by runner: noise does that to one
-# figure in forty, hardly ever to the same one twice.
-slower=""
+# What got worse, by runner. A latency figure counts when its whole interval
+# lies above 1: noise does that to one figure in forty, hardly ever to the same
+# one twice. A shape whose direct or reference requests failed says nothing.
+worse=""
 if ((${#results[@]} > 0)); then
-  slower=$(jq -rs --argjson runners "$#" '
-    [.[] | .shapes[] | . as $s | .comparisons[] | select(.ratio != null and .ratio.low > 1)
-      | {figure: "\($s.shape), \($s.callers) caller(s), \(.metric)", verdict, ratio: .ratio.median}]
-    | group_by(.figure)[]
-    | select(length > 1 or .[0].verdict == "regressed")
-    | "slower on \(length) of \($runners) runner(s): \(.[0].figure): \(map(.ratio * 100 | round / 100 | tostring) | join(", "))x"
+  worse=$(jq -rs --argjson runners "$#" '
+    def on: "on \(length) of \($runners) runner(s)";
+    def list(f): map(f | tostring) | join(", ");
+    def ratios: list(if . == null then "process gone" else "\(. * 100 | round / 100)x" end);
+    def at: "\(.shape), \(.callers) caller(s)";
+    ([.[] | .shapes[] | select(.candidate_errors > 0) | {at: at, n: .candidate_errors}]
+      | group_by(.at)[]
+      | "failed requests \(on): \(.[0].at): \(list(.n))"),
+    ([.[] | .peak_rss | select(.verdict == "regressed")]
+      | select(length > 0)
+      | "more memory \(on): peak RSS: \(map(.ratio) | ratios)"),
+    ([.[] | .shapes[] | select(.direct_errors + .reference_errors == 0) | at as $at
+        | .comparisons[] | select(.ratio != null and .ratio.low > 1)
+        | {figure: "\($at), \(.metric)", verdict, ratio: .ratio.median}]
+      | group_by(.figure)[]
+      | select(length > 1 or .[0].verdict == "regressed")
+      | "slower \(on): \(.[0].figure): \(map(.ratio) | ratios)")
   ' "${results[@]}")
 fi
-[[ -z $slower ]] || printf '%s\n\n' "$slower"
+[[ -z $worse ]] || printf '%s\n\n' "$worse"
 
 tally="$passed of $# passed, $regressed regressed, $(($# - passed - regressed)) without a verdict"
 if ((passed * 2 > $#)); then
-  echo "load gate: PASS${slower:+, BUT SLOWER as listed above} ($tally)"
+  echo "load gate: PASS${worse:+, BUT WORSE as listed above} ($tally)"
 elif ((regressed * 2 > $#)); then
   echo "load gate: REGRESSION ($tally)"
   exit 1

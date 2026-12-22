@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::driver::{self, Path, PhaseResult, Plan};
+use crate::driver::{self, Block, Path, Plan};
 use crate::env::Environment;
 use crate::report::EffectiveConfig;
 use crate::stats::Summary;
@@ -83,10 +83,13 @@ pub struct ShapeComparison {
     /// Requests per path in one round.
     pub requests_per_round: u64,
     pub comparisons: Vec<Comparison>,
+    pub direct_errors: u64,
     pub reference_errors: u64,
     pub candidate_errors: u64,
+    /// The first of them, led by the path it came from.
     pub first_error: Option<String>,
-    /// Every round's distributions, so the ratios can be re-derived.
+    /// Every complete round's distributions, so the ratios can be re-derived.
+    /// Fewer than asked for when a path stopped answering.
     pub rounds: Vec<Round>,
 }
 
@@ -139,12 +142,13 @@ pub struct Round {
     pub candidate: Summary,
 }
 
-/// `VmHWM` of each gateway process: its high-water mark since boot.
+/// `VmHWM` of each gateway process: its high-water mark since boot. `None`
+/// for a process that is gone.
 #[derive(Debug, Serialize)]
 pub struct PeakRss {
-    pub reference_bytes: u64,
-    pub candidate_bytes: u64,
-    pub ratio: f64,
+    pub reference_bytes: Option<u64>,
+    pub candidate_bytes: Option<u64>,
+    pub ratio: Option<f64>,
     pub verdict: Verdict,
 }
 
@@ -187,7 +191,16 @@ pub async fn measure(
         for c in &shape.comparisons {
             eprintln!("  {}", c.line());
         }
+        if let Some(error) = &shape.first_error {
+            eprintln!("  failed requests, first {error}");
+        }
+        let complete = shape.rounds.len() == load.rounds as usize;
         compared.push(shape);
+        // A path that answers nothing is down. The verdict is in, and waiting
+        // out its timeouts on every other shape would cost the job its limit.
+        if !complete {
+            break;
+        }
     }
     Ok(compared)
 }
@@ -206,35 +219,42 @@ async fn compare_shape(paths: &Paths, shape: Shape, load: Load) -> Result<ShapeC
         callers: load.callers,
         requests_per_round: load.requests,
         comparisons: Vec::new(),
+        direct_errors: 0,
         reference_errors: 0,
         candidate_errors: 0,
         first_error: None,
         rounds: Vec::with_capacity(load.rounds as usize),
     };
     for round in 0..load.rounds {
-        let run = |path: &Arc<dyn Path>| driver::run_block(Arc::clone(path), shape, block);
-        let (reference, candidate) = (&paths.reference, &paths.candidate);
-        let direct = [run(&paths.direct).await?, run(&paths.direct).await?];
-        let (reference, candidate) = if round % 2 == 0 {
-            let first = run(reference).await?;
-            let inner = [run(candidate).await?, run(candidate).await?];
-            ([first, run(reference).await?], inner)
-        } else {
-            let first = run(candidate).await?;
-            let inner = [run(reference).await?, run(reference).await?];
-            (inner, [first, run(candidate).await?])
+        // Block `nth` of a round asks the same questions on all three paths,
+        // and no two blocks of a path ask the same ones.
+        let run = |path: &Arc<dyn Path>, nth: u64| {
+            let first = load.warmup + u64::from(round) * load.requests + nth * block.requests;
+            driver::run_block(Arc::clone(path), shape, block, first)
         };
-        comparison.reference_errors += errors(&reference);
-        comparison.candidate_errors += errors(&candidate);
-        for block in reference.iter().chain(&candidate) {
-            if comparison.first_error.is_none() {
-                comparison.first_error.clone_from(&block.first_error);
-            }
-        }
+        let (reference, candidate) = (&paths.reference, &paths.candidate);
+        let direct = [run(&paths.direct, 0).await?, run(&paths.direct, 1).await?];
+        let (reference, candidate) = if round % 2 == 0 {
+            let first = run(reference, 0).await?;
+            let inner = [run(candidate, 0).await?, run(candidate, 1).await?];
+            ([first, run(reference, 1).await?], inner)
+        } else {
+            let first = run(candidate, 0).await?;
+            let inner = [run(reference, 0).await?, run(reference, 1).await?];
+            (inner, [first, run(candidate, 1).await?])
+        };
+        comparison.direct_errors += comparison.count_errors("direct", &direct);
+        comparison.reference_errors += comparison.count_errors("reference", &reference);
+        comparison.candidate_errors += comparison.count_errors("candidate", &candidate);
+        let (Some(direct), Some(reference), Some(candidate)) =
+            (pooled(direct), pooled(reference), pooled(candidate))
+        else {
+            break;
+        };
         comparison.rounds.push(Round {
-            direct: pooled(direct)?,
-            reference: pooled(reference)?,
-            candidate: pooled(candidate)?,
+            direct,
+            reference,
+            candidate,
         });
     }
     let metrics: &[Metric] = if load.callers == 1 {
@@ -244,18 +264,49 @@ async fn compare_shape(paths: &Paths, shape: Shape, load: Load) -> Result<ShapeC
     };
     comparison.comparisons = metrics
         .iter()
-        .map(|&metric| Comparison::of(metric, &comparison.rounds))
+        .map(|&metric| comparison.compare(metric))
         .collect();
     Ok(comparison)
 }
 
-fn errors(blocks: &[PhaseResult]) -> u64 {
-    blocks.iter().map(|block| block.errors).sum()
+impl ShapeComparison {
+    /// The failed requests of one path's blocks; keeps the first of the run.
+    fn count_errors(&mut self, path: &str, blocks: &[Block]) -> u64 {
+        for error in blocks.iter().filter_map(|b| b.first_error.as_deref()) {
+            self.first_error
+                .get_or_insert_with(|| format!("{path}: {error}"));
+        }
+        blocks.iter().map(|block| block.errors).sum()
+    }
+
+    /// Whether both sides of the scale held: the samples that survive a failed
+    /// direct or reference request are a selection, and a ratio against them
+    /// proves nothing in either direction.
+    fn has_baseline(&self) -> bool {
+        self.direct_errors + self.reference_errors == 0
+    }
+
+    fn compare(&self, metric: Metric) -> Comparison {
+        let mut comparison = Comparison::of(metric, &self.rounds);
+        if !self.has_baseline() {
+            comparison.verdict = Verdict::Inconclusive;
+        }
+        comparison
+    }
+
+    /// A failed candidate request is a regression whatever else happened.
+    /// Without a baseline the comparisons are open questions, not verdicts.
+    fn verdict(&self) -> Verdict {
+        if self.candidate_errors > 0 {
+            return Verdict::Regressed;
+        }
+        Verdict::worst(self.comparisons.iter().map(Comparison::counted))
+    }
 }
 
-fn pooled(blocks: [PhaseResult; 2]) -> Result<Summary, String> {
-    let samples = blocks.into_iter().flat_map(|b| b.samples_ms).collect();
-    Summary::from_samples(samples).ok_or_else(|| "a round completed no request".to_string())
+/// `None` when neither block completed a request.
+fn pooled(blocks: [Block; 2]) -> Option<Summary> {
+    Summary::from_samples(blocks.into_iter().flat_map(|b| b.samples_ms).collect())
 }
 
 impl Comparison {
@@ -313,45 +364,28 @@ fn median(mut values: Vec<f64>) -> f64 {
 }
 
 impl PeakRss {
-    pub fn of(pids: Pids) -> Result<Self, String> {
-        let read = |pid: u32| {
-            driver::peak_rss_bytes(pid).ok_or_else(|| format!("cannot read VmHWM of pid {pid}"))
-        };
-        Ok(Self::between(read(pids.reference)?, read(pids.candidate)?))
+    pub fn of(pids: Pids) -> Self {
+        let read = driver::peak_rss_bytes;
+        Self::between(read(pids.reference), read(pids.candidate))
     }
 
-    fn between(reference_bytes: u64, candidate_bytes: u64) -> Self {
-        let ratio = candidate_bytes as f64 / reference_bytes as f64;
+    /// A candidate that did not live to the end of the run is a regression, a
+    /// reference that did not leaves nothing to compare with.
+    fn between(reference_bytes: Option<u64>, candidate_bytes: Option<u64>) -> Self {
+        let ratio = reference_bytes
+            .zip(candidate_bytes)
+            .map(|(reference, candidate)| candidate as f64 / reference as f64);
         PeakRss {
             reference_bytes,
             candidate_bytes,
             ratio,
-            verdict: if ratio > RSS_LIMIT {
-                Verdict::Regressed
-            } else {
-                Verdict::Pass
+            verdict: match ratio {
+                Some(ratio) if ratio <= RSS_LIMIT => Verdict::Pass,
+                None if reference_bytes.is_none() => Verdict::Inconclusive,
+                _ => Verdict::Regressed,
             },
         }
     }
-}
-
-/// A failed candidate request is a regression whatever the latencies say; a
-/// failed reference request leaves nothing to compare with.
-fn shape_verdict(shape: &ShapeComparison) -> Verdict {
-    let errors = if shape.candidate_errors > 0 {
-        Verdict::Regressed
-    } else if shape.reference_errors > 0 {
-        Verdict::Inconclusive
-    } else {
-        Verdict::Pass
-    };
-    Verdict::worst(
-        shape
-            .comparisons
-            .iter()
-            .map(Comparison::counted)
-            .chain([errors]),
-    )
 }
 
 impl PairedReport {
@@ -362,7 +396,12 @@ impl PairedReport {
         shapes: Vec<ShapeComparison>,
         peak_rss: PeakRss,
     ) -> Self {
-        let verdict = Verdict::worst(shapes.iter().map(shape_verdict).chain([peak_rss.verdict]));
+        let verdict = Verdict::worst(
+            shapes
+                .iter()
+                .map(ShapeComparison::verdict)
+                .chain([peak_rss.verdict]),
+        );
         PairedReport {
             environment,
             reference,

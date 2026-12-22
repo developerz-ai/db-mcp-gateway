@@ -14,7 +14,7 @@ result() {
   jq -n --arg verdict "$2" --argjson median "$3" --argjson low "$4" '{
     environment: {cpu_model: "test cpu", git_commit: "aaaaaaaaaa"},
     reference: "bbbbbbbbbb", verdict: $verdict,
-    shapes: [{shape: "point_lookup", callers: 1, reference_errors: 0, candidate_errors: 0,
+    shapes: [{shape: "point_lookup", callers: 1, direct_errors: 0, reference_errors: 0, candidate_errors: 0,
       first_error: null,
       comparisons: [
         {metric: "added_p50", reference_ms: 4, candidate_ms: 6, must_conclude: true, verdict: $verdict,
@@ -30,6 +30,15 @@ result creeping1 pass 1.04 1.02
 result creeping2 pass 1.03 1.01
 result slow1 regressed 1.5 1.4
 result slow2 regressed 1.6 1.5
+# amend NAME FROM FILTER — a result that differs from FROM only as FILTER says.
+amend() { jq "$3" "$tmp/$2.json" > "$tmp/$1.json"; }
+amend memory ok1 '.verdict = "regressed" | .peak_rss.verdict = "regressed" | .peak_rss.ratio = 1.31'
+amend failing ok1 '.verdict = "regressed" | .shapes[0] |= (.candidate_errors = 3 | .first_error = "candidate: refused")'
+amend dead ok1 '.verdict = "regressed" | .shapes[0] |= (.candidate_errors = 200 | .rounds = []
+  | .comparisons[] |= (.reference_ms = null | .candidate_ms = null | .ratio = null | .verdict = "inconclusive"))
+  | .peak_rss |= (.candidate_bytes = null | .ratio = null | .verdict = "regressed")'
+amend no_baseline slow1 '.verdict = "inconclusive" | .shapes[0] |= (.direct_errors = 1
+  | .comparisons[].verdict = "inconclusive")'
 result noisy1 inconclusive 1 0.8
 result noisy2 inconclusive 1 0.7
 
@@ -44,23 +53,38 @@ expect() {
   [[ $(tail -n 1 <<<"$out") == $pattern ]] || fail "$*: said '$(tail -n 1 <<<"$out")'"
 }
 plain='load gate: PASS (*'
-but_slower='load gate: PASS, BUT SLOWER*'
+but_worse='load gate: PASS, BUT WORSE*'
 expect 0 "$plain" ok1 ok2 gone
 expect 0 "$plain" ok1 ok2 creeping1
 expect 0 "$plain" ok1
 expect 1 'load gate: REGRESSION*' slow1 slow2 ok1
 expect 1 'load gate: REGRESSION*' slow1 slow2 gone
 expect 1 'load gate: REGRESSION*' slow1
+expect 1 'load gate: REGRESSION*' dead failing ok1
 expect 1 'load gate: NO VERDICT*' ok1 noisy1 noisy2
 expect 1 'load gate: NO VERDICT*' ok1 slow1 noisy1
+expect 1 'load gate: NO VERDICT*' ok1 no_baseline no_baseline
 expect 1 'load gate: NO VERDICT*' gone gone gone
-# A pass is never plain when a runner saw a regression, or two saw the same
-# figure slower by less than the gate acts on.
-expect 0 "$but_slower" ok1 ok2 slow1
-expect 0 "$but_slower" ok1 creeping1 creeping2
-listed=$(./load_gate.sh "$tmp"/{ok1,creeping1,creeping2}.json)
-grep -qxF 'slower on 2 of 3 runner(s): point_lookup, 1 caller(s), added_p50: 1.04, 1.03x' <<<"$listed" \
-  || fail "the slower figure is not listed: $listed"
+
+# A pass is never plain when a runner saw a regression of any kind, or two saw
+# the same figure slower by less than the gate acts on.
+# names LINE NAME... — a pass over these results that lists exactly LINE.
+names() {
+  local want=$1 listed paths
+  shift
+  expect 0 "$but_worse" "$@"
+  paths=("${@/#/$tmp/}")
+  listed=$(./load_gate.sh "${paths[@]/%/.json}" | grep -E ' on [0-9]+ of [0-9]+ runner')
+  [[ $listed == "$want" ]] || fail "$*: listed '$listed', want '$want'"
+}
+names 'slower on 1 of 3 runner(s): point_lookup, 1 caller(s), added_p50: 1.5x' ok1 ok2 slow1
+names 'slower on 2 of 3 runner(s): point_lookup, 1 caller(s), added_p50: 1.04x, 1.03x' ok1 creeping1 creeping2
+names 'more memory on 1 of 3 runner(s): peak RSS: 1.31x' ok1 ok2 memory
+names 'failed requests on 1 of 3 runner(s): point_lookup, 1 caller(s): 3' ok1 ok2 failing
+names 'failed requests on 1 of 3 runner(s): point_lookup, 1 caller(s): 200
+more memory on 1 of 3 runner(s): peak RSS: process gone' ok1 ok2 dead
+# Without a baseline a ratio is no slowdown, however large.
+expect 0 "$plain" ok1 ok2 no_baseline
 
 # A result without a verdict (an overhead run, a format change) is refused.
 echo '{"environment":{"cpu_model":"x","git_commit":"a"},"reference":"b","shapes":[],"peak_rss":{"reference_bytes":1,"candidate_bytes":1}}' > "$tmp/odd.json"

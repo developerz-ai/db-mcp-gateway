@@ -438,7 +438,7 @@ async fn run_paired(
     let compared = paired::measure(&paths, &shapes, plan, cli.rounds)
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
-    let peak_rss = paired::PeakRss::of(pids).map_err(|e| anyhow::anyhow!(e))?;
+    let peak_rss = paired::PeakRss::of(pids);
     close_baseline(baseline, cli.backend).await?;
 
     let report = paired::PairedReport::new(

@@ -101,14 +101,17 @@ impl RatioEstimate {
 /// bracket the true median with at least 1 - [`ALPHA`] confidence: the median
 /// falls below the k-th smallest only when fewer than k samples do, which is
 /// a Binomial(n, 1/2) tail.
+///
+/// Its terms are kept as logarithms: the first one is `0.5^n`, which is zero
+/// as an `f64` from 1,075 rounds on, and every product of it stays zero.
 fn interval_rank(n: usize) -> usize {
-    let mut term = 0.5_f64.powi(n as i32);
-    let mut tail = term;
+    let mut ln_term = -(n as f64) * std::f64::consts::LN_2;
+    let mut tail = ln_term.exp();
     let mut rank = 0;
     while tail <= ALPHA / 2.0 {
         rank += 1;
-        term *= (n - rank + 1) as f64 / rank as f64;
-        tail += term;
+        ln_term += ((n - rank + 1) as f64 / rank as f64).ln();
+        tail += ln_term.exp();
     }
     rank.max(1)
 }
@@ -177,6 +180,15 @@ mod tests {
         ] {
             assert_eq!(interval_rank(n), rank, "n = {n}");
         }
+    }
+
+    /// Exact ranks, from integer arithmetic.
+    #[test]
+    fn the_interval_is_found_for_any_number_of_rounds() {
+        for (n, rank) in [(1_000, 469), (1_100, 518), (2_000, 956), (5_000, 2_431)] {
+            assert_eq!(interval_rank(n), rank, "n = {n}");
+        }
+        assert_eq!(verdict(&vec![1.0; 2_000]), Verdict::Pass);
     }
 
     #[test]

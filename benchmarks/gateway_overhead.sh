@@ -83,8 +83,6 @@ METRICS_BASE_PORT=9899
 REFERENCE_PORT=8898
 REFERENCE_METRICS_PORT=9898
 REFERENCE_DIR=target/bench-reference
-STATE_DB_REFERENCE=bench_reference
-STATE_DB_CANDIDATE=bench_candidate
 
 # Config declaring a `kind: mysql` query target. Never booted as a working
 # target — it exists so the harness can prove the boot-time rejection.
@@ -233,9 +231,24 @@ queue_heavy_reexec benchmarks/gateway_overhead.sh "${ARGS[@]+"${ARGS[@]}"}"
 queue_lock heavy "benchmarks/gateway_overhead.sh"
 queue_lock db "benchmarks/gateway_overhead.sh"
 
+# Before anything is started or built: a commit that cannot be found should
+# cost a second, not a build. A shallow CI checkout has only its own commit,
+# and a fetched branch or tag gets no local name, only FETCH_HEAD.
+if [[ -n "$REFERENCE" ]]; then
+  if git cat-file -e "$REFERENCE^{commit}" 2>/dev/null; then
+    REFERENCE="$(git rev-parse --verify "$REFERENCE^{commit}")"
+  else
+    git fetch --quiet --depth 1 origin "$REFERENCE"
+    REFERENCE="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+  fi
+fi
+
 STACK_WAS_UP=0
 MONGO_STARTED_BY_US=0
-STATE_DBS_CREATED=0
+# The scratch databases of a paired run. Named here before they are created,
+# so an interrupt at any point still removes them; the names are this run's own
+# (see new_state_db), so nothing else can be called that.
+SCRATCH_DBS=()
 GATEWAY_PIDS=()
 
 state_psql() {
@@ -243,19 +256,29 @@ state_psql() {
     -d "${STATE_DB_NAME:-gateway}" -qAt -v ON_ERROR_STOP=1 "$@"
 }
 
-drop_state_dbs() {
-  state_psql -c "DROP DATABASE IF EXISTS $STATE_DB_REFERENCE WITH (FORCE)" \
-    -c "DROP DATABASE IF EXISTS $STATE_DB_CANDIDATE WITH (FORCE)"
+# new_state_db SIDE — create an empty database for one gateway of a paired run
+# and leave its name in NEW_STATE_DB.
+new_state_db() {
+  NEW_STATE_DB="bench_$1_$(openssl rand -hex 8)"
+  SCRATCH_DBS+=("$NEW_STATE_DB")
+  state_psql -c "CREATE DATABASE $NEW_STATE_DB"
 }
 
 cleanup() {
   local status=$?
-  local pid
+  local pid db
+  # A second Ctrl-C would cut the cleanup short.
+  trap '' INT TERM
   for pid in ${GATEWAY_PIDS[@]+"${GATEWAY_PIDS[@]}"}; do
     if kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
     fi
+  done
+  # Before the stack goes: `bin/dev down` keeps its volumes, databases included.
+  for db in ${SCRATCH_DBS[@]+"${SCRATCH_DBS[@]}"}; do
+    state_psql -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null 2>&1 \
+      || echo "could not drop the scratch database $db in state-db" >&2
   done
   # Only tear down what we brought up. A dev stack that was already running
   # belongs to whoever started it.
@@ -263,9 +286,6 @@ cleanup() {
     echo "-- tearing down the dev stack this run started"
     bin/dev down >/dev/null 2>&1 || true
     exit "$status"
-  fi
-  if [[ "$STATE_DBS_CREATED" -eq 1 ]]; then
-    drop_state_dbs >/dev/null 2>&1 || true
   fi
   if [[ "$MONGO_STARTED_BY_US" -eq 1 ]]; then
     # The stack was already up but the mongo container was not part of it.
@@ -275,7 +295,9 @@ cleanup() {
   fi
   exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if "${COMPOSE[@]}" ps --status running 2>/dev/null | grep -q state-db; then
   STACK_WAS_UP=1
@@ -362,10 +384,6 @@ echo "-- building release gateway + harness"
 cargo build --release --quiet --features bench-harness --bin db-mcp-gateway --bin bench-harness
 
 if [[ -n "$REFERENCE" ]]; then
-  # A shallow CI checkout has only its own commit.
-  git cat-file -e "$REFERENCE^{commit}" 2>/dev/null \
-    || git fetch --quiet --depth 1 origin "$REFERENCE"
-  REFERENCE="$(git rev-parse --verify "$REFERENCE^{commit}")"
   echo "-- building the reference gateway ($REFERENCE)"
   rm -rf "$REFERENCE_DIR/tree"
   mkdir -p "$REFERENCE_DIR/tree"
@@ -374,10 +392,10 @@ if [[ -n "$REFERENCE" ]]; then
   # that commit shipped with.
   (cd "$REFERENCE_DIR/tree" && CARGO_TARGET_DIR=../target \
     cargo build --release --locked --quiet --bin db-mcp-gateway)
-  STATE_DBS_CREATED=1
-  drop_state_dbs
-  state_psql -c "CREATE DATABASE $STATE_DB_REFERENCE" -c "CREATE DATABASE $STATE_DB_CANDIDATE"
-  STATE_DB_URL="$state_db_server/$STATE_DB_CANDIDATE"
+  new_state_db reference
+  REFERENCE_STATE_DB_URL="$state_db_server/$NEW_STATE_DB"
+  new_state_db candidate
+  STATE_DB_URL="$state_db_server/$NEW_STATE_DB"
 fi
 
 GATEWAY_URLS=()
@@ -406,7 +424,7 @@ if [[ -n "$REFERENCE" ]]; then
   echo "-- booting the reference gateway on 127.0.0.1:${REFERENCE_PORT}"
   GATEWAY_BIND="127.0.0.1:${REFERENCE_PORT}" \
   METRICS_BIND="127.0.0.1:${REFERENCE_METRICS_PORT}" \
-  STATE_DB_URL="$state_db_server/$STATE_DB_REFERENCE" \
+  STATE_DB_URL="$REFERENCE_STATE_DB_URL" \
     "$REFERENCE_DIR/target/release/db-mcp-gateway" --config benchmarks/gateway.bench.yaml &
   GATEWAY_PIDS+=($!)
   GATEWAY_PORTS+=("$REFERENCE_PORT")

@@ -235,7 +235,8 @@ rounds averages out.
 **How a run measures.** Both gateways are up at once, each on a throwaway
 state database. Each round measures the direct path, then the two builds in
 mirrored order (`R C C R`, next round `C R R C`), so a host that drifts during
-a round drifts under both. A round yields one ratio per figure.
+a round drifts under both. Every request moves on to the next key, and all three
+paths go through the same ones. A round yields one ratio per figure.
 
 **How it decides** (`harness/verdict.rs`), from the median ratio and its 95%
 sign-test interval:
@@ -246,16 +247,18 @@ sign-test interval:
 | entirely below 1.15, the slowdown it must catch | `pass` |
 | anything else | `inconclusive`: too noisy to rule a 15% slowdown out |
 
-- A failed candidate request, or a peak RSS more than 20% up, is a regression
-  whatever the latencies say.
+- A failed candidate request, a candidate that dies, or a peak RSS more than
+  20% up is a regression whatever the latencies say.
+- A failed direct or reference request leaves that shape `inconclusive`: what is
+  left of the baseline is a selection, and a ratio against it proves nothing.
 - An open question at p95 is reported and does not block: the tail of one
   round is a single request. A proven p95 regression counts.
 - Three runners measure. The gate is green only when two of the three pass.
   `REGRESSION` and `NO VERDICT` are both red and say so: the second means
   measure again, not find the slow commit.
-- A green gate still says `PASS, BUT SLOWER` and names the figure when one
-  runner called a regression, or two measured the same figure as slower by
-  less than the gate acts on.
+- A green gate still says `PASS, BUT WORSE` and names what got worse when one
+  runner called a regression (latency, memory or failed requests), or two
+  measured the same figure as slower by less than the gate acts on.
 
 **What it said about real binaries**, one run each on a shared 8-CPU host at
 load 7 to 12, `e3dccdf` against builds of the same commit that wait or lock
@@ -269,6 +272,11 @@ just before the target call. Added p50 for one caller, candidate/reference:
 | `sleep(5 ms)` (+6.4 to 6.7 ms) | 2.66 | 2.42 | 2.50 | 1.38 | regressed |
 | one global lock around the target call | 1.01 | 1.01 | 1.00 | 1.85 | regressed |
 
+Those runs still asked the same ten questions in every block. With a new key per
+request, at load 13 to 20: the same code gave 0.97 to 1.02 for one caller in four
+runs, three passes and one `inconclusive` (the crowd, 0.94 to 1.15), and
+`sleep(1 ms)` was `regressed` at 1.31 to 1.54.
+
 **How often it is red for nothing.** Resampling the rounds of the six same-code
 runs, with a fixed delay added to every candidate call:
 
@@ -279,7 +287,11 @@ runs, with a fixed delay added to every candidate call:
 | 8% | 93% | 98.7% | 98.8% |
 | 10% | 99.7% | over 99.9% | over 99.9% |
 
-Those are that host's figures. If CI runners turn out noisier, raise `--rounds`
+Those are that host's figures, from the runs with ten questions. The four later
+ones, on a busier host, resample to 0.03% `REGRESSION` and 11% not green for the
+same code, nearly all of it from the one `inconclusive` run; 8% slower is not
+green in over 99.9%. Host load and new keys changed together, so which of them
+costs the 11% is not known. If CI runners turn out that noisy, raise `--rounds`
 or `--queries` before touching a threshold.
 
 **Moving the reference** is a decision, not maintenance: a new
@@ -287,8 +299,9 @@ or `--queries` before touching a threshold.
 one. Do it in the PR that makes an intended performance change, with the
 before and after of a `--reference` run in its description.
 
-`load_gate.test.sh` covers the 2-of-3 decision, the harness's unit tests the
-two loads, the measurement order and the verdict.
+`load_gate.test.sh` covers the 2-of-3 decision, `gateway_overhead.test.sh` which
+commit a `--reference` run builds and which databases it touches, the harness's
+unit tests the two loads, the measurement order and the verdict.
 
 ## Adding a query shape
 
@@ -303,6 +316,8 @@ or the gateway will truncate and the comparison becomes meaningless.
 gateway_overhead.sh    runner: stack up, boot gateway, measure, tear down
 load_gate.sh           weekly CI regression gate over several --reference results
 load_gate.test.sh      its test
+gateway_overhead.test.sh
+                       the runner's --reference mode against stubs
 gateway.bench.yaml     gateway config (dev credentials only) — postgres, postgres write tier, mongo
 gateway.bench.mysql.yaml
                        a `kind: mysql` target, used only to prove the boot-time rejection
