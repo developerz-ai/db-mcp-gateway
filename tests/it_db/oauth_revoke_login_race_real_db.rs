@@ -11,7 +11,6 @@
 
 use std::time::{Duration, Instant};
 
-use db_mcp_gateway::auth::SessionStore;
 use db_mcp_gateway::auth::oauth::{AuthCodes, OAuthBridge, PendingFlows, RefreshTokens};
 use db_mcp_gateway::state::oauth::{delete_refresh_tokens_for_sub, lock_subject};
 use reqwest::{Response, StatusCode};
@@ -195,7 +194,8 @@ impl Login {
     async fn revoke_held_open(&self, pool: &PgPool) -> Transaction<'static, Postgres> {
         let mut revoke = pool.begin().await.expect("begin");
         lock_subject(&mut *revoke, &self.sub).await.expect("lock");
-        SessionStore::revoke_all_for_sub_in(&mut revoke, &self.sub)
+        session_store(pool)
+            .revoke_all_for_sub_in(&mut revoke, &self.sub)
             .await
             .expect("revoke sessions");
         delete_refresh_tokens_for_sub(&mut *revoke, &self.sub)
@@ -424,14 +424,70 @@ async fn an_approval_overtaken_by_a_revoke_releases_no_code() {
     assert!(location.is_none(), "sent to {location:?}");
 }
 
+/// The consent cannot be spent in time: the user is sent back with an error,
+/// and no code nobody knows of is left.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_approval_that_fails_stores_no_code() {
+    let login = Login::start().await;
+    let direct = state_pool().await;
+    let mut held = direct.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM oauth_pending_consents WHERE user_sub = $1 FOR UPDATE")
+        .bind(&login.sub)
+        .execute(&mut *held)
+        .await
+        .expect("hold the consent");
+    let answer = login.approve().await;
+    held.rollback().await.expect("release");
+
+    let (location, left) = (answer.headers().get("location"), login.left().await);
+    login.cleanup().await;
+    let location = location.expect("sent back").to_str().expect("text");
+    assert!(
+        location.contains("error=temporarily_unavailable"),
+        "{location}"
+    );
+    assert_eq!(left, (0, 0, 1, 1), "the code and consent it came with");
+}
+
+/// Both have read their row and wait for the subject lock when it lapses.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_code_or_consent_that_lapses_during_the_wait_is_refused() {
+    let login = Login::start().await;
+    let direct = state_pool().await;
+    let mut lock = direct.begin().await.expect("begin");
+    lock_subject(&mut *lock, &login.sub).await.expect("lock");
+    let redeem = tokio::spawn(login.redeem());
+    let approve = tokio::spawn(login.approve());
+    login.wait_for_queue(&direct, 2).await;
+    for table in ["oauth_auth_codes", "oauth_pending_consents"] {
+        let lapse =
+            format!("UPDATE {table} SET expires_at = clock_timestamp() WHERE user_sub = $1");
+        sqlx::query(sqlx::AssertSqlSafe(lapse))
+            .bind(&login.sub)
+            .execute(&mut *lock)
+            .await
+            .expect("lapse");
+    }
+    lock.commit().await.expect("release");
+    let (redeemed, approved) = (redeem.await.expect("join"), approve.await.expect("join"));
+
+    let (sessions, tokens) = live_grants(&direct, &login.sub).await;
+    login.cleanup().await;
+    assert_eq!(redeemed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!((sessions, tokens), (0, 0));
+    assert_eq!(approved.headers().get("location"), None);
+}
+
 /// No order forced: the revoke starts a little later each round, up to twice
 /// what the other two take here, so that it falls before, into and after them.
+/// The tests above force the orders; how often each comes up is not asserted.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn no_login_outlives_a_revoke_it_raced() {
     let mut login = Login::start().await;
     let mut survivors = Vec::new();
-    let (mut signed_in, mut approved) = (0, 0);
     let mut undisturbed = Duration::ZERO;
     // The first is slower than the rest: it opens the connections.
     for _ in 0..3 {
@@ -445,12 +501,10 @@ async fn no_login_outlives_a_revoke_it_raced() {
     for round in 0..ROUNDS {
         login.next_subject().await;
         let delay = undisturbed * (round as u32 % 40) / 20;
-        let (redeemed, answer, ()) = tokio::join!(login.redeem(), login.approve(), async {
+        tokio::join!(login.redeem(), login.approve(), async {
             tokio::time::sleep(delay).await;
             login.revoke().await;
         });
-        signed_in += usize::from(redeemed.status() == StatusCode::OK);
-        approved += usize::from(answer.headers().contains_key("location"));
         let left = login.left().await;
         if left != (0, 0, 0, 0) {
             survivors.push((round, left));
@@ -458,10 +512,4 @@ async fn no_login_outlives_a_revoke_it_raced() {
         login.cleanup().await;
     }
     assert_eq!(survivors, Vec::new(), "of {ROUNDS} rounds");
-    for came_first in [signed_in, approved] {
-        assert!(
-            (1..ROUNDS).contains(&came_first),
-            "no race: signed in {signed_in} times, approved {approved} times of {ROUNDS}"
-        );
-    }
 }

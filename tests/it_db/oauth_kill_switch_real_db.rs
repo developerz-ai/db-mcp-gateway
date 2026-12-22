@@ -6,7 +6,6 @@
 //! `#[serial_test::parallel(world)]`: every test touches only rows of its own
 //! uniquely-named subjects.
 
-use db_mcp_gateway::auth::SessionStore;
 use db_mcp_gateway::auth::oauth::{AuthCodes, OAuthBridge, PendingFlows, RefreshTokens};
 use sqlx::{Executor, PgPool};
 use uuid::Uuid;
@@ -14,7 +13,7 @@ use uuid::Uuid;
 use crate::common::env::state_pool;
 use crate::oauth_revoke_race_real_db::{
     CHAIN_TTL, InFlightRotation, chains_of, cleanup_sub, identity, live_grants, mint_chain,
-    session_store,
+    session_store, strict_pool,
 };
 
 const CLIENT: &str = "mcp-kill-switch";
@@ -102,12 +101,14 @@ async fn logout_ends_the_logins_the_subject_has_under_way() {
 #[serial_test::parallel(world)]
 async fn an_admin_revoke_ends_them_only_once_it_commits() {
     let pool = state_pool().await;
-    let logins = start_logins(&pool).await;
+    let (logins, sessions) = (start_logins(&pool).await, session_store(&pool));
 
     let mut rolled_back = pool.begin().await.expect("begin");
-    SessionStore::revoke_all_for_sub_in(&mut rolled_back, &logins.sub)
+    let (_, ended) = sessions
+        .revoke_all_for_sub_in(&mut rolled_back, &logins.sub)
         .await
         .expect("revoke");
+    assert_eq!(ended, 2);
     rolled_back.rollback().await.expect("rollback");
     let held: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM oauth_auth_codes WHERE user_sub = $1) \
@@ -119,29 +120,42 @@ async fn an_admin_revoke_ends_them_only_once_it_commits() {
     .expect("count");
     assert_eq!(held, 2);
 
+    // A code that has lapsed is no login any more, though the GC has yet to
+    // come by.
+    sqlx::query("UPDATE oauth_auth_codes SET expires_at = now() WHERE user_sub = $1")
+        .bind(&logins.sub)
+        .execute(&pool)
+        .await
+        .expect("lapse");
     let mut committed = pool.begin().await.expect("begin");
-    SessionStore::revoke_all_for_sub_in(&mut committed, &logins.sub)
+    let (_, ended) = sessions
+        .revoke_all_for_sub_in(&mut committed, &logins.sub)
         .await
         .expect("revoke");
+    assert_eq!(ended, 1);
     committed.commit().await.expect("commit");
     assert_eq!(finish_logins(&pool, &logins).await, (false, false));
 }
 
-/// What the quickstart has an operator run who has no admin API.
+/// What the quickstart has an operator run who has no admin API, as `psql`
+/// sends it: a literal for each `:'sub'`.
 fn documented_revoke(sub: &str) -> String {
     let (_, section) = QUICKSTART
         .split_once("### Revoke sessions without the admin API\n")
         .expect("section in quickstart.md");
     let (_, sql) = section.split_once("```sql\n").expect("sql fence");
     let (sql, _) = sql.split_once("```").expect("closing fence");
-    sql.replace("<sub>", sub)
+    let (_, sql) = sql
+        .split_once("\\set sub '<user_sub>'\n")
+        .expect("variable");
+    sql.replace(":'sub'", &format!("'{sub}'"))
 }
 
 /// Run while a refresh has written its new pair and not committed.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn the_documented_statements_end_all_the_admin_api_would() {
-    let pool = state_pool().await;
+    let pool = strict_pool().await;
     let logins = start_logins(&pool).await;
     let first = mint_chain(&pool, &logins.sub).await;
     let chains = chains_of(&pool, &logins.sub).await;

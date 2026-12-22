@@ -3,13 +3,17 @@
 //! Nothing after that is repeated: a lost answer to a write does not say
 //! whether it was made.
 
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, SqlStr, Transaction};
 
 use super::{connection, lock_subject};
 
+/// Whatever the server's default is: what a transaction does after a wait for
+/// a lock has to see what the lock's last holder committed.
+const BEGIN: SqlStr = SqlStr::from_static("BEGIN ISOLATION LEVEL READ COMMITTED");
+
 /// A transaction that is open on the server.
 pub(crate) async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
-    Transaction::begin(connection(pool).await?, None).await
+    Transaction::begin(connection(pool).await?, Some(BEGIN)).await
 }
 
 /// [`begin`] for whatever writes or revokes a row of `user_sub`, which holds

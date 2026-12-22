@@ -190,10 +190,11 @@ async fn ping_state_db(pool: &PgPool) -> Result<(), sqlx::Error> {
     if pool.size() >= pool.options().get_max_connections() {
         match pool.connect_options().connect().await {
             Ok(mut own) => return crate::state::ping(&mut own).await,
-            // No room for one more. The server is up, but the pool may be
-            // refused just the same: only a connection it has tells, and a
-            // pool that serves queries has one free again in moments.
-            Err(sqlx::Error::Database(full)) if full.code().as_deref() == Some("53300") => {}
+            // No room for one more, or a login no longer good. The server, or
+            // a pooler, is up, but the pool may be refused just the same: only
+            // a connection it has tells, and a pool that serves queries has
+            // one free again in moments.
+            Err(sqlx::Error::Database(_)) => {}
             Err(err) => return Err(err),
         }
     }

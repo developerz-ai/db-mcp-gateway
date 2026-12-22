@@ -15,7 +15,6 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::audit::permissions::{PermissionsAuditAction, PermissionsAuditTargetType};
-use crate::auth::SessionStore;
 use crate::state::oauth::{delete_refresh_tokens_for_sub, lock_subject};
 use crate::state::permissions::pg::users;
 
@@ -56,7 +55,9 @@ pub async fn revoke_sessions(
     lock_subject(&mut **atx.tx(), &user.user_sub)
         .await
         .map_err(|err| internal("lock_subject", err, rid))?;
-    let (revoked, logins) = SessionStore::revoke_all_for_sub_in(atx.tx(), &user.user_sub)
+    let (revoked, logins) = state
+        .sessions
+        .revoke_all_for_sub_in(atx.tx(), &user.user_sub)
         .await
         .map_err(|err| internal("revoke_sessions", err, rid))?;
     let refresh = delete_refresh_tokens_for_sub(&mut **atx.tx(), &user.user_sub)

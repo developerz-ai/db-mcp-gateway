@@ -124,7 +124,9 @@ async fn a_warm_audit_write_costs_one_round_trip() {
     delete_audit_calls(&state_pool().await, &user).await;
 }
 
-/// A read asks its connection first, and that is all it costs more.
+/// A read asks its connection first, and that is all its caller waits for. Two
+/// more follow the answer, before another call can have the connection: the
+/// pool's check, which has a time limit, and the driver's, which has none.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_warm_read_costs_two_round_trips() {
@@ -132,16 +134,18 @@ async fn a_warm_read_costs_two_round_trips() {
     let pool = state::connect(&proxy.url(&state_db_url()), ONE)
         .await
         .expect("connects through the proxy");
-    let mut cost = 0;
+    let mut cost = (0, 0);
+    returned(&pool).await;
     // The first one prepares the statement.
     for _ in 0..2 {
-        returned(&pool).await;
         let before = proxy.round_trips();
         let session = state::sessions::fetch(&pool, Uuid::new_v4()).await;
-        cost = proxy.round_trips() - before;
+        let answered = proxy.round_trips() - before;
+        returned(&pool).await;
+        cost = (answered, proxy.round_trips() - before);
         assert!(matches!(session, Ok(None)), "{session:?}");
     }
-    assert_eq!(cost, 2);
+    assert_eq!(cost, (2, 4), "until answered, until returned");
 }
 
 /// The work is done when its completion row is written: a stall that outlasts

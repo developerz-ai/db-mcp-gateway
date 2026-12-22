@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::audit_state_support::{Fault, ScratchDatabase, SessionPooler, StallProxy};
 use crate::permissions_listener_liveness_real_db::{capture_logs, eventually};
 use db_mcp_gateway::state;
+use sqlx::migrate::Migrate;
 use sqlx::{Connection, Executor, PgConnection, PgPool};
 use tokio::time::timeout;
 
@@ -182,33 +183,67 @@ async fn a_migration_comes_back_for_a_lock_it_did_not_get() {
     assert!(applied, "the index is there again");
 }
 
-/// A connection that breaks while boot takes its turn, or migrates, costs a
-/// second and another try, not the boot.
+/// A connection that breaks while boot takes its turn, or migrates, or loses an
+/// answer and stays open, costs seconds and another try, not the boot.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_turn_whose_connection_is_lost_is_taken_again() {
-    let (scratch, proxy) = (ScratchDatabase::create().await, StallProxy::start().await);
-    for sent in ["CREATE TABLE sessions", "state_db_migrations"] {
-        proxy.when_sent(sent, Fault::LoseAnswer);
-        let booted = state::connect(&proxy.url(&scratch.url), TWO).await;
+    let proxy = StallProxy::start().await;
+    for (sent, fault) in [
+        ("CREATE TABLE sessions", Fault::LoseAnswer),
+        ("pg_advisory_xact_lock", Fault::LoseAnswer),
+        ("CREATE TABLE sessions", Fault::GoSilent),
+    ] {
+        let scratch = ScratchDatabase::create().await;
+        proxy.when_sent(sent, fault);
+        let booted = timeout(BOOTS_WITHIN, state::connect(&proxy.url(&scratch.url), TWO)).await;
         assert!(proxy.fault_met(), "{sent}");
-        booted.expect("boots").close().await;
+        booted.expect("in time").expect("boots").close().await;
+        scratch.drop_database().await;
     }
+}
+
+/// Another replica can have the turn as soon as this one has lost it, so the
+/// migration under way does not go on without it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_migration_ends_with_its_turn() {
+    let (scratch, proxy) = (ScratchDatabase::create().await, StallProxy::start().await);
+    let pool = state::connect(&scratch.url, TWO).await.expect("migrates");
+    undo_0027(&pool).await;
+    let (logs, _guard) = capture_logs();
+    let mut writer = PgConnection::connect(&scratch.url).await.unwrap();
+    let mut held = writer.begin().await.unwrap();
+    held.execute("LOCK TABLE audit_calls IN ROW EXCLUSIVE MODE")
+        .await
+        .unwrap();
+
+    // What the turn asks while the migration waits for the table.
+    proxy.when_sent("pg_stat_activity", Fault::LoseAnswer);
+    let release = async {
+        eventually("the try is over with the turn", || async {
+            logs.contains("trying again error_class=io/UnexpectedEof")
+        })
+        .await;
+        held.rollback().await.unwrap();
+    };
+    let url = proxy.url(&scratch.url);
+    let (booted, ()) = tokio::join!(state::connect(&url, TWO), release);
+    booted.expect("boots").close().await;
+    pool.close().await;
     scratch.drop_database().await;
 }
 
-/// The name leads to a standby by the time boot takes its turn. The lock of
-/// that server keeps out nobody who migrates the primary: boot waits.
+/// Boot waits while a release that lets the driver lock migrates, or `sqlx
+/// migrate run`. Then the name leads to a standby. The lock of that server keeps
+/// out nobody who migrates the primary: boot waits on.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_turn_is_not_taken_on_a_standby() {
     let mut scratch = ScratchDatabase::create().await;
     let (logs, _guard) = capture_logs();
     let mut other = PgConnection::connect(&scratch.url).await.unwrap();
-    let mut turn = other.begin().await.unwrap();
-    turn.execute("SELECT pg_advisory_xact_lock(hashtextextended('state_db_migrations', 0))")
-        .await
-        .unwrap();
+    other.lock().await.unwrap();
 
     let url = scratch.url.clone();
     let mut boot = Box::pin(state::connect(&url, TWO));
@@ -218,7 +253,7 @@ async fn a_turn_is_not_taken_on_a_standby() {
         })
         .await;
         scratch.set_read_only(true).await;
-        turn.rollback().await.unwrap();
+        other.unlock().await.unwrap();
         eventually("boot finds a standby", || async {
             logs.contains("trying again error_class=io/ReadOnlyFilesystem")
         })

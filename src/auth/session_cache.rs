@@ -235,6 +235,15 @@ impl SessionCache {
         }
     }
 
+    /// A revoke of everything `user_sub` has is under way. The state DB names
+    /// only what it revokes now, not what another replica revoked before it
+    /// and this one still has cached. Forgetting costs a read at most.
+    pub async fn forget_subject(&self, user_sub: &str) {
+        self.inner.write().await.retain(|_, entry| {
+            !matches!(entry, Entry::Live { identity, .. } if identity.user_sub == user_sub)
+        });
+    }
+
     /// Drop stale live entries, lapsed tombstones and the flights of lookups
     /// that were dropped before they could end them. Called by the GC task.
     pub async fn sweep(&self) {

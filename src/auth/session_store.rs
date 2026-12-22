@@ -35,7 +35,7 @@ const GC_GRACE: ChronoDuration = ChronoDuration::hours(1);
 #[derive(Clone)]
 pub struct SessionStore {
     pool: PgPool,
-    cache: Arc<SessionCache>,
+    pub(super) cache: Arc<SessionCache>,
 }
 
 impl std::fmt::Debug for SessionStore {
@@ -211,12 +211,11 @@ impl SessionStore {
         Ok(sessions::revoke(conn, Uuid::from(id)).await? > 0)
     }
 
-    /// Revoke every live session of `user_sub` (logout everywhere). Returns how
-    /// many were revoked.
+    /// Logout everywhere: revoke every live session of `user_sub`, and count them.
     pub async fn revoke_all_for_sub(&self, user_sub: &str) -> Result<usize, AuthError> {
         bounded(async {
             let mut tx = begin_for(&self.pool, user_sub).await?;
-            let (ids, _) = Self::revoke_all_for_sub_in(&mut tx, user_sub).await?;
+            let (ids, _) = self.revoke_all_for_sub_in(&mut tx, user_sub).await?;
             self.commit_revoke(tx, &ids).await?;
             Ok(ids.len())
         })
@@ -224,13 +223,14 @@ impl SessionStore {
     }
 
     /// Revoke every live session of `user_sub` inside the caller's transaction,
-    /// and drop the logins it has under way, counted in the second value: an
-    /// unredeemed code or unanswered consent already carries a verified identity,
-    /// and would start a new session after the revoke without another IdP login.
+    /// and drop the logins it has under way, counted in the second value: they
+    /// hold a verified identity, and need no other IdP login for a new session.
     pub async fn revoke_all_for_sub_in(
+        &self,
         conn: &mut PgConnection,
         user_sub: &str,
     ) -> Result<(Vec<SessionId>, i64), AuthError> {
+        self.cache.forget_subject(user_sub).await;
         let logins = delete_logins_in_progress(&mut *conn, user_sub).await?;
         let ids = sessions::revoke_all_for_sub(conn, user_sub).await?;
         Ok((ids.into_iter().map(SessionId::from).collect(), logins))

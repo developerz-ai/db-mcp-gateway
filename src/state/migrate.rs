@@ -13,7 +13,7 @@ use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::{Connection, Executor, MySqlPool, PgConnection, PgPool};
 use tokio::time::Instant;
 
-use super::stall::{is_transient, read, within};
+use super::stall::{gave_up, is_transient, read, within};
 use super::{ACQUIRE_TIMEOUT, connect_error_class, ping};
 
 const NEWEST_APPLIED_SQL: &str = "SELECT max(version) FROM _sqlx_migrations";
@@ -25,19 +25,26 @@ const NEWEST_APPLIED_SQL: &str = "SELECT max(version) FROM _sqlx_migrations";
 /// insert of the release still running queues behind the `ALTER TABLE`.
 const MIGRATION_SESSION_SQL: &str = "SET statement_timeout = 0; SET lock_timeout = '3s'";
 
-/// One replica migrates at a time, under a lock of its own and not the
-/// driver's, which belongs to the session: a pooler in front of the state DB
-/// may keep the server's session when its client goes, and pgcat hands it on
-/// with the lock. A boot that failed there, or was killed, would lock every
-/// later one out. Letting go of all of a session's locks is no cure: a killed
-/// process does not come to it, and they need not all be the gateway's. A
-/// transaction ends with its client, whoever is in between.
+/// One replica migrates at a time, under the driver's lock, which earlier
+/// releases and `sqlx migrate run` go by too. But not as the driver takes it,
+/// for the session: a pooler in front of the state DB may keep the server's
+/// session when its client goes, and pgcat hands it on with the lock. A boot
+/// that failed there, or was killed, would lock every later one out. Letting go
+/// of all of a session's locks is no cure: a killed process does not come to
+/// it, and they need not all be the gateway's. A transaction ends with its
+/// client, whoever is in between.
 ///
-/// It is open for as long as the migrations take, and says nothing meanwhile.
+/// It is open for as long as the migrations take. [`until_lost`] asks there
+/// every few seconds: one the server has not heard from for 30 s has no client.
 const TURN_SQL: &str = "BEGIN; SET LOCAL lock_timeout = '3s'; SET LOCAL statement_timeout = 0; \
-     SET LOCAL idle_in_transaction_session_timeout = 0";
-const TAKE_TURN_SQL: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('state_db_migrations', 0))";
+     SET LOCAL idle_in_transaction_session_timeout = '30s'";
+const TAKE_TURN_SQL: &str = "SELECT pg_advisory_xact_lock($1)";
+
+/// How often [`until_lost`] looks, and what it asks: whether the session that
+/// migrates is there, and has not been without work for 10 s.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+const AT_WORK_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND \
+     (state LIKE 'idle%' AND state_change < clock_timestamp() - interval '10 s') IS NOT TRUE)";
 
 /// How long boot keeps coming back for a lock it did not get, the turn itself
 /// (another replica is migrating) included, or after a connection it did not
@@ -83,21 +90,70 @@ async fn migrate_in_turn(pool: &PgPool, migrator: &Migrator) -> Result<(), Migra
     };
     let mut own = within(ACQUIRE_TIMEOUT, connect).await?;
     let mut turn = within(ACQUIRE_TIMEOUT, own.begin_with(TURN_SQL)).await?;
-    let take = sqlx::query(TAKE_TURN_SQL).execute(&mut *turn);
+    let take = async {
+        let database = sqlx::query_scalar("SELECT current_database()");
+        let database: String = database.fetch_one(&mut *turn).await?;
+        let take = sqlx::query(TAKE_TURN_SQL).bind(driver_lock_id(&database));
+        take.execute(&mut *turn).await
+    };
     within(ACQUIRE_TIMEOUT, take).await?;
-    run_on_own_connection(pool, migrator).await?;
+    run_on_own_connection(pool, migrator, &mut turn).await?;
     // Migrated, whatever becomes of the lock: it ends with the connection.
     let _ = within(ACQUIRE_TIMEOUT, turn.rollback()).await;
     Ok(())
 }
 
+/// The key of the driver's own lock: `generate_lock_id` in `sqlx-postgres`,
+/// from the CRC-32 of the database's name.
+fn driver_lock_id(database: &str) -> i64 {
+    let crc = database.bytes().fold(u32::MAX, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ if crc & 1 == 1 { 0xEDB8_8320 } else { 0 }
+        })
+    });
+    0x3d32_ad9e * i64::from(!crc)
+}
+
 /// Migrate on a connection that never goes back to the pool: its settings are
-/// not a request's.
-async fn run_on_own_connection(pool: &PgPool, migrator: &Migrator) -> Result<(), MigrateError> {
+/// not a request's. The migration under way is rolled back when the `turn` is
+/// lost.
+async fn run_on_own_connection(
+    pool: &PgPool,
+    migrator: &Migrator,
+    turn: &mut PgConnection,
+) -> Result<(), MigrateError> {
     let mut conn = pool.acquire().await?;
     conn.close_on_drop();
-    conn.execute(MIGRATION_SESSION_SQL).await?;
-    migrator.run(&mut *conn).await
+    let set_up = async {
+        conn.execute(MIGRATION_SESSION_SQL).await?;
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()");
+        pid.fetch_one(&mut *conn).await
+    };
+    let worker = within(ACQUIRE_TIMEOUT, set_up).await?;
+    tokio::select! {
+        migrated = migrator.run(&mut *conn) => migrated,
+        lost = until_lost(turn, worker) => Err(lost.into()),
+    }
+}
+
+/// Ends once the turn is lost, or the session `worker` that migrates: it is
+/// gone, or has long been done with a statement whose answer never came. A
+/// migration may take hours, so nothing else would tell.
+async fn until_lost(turn: &mut PgConnection, worker: i32) -> sqlx::Error {
+    loop {
+        tokio::time::sleep(LOOK_EVERY).await;
+        let look = async {
+            // A transaction sees the sessions as they were at its first look.
+            turn.execute("SELECT pg_stat_clear_snapshot()").await?;
+            let at_work = sqlx::query_scalar(AT_WORK_SQL).bind(worker);
+            at_work.fetch_one(&mut *turn).await
+        };
+        match within(ACQUIRE_TIMEOUT, look).await {
+            Ok(true) => {}
+            Ok(false) => return gave_up(),
+            Err(err) => return err,
+        }
+    }
 }
 
 /// Why a try failed, if waiting may cure it. The turn is over then, and a

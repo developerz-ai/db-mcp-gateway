@@ -19,7 +19,7 @@ use crate::pg_error;
 
 /// A read a request waits on: the wait for a pooled connection (5 s) and the
 /// request pool's statement ceiling (10 s).
-pub(crate) const READ_DEADLINE: Duration = Duration::from_secs(15);
+const READ_DEADLINE: Duration = Duration::from_secs(15);
 
 /// One try at an audit insert, or at reading back the row it wrote, once it
 /// has its connection. A healthy one takes milliseconds.

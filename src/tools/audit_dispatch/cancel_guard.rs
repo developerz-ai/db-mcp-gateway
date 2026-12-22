@@ -1,10 +1,12 @@
 //! Drop-fired fallback audit write: the reason no dispatch — cancelled
 //! mid-work or failed mid-audit — ends without an attempted audit row.
 
+use std::time::Duration;
+
 use metrics::counter;
 use sqlx::PgPool;
 
-use crate::audit::drain::DetachedTasks;
+use crate::audit::drain::{DRAIN_TIMEOUT, DetachedTasks};
 use crate::audit::intent::{ACCESS_NOT_KNOWN, WRITE_MAY_HAVE_COMMITTED};
 use crate::audit::stream::StreamSinks;
 use crate::audit::{self, AuditRow, OutcomeCode};
@@ -15,6 +17,10 @@ use super::metric_names::{ACCESS_UNKNOWN, AUDIT_FALLBACK_FAILURES, CallLabels};
 use super::{Outcome, WriteState};
 
 const DISCONNECTED: &str = "client disconnected before completion";
+
+/// What a fallback may spend on asking for the call's access: at shutdown the
+/// other half of the drain is for its row.
+const ACCESS_LOOKUP: Duration = Duration::from_secs(DRAIN_TIMEOUT.as_secs() / 2);
 
 /// Drop-fired guard that writes the dispatch's audit row if the dispatch
 /// future is dropped before `disarm()` is called.
@@ -165,7 +171,8 @@ pub(super) fn write_note(write: Option<WriteState>, said: &str) -> Option<&'stat
 /// A dispatch dropped mid-work may have been dropped mid-commit. The work
 /// that knew its access is gone, so ask the intent it committed.
 async fn note_write_access(pool: &PgPool, row: &mut AuditRow) {
-    let Some(note) = access_note(pool, &row.request_id).await else {
+    let asked = tokio::time::timeout(ACCESS_LOOKUP, access_note(pool, &row.request_id)).await;
+    let Some(note) = asked.unwrap_or(Some(ACCESS_NOT_KNOWN)) else {
         return;
     };
     let message = row.error_message.as_deref().unwrap_or(DISCONNECTED);

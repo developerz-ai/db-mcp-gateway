@@ -209,6 +209,24 @@ async fn an_access_that_could_not_be_read_is_not_passed_over() {
     );
 }
 
+/// A state DB that takes connections and says nothing. At shutdown the row that
+/// this is about has yet to be written in the time the lookup leaves.
+#[tokio::test]
+async fn an_access_that_takes_too_long_is_not_waited_for() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let pool = PgPool::connect_lazy(&format!("postgres://unused@127.0.0.1:{port}/unused"));
+    let mut row = row();
+    let asking = async { note_write_access(&pool.expect("lazy pool"), &mut row).await };
+    tokio::time::timeout(ACCESS_LOOKUP + Duration::from_secs(3), asking)
+        .await
+        .expect("the lookup gives up by itself");
+    assert!(
+        row.error_message
+            .is_some_and(|said| said.contains(ACCESS_NOT_KNOWN))
+    );
+}
+
 /// A failed fallback write holds `audit_failure_recent{kind="fallback"}`.
 /// Nothing else in this binary marks it.
 #[tokio::test]

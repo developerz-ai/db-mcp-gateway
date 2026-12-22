@@ -47,12 +47,11 @@ fn effective_ttl_days(ttl: u32) -> u32 {
     ttl.max(1)
 }
 
-/// Tables in prune order. Every expired intent goes before any completion:
-/// one cutoff for both keeps "intent survives ⇒ its completion survives" (a
-/// completion is never older than its intent), so the reaper never sees a
-/// kept intent whose completion was pruned and records a call that finished
-/// as `abandoned`. Revoked grants go before the users and databases they
-/// reference, so a parent's FK children are gone by the time it is reached.
+/// Tables in prune order. Every expired intent goes before any completion: a
+/// completion is kept while its intent is there, so that the reaper never
+/// records a call that finished as `abandoned`, and this way both go in one
+/// run. Revoked grants go before the users and databases they reference, so a
+/// parent's FK children are gone by the time it is reached.
 const PRUNE_ORDER: [RetentionTable; 6] = [
     RetentionTable::Intents,
     RetentionTable::Calls,

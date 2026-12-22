@@ -94,9 +94,13 @@ async fn racing_code_inserts_fill_the_last_slot_once() {
         let pool = pool.clone();
         let row = code(hash, sub, &groups);
         async move {
-            db::insert_auth_code_capped(&pool, &row, chrono::Duration::seconds(60), cap)
-                .await
-                .expect("insert runs")
+            let mut tx = pool.begin().await.expect("begin");
+            let admitted =
+                db::insert_auth_code_capped(&mut tx, &row, chrono::Duration::seconds(60), cap)
+                    .await
+                    .expect("insert runs");
+            tx.commit().await.expect("commit");
+            admitted
         }
     }))
     .await;

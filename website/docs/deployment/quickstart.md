@@ -537,19 +537,20 @@ Point them at [../usage/first-query.md](../usage/first-query.md) — 5-minute ha
 
 ### Revoke sessions without the admin API
 
-In the state DB, with the user's `user_sub` for `<sub>`:
+With `psql` in the state DB. Write a quote or a backslash in the `user_sub` twice (`O''Connor`):
 
 ```sql
-begin;
-select pg_advisory_xact_lock(hashtextextended('oauth_subject:' || '<sub>', 0));
-update sessions set revoked_at = now() where user_sub = '<sub>' and revoked_at is null;
-delete from oauth_refresh_tokens where user_sub = '<sub>';
-delete from oauth_pending_consents where user_sub = '<sub>';
-delete from oauth_auth_codes where user_sub = '<sub>';
+\set sub '<user_sub>'
+begin isolation level read committed;
+select pg_advisory_xact_lock(hashtextextended('oauth_subject:' || :'sub', 0));
+update sessions set revoked_at = now() where user_sub = :'sub' and revoked_at is null;
+delete from oauth_refresh_tokens where user_sub = :'sub';
+delete from oauth_pending_consents where user_sub = :'sub';
+delete from oauth_auth_codes where user_sub = :'sub';
 commit;
 ```
 
-The lock comes first: it waits for a login or refresh of that user that is being stored, whose new session the statements after it would otherwise not see. The last two tables hold logins in progress, which would sign the user in again.
+The lock comes first: it waits for a login or refresh of that user that is being stored, whose new session the statements after it would otherwise not see. At a stricter isolation level they would not see it even so. The last two tables hold logins in progress, which would sign the user in again.
 
 ## Production hardening checklist
 

@@ -448,15 +448,14 @@ async fn a_session_read_ends_when_the_state_db_falls_silent() {
     assert!(session.is_err(), "{session:?}");
 }
 
-/// The export reads in a task of its own, which no request timeout ends.
+/// The export reads in a task of its own, which no request timeout ends. A
+/// connection that only breaks does not interrupt it.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn an_audit_export_ends_when_the_state_db_falls_silent() {
     let proxy = StallProxy::start().await;
     let h = crate::admin_o10_support::O10::spawn_with(just_used(&proxy).await).await;
-    // Only the export's own query names its page this way.
-    proxy.when_sent("framed AS (SELECT", Fault::GoSilent);
-    let export = async {
+    let export = async || {
         reqwest::Client::new()
             .get(format!("{}/admin/v1/audit/calls?limit=1", h.url))
             .bearer_auth(&h.admin)
@@ -467,11 +466,17 @@ async fn an_audit_export_ends_when_the_state_db_falls_silent() {
             .await
             .expect("the body ends")
     };
-    let body = timeout(READ_ENDS_BY, export)
-        .await
-        .expect("the export gives up by itself");
-    assert!(body.contains("audit stream interrupted"), "{body}");
-    assert_eq!(h.admin_reads("admin.audit_calls").await, 1, "audited");
+    for (fault, interrupted) in [(Fault::GoSilent, true), (Fault::LoseAnswer, false)] {
+        // Only the export's own query names its page this way.
+        proxy.when_sent("framed AS (SELECT", fault);
+        let body = timeout(READ_ENDS_BY, export())
+            .await
+            .expect("the export gives up by itself");
+        assert!(proxy.fault_met());
+        let said_so = body.contains("audit stream interrupted");
+        assert_eq!(said_so, interrupted, "{body}");
+    }
+    assert_eq!(h.admin_reads("admin.audit_calls").await, 2, "audited");
     h.cleanup().await;
 }
 
