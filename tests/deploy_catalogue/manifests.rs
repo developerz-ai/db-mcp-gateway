@@ -80,6 +80,22 @@ fn assert_probes(container: &Value, scheme: &str, at: &str) {
     );
 }
 
+/// Docker kills after 10 s unless told otherwise: calls and the audit rows of
+/// their outcomes would be lost.
+#[test]
+fn compose_gives_the_gateway_time_to_shut_down() {
+    let guide = read("website/docs/deployment/quickstart.md");
+    let after = guide.split_once("```yaml\n# docker-compose.yml\n");
+    let (guide, _) = after.unwrap().1.split_once("\n```").unwrap();
+    let example = read("examples/docker-compose.yml");
+    for (at, text) in [("quickstart", guide), ("example", &example)] {
+        let compose: Value = serde_saphyr::from_str(text).unwrap();
+        let grace = compose["services"]["gateway"]["stop_grace_period"].as_str();
+        let seconds = grace.and_then(|grace| grace.strip_suffix('s')?.parse::<u64>().ok());
+        assert!(seconds >= Some(SHUTDOWN_DRAIN_SECONDS), "{at}: {grace:?}");
+    }
+}
+
 /// The chart rendered with `values` (a file of its `ci/`) and `set`, one
 /// manifest each; `None` without docker. The image is the one
 /// `bin/check-deploy` pins.

@@ -117,7 +117,8 @@ impl Patience {
 
     async fn slot(&mut self, caller: Option<&str>) -> Result<share::Place, TurnError> {
         let asked = Instant::now();
-        let place = timeout(self.for_slot, share::take(caller)).await;
+        let limit = self.for_slot.min(self.left());
+        let place = timeout(limit, share::take(caller)).await;
         self.for_slot = self.for_slot.saturating_sub(asked.elapsed());
         place.map_err(|_| TurnError::NoSlot)
     }
@@ -180,38 +181,57 @@ pub async fn take_turn(
     fence: &Fence,
     patience: &mut Patience,
 ) -> Result<Result<FenceTurn, Stale>, TurnError> {
-    let mut lost_one = false;
+    let (mut key_busy, mut lost_one) = (false, false);
     loop {
-        let place = patience.slot(caller).await?;
-        let limit = TRY_DEADLINE.min(patience.left());
-        // A transaction that is not kept is dropped, never waited for: what
-        // the call has learned stands, whatever becomes of its `ROLLBACK`.
-        match within(limit, ask(pool, scope, fence)).await {
-            Ok((tx, Some(recorded))) if recorded <= fence.epoch => {
-                return Ok(Ok(FenceTurn {
-                    tx,
-                    _place: place,
-                    send_by: patience.send_by,
-                }));
+        match try_turn(pool, caller, scope, fence, patience).await {
+            Ok(Some(answer)) => return Ok(answer),
+            Ok(None) => {
+                key_busy = true;
+                if patience.left() < TURN_POLL {
+                    return Err(TurnError::KeyBusy);
+                }
+                tokio::time::sleep(TURN_POLL).await;
             }
-            Ok((_, Some(recorded))) => return Ok(Err(Stale { recorded })),
-            Ok((_, None)) => {}
-            Err(err) if is_lock_not_available(&err) => {}
+            // The end of the call's patience cut this try short, nothing that
+            // happened to the state DB or the pool.
+            Err(_) if key_busy && patience.left().is_zero() => return Err(TurnError::KeyBusy),
             // After a restart or a failover the pool may hold only broken
             // connections. Nothing is committed yet, so asking again is safe.
-            Err(err) if is_connection_lost(&err) && !lost_one => {
+            Err(TurnError::State(err)) if is_connection_lost(&err) && !lost_one => {
                 close_idle(pool);
                 lost_one = true;
-                continue;
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         }
-        drop(place);
-        if patience.left() < TURN_POLL {
-            return Err(TurnError::KeyBusy);
-        }
-        tokio::time::sleep(TURN_POLL).await;
     }
+}
+
+/// One try at [`take_turn`]; `None` while another call holds the key. A
+/// transaction that is not kept is dropped, never waited for: what the call
+/// has learned stands, whatever becomes of its `ROLLBACK`.
+async fn try_turn(
+    pool: &PgPool,
+    caller: Option<&str>,
+    scope: FenceScope<'_>,
+    fence: &Fence,
+    patience: &mut Patience,
+) -> Result<Option<Result<FenceTurn, Stale>>, TurnError> {
+    let place = patience.slot(caller).await?;
+    let limit = TRY_DEADLINE.min(patience.left());
+    let (tx, recorded) = match within(limit, ask(pool, scope, fence)).await {
+        Ok((tx, Some(recorded))) => (tx, recorded),
+        Ok((_, None)) => return Ok(None),
+        Err(err) if is_lock_not_available(&err) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if recorded > fence.epoch {
+        return Ok(Some(Err(Stale { recorded })));
+    }
+    Ok(Some(Ok(FenceTurn {
+        tx,
+        _place: place,
+        send_by: patience.send_by,
+    })))
 }
 
 /// Ask for the key once: the epoch now recorded, or `None` while another call

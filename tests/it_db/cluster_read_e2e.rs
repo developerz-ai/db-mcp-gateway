@@ -117,6 +117,11 @@ fn objects(seen: &Seen) -> (u16, Value) {
         "/apis/metrics.k8s.io/v1beta1/namespaces/web/pods" => {
             (200, json!("x".repeat(9 * 1024 * 1024)))
         }
+        "/apis/metrics.k8s.io/v1beta1/pods" => {
+            let pod = |n| json!({ "metadata": { "name": format!("p{n}") }, "containers": [] });
+            let pods: Vec<Value> = (0..600).map(pod).collect();
+            (200, json!({ "items": pods }))
+        }
         "/prom/api/v1/query" | "/prom/api/v1/query_range" => {
             let series = json!({ "metric": {}, "value": [1, "2"] });
             (
@@ -409,7 +414,9 @@ async fn a_failure_answers_its_code_and_none_of_the_clusters_words() {
         let (code, body) = agent.call(None, "k8s_get", get("pods", Some(pod))).await;
         assert_eq!(code, expected, "{pod}: {body}");
         assert!(!body.to_string().contains(VALUE), "{body}");
-        assert!(body["hint"].is_string(), "{body}");
+        let hint = body["hint"].as_str().expect("a hint");
+        // Not every caller of a tool that gets a 404 may use k8s_get.
+        assert!(!hint.contains("k8s_get"), "{hint}");
     }
     assert!(
         stub.seen().iter().all(|s| s.path != "/api/v1/moved"),
@@ -718,6 +725,52 @@ async fn a_list_that_ignores_its_limit_is_asked_for_once() {
     let message = body["message"].as_str().unwrap();
     assert!(message.contains("whatever `limit`"), "{message}");
     assert_eq!(stub.seen().len(), 1);
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// What is left out can be seen some other way, or it is said that it cannot.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_cut_k8s_top_says_what_shows_the_rest() {
+    let (_stub, agent) = booted(GRANT).await;
+    for (limit, shown, hint) in [
+        (
+            2,
+            2,
+            "raise `limit`, up to 500, or call once for each `namespace`",
+        ),
+        (500, 500, "call once for each `namespace`"),
+    ] {
+        let args = json!({ "server": "k", "limit": limit });
+        let (code, body) = agent.call(None, "k8s_top", args).await;
+        assert_eq!(code, "ok", "{body}");
+        assert_eq!(body["usage"].as_array().unwrap().len(), shown);
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["hint"], hint);
+    }
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// A list is not found where the API that serves it is not: no name is wrong.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_cluster_without_the_metrics_api_is_said_to_be_one() {
+    let (_stub, agent) = booted(GRANT).await;
+    let args = json!({ "server": "k", "resource": "nodes" });
+    let (code, body) = agent.call(None, "k8s_top", args).await;
+    assert_eq!(code, "not_found", "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("serves no metrics API"), "{message}");
+    assert!(body["hint"].as_str().unwrap().contains("metrics-server"));
+
+    // Under a grant on the whole cluster, dropping the namespace is enough.
+    for tool in ["k8s_get", "k8s_top"] {
+        let args = json!({ "server": "k", "resource": "nodes", "namespace": "web" });
+        let (code, body) = agent.call(None, tool, args).await;
+        assert_eq!(code, "invalid_arguments", "{tool}: {body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.ends_with("drop `namespace`"), "{message}");
+    }
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 

@@ -28,6 +28,7 @@ use crate::auth::REDEMPTION_BUDGET;
 use crate::auth::oidc::LOGIN_IDP_BUDGET;
 use crate::exec::DEFAULT_STATEMENT_TIMEOUT_MS;
 use crate::mcp::jsonrpc::{self, ErrorObject, INTERNAL_ERROR};
+use crate::mcp::request_clock;
 
 /// Time for a client to deliver a whole request body.
 const BODY_READ_DEADLINE: Duration = Duration::from_secs(10);
@@ -185,7 +186,8 @@ async fn deadline(
     next: Next,
 ) -> Response {
     let request_id = GatewayRequestId::of(&req);
-    match tokio::time::timeout(limit, next.run(req)).await {
+    let served = request_clock::since(tokio::time::Instant::now(), next.run(req));
+    match tokio::time::timeout(limit, served).await {
         Ok(response) => response,
         Err(_elapsed) => {
             tracing::warn!(%request_id, routes = ?bounds, "request ran past its timeout; dropped");

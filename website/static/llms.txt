@@ -4,8 +4,9 @@
 
 ## MCP tools
 
-- Any grant: `list_servers`, `list_databases`, `whoami`
-- `schema_read`: `describe_schema`, `table_stats`, `db_activity`
+- No grant needed: `whoami`
+- Any grant: `list_servers`
+- `schema_read`: `list_databases`, `describe_schema`, `table_stats`, `db_activity`
 - `query_read`: `run_query`, `sample_table`, `explain`, `cancel_query`
 - `query_write`: writes through `run_query`, `advance_fence`
 - `history_read`: `get_query_history`

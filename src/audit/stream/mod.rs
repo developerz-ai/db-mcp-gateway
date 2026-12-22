@@ -40,27 +40,25 @@ enum Sink {
 }
 
 impl StreamSinks {
-    /// Build the configured sinks. Fails only on a TLS syslog sink whose
-    /// `ca_file` is missing, unreadable or holds no usable CA — at boot and on
-    /// a reload, never per row.
-    pub fn from_config(config: &[StreamSinkConfig]) -> Result<Self, SyslogTlsError> {
-        let sinks = config
-            .iter()
-            .map(|sink| match sink {
-                StreamSinkConfig::Stdout => Ok(Sink::Stdout),
-                StreamSinkConfig::Syslog {
-                    host,
-                    port,
-                    transport,
-                    ca_file,
-                } => Ok(Sink::Syslog(Arc::new(SyslogSink::new(
-                    host.clone(),
-                    *port,
-                    syslog_transport(*transport, ca_file.as_deref())?,
-                )))),
-            })
-            .collect::<Result<Vec<Sink>, SyslogTlsError>>()?;
-        Ok(Self(sinks.into()))
+    /// Build the configured sinks, a step of [`crate::config::Ready`]. Fails
+    /// only on TLS syslog sinks whose `ca_file` is missing, unreadable or holds
+    /// no usable CA, each by its index: at boot and on a reload, never per row.
+    pub(crate) fn from_config(
+        config: &[StreamSinkConfig],
+    ) -> Result<Self, Vec<(usize, SyslogTlsError)>> {
+        let mut sinks = Vec::with_capacity(config.len());
+        let mut refused = Vec::new();
+        for (index, sink) in config.iter().enumerate() {
+            match Sink::from_config(sink) {
+                Ok(sink) => sinks.push(sink),
+                Err(error) => refused.push((index, error)),
+            }
+        }
+        if refused.is_empty() {
+            Ok(Self(sinks.into()))
+        } else {
+            Err(refused)
+        }
     }
 
     /// A single syslog sink on `transport`.
@@ -80,6 +78,24 @@ impl StreamSinks {
                 Sink::Syslog(syslog) => syslog.spawn_delivery(row, tasks),
             }
         }
+    }
+}
+
+impl Sink {
+    fn from_config(config: &StreamSinkConfig) -> Result<Self, SyslogTlsError> {
+        Ok(match config {
+            StreamSinkConfig::Stdout => Self::Stdout,
+            StreamSinkConfig::Syslog {
+                host,
+                port,
+                transport,
+                ca_file,
+            } => Self::Syslog(Arc::new(SyslogSink::new(
+                host.clone(),
+                *port,
+                syslog_transport(*transport, ca_file.as_deref())?,
+            ))),
+        })
     }
 }
 

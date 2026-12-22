@@ -2059,7 +2059,10 @@
               "schema_read",
               "query_read",
               "query_write",
-              "history_read"
+              "history_read",
+              "cluster_read",
+              "cluster_act",
+              "mint"
             ]
           }
         },
@@ -2225,7 +2228,7 @@
             "items": {
               "$ref": "#/components/schemas/UnusableGrant"
             },
-            "description": "any entry makes the decision deny"
+            "description": "any entry makes the decision deny, except for a cluster action, which YAML alone grants"
           }
         }
       },
@@ -2289,7 +2292,7 @@
       },
       "UnusableGrant": {
         "type": "object",
-        "description": "A stored grant evaluation cannot read. Until it is mended or deleted, every call of its user is refused.",
+        "description": "A stored grant evaluation cannot read. Until it is mended or deleted or has expired, every call of its user that reads the store is refused: all but the cluster tools.",
         "properties": {
           "grant_id": {
             "type": "string",

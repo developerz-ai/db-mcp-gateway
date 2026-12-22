@@ -69,6 +69,31 @@ async fn a_failed_load_fails_every_call_that_waited_for_it() {
     assert_eq!(repo.loads.load(Ordering::SeqCst), 2);
 }
 
+/// Callers that give up one after the other cost the one behind them nothing:
+/// the load they started goes on, and it is the only one.
+#[tokio::test]
+async fn a_caller_that_leaves_does_not_take_the_load_with_it() {
+    let gate = Arc::new(Notify::new());
+    let repo = Arc::new(CountingRepo {
+        gate: Some(gate.clone()),
+        ..CountingRepo::default()
+    });
+    let cache = cache_over(&repo, Duration::from_secs(60));
+    let impatient: Vec<Call> = (0..3).map(|_| call(&cache)).collect();
+    loads_reach(&repo, 1).await;
+    calls_in_flight(&cache, 3).await;
+    let patient = call(&cache);
+    calls_in_flight(&cache, 4).await;
+    for call in impatient {
+        call.abort();
+        assert!(call.await.is_err_and(|end| end.is_cancelled()));
+    }
+
+    gate.notify_one();
+    assert_eq!(answered_from(patient).await, Some(1));
+    assert_eq!(repo.loads.load(Ordering::SeqCst), 1);
+}
+
 /// With nothing cached for long enough to share (here: no TTL at all), the
 /// calls queued behind a load need one more between them, not one each.
 #[tokio::test]

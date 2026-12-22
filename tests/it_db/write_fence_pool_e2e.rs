@@ -201,8 +201,9 @@ impl SlowTarget {
 
 /// As many slow fenced writes as the request pool has connections, each on a
 /// key of its own, and another call is still served and audited at once.
+/// `state`, like the others here: a process has one set of fence slots.
 #[tokio::test]
-#[serial_test::parallel(world)]
+#[serial_test::serial(world, state)]
 async fn slow_fenced_writes_hold_up_no_other_call() {
     let slow = SlowTarget::start().await;
     let writes: Vec<_> = (0..TWO.get()).map(|n| slow.write(n)).collect();
@@ -222,7 +223,7 @@ async fn slow_fenced_writes_hold_up_no_other_call() {
 /// caller can still take a unit of work over, and so can the first, whose
 /// workers may share one account.
 #[tokio::test]
-#[serial_test::parallel(world)]
+#[serial_test::serial(world, state)]
 async fn one_callers_slow_writes_leave_advance_fence_a_slot() {
     let slow = SlowTarget::start().await;
     let in_flight: Vec<_> = (0..ONE_CALLER).map(|n| slow.write(n)).collect();
@@ -261,7 +262,7 @@ async fn one_callers_slow_writes_leave_advance_fence_a_slot() {
 /// One fenced write more than a caller's share is refused after its wait for a
 /// slot, says why, and never reaches its target.
 #[tokio::test]
-#[serial_test::parallel(world)]
+#[serial_test::serial(world, state)]
 async fn a_fenced_write_without_a_slot_is_refused_unsent() {
     let slow = SlowTarget::start().await;
     let writes: Vec<_> = (0..ONE_CALLER).map(|n| slow.write(n)).collect();

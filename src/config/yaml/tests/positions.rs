@@ -98,6 +98,30 @@ logging:
     );
 }
 
+/// A `permissions` entry that cannot be read hides none of the unknown profiles
+/// around it, and the ones after it keep their own index.
+#[test]
+fn an_entry_that_does_not_convert_hides_no_unknown_profile() {
+    let yaml = r#"permissions:
+  - group: a
+    grants:
+      - { server: s, database: d, action: query_read, profile: nope }
+  - { group: b, user: b }
+  - group: c
+    grants:
+      - { server: s, database: d, action: query_read }
+      - { server: s, database: d, action: query_read, profile: neither }
+"#;
+    assert_failures(
+        yaml,
+        &[
+            (":4:9: permissions[0].grants[0]: ", "`nope`"),
+            (":5:5:", "exactly one of `group:` or `user:`"),
+            (":9:9: permissions[2].grants[1]: ", "`neither`"),
+        ],
+    );
+}
+
 /// The conversions that run before validation report the same way: a secret
 /// mount missing under two clusters is one abort.
 #[test]

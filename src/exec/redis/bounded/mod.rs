@@ -24,23 +24,26 @@
 //!   byte budget, and its cursor never points past a row left out (see
 //!   [`pages`]).
 //! - `SUNION`/`SINTER`/`SDIFF`: refused when the `SCARD` upper bound of the
-//!   result exceeds `row_limit`.
+//!   result exceeds `row_limit`, or the `MEMORY USAGE` of the sets behind
+//!   that bound [`MAX_RESULT_BYTES`].
 //! - `GET`/`GETRANGE`/`SUBSTR`/`HGET`: `STRLEN`/`HSTRLEN` first; a value past
-//!   [`MAX_RESULT_BYTES`] is not fetched (zero rows, `truncated`).
-//!   `MGET`/`HMGET`: at most `cap` keys/fields, and only the prefix whose
-//!   summed length fits the byte budget.
+//!   [`MAX_RESULT_BYTES`] is refused. `MGET`/`HMGET`: at most `cap`
+//!   keys/fields, and only the prefix whose summed length fits the byte
+//!   budget.
 //!
-//! Redis authorizes by command name, so data comes from the command the
-//! caller sent; what is sent along with it answers with sizes only. The
+//! Redis authorizes by command name, so a result comes only from the command
+//! the caller sent. What is sent ahead of it answers with sizes, and may end
+//! the call in a refusal ([`BoundError::Refused`]), never in a result. The
 //! whole-collection reads are the exception: each is an `HSCAN` or `SSCAN` to
 //! the ACL, which the caller may send itself for the same data.
 //!
 //! Residual race (TOCTOU): the precheck and the read are separate commands,
 //! so a key can grow between them. The gateway's client-side timeout stays
 //! the backstop, and the shaping budget still cuts what does arrive. No
-//! command answers how large a collection's *elements* are, so the weight of
-//! the first ones stands for the rest: a few huge ones far behind small ones
-//! are bounded only by that timeout.
+//! command answers how large the *elements* of a part of a collection are, so
+//! the weight of the first ones stands for the rest: a few huge ones far
+//! behind small ones are bounded only by that timeout. So are the names of
+//! keys, which a `SCAN` that found none yet takes to be short.
 
 mod pages;
 mod ranges;
@@ -67,17 +70,14 @@ pub(super) enum Fetched {
     /// Part of the reply was left out to fit the byte budget: shape it and
     /// flag the result `truncated`.
     Partial(Reply),
-    /// The one value asked for exceeds the byte budget: zero rows,
-    /// `truncated`.
-    TooLarge,
 }
 
 /// Why a bounded read failed.
 #[derive(Debug)]
 pub(super) enum BoundError {
     Redis(RedisError),
-    /// The command's result could exceed the row limit and cannot be cut at
-    /// the source; the carried reason is agent-facing.
+    /// The command's result could exceed the row limit or the byte budget and
+    /// cannot be cut at the source; the carried reason is agent-facing.
     Refused(String),
 }
 

@@ -30,7 +30,7 @@ use super::super::adapter::{ExecError, ExecResult, TOKIO_TIMEOUT_SLACK_MS, effec
 use super::super::query::ExecQuery;
 use super::cancel::BackendTag;
 use super::error::{classify, error_kind};
-use super::run::{Call, RunCtx, open_transaction, run_query};
+use super::run::{Answered, Call, RunCtx, open_transaction, run_query};
 use super::tier::{Tier, TierKind};
 use super::{POOL_ACQUIRE_TIMEOUT, PgAdapter, pool_metrics};
 
@@ -74,6 +74,12 @@ impl PgAdapter {
                 Err(err) => Err(err),
             };
             let failed = match ran {
+                Ok(Ok(Answered { result, ended })) => {
+                    if !ended {
+                        drop(conn.detach());
+                    }
+                    return Ok(result);
+                }
                 Ok(Err(ExecError::Rejected(rejection))) => {
                     // A lookup runs as the read role, whoever ran the
                     // statement.
@@ -83,7 +89,7 @@ impl PgAdapter {
                         .await;
                     return Err(ExecError::Rejected(advised));
                 }
-                Ok(result) => return result,
+                Ok(Err(err)) => return Err(err),
                 Err(err) => err,
             };
             // Its state is unknown, so it does not go back to the pool.
@@ -147,8 +153,7 @@ impl PgAdapter {
         call: Call<'_>,
         tag: BackendTag,
         started: Instant,
-    ) -> Result<ExecResult, ExecError> {
-        let left = time_budget(call.query).saturating_sub(started.elapsed());
+    ) -> Result<Answered, ExecError> {
         let ctx = RunCtx {
             cancel_pool: &tier.cancel_pool,
             origin: self.origin(tier, call.query.request_id),
@@ -156,11 +161,9 @@ impl PgAdapter {
             large_rows: &self.large_rows,
             tag,
             started,
+            deadline: tokio::time::Instant::from_std(started) + time_budget(call.query),
         };
-        match tokio::time::timeout(left, run_query(tx, &ctx, call)).await {
-            Ok(result) => result,
-            Err(_elapsed) => Err(ExecError::Timeout),
-        }
+        run_query(tx, &ctx, call).await
     }
 }
 

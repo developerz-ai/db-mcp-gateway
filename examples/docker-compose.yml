@@ -31,9 +31,8 @@ services:
     ports:
       - "8443:8443"  # HTTPS MCP endpoint
     environment:
-      # Config and logging
+      # Config
       DB_MCP_GATEWAY_CONFIG: /etc/gateway/config.yml
-      RUST_LOG: info  # set to debug for verbose logs
 
       # State DB (gateway's own Postgres for sessions + audit log)
       STATE_DB_URL: postgres://gateway:${STATE_DB_PW}@state-db:5432/gateway
@@ -82,6 +81,9 @@ services:
       start_period: 60s
 
     restart: unless-stopped
+    # What the gateway needs after SIGTERM to finish calls and their audit rows.
+    # Docker's own default is 10 s, then it kills.
+    stop_grace_period: 120s
     networks:
       - gateway-net
 

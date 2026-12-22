@@ -36,8 +36,7 @@ fn is_well_formed_token(token: &str) -> bool {
 
 use super::pkce::ct_eq;
 use super::session::{Identity, IdentityKind, SERVICE_SUBJECT_PREFIX, SessionId};
-use crate::config::ServiceAccount;
-use crate::config::secret::SecretError;
+use crate::config::{Password, SecretError, ServiceAccount};
 
 /// Required token prefix. Self-identifying tokens are scannable (leak
 /// detection can key on the prefix) and make a mis-pasted credential —
@@ -120,11 +119,13 @@ pub struct ServiceTokenStore {
 }
 
 impl ServiceTokenStore {
-    /// Resolve + validate every configured account. Runs at boot (via `main`)
-    /// after `ConfigFile::load`; any failure aborts startup — a gateway that
-    /// can't honour its configured auth surface must not serve.
-    pub fn from_config(accounts: &[ServiceAccount]) -> Result<Self, ServiceTokenError> {
+    /// Resolve + validate every configured account, a step of
+    /// [`crate::config::Ready`]; any failure aborts startup — a gateway that
+    /// can't honour its configured auth surface must not serve. All of them
+    /// are returned, in file order.
+    pub(crate) fn from_config(accounts: &[ServiceAccount]) -> Result<Self, Vec<ServiceTokenError>> {
         let mut tokens: Vec<ResolvedServiceToken> = Vec::with_capacity(accounts.len());
+        let mut refused = Vec::new();
         // Digest → owning account, for the duplicate check: keyed by digest
         // so no map holds token material, and linear in the token count.
         let mut seen: HashMap<[u8; 32], String> = HashMap::new();
@@ -139,17 +140,19 @@ impl ServiceTokenStore {
             // Every token of one account maps to the same name, group and
             // policy, so rotating under one name keeps the audit identity.
             for reference in &account.tokens {
-                let token = reference
-                    .resolve()
-                    .map_err(|source| ServiceTokenError::Resolve(label.clone(), source))?;
-                reject_unusable(&mut seen, &label, token.expose_secret())?;
-                tokens.push(ResolvedServiceToken {
-                    name: account.name.clone(),
-                    group: account.group.clone(),
-                    policy,
-                    token,
-                });
+                match usable_token(&mut seen, &label, reference) {
+                    Ok(token) => tokens.push(ResolvedServiceToken {
+                        name: account.name.clone(),
+                        group: account.group.clone(),
+                        policy,
+                        token,
+                    }),
+                    Err(error) => refused.push(error),
+                }
             }
+        }
+        if !refused.is_empty() {
+            return Err(refused);
         }
         Ok(Self {
             tokens: tokens.into(),
@@ -174,23 +177,27 @@ impl ServiceTokenStore {
     }
 }
 
-/// Refuse a malformed token, or one already resolved — for another account or
-/// this one — so `authenticate` never has to pick between two entries.
-fn reject_unusable(
+/// The token behind `reference`. Refuses a malformed one, and one already
+/// resolved — for another account or this one — so `authenticate` never has to
+/// pick between two entries.
+fn usable_token(
     seen: &mut HashMap<[u8; 32], String>,
     label: &str,
-    token: &str,
-) -> Result<(), ServiceTokenError> {
-    if !is_well_formed_token(token) {
+    reference: &Password,
+) -> Result<SecretString, ServiceTokenError> {
+    let token = reference
+        .resolve()
+        .map_err(|source| ServiceTokenError::Resolve(label.to_string(), source))?;
+    if !is_well_formed_token(token.expose_secret()) {
         return Err(ServiceTokenError::WeakToken(label.to_string()));
     }
-    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let digest: [u8; 32] = Sha256::digest(token.expose_secret().as_bytes()).into();
     match seen.insert(digest, label.to_string()) {
         Some(existing) => Err(ServiceTokenError::DuplicateToken(
             existing,
             label.to_string(),
         )),
-        None => Ok(()),
+        None => Ok(token),
     }
 }
 

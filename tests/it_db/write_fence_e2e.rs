@@ -16,7 +16,6 @@ use crate::common::env::state_db_url;
 use crate::common::gateway::{GatewayBuilder, LoggedInGateway, login, spawn_logged_in};
 use crate::common::idp::{MockUser, spawn_mock_idp};
 use crate::common::pg_target::ensure_read_role;
-use crate::permissions_listener_liveness_real_db::eventually;
 use db_mcp_gateway::authz::PermissionsCache;
 use db_mcp_gateway::state;
 use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
@@ -248,19 +247,6 @@ async fn state_pool_behind(proxy: &StallProxy) -> PgPool {
         .expect("connects through the proxy")
 }
 
-/// Wait until a fenced call of the gateway behind `proxy` has asked for its
-/// turn and rolled back, because another one holds the key.
-async fn until_turned_away(proxy: &StallProxy) {
-    eventually("the call asks for its turn in vain", || async {
-        let conns = proxy.conns();
-        let asked = conns
-            .iter()
-            .filter(|c| c.has_sent("WITH free AS MATERIALIZED"));
-        asked.into_iter().any(|conn| conn.has_sent("ROLLBACK"))
-    })
-    .await;
-}
-
 /// Only a stuck run waits this long: the waits below end in milliseconds.
 const LOCK_WAIT_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -399,7 +385,7 @@ async fn a_newer_advance_waits_for_an_older_write_in_flight() {
     let new = fx.spawn_call("advance_fence", json!({ "fence": fence }));
     // The advance asks for the row the write holds, and rolls back each time.
     // The write got both of its turns at once: it has rolled nothing back.
-    until_turned_away(&proxy).await;
+    proxy.until_a_fenced_call_is_turned_away().await;
     assert!(!old.is_finished() && !new.is_finished());
     assert_eq!(fx.recorded().await, Some(1), "epoch 2 recorded mid-write");
 
@@ -613,7 +599,7 @@ async fn answer_after_a_revocation(
 ) -> Value {
     let holder = hold_the_key(fx).await;
     let call = fx.spawn_call(tool, args);
-    until_turned_away(proxy).await;
+    proxy.until_a_fenced_call_is_turned_away().await;
     revoke.await;
     assert!(!call.is_finished(), "it waits for the row the test holds");
     holder.close().await.unwrap();

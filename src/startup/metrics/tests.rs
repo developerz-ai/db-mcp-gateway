@@ -244,6 +244,27 @@ async fn metrics_listener_answers_probes_before_boot_completes() {
     shutdown.cancel();
 }
 
+/// This port asks nobody who they are, so its connections are held to the
+/// public port's limits (`startup::serve`).
+#[tokio::test]
+async fn the_listener_refuses_an_endless_head() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let handle = builder().expect("builder").build_recorder().handle();
+    let bind = "127.0.0.1:0".parse().expect("addr");
+    let addr = spawn_listener(bind, handle, CancellationToken::new()).await;
+    let mut client = tokio::net::TcpStream::connect(addr.expect("bind"))
+        .await
+        .expect("connects");
+    let mut head = b"GET /healthz HTTP/1.1\r\nHost: x\r\nX: ".to_vec();
+    head.resize(64 * 1024, b'a');
+    client.write_all(&head).await.expect("sends");
+    let mut answer = [0; 13];
+    let read = tokio::time::timeout(Duration::from_secs(20), client.read_exact(&mut answer));
+    read.await.expect("still waits for more").expect("reads");
+    assert_eq!(&answer, b"HTTP/1.1 431 ");
+}
+
 /// The gauge is evaluated by the scrape itself: a failure shows on the next
 /// one, and neither value idles out between scrapes. The only test here that
 /// marks the process-wide `write` hold; nothing marks `fallback`.

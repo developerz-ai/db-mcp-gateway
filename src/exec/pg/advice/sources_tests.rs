@@ -6,19 +6,18 @@ use super::super::scan::Name;
 use super::super::statement::tests::{SOON, at_the_cap, refused_at_mark};
 use super::*;
 
-/// What can be named at the `@` of `sql`: `called=table`, `called` alone for
-/// what is no table, behind a `^` for one of a query around it.
+/// What can be named at the `@` of `sql`: `called=table`, or `called` alone for
+/// what is no table.
 fn read(sql: &str) -> Vec<String> {
     let sources = refused_at_mark(sql).sources;
     let shown = sources.iter().map(|source| {
-        let outer = if source.outer { "^" } else { "" };
         let called = source.called.spelled();
         match &source.relation {
             Some(parts) => {
                 let parts: Vec<String> = parts.iter().map(Name::spelled).collect();
-                format!("{outer}{called}={}", parts.join("."))
+                format!("{called}={}", parts.join("."))
             }
-            None => format!("{outer}{called}"),
+            None => called,
         }
     });
     shown.collect()
@@ -31,49 +30,50 @@ fn assert_read(cases: &[(&str, &[&str])]) {
 }
 
 #[test]
-fn relations_and_their_aliases_are_found_wherever_they_stand() {
+fn the_tables_of_a_plain_query_are_told() {
     assert_read(&[
-        ("SELECT @1", &[]),
         ("SELECT @a FROM Orders", &["orders=orders"]),
+        ("SELECT @a FROM orders;", &["orders=orders"]),
         (
-            "SELECT * FROM orders o, app.users AS u WHERE @a, b",
+            "SELECT * FROM orders o, app.users AS u WHERE (@a), b",
             &["o=orders", "u=app.users"],
         ),
         (
-            r#"SELECT @x FROM "Orders" "O" LEFT JOIN ONLY users u ON u.id = o.x, c"#,
+            r#"SELECT @x FROM "Orders" "O" LEFT OUTER JOIN ONLY users u ON u.id = o.x, c"#,
             &[r#""O"="Orders""#, "u=users", "c=c"],
         ),
         (
-            "SELECT * FROM (a JOIN b USING (id, k)) JOIN c ON true WHERE @x",
-            &["a=a", "b=b", "c=c"],
+            "SELECT * FROM a JOIN b USING (id, k) CROSS JOIN c NATURAL LEFT JOIN d ORDER BY @x",
+            &["a=a", "b=b", "c=c", "d=d"],
         ),
         (
-            "SELECT @x FROM (SELECT y FROM t WHERE z) s JOIN generate_series(1, n) g ON true",
+            "SELECT @x FROM (SELECT y FROM t WHERE z) s JOIN generate_series(1, n) AS g (i) ON true",
             &["s", "g"],
         ),
         (
-            "SELECT @x, extract(day FROM ts), trim(both from n) FROM t WHERE a IS DISTINCT FROM b",
+            "SELECT @x, extract(day FROM ts) FROM t WHERE a IS DISTINCT FROM b FOR UPDATE",
             &["t=t"],
         ),
-        ("SELECT @y FROM t x FOR UPDATE OF x", &["x=t"]),
-        ("SELECT @y FROM t x FOR NO KEY UPDATE", &["x=t"]),
-        ("DELETE FROM t USING u WHERE @b", &["t=t", "u=u"]),
+        (
+            "SELECT @x FROM t, generate_series(1, 3)",
+            &["t=t", "generate_series"],
+        ),
         ("EXPLAIN (FORMAT JSON) SELECT @x FROM t", &["t=t"]),
         ("SELECT @x -- FROM y\r FROM z", &["z=z"]),
         // Behind a dot or an AS any word is a name.
-        ("SELECT @x, t.values, t.order AS from FROM t", &["t=t"]),
-        // What it spells is not known here.
-        (r#"SELECT @x FROM U&"ord\0065rs""#, &[]),
-        (r#"SELECT @x FROM app.U&"ord\0065rs" o, t"#, &["t=t"]),
+        ("SELECT @x, t.values, t.union AS from FROM t", &["t=t"]),
+        ("UPDATE ONLY t x SET @a = 1 WHERE b RETURNING c", &["x=t"]),
+        ("DELETE FROM t WHERE @a", &["t=t"]),
+        ("DELETE FROM t USING u WHERE @a", &["t=t", "u=u"]),
+        ("INSERT INTO t AS x (a, @b) SELECT c FROM u", &["x=t"]),
     ]);
 }
 
-/// The server resolves a name in the query it stands in, then in those around
-/// it: a table of any other query is no answer.
+/// Of the query around the place alone, and in a join's condition of what is
+/// joined there.
 #[test]
 fn only_what_can_be_named_at_the_place_is_told() {
     assert_read(&[
-        // A CTE and the query that reads it see nothing of each other's.
         (
             "WITH r AS (SELECT id FROM orders) SELECT @r.total FROM r",
             &["r"],
@@ -82,57 +82,78 @@ fn only_what_can_be_named_at_the_place_is_told() {
             "WITH r AS (SELECT @x FROM orders) SELECT total FROM r, users",
             &["orders=orders"],
         ),
-        (
-            "WITH q(a, b) AS NOT MATERIALIZED (SELECT 1 FROM t) SELECT @x FROM q z, app.q y",
-            &["z", "y=app.q"],
-        ),
-        // Nor do a subquery in FROM and the one around it, but for LATERAL.
         ("SELECT * FROM t, (SELECT @x FROM u) s", &["u=u"]),
         (
-            "SELECT * FROM t, LATERAL (SELECT @x FROM u) s, v",
-            &["u=u", "^t=t"],
-        ),
-        // One in an expression sees out, and is not seen into.
-        (
             "SELECT 1 FROM t o WHERE EXISTS (SELECT 1 FROM u WHERE @x)",
-            &["u=u", "^o=t"],
+            &["u=u"],
         ),
         (
             "SELECT 1 FROM t WHERE a IN (SELECT 1 FROM u) AND (@x)",
             &["t=t"],
         ),
-        // The nearer of one name hides the other.
         (
-            "SELECT 1 FROM t x WHERE a = (SELECT 1 FROM u x WHERE @b)",
-            &["x=u"],
+            "SELECT id FROM a UNION ALL (SELECT @a.typo FROM b)",
+            &["b=b"],
         ),
-        // Each branch reads its own, and what sorts them all reads none.
-        ("SELECT a FROM t UNION SELECT @b FROM u", &["u=u"]),
-        ("SELECT @a FROM t UNION SELECT b FROM u", &["t=t"]),
-        ("SELECT a FROM t UNION SELECT b FROM u ORDER BY @c", &[]),
-        // A join's condition knows no table behind it, nor does USING take
-        // the name of one table's column.
         (
-            "SELECT 1 FROM a JOIN b ON (@x) JOIN c ON true",
+            "SELECT 1 FROM a JOIN b ON left(x, 1) = (@y) JOIN c ON true",
             &["a=a", "b=b"],
         ),
-        ("SELECT 1 FROM a JOIN b USING (@x)", &[]),
-        // The table written and those read for it.
-        ("INSERT INTO t (@a) SELECT b FROM u", &["t=t"]),
-        ("INSERT INTO t (a) SELECT @b FROM u", &["u=u"]),
-        ("INSERT INTO t (a) VALUES (@b)", &[]),
+        ("SELECT 1 FROM a, b JOIN c ON @x", &["b=b", "c=c"]),
         (
-            "INSERT INTO t SELECT 1 FROM u ON CONFLICT DO UPDATE SET @a = 1",
-            &["t=t"],
+            "SELECT 1 FROM a, b JOIN c ON y WHERE @x",
+            &["a=a", "b=b", "c=c"],
         ),
-        ("INSERT INTO t SELECT 1 FROM u RETURNING @a", &["t=t"]),
-        ("UPDATE t SET @a = 1", &["t=t"]),
-        ("UPDATE t SET @a = 1 FROM u WHERE b", &["t=t"]),
+        // The table updated is one of those its WHERE can name.
         (
-            "WITH gone AS (DELETE FROM t RETURNING @id) SELECT * FROM gone",
-            &["t=t"],
+            "UPDATE t SET v = u.v FROM u JOIN w ON y WHERE @t.typo = u.id",
+            &["t=t", "u=u", "w=w"],
+        ),
+        (
+            "UPDATE t SET v = u.v FROM u JOIN w ON @y WHERE z",
+            &["u=u", "w=w"],
         ),
     ]);
+}
+
+/// Each of these reads something, or can: a guess would be wrong for one that
+/// looks like it.
+#[test]
+fn what_is_not_certain_is_left_out() {
+    let nothing: &[&str] = &[];
+    for sql in [
+        "SELECT @1",
+        "SELECT a FROM t UNION SELECT @b FROM u",
+        "SELECT @a FROM t EXCEPT SELECT b FROM u",
+        "SELECT a FROM t UNION SELECT b FROM u ORDER BY @c",
+        "(SELECT a FROM t) UNION (SELECT b FROM u) ORDER BY @c",
+        // What a join in parentheses hides depends on what stands behind it.
+        "SELECT @a.typo FROM (a JOIN b ON true) AS j",
+        "SELECT 1 FROM (a JOIN b ON @x) JOIN c ON true",
+        "SELECT 1 FROM a JOIN b JOIN c ON @x ON y",
+        "SELECT 1 FROM a JOIN b USING (@x)",
+        "SELECT 1 FROM a, unnest(@x)",
+        "SELECT 1 FROM app.t, crm.t WHERE @t.x",
+        // Its columns go by other names.
+        "SELECT @x FROM t AS t (a, b)",
+        "SELECT @x FROM t TABLESAMPLE SYSTEM (1)",
+        "SELECT @x FROM unnest(a) WITH ORDINALITY AS t (a, b)",
+        r#"SELECT @x FROM U&"ord\0065rs""#,
+        r#"SELECT @x FROM app.U&"ord\0065rs" o, t"#,
+        // The column assigned to, or a value of any table's.
+        "UPDATE t SET @a = 1 FROM u WHERE b",
+        "INSERT INTO t (a) VALUES (@b)",
+        "INSERT INTO t (a) SELECT @b FROM u",
+        "INSERT INTO t SELECT 1 FROM u ON CONFLICT DO UPDATE SET @a = 1",
+        "INSERT INTO t SELECT 1 FROM u RETURNING @a",
+        "INSERT INTO t WITH u AS (SELECT 1) SELECT (SELECT @a FROM u)",
+        "MERGE INTO t USING (SELECT @a FROM u) v ON true WHEN MATCHED THEN DELETE",
+        "WITH r AS (SELECT 1) SEARCH DEPTH FIRST BY a SET b SELECT @x FROM t",
+    ] {
+        assert_eq!(read(sql), nothing, "{sql}");
+    }
+    let many: String = (0..MAX_SOURCES).map(|at| format!(", t{at}")).collect();
+    assert_eq!(read(&format!("SELECT @x FROM t{many}")), nothing);
 }
 
 /// A CTE hides a table of its name from what stands behind it, not from its
@@ -149,11 +170,15 @@ fn a_cte_is_told_from_the_table_of_its_name() {
             &["orders"],
         ),
         (
+            "WITH q(a, b) AS NOT MATERIALIZED (SELECT 1 FROM t) SELECT @x FROM q z, app.q y",
+            &["z", "y=app.q"],
+        ),
+        (
             "WITH a AS (SELECT 1), b AS (SELECT @x FROM a) SELECT 1",
             &["a"],
         ),
         (
-            "WITH RECURSIVE t AS (SELECT 1 UNION ALL SELECT @x FROM t) SELECT 1",
+            "WITH RECURSIVE t AS (SELECT 1 FROM u WHERE a IN (SELECT @x FROM t)) SELECT 1",
             &["t"],
         ),
         // One of a subquery is known in that subquery alone.
@@ -164,21 +189,27 @@ fn a_cte_is_told_from_the_table_of_its_name() {
     ]);
 }
 
-/// As many relations, or CTEs, as a statement at the guard's length cap has
-/// room for: compared pair by pair they took a worker seconds in any build.
+/// As much as a statement at the guard's length cap has room for: compared
+/// pair by pair it took a worker seconds in any build.
 #[test]
-fn the_longest_from_list_is_read_soon() {
+fn the_longest_statement_is_read_soon() {
     let ctes = "a AS (SELECT 1 FROM t), ".repeat(2_000);
-    for sql in [
-        at_the_cap("SELECT @x FROM t", ""),
-        at_the_cap(&format!("WITH {ctes} b AS (SELECT 1) SELECT @x FROM t"), ""),
+    for (sql, sources) in [
+        (at_the_cap("SELECT @x FROM t", ""), 0),
+        (at_the_cap("SELECT @x", " FROM t"), 1),
+        (
+            at_the_cap(
+                &format!("WITH {ctes} b AS (SELECT 1) SELECT @x"),
+                " FROM a, t",
+            ),
+            2,
+        ),
     ] {
         let started = Instant::now();
         let read = refused_at_mark(&sql);
         let took = started.elapsed();
-        println!("{} bytes read in {took:?}", sql.len());
         assert!(took < SOON, "{took:?}");
-        assert_eq!(read.sources.len(), MAX_SOURCES);
+        assert_eq!(read.sources.len(), sources);
     }
 }
 
@@ -189,7 +220,7 @@ proptest! {
         words in prop::collection::vec(prop::sample::select(vec![
             "select", "from", "join", "using", "with", "recursive", "as", "not", "materialized",
             "in", "update", "insert", "into", "values", "union", "order", "returning", "delete",
-            "lateral", "t", "\"T\"", "U&\"t\"", ".", ",", "(", ")", "=", ":", "$1", "'x'",
+            "lateral", "on", "cross", "set", "explain", "t", "\"T\"", "U&\"t\"", ".", ",", "(", ")", "=", ":", "$1", "'x'",
         ]), 0..30),
         position in 0..80usize,
     ) {

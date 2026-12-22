@@ -61,7 +61,7 @@ A gateway that cannot start logs one `ERROR` line and exits `1`. It is JSON like
 
 ## State DB statements
 
-A `slow statement` line (`target: "sqlx::query"`, `WARN`, over 1 s) is always about the gateway's own database, the state DB or the MySQL permissions store, never a target: target statements are not logged. It carries `store: "gateway"`, the statement's first words in `summary`, the whole statement in `db.statement` when it is longer than that, `elapsed_secs`, and a `remedy`. `SELECT 1` and `UNLISTEN *` are the gateway's own checks and listener; slow ones mean the state DB stalled. Alert on [`GatewayStateDbPoolWait`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaystatedbpoolwait) rather than on these lines.
+A `slow statement` line (`target: "sqlx::query"`, `WARN`, over 1 s) is always about the gateway's own database, the state DB or the MySQL permissions store, never a target: target statements are not logged. It carries `store: "gateway"`, the statement's first words in `summary`, the whole statement in `db.statement` when it is longer than that, `elapsed_secs`, and a `remedy`. `SELECT 1`, `SELECT current_setting('transaction_read_only')::bool` and `UNLISTEN *` are the gateway's own checks and listener; slow ones mean the state DB stalled. Alert on [`GatewayStateDbPoolWait`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaystatedbpoolwait) rather than on these lines.
 
 ## Audit stream
 

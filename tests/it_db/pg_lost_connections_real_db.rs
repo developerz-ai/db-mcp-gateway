@@ -18,6 +18,7 @@ use db_mcp_gateway::exec::{
 };
 
 use super::pg_unnamed_statements_real_db::connect_target;
+use crate::common::log_capture::BufWriter;
 use crate::common::pg_target::{
     TARGET_HOST, ensure_read_role, owner_url, server, writable_database,
 };
@@ -123,14 +124,24 @@ async fn a_call_survives_connections_the_server_closed_while_idle() {
     let owner = owner().await;
     let mut target = server();
     target.databases = vec![writable_database()];
-    let a = PgAdapter::open(
-        &target,
-        &target.databases[0],
-        PoolSizing::default(),
-        DetachedTasks::new(),
-    )
-    .await
-    .expect("target-db reachable; run `bin/dev up`");
+    let sizing = PoolSizing {
+        max_connections: 3,
+        ..PoolSizing::default()
+    };
+    let a = PgAdapter::open(&target, &target.databases[0], sizing, DetachedTasks::new())
+        .await
+        .expect("target-db reachable; run `bin/dev up`");
+    let logs = BufWriter::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // One line for each idle connection a call met and gave up on.
+    let met = || {
+        let lost = "an idle target connection was lost";
+        logs.contents().matches(lost).count()
+    };
     let table = format!("dbmcp_lost_{}", Uuid::new_v4().simple());
     exec(
         &owner,
@@ -140,33 +151,29 @@ async fn a_call_survives_connections_the_server_closed_while_idle() {
 
     let mut outcomes = Vec::new();
     for access in [Access::ReadOnly, Access::ReadWrite] {
-        // Side by side, so each is a connection of its own.
-        let held = "SELECT pg_backend_pid(), pg_sleep(0.3)";
-        let held = (0..3).map(|_| a.execute(query(held, access)));
-        let pids: Vec<i32> = futures::future::join_all(held)
-            .await
-            .into_iter()
-            .map(pid)
-            .collect();
+        let pids = idle_connections(&a, &owner, access, 3).await;
         terminate(&owner, &pids).await;
+        let met_before = met();
         let after = pid(a.execute(query("SELECT pg_backend_pid()", access)).await);
-        outcomes.push((pids, after));
+        outcomes.push((pids, after, met() - met_before));
     }
-    let own = pid(a
-        .execute(query("SELECT pg_backend_pid()", Access::ReadWrite))
-        .await);
-    terminate(&owner, &[own]).await;
+    let own = idle_connections(&a, &owner, Access::ReadWrite, 3).await;
+    terminate(&owner, &own).await;
+    let met_before = met();
     let write = format!("UPDATE {table} SET x = x + 1");
     let written = a.execute(query(&write, Access::ReadWrite)).await;
+    let met_by_write = met() - met_before;
     let x: i32 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT x FROM {table}")))
         .fetch_one(&owner)
         .await
         .expect("x");
     exec(&owner, format!("DROP TABLE {table}")).await;
 
-    for (pids, after) in outcomes {
+    for (pids, after, met) in outcomes {
         assert!(!pids.contains(&after), "{after} was closed: {pids:?}");
+        assert_eq!(met, 3, "the call tried each idle one");
     }
+    assert_eq!(met_by_write, 3, "and so did the write");
     assert_eq!(written.expect("the write").rows_affected, Some(1));
     assert_eq!(x, 1, "the write ran once");
 }
@@ -332,13 +339,31 @@ async fn a_dropped_call_leaves_its_connection_usable() {
         .execute(query("SELECT pg_backend_pid()", Access::ReadOnly))
         .await);
     // The marker is this test's own: others sleep too.
+    let owner = owner().await;
     let marker = format!("dropped_{}", Uuid::new_v4().simple());
     let sql = format!("SELECT set_config('dbmcp.left', 'x', false), pg_sleep(9) AS {marker}");
     let dropped = tokio::spawn({
         let (a, sql) = (a.clone(), sql.clone());
         async move { a.execute(query(&sql, Access::ReadOnly)).await }
     });
-    crate::common::pg_target::await_active_query(&marker).await;
+    // Asleep, not only active: it is that during the describe too, when there
+    // is nothing to cancel and nothing left behind yet.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let asleep: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE wait_event = 'PgSleep' AND position($1 in query) > 0)",
+        )
+        .bind(&marker)
+        .fetch_one(&owner)
+        .await
+        .expect("activity");
+        if asleep {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the call never slept");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     dropped.abort();
     let after = "SELECT pg_backend_pid(), current_setting('dbmcp.left', true)";
     let after = a.execute(query(after, Access::ReadOnly)).await;

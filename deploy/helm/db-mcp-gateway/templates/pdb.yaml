@@ -1,4 +1,4 @@
-{{- if .Values.podDisruptionBudget.enabled }}
+{{- if (.Values.podDisruptionBudget).enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -9,7 +9,10 @@ spec:
   {{- /* A floor the replicas only just meet refuses every eviction, and the
   node drain waits for ever: then let one pod go at a time. A percentage is
   rounded up to whole pods, as Kubernetes does. */}}
-  {{- $replicas := int (ternary .Values.autoscaling.minReplicas .Values.replicaCount .Values.autoscaling.enabled) }}
+  {{- $replicas := int .Values.replicaCount }}
+  {{- if (.Values.autoscaling).enabled }}
+  {{- $replicas = int .Values.autoscaling.minReplicas }}
+  {{- end }}
   {{- $minAvailable := .Values.podDisruptionBudget.minAvailable }}
   {{- $floor := int $minAvailable }}
   {{- if hasSuffix "%" (toString $minAvailable) }}

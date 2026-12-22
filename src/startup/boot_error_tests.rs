@@ -79,6 +79,9 @@ fn a_taken_port_names_its_variable() {
 #[test]
 fn context_does_not_hide_the_code_and_the_rest_is_unknown() {
     let wrapped = anyhow::Error::new(PermissionsDsnMissing).context("permissions store");
-    assert_eq!(diagnose(&wrapped).code, "environment_invalid");
+    let Diagnosis { code, remedy } = diagnose(&wrapped);
+    assert_eq!(code, "environment_invalid");
+    // `cli/check/boot_env.rs` leaves these to boot.
+    assert!(remedy.contains("not every unset one, nor a weak signing key"));
     assert_eq!(diagnose(&anyhow::anyhow!("surprise")).code, "unknown");
 }

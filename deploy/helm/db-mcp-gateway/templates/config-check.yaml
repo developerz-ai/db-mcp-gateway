@@ -1,4 +1,5 @@
-{{- if .Values.configCheck.enabled }}
+{{- /* The brackets: `--reuse-values` from a release before this section leaves it out. */}}
+{{- if (.Values.configCheck).enabled }}
 {{- $name := printf "%s-config-check" (include "gateway.fullname" . | trunc 50 | trimSuffix "-") }}
 # Runs `--check` with the release's own image, config, environment and secret
 # mounts before anything of the release changes. If it fails, so does the
@@ -31,7 +32,7 @@ metadata:
 spec:
   backoffLimit: 0
   # A Secret that does not exist leaves the pod waiting for its mount.
-  activeDeadlineSeconds: {{ .Values.configCheck.timeoutSeconds }}
+  activeDeadlineSeconds: {{ .Values.configCheck.timeoutSeconds | default 120 }}
   template:
     metadata:
       labels:

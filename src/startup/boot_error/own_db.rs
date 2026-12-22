@@ -62,6 +62,9 @@ struct NoConnection {
     class: String,
 }
 
+/// Boot waits for a database to connect to, not for one to migrate.
+const LOST_MIGRATING: &str = "no connection to migrate on";
+
 /// What a migration fails with names versions and what the server said, never
 /// a credential, so it is surfaced in full for operator debugging.
 #[derive(Debug, thiserror::Error)]
@@ -79,7 +82,7 @@ pub(crate) fn boot_db_error(db: OwnDb, err: StateDbError) -> anyhow::Error {
         StateDbError::Connect(source) => (source, "failed to connect"),
         StateDbError::Migrate(
             MigrateError::Execute(source) | MigrateError::ExecuteMigration(source, _),
-        ) if is_of_the_connection(&source) => (source, "no connection to migrate on"),
+        ) if is_of_the_connection(&source) => (source, LOST_MIGRATING),
         StateDbError::Migrate(source) => return MigrationFailed { db, source }.into(),
     };
     let class = connect_error_class(&source);
@@ -122,7 +125,7 @@ pub(super) fn diagnose(source: &(dyn Error + 'static)) -> Option<Diagnosis> {
 }
 
 /// Each remedy names all that its class can stand for.
-fn of_connection(NoConnection { db, class, .. }: &NoConnection) -> (&'static str, String) {
+fn of_connection(NoConnection { db, what, class }: &NoConnection) -> (&'static str, String) {
     let variable = db.variable();
     // `database/28P01`, `io/TimedOut`: the kind, then its detail.
     match class.split_once('/').unwrap_or((class, "")) {
@@ -165,7 +168,7 @@ fn of_connection(NoConnection { db, class, .. }: &NoConnection) -> (&'static str
                  policy. Or it is starting, stopping, out of connections (`max_connections`) or \
                  too slow: check its own log. A certificate file the URL names has to exist.{}",
                 match db {
-                    OwnDb::State => {
+                    OwnDb::State if *what != LOST_MIGRATING => {
                         " STATE_DB_CONNECT_TIMEOUT_SECONDS sets how long boot tries."
                     }
                     _ => "",

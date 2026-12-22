@@ -107,7 +107,7 @@ pub fn outcome_from_exec_error(
         // Only a write's commit yields this, so the write note always applies.
         ExecError::CommitIndeterminate => {
             owned = format!(
-                "connection lost during commit; the write may or may not have been applied \
+                "the commit was not confirmed; the write may or may not have been applied \
                  ({WRITE_MAY_HAVE_COMMITTED})"
             );
             (OutcomeCode::Unavailable, owned.as_str())
@@ -190,18 +190,21 @@ pub(in crate::tools) fn guard_rejected(err: &GuardError) -> Outcome {
 
 /// A `timeout` outcome names the budget it ran out of — in the message and
 /// as the body's `limit` — and points at a narrower query, or on Postgres at
-/// `explain`, so the agent's next call is not the same one. `grant_timeout_ms` is
-/// the merged grant's `statement_timeout_ms`; the budget the adapter applied
-/// is that clamped to the gateway ceiling. Any other outcome is untouched.
+/// `explain`, so the agent's next call is not the same one. Not so for a write
+/// that may be in the target: no form of it is to be sent again unchecked.
+/// `grant_timeout_ms` is the merged grant's `statement_timeout_ms`; the budget
+/// the adapter applied is that clamped to the gateway ceiling. Any other
+/// outcome is untouched.
 pub(in crate::tools) fn note_timeout_limit(outcome: &mut Outcome, grant_timeout_ms: Option<u32>) {
     if outcome.code != OutcomeCode::Timeout {
         return;
     }
     let budget_ms = effective_timeout_ms(grant_timeout_ms);
     if let Some(message) = outcome.error_message.as_mut() {
-        message.push_str(&format!(
-            " ({budget_ms} ms); narrow the query, or on Postgres check its plan with explain"
-        ));
+        message.push_str(&format!(" ({budget_ms} ms)"));
+        if outcome.write.map(|write| write.state) != Some(WriteState::Unknown) {
+            message.push_str("; narrow the query, or on Postgres check its plan with explain");
+        }
     }
     outcome.reply = Reply::LimitHit(HitLimit {
         name: "statement_timeout_ms",

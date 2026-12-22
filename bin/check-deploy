@@ -3,8 +3,8 @@
 # image (Docker only, no Rust): `promtool check rules` and the rule unit tests
 # (rules.test.yaml), `helm lint --strict` on the chart with every optional
 # template on (ci/full-values.yaml), the values the chart must refuse to
-# render, and kubeconform --strict on the rendered chart and the rendered
-# kustomize base. CI's `deploy` job runs exactly this. The
+# render, and kubeconform --strict on the rendered chart, the chart with each
+# top-level key of values.yaml set to null, and the rendered kustomize base. CI's `deploy` job runs exactly this. The
 # catalogue and invariant checks are Rust tests (tests/deploy_catalogue.rs).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,12 +26,16 @@ trap 'rm -rf "$work"' EXIT
 # deploy/ read-only and no network, except kubeconform's schema fetch.
 tool() { docker run --rm --network=none -v "$PWD/deploy:/deploy:ro" "$@"; }
 
-# Unsafe values the chart must refuse: each `--set` on top of full-values.yaml
-# has to fail in the chart's own `fail`/`required`, not for another reason.
+# What the chart must refuse: each `--set` on top of full-values.yaml has to
+# fail in the chart's own `fail`/`required` or its values.schema.json, not for
+# another reason. Every other top-level key may be null, Helm's way to drop a
+# default and what `--reuse-values` makes of a key the last release did not have.
 REFUSED=(
   networkPolicy.ingress.gatewayFrom=null
   networkPolicy.ingress.gatewayFrom=all
   tls.certManager.dnsNames=null
+  {image,config,secrets,oidc,stateDb,tls,service,metrics,probes,networkPolicy}'=null'
+  {workerThreads,terminationGracePeriodSeconds}'=null'
 )
 
 kubeconform() {
@@ -57,13 +61,25 @@ for value in "${REFUSED[@]}"; do
     echo "the chart rendered with --set $value; it must refuse it" >&2
     exit 1
   fi
-  if ! grep -q 'execution error at' "$work/refusal"; then
+  if ! grep -Eq 'execution error at|^- .* is required' "$work/refusal"; then
     echo "--set $value failed, but not in the chart's own check:" >&2
     cat "$work/refusal" >&2
     exit 1
   fi
   echo "  refused: $value"
 done
+
+echo '→ kubeconform: helm template with each other top-level key null'
+keys=$(grep -oE '^[A-Za-z]+:' "deploy/helm/db-mcp-gateway/values.yaml" | tr -d :)
+: > "$work/nulls.yaml"
+for key in $keys; do
+  [[ " ${REFUSED[*]} " == *" $key=null "* ]] && continue
+  echo "  $key"
+  echo '---' >> "$work/nulls.yaml"
+  tool "$HELM" template db-mcp-gateway "$CHART" -f "$CHART/ci/full-values.yaml" \
+    --set "$key=null" >> "$work/nulls.yaml"
+done
+kubeconform "$work/nulls.yaml"
 
 echo '→ kubeconform: helm template'
 tool "$HELM" template db-mcp-gateway "$CHART" -f "$CHART/ci/full-values.yaml" > "$work/chart.yaml"

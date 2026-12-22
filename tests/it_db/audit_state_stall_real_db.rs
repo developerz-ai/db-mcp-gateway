@@ -295,9 +295,10 @@ fn epoch_on(key: &str, epoch: u64) -> Fence {
 /// Fenced writes on different keys do not queue behind each other, and each
 /// keeps a connection for as long as its target takes. That is the fence
 /// pool's, never the one audit writes need, and when it is empty the next
-/// fenced call is refused instead of waiting for a target.
+/// fenced call is refused instead of waiting for a target. `state`: it takes
+/// every fence slot of its process.
 #[tokio::test]
-#[serial_test::parallel(world)]
+#[serial_test::serial(world, state)]
 async fn fenced_writes_in_flight_leave_the_request_pool_alone() {
     let request = state::connect(&state_db_url(), TWO)
         .await
@@ -363,10 +364,7 @@ async fn a_call_waiting_on_a_fence_is_no_error_to_the_state_db() {
     let first = hold(&pool, scope, &fence).await;
 
     let release_once_asked = async {
-        eventually("the waiting call is turned away", || async {
-            proxy.conns().iter().any(|conn| conn.has_sent("ROLLBACK"))
-        })
-        .await;
+        proxy.until_a_fenced_call_is_turned_away().await;
         first.release().await.expect("release");
     };
     let mut patience = patience();
@@ -447,6 +445,39 @@ async fn until_only_live_ones_are_left(proxy: &StallProxy, pool: &PgPool) {
     .await;
     sqlx::query("SELECT 1").execute(pool).await.expect("serves");
     proxy.resume();
+}
+
+/// The last try of a call that waits for a busy key is cut short by the end of
+/// its patience. It waited for the key, and says so: it has learned nothing
+/// about the state DB.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_try_cut_short_by_the_calls_patience_is_a_busy_key() {
+    let (proxy, direct) = (StallProxy::start().await, state_pool().await);
+    let pool = state::connect(&proxy.url(&state_db_url()), TWO)
+        .await
+        .expect("connects through the proxy");
+    let server = format!("stall-{}", Uuid::new_v4().simple());
+    let scope = FenceScope {
+        server: &server,
+        database: "app",
+    };
+    let fence = fence_on("work:1");
+    let holder = hold(&direct, scope, &fence).await;
+
+    let mut patience = Patience::until(Instant::now() + Duration::from_millis(1500));
+    let waiting = fences::take_turn(&pool, None, scope, &fence, &mut patience);
+    // Once turned away, the call asks again, and that try is not answered
+    // before its patience is over.
+    let stall = async {
+        proxy.until_a_fenced_call_is_turned_away().await;
+        proxy.stall();
+    };
+    let (refused, ()) = tokio::join!(waiting, stall);
+    assert!(matches!(refused, Err(TurnError::KeyBusy)), "{refused:?}");
+    proxy.resume();
+    holder.release().await.expect("release");
+    forget_fences(&direct, &server).await;
 }
 
 /// A turn that comes too late for its request is not used: opening the target

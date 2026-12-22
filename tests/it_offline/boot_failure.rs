@@ -110,6 +110,74 @@ fn a_taken_port_names_the_listener() {
     assert!(cause(&failure).contains(&addr), "{failure}");
 }
 
+/// A pod that will not start is found in CI: every config here keeps boot from
+/// serving, and `--check` refuses it for the same reason. A job without the
+/// secrets sees those of them that need none.
+#[test]
+fn what_boot_refuses_the_check_refuses() {
+    let token = format!("dbmcp_svc_{}", "0123456789abcdef".repeat(4));
+    let accounts = |tokens: [&str; 2]| {
+        format!(
+            "permissions: [{{ group: ci }}]\nservice_accounts:\n  \
+             - {{ name: bot, group: ci, token: '{}' }}\n  \
+             - {{ name: twin, group: ci, token: '{}' }}\n",
+            tokens[0], tokens[1]
+        )
+    };
+    let sink = |ca_file: &str| {
+        format!(
+            "logging: {{ stream: [{{ kind: syslog, host: siem, port: 6514, transport: tls, \
+             ca_file: {ca_file} }}] }}\n"
+        )
+    };
+    let not_pem = tempfile::NamedTempFile::new().unwrap();
+    let not_pem = not_pem.path().display().to_string();
+    let store = "permissions_store: { driver: mysql }\n".to_owned();
+    let unset = accounts([&token, "${ENV:BOOT_FAILURE_UNSET}"]);
+    for (yaml, code, says, needs_secrets) in [
+        (unset, "secret_unresolved", "BOOT_FAILURE_UNSET", true),
+        (
+            accounts([&token, "weak"]),
+            "service_token_invalid",
+            "service account `twin`: token must be",
+            true,
+        ),
+        (
+            accounts([&token, &token]),
+            "service_token_invalid",
+            "`bot` and `twin` resolve to the same token",
+            true,
+        ),
+        (store, "environment_invalid", "PERMISSIONS_DB_DSN", true),
+        (
+            sink("/nonexistent/ca.pem"),
+            "syslog_ca_invalid",
+            "`/nonexistent/ca.pem` could not be read: No such file",
+            false,
+        ),
+        (sink(&not_pem), "syslog_ca_invalid", "holds no PEM", false),
+    ] {
+        let failure = boot_failure(&yaml, &[]);
+        assert_eq!(failure["code"], code, "{failure}");
+        assert!(cause(&failure).contains(says), "{failure}");
+
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(config.path(), &yaml).unwrap();
+        let path = config.path().display().to_string();
+        let check = |extra: &[&str]| -> (bool, String) {
+            let args = [&["--config", &path, "--check", "--json"], extra].concat();
+            let output = gateway(&args, &ENV);
+            let report: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+            assert_eq!(output.status.success(), report["valid"], "{report}");
+            (output.status.success(), report["errors"].to_string())
+        };
+        let (valid, errors) = check(&[]);
+        assert!(!valid && errors.contains(says), "{yaml}{errors}");
+        let (valid, errors) = check(&["--no-secrets"]);
+        assert_eq!(valid, needs_secrets, "{yaml}{errors}");
+    }
+}
+
 /// PID 1 has no default signal action, so before boot installed its handler
 /// first, a SIGTERM sent while it waited for the state DB was lost. Outside a
 /// container the same gap shows as death by signal instead of a clean exit.
@@ -198,6 +266,7 @@ fn check_reads_stdin_and_reports_the_build_and_the_secrets_boot_needs() {
     databases:
       - { name: app, role: ro, password: '${FILE:/etc/gateway/secrets/app/password}' }
 permissions: []
+permissions_store: { driver: mysql }
 ";
     let (code, report) = check_stdin(yaml, "e3dccdf");
     assert_eq!(code, Some(0), "{report}");
@@ -210,6 +279,9 @@ permissions: []
         serde_json::json!([{
             "used_by": "servers[pg].databases[app].password",
             "file": "/etc/gateway/secrets/app/password",
+        }, {
+            "used_by": "permissions_store.driver",
+            "env": "PERMISSIONS_DB_DSN",
         }])
     );
     assert!(!report["warnings"].as_array().unwrap().is_empty());

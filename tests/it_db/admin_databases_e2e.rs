@@ -903,9 +903,11 @@ async fn duplicate_server_db_name_is_400_not_500() {
         "error should say what is wrong, got: {err}"
     );
     // The message is built from the caller's own input, never the DB error
-    // string — no constraint/index internals may leak out.
+    // string — no constraint/index internals may leak out. The name is random
+    // and may hold any five digits itself.
+    let said = message.replace(&db_name, "");
     assert!(
-        !message.contains("permissions_databases") && !message.contains("23505"),
+        !said.contains("permissions_databases") && !said.contains("23505"),
         "error leaked DB internals: {err}"
     );
 
@@ -1018,8 +1020,10 @@ async fn patch_renaming_onto_an_existing_pair_is_400_not_500() {
         message.contains("prod") && message.contains(names[0].as_str()),
         "PATCH error must identify the conflicting pair: {err}"
     );
+    // The name is random and may hold any five digits itself.
+    let said = message.replace(names[0].as_str(), "");
     assert!(
-        !message.contains("permissions_databases") && !message.contains("23505"),
+        !said.contains("permissions_databases") && !said.contains("23505"),
         "PATCH error leaked DB internals: {err}"
     );
 

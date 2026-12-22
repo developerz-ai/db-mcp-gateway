@@ -313,6 +313,7 @@ services:
       state-db:
         condition: service_healthy
     restart: unless-stopped
+    stop_grace_period: 120s   # to finish calls and their audit rows; Docker's default is 10 s
     # The image is distroless (no shell, curl or wget): the binary probes its
     # own /healthz (see the operator CLI page). Readiness (/readyz) is for
     # your load balancer or orchestrator.
@@ -455,7 +456,7 @@ Listener, state DB, TLS, OIDC and session settings come from the environment; se
 | `RUST_LOG` | `info,sqlx::query=warn,sqlx_core::pool::inner=off` | Log filter. The last part leaves out the driver's `ERROR` for each connection a pool turns away and replaces, dozens in a failover of the state DB, which the gateway reports in one `WARN`. Invalid directives are skipped. Whatever it says, the `audit_stream` target logs at INFO and a failed boot says why (`boot`, at ERROR) |
 | `GIT_SHA` | `unknown` | The commit the image was built from; the published images set it, so you normally do not. Reported as `build_info{git_sha}` on `/metrics`. Anything but 7 to 40 hex characters reads as `unknown` |
 
-> **Shutdown.** On `SIGTERM` the gateway stops accepting work, gives in-flight requests up to 80 s (the 75 s `/mcp` request timeout + 5 s), waits up to 20 s for detached audit writes, then closes its request, fence and background state-DB pools (≤ 10 s, all at once). The `METRICS_BIND` listener serves until that is done. Set `terminationGracePeriodSeconds: 120` or more, or Kubernetes `SIGKILL`s a pod mid-drain.
+> **Shutdown.** On `SIGTERM` the gateway stops accepting work, gives in-flight requests up to 80 s (the 75 s `/mcp` request timeout + 5 s), waits up to 20 s for detached audit writes, then closes its request, fence and background state-DB pools (≤ 10 s, all at once). The `METRICS_BIND` listener serves until that is done. Give it 120 s or more, or it is killed mid-drain: `terminationGracePeriodSeconds: 120` under Kubernetes, `stop_grace_period: 120s` in Compose, `docker stop -t 120` by hand (Docker waits 10 s by default).
 
 > **Cert rotation.** A `SIGHUP` re-reads `TLS_CERT_PATH` + `TLS_KEY_PATH` in place. The `SIGHUP` handler is installed with TLS off too, so the signal never kills the process. Send it from outside the container — the image is distroless, with no shell and no `kill`: `docker kill --signal=HUP <container>` under Docker; under Kubernetes a reload sidecar in a pod with `shareProcessNamespace: true`, or a rolling restart. In-flight connections keep their old cert until they close; new handshakes pick up the new one. Kubernetes does not send `SIGHUP` on its own, so wire the reload or a restart to the renewal yourself; the Helm chart's options are in [Kubernetes](kubernetes.md).
 

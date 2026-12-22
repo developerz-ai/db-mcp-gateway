@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::Response;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
@@ -14,6 +15,7 @@ use db_mcp_gateway::transport;
 
 use crate::common::env::{state_db_url, state_pool};
 use crate::common::offline::authless_state;
+use crate::permissions_listener_liveness_real_db::{capture_logs, eventually};
 
 /// A pool of one whose only connection the server has since closed: what a
 /// failover, or a proxy's idle timeout, leaves behind.
@@ -54,21 +56,27 @@ async fn pool_with_a_dead_idle_connection() -> PgPool {
     pool
 }
 
+/// The first probe finds the dead connection and asks a new one. On a slow
+/// machine its result comes after the answer it was started for, so what
+/// counts is that no probe failed on the way to being ready.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_dead_idle_connection_does_not_unready_the_pod() {
     let mut state = authless_state();
     state.mcp.state_db = dead_idle_connection().await;
     let app = transport::router(&Config::default(), state).expect("router");
+    let (logs, _guard) = capture_logs();
 
-    let response = app
-        .oneshot(
-            Request::get("/readyz")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("readyz answers");
-
-    assert_eq!(response.status(), StatusCode::OK);
+    let readyz = || async {
+        let request = Request::get("/readyz")
+            .body(Body::empty())
+            .expect("request");
+        let answer: Response = app.clone().oneshot(request).await.expect("readyz answers");
+        answer.status()
+    };
+    eventually("the pod is ready", || async {
+        readyz().await == StatusCode::OK
+    })
+    .await;
+    assert!(!logs.contains("readyz: state db query failed"));
 }

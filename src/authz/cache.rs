@@ -16,14 +16,15 @@
 //! every lookup is empty and nothing is cached.
 //!
 //! Concurrency: `tokio::sync` only. The map lock is held for map edits,
-//! never across a load; the per-subject flight lock is held across one
-//! caller's turn to load.
+//! never across a load; the per-subject flight lock is held across one turn
+//! to load, which goes on when the caller that started it leaves.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, RwLock};
+use tracing::Instrument as _;
 
 use crate::audit::drain::DetachedTasks;
 use crate::auth::{Identity, IdentityKind};
@@ -51,11 +52,11 @@ struct Slot {
     /// an older revision may predate the change, so it is not cached.
     revision: u64,
     entry: Option<CacheEntry>,
-    /// Held by the caller loading, over what the turn before it came to.
+    /// Held by the turn that loads, over what the one before it came to.
     flight: Arc<Mutex<Option<Flown>>>,
 }
 
-/// One caller's finished turn: its last load.
+/// A finished turn: its last load.
 #[derive(Debug)]
 struct Flown {
     began: Instant,
@@ -144,7 +145,7 @@ impl PermissionsCache {
         if identity.kind == IdentityKind::Service {
             return Ok(Arc::new(Vec::new()));
         }
-        let Some(repo) = self.repo.as_deref() else {
+        let Some(repo) = self.repo.clone() else {
             return Ok(Arc::new(Vec::new()));
         };
         let sub = identity.user_sub.as_str();
@@ -153,7 +154,7 @@ impl PermissionsCache {
             return Ok(hit);
         }
         let flight = self.flight_for(sub).await;
-        let mut last = flight.lock().await;
+        let mut last = flight.lock_owned().await;
         // The turn we queued behind may have filled the entry, or have come to
         // something no one may cache but we may take.
         if let Some(hit) = self.fresh(sub).await {
@@ -162,14 +163,23 @@ impl PermissionsCache {
         if let Some(shared) = last.as_ref().and_then(|flown| flown.answers(arrived)) {
             return shared;
         }
-        let flown = self.load(repo, sub).await;
-        let grants = flown.grants.clone();
-        *last = Some(flown);
-        grants
+        // On a task of its own: were it this call's, a call that gives up would
+        // take the load with it, and the next in the queue start over. Both
+        // stores end a load at their read deadline, and once nobody waits for
+        // it, neither does the shutdown.
+        let (cache, sub) = (self.clone(), sub.to_owned());
+        let turn = async move {
+            let flown = cache.load(&*repo, &sub).await;
+            let grants = flown.grants.clone();
+            *last = Some(flown);
+            grants
+        };
+        let turn = tokio::spawn(turn.in_current_span()).await;
+        turn.unwrap_or_else(|err| Err(Arc::new(LoadError::Task(err))))
     }
 
-    /// One caller's turn: load until the answer can be cached, or trying
-    /// again is not worth the wait.
+    /// One turn: load until the answer can be cached, or trying again is not
+    /// worth the wait.
     async fn load(&self, repo: &dyn PermissionsRepo, sub: &str) -> Flown {
         let turn = Instant::now();
         let mut attempt = 1;

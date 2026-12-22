@@ -6,6 +6,7 @@
 //! ([`crate::tools::target::record_intent`]), so a crash between the target
 //! call and this row still leaves a trace the reaper turns into `abandoned`.
 
+mod answer;
 mod cancel_guard;
 mod error_body;
 pub mod failure_hold;
@@ -24,7 +25,6 @@ pub use outcome::{ToolErrorMessages, outcome_from_exec_error, success_outcome, t
 // payload and the audit row's `error_message`. Scope it to the tools that own
 // their per-tool wording; callers outside `src/tools/` must go through the
 // sanitized `outcome_from_exec_error` boundary instead.
-use error_body::{ErrorDetail, ToolErrorBody, tool_error};
 pub(in crate::tools) use late_read::LateRead;
 pub(in crate::tools) use outcome::{
     elapsed_ms_since, error_outcome, guard_rejected, invalid_arguments, no_memory,
@@ -46,7 +46,6 @@ use metrics::histogram;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
 use crate::audit::{self, AuditRow};
 use crate::auth::Identity;
 use crate::mcp::jsonrpc::Response;
@@ -195,15 +194,7 @@ where
             labels: &labels,
         };
         dispatched.record(&outcome, OutcomeCode::AuditUnavailable);
-        let message = audit_failure_message(write);
-        let body = ToolErrorBody {
-            code: OutcomeCode::AuditUnavailable,
-            message: &message,
-            write,
-            elapsed_ms: outcome.elapsed_ms,
-            detail: ErrorDetail::None,
-        };
-        return tool_error(id, request_ctx.request_id, body);
+        return answer::unaudited(id, request_ctx.request_id, &outcome);
     }
 
     let dispatched = Dispatched {
@@ -217,35 +208,19 @@ where
     // not be streamed as if it were.
     store.sinks.send(&row, store.tasks);
     guard.disarm();
-    let reply = match outcome.reply {
-        Reply::Response(response) => return *response,
-        Reply::Overloaded(full) => {
-            let message = outcome.error_message.as_deref().unwrap_or_default();
-            return error_body::overloaded(id, request_ctx.request_id, full, message);
-        }
-        reply => reply,
-    };
-    let body = ToolErrorBody {
-        code: outcome.code,
-        message: outcome.error_message.as_deref().unwrap_or_default(),
-        write: outcome.write.map(|w| w.state),
-        elapsed_ms: outcome.elapsed_ms,
-        detail: ErrorDetail::of(&reply),
-    };
-    tool_error(id, request_ctx.request_id, body)
+    answer::audited(id, request_ctx.request_id, outcome)
 }
 
 /// What the client is told when the completion row failed. "Rejected" is
 /// the call's answer, not the target's state: a write that may already be
 /// in the target says so, or the agent's retry writes it twice.
-fn audit_failure_message(write: Option<WriteState>) -> String {
+fn audit_failure_message(note: Option<&str>) -> String {
     const REJECTED: &str = "audit write failed; request rejected";
-    match write {
-        Some(WriteState::Applied | WriteState::Unknown) => format!(
-            "{REJECTED}, but the write may already be in the target: check before retrying \
-             ({WRITE_MAY_HAVE_COMMITTED})"
+    match note {
+        Some(note) => format!(
+            "{REJECTED}, but the write may already be in the target: check before retrying ({note})"
         ),
-        Some(WriteState::NotApplied) | None => REJECTED.to_string(),
+        None => REJECTED.to_string(),
     }
 }
 

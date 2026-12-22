@@ -1,4 +1,5 @@
-//! `--check`: parse, validate and (unless `--no-secrets`) resolve a config
+//! `--check`: parse and validate a config and take every step boot takes with
+//! it ([`Ready`]; with `--no-secrets`, those that need no secret's value)
 //! without booting, then print every error, every warning and the connection
 //! budget. Exit 0 when there is no error, 1 otherwise. The environment boot
 //! parses is checked too ([`boot_env`]).
@@ -15,7 +16,7 @@ mod warnings;
 use std::io::Read as _;
 use std::path::Path;
 
-use db_mcp_gateway::config::{ConfigFile, ConfigFileError};
+use db_mcp_gateway::config::{ConfigFile, ConfigFileError, ConfigLoadError, Ready, Secrets};
 use serde::Serialize;
 
 pub use budget::{cancel_pool_size, server_budget};
@@ -68,12 +69,16 @@ fn check(args: &CheckArgs) -> Result<Report, CliError> {
     match load(&args.config)? {
         Ok((config, deprecated)) => {
             report.errors = deprecated.iter().map(ToString::to_string).collect();
-            if !args.no_secrets {
-                let unresolved = config.secret_errors();
-                report.secrets_resolved = unresolved.is_empty();
-                let unresolved = unresolved.iter().map(ToString::to_string);
-                report.errors.extend(unresolved);
-            }
+            let secrets = if args.no_secrets {
+                Secrets::Skip
+            } else {
+                Secrets::Resolve
+            };
+            let (config, refused) = Ready::check(config, secrets);
+            report.secrets_resolved =
+                !args.no_secrets && !refused.iter().any(ConfigLoadError::is_unresolved_secret);
+            let refused = refused.iter().flat_map(ConfigLoadError::lines);
+            report.errors.extend(refused);
             let env: Vec<String> = std::env::vars_os()
                 .filter_map(|(name, _)| name.into_string().ok())
                 .collect();
@@ -108,7 +113,7 @@ fn load(path: &Path) -> Result<Checked, CliError> {
 fn print(report: &Report, no_secrets: bool) {
     println!("config: {}", report.config);
     if report.parsed.is_some() && no_secrets {
-        println!("secrets: not resolved (--no-secrets)");
+        println!("secrets: not resolved, service tokens not checked (--no-secrets)");
     }
     print_lines("error", &report.errors);
     print_lines("warning", &report.warnings);

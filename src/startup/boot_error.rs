@@ -10,7 +10,8 @@ use db_mcp_gateway::audit::stream::SyslogTlsError;
 use db_mcp_gateway::auth::config::AuthConfigError;
 use db_mcp_gateway::auth::{LoginOptionsError, ServiceTokenError};
 use db_mcp_gateway::config::{
-    BoolFlagError, ConfigError, ConfigFileError, ConfigLoadError, SecretError,
+    BoolFlagError, ConfigError, ConfigFileError, ConfigLoadError, PermissionsDsnMissing,
+    SecretError,
 };
 use db_mcp_gateway::exec::pg::InvalidCancelPoolSize;
 use db_mcp_gateway::scrub;
@@ -18,7 +19,6 @@ use db_mcp_gateway::transport::client_ip::TrustedProxiesError;
 use db_mcp_gateway::transport::origin::AllowedOriginsError;
 use db_mcp_gateway::transport::tls::TlsError;
 
-use super::boot::PermissionsDsnMissing;
 use super::state_db::ConnectBudgetError;
 
 mod own_db;
@@ -105,8 +105,8 @@ fn of_config(source: &(dyn Error + 'static)) -> Option<Diagnosis> {
     if let Some(err) = source.downcast_ref::<SyslogTlsError>() {
         return syslog_ca(err);
     }
-    // Boot reads the file and resolves its secrets in two steps, so of the
-    // load error's variants only this one reaches it.
+    // The other variants wrap an error that is told apart further down the
+    // chain.
     if let ConfigLoadError::Secrets(errors) = source.downcast_ref()? {
         let errors: Vec<&SecretError> = errors.iter().map(|site| &site.error).collect();
         return Some(unresolved_secrets(&errors));
@@ -204,8 +204,8 @@ fn of_environment(source: &(dyn Error + 'static)) -> Option<Diagnosis> {
         || source.is::<AllowedOriginsError>();
     environment.then(|| Diagnosis {
         code: "environment_invalid",
-        remedy: "Set the named environment variable to a valid value; `--check` reports every \
-                 invalid one at once."
+        remedy: "Set the named environment variable to a valid value. `--check` reports every \
+                 variable set to an invalid one, but not every unset one, nor a weak signing key."
             .to_owned(),
     })
 }

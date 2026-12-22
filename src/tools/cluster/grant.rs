@@ -38,7 +38,7 @@ pub(super) const EVERY_NAMESPACE: Whole = Whole {
 };
 pub(super) const NO_NAMESPACE: Whole = Whole {
     why: "this kind belongs to no namespace",
-    hint: "a namespace does not help here: go on without it, or ask the operator for the grant",
+    hint: "a namespace does not help here: do without this kind, or ask the operator for the grant",
 };
 pub(super) const FREE_QUERY: Whole = Whole {
     why: "free `query` text cannot be held to a namespace",

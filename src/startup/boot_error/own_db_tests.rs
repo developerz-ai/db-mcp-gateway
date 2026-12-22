@@ -117,6 +117,9 @@ fn a_connection_lost_while_migrating_is_no_matter_of_the_schemas_owner() {
         let Diagnosis { code: got, remedy } = migrate(OwnDb::State, err);
         assert_eq!(got, code, "{shown}");
         assert!(!remedy.contains("owner"), "{shown}: {remedy}");
+        // That is the wait for the first connection; this is tried once.
+        let wait = "STATE_DB_CONNECT_TIMEOUT_SECONDS";
+        assert!(!remedy.contains(wait), "{shown}: {remedy}");
     }
 }
 

@@ -13,7 +13,7 @@ use crate::exec::ExecResult;
 use crate::exec::answer_memory::AnswerMemory;
 use crate::mcp::answer::AnswerText;
 
-use caps::{ByteCaps, RowLimit, Sizing};
+use caps::{ByteCaps, Effect, RowLimit, Sizing};
 
 use super::DATA_NOTICE;
 use super::audit_dispatch::{
@@ -80,15 +80,16 @@ struct RowsPayload<'a, E> {
 
 /// Success outcome for a row result sized by `shaping`, with the tool's own
 /// `extra` fields beside the shared ones. A call that changed nothing is
-/// refused when there is no memory for its answer. One that did, `committed`,
-/// answers without its rows, since it must not read as failed.
+/// refused when there is no memory for its answer. One that did answers
+/// without its rows, since it must not read as failed.
 pub(super) fn rows_outcome<E: Serialize>(
     id: Value,
     result: ExecResult,
     shaping: RowShaping,
-    committed: bool,
+    effect: Effect,
     extra: E,
 ) -> Outcome {
+    let committed = effect == Effect::Committed;
     let elapsed_ms = Some(i64::try_from(result.elapsed_ms).unwrap_or(i64::MAX));
     let memory = AnswerMemory::current();
     let refused = memory.as_ref().and_then(AnswerMemory::refused);
@@ -110,9 +111,7 @@ pub(super) fn rows_outcome<E: Serialize>(
         }
         (rows, sizing) = shape(Vec::new(), true);
     }
-    if memory.as_ref().and_then(AnswerMemory::refused).is_some() {
-        sizing.rows_of_a_write_left_out();
-    }
+    sizing.of_a_change(effect);
     sizing.withhold_cursor(shaping.kind, &result.columns, &mut rows);
     let payload = RowsPayload {
         data_notice: (!rows.is_empty()).then_some(DATA_NOTICE),

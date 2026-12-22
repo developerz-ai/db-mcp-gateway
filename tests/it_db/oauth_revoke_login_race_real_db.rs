@@ -2,6 +2,8 @@
 //! completed at that moment, over HTTP on the state-DB stores: a code at
 //! `/token`, a consent at `/authorize/consent`. Whatever the order, the
 //! subject ends with no session, no refresh token, no code and no consent.
+//! And against one that is storing its first row, which the revoke ends unless
+//! that login comes wholly after it.
 //!
 //! `#[serial_test::parallel(world)]`: every test touches only rows of its own
 //! uniquely-named subjects.
@@ -12,14 +14,15 @@ use db_mcp_gateway::auth::SessionStore;
 use db_mcp_gateway::auth::oauth::{AuthCodes, OAuthBridge, PendingFlows, RefreshTokens};
 use db_mcp_gateway::state::oauth::{delete_refresh_tokens_for_sub, lock_subject};
 use reqwest::{Response, StatusCode};
-use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::auth_commit_outcome_real_db::CLIENT_PATIENCE;
 use crate::common::env::{state_db_url, state_pool};
 use crate::common::gateway::{EMPTY_YAML, GatewayBuilder, TestGateway, no_redirect_client};
 use crate::oauth_revoke_race_real_db::{
-    CHAIN_TTL, chains_of, cleanup_sub, identity, live_grants, session_store,
+    CHAIN_TTL, SESSION_TTL, chains_of, cleanup_sub, identity, live_grants, session_store, token,
 };
 
 // RFC 7636 Appendix B test vector.
@@ -28,6 +31,13 @@ const PKCE_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const REDIRECT: &str = "https://app.example/cb";
 const CSRF: &str = "csrf";
 const ROUNDS: usize = 200;
+/// Every table with rows of a subject that let it in, or soon will.
+const TABLES: [&str; 4] = [
+    "sessions",
+    "oauth_auth_codes",
+    "oauth_pending_consents",
+    "oauth_refresh_tokens",
+];
 
 /// A gateway on its own pool, whose connections carry `name` so that a test
 /// can see them wait for a lock.
@@ -71,32 +81,67 @@ impl Login {
 
     /// A new subject with one code and one consent waiting.
     async fn next_subject(&mut self) {
+        self.unknown_subject();
+        self.store_first("oauth_auth_codes").await;
+        self.store_first("oauth_pending_consents").await;
+    }
+
+    /// A new subject with nothing.
+    fn unknown_subject(&mut self) {
         self.sub = format!("login-race-{}", Uuid::new_v4().simple());
         self.code = Uuid::new_v4().simple().to_string();
         self.consent_id = Uuid::new_v4().simple().to_string();
-        AuthCodes::with_db(self.pool.clone())
-            .insert(
-                &self.code,
-                identity(&self.sub),
-                PKCE_CHALLENGE.into(),
-                REDIRECT.into(),
-                "mcp-race".into(),
-            )
-            .await
-            .expect("code stored");
-        let bridge = OAuthBridge {
-            client_id: "mcp-race".into(),
-            client_name: None,
-            client_redirect_uri: REDIRECT.into(),
-            client_state: "client-state".into(),
-            code_challenge: PKCE_CHALLENGE.into(),
-            resource: None,
-        };
-        let key = &self.gateway.auth_config.session_signing_key;
-        PendingFlows::with_db(self.pool.clone(), key)
-            .insert_consent(&self.consent_id, CSRF, identity(&self.sub), bridge)
-            .await
-            .expect("consent stored");
+    }
+
+    /// Store the subject's row in `table` as the gateway does.
+    fn store_first(&self, table: &'static str) -> impl Future<Output = ()> + Send + 'static {
+        let (pool, identity) = (self.pool.clone(), identity(&self.sub));
+        let (code, consent_id) = (self.code.clone(), self.consent_id.clone());
+        let key = self.gateway.auth_config.session_signing_key.clone();
+        async move {
+            match table {
+                "sessions" => session_store(&pool)
+                    .create(
+                        &identity.sub,
+                        &identity.email,
+                        &identity.groups,
+                        SESSION_TTL,
+                        None,
+                    )
+                    .await
+                    .map(drop)
+                    .expect("session stored"),
+                "oauth_auth_codes" => AuthCodes::with_db(pool)
+                    .insert(
+                        &code,
+                        identity,
+                        PKCE_CHALLENGE.into(),
+                        REDIRECT.into(),
+                        "mcp-race".into(),
+                    )
+                    .await
+                    .expect("code stored"),
+                "oauth_pending_consents" => {
+                    let bridge = OAuthBridge {
+                        client_id: "mcp-race".into(),
+                        client_name: None,
+                        client_redirect_uri: REDIRECT.into(),
+                        client_state: "client-state".into(),
+                        code_challenge: PKCE_CHALLENGE.into(),
+                        resource: None,
+                    };
+                    PendingFlows::with_db(pool, &key)
+                        .insert_consent(&consent_id, CSRF, identity, bridge)
+                        .await
+                        .expect("consent stored");
+                }
+                "oauth_refresh_tokens" => RefreshTokens::with_db(pool, CHAIN_TTL)
+                    .insert(&token(), identity)
+                    .await
+                    .expect("refresh token stored"),
+                other => panic!("no first row in {other}"),
+            }
+        }
     }
 
     fn redeem(&self) -> impl Future<Output = Response> + Send + 'static {
@@ -130,6 +175,7 @@ impl Login {
         let request = self
             .http
             .post(format!("{}{path}", self.gateway.url))
+            .timeout(CLIENT_PATIENCE)
             .form(&form);
         async move { request.send().await.expect("the gateway answers") }
     }
@@ -144,8 +190,26 @@ impl Login {
         }
     }
 
+    /// [`Self::revoke`] on `pool`, all of it but the commit.
+    async fn revoke_held_open(&self, pool: &PgPool) -> Transaction<'static, Postgres> {
+        let mut revoke = pool.begin().await.expect("begin");
+        lock_subject(&mut *revoke, &self.sub).await.expect("lock");
+        SessionStore::revoke_all_for_sub_in(&mut revoke, &self.sub)
+            .await
+            .expect("revoke sessions");
+        delete_refresh_tokens_for_sub(&mut *revoke, &self.sub)
+            .await
+            .expect("delete refresh tokens");
+        revoke
+    }
+
     /// Until `count` connections of this login queue for an advisory lock.
     async fn wait_for_queue(&self, observer: &PgPool, count: i64) {
+        self.wait_for_queue_or(observer, count, || false).await;
+    }
+
+    /// [`Self::wait_for_queue`], unless what should have queued is `through`.
+    async fn wait_for_queue_or(&self, observer: &PgPool, count: i64, through: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let waiting: i64 = sqlx::query_scalar(
@@ -156,7 +220,7 @@ impl Login {
             .fetch_one(observer)
             .await
             .expect("activity");
-            if waiting >= count {
+            if waiting >= count || through() {
                 return;
             }
             assert!(Instant::now() < deadline, "{waiting} of {count} waiting");
@@ -224,17 +288,9 @@ async fn a_redemption_behind_a_revoke_gets_nothing() {
 async fn a_redemption_that_fails_during_a_revoke_leaves_no_code() {
     let login = Login::start().await;
     let direct = state_pool().await;
-    let mut revoke = direct.begin().await.expect("begin");
-    lock_subject(&mut *revoke, &login.sub).await.expect("lock");
-
+    let revoke = login.revoke_held_open(&direct).await;
     let redeem = tokio::spawn(login.redeem());
     login.wait_for_queue(&direct, 1).await;
-    SessionStore::revoke_all_for_sub_in(&mut revoke, &login.sub)
-        .await
-        .expect("revoke sessions");
-    delete_refresh_tokens_for_sub(&mut *revoke, &login.sub)
-        .await
-        .expect("delete refresh tokens");
     let failed = redeem.await.expect("join").status();
     revoke.commit().await.expect("commit the revoke");
 
@@ -246,6 +302,108 @@ async fn a_redemption_that_fails_during_a_revoke_leaves_no_code() {
     assert_eq!(retried, StatusCode::BAD_REQUEST);
 }
 
+/// Holds every insert of one subject into one table open, its row written and
+/// not yet committed, for as long as `shut` lives.
+struct Gate {
+    shut: Transaction<'static, Postgres>,
+    table: &'static str,
+    name: String,
+}
+
+impl Gate {
+    async fn shut(pool: &PgPool, table: &'static str, sub: &str) -> Self {
+        let name = format!("gate_{}", Uuid::new_v4().simple());
+        let wait = format!("pg_advisory_xact_lock(hashtextextended('{name}', 0))");
+        for ddl in [
+            format!(
+                "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN PERFORM {wait}; RETURN NULL; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER {name} AFTER INSERT ON {table} \
+                 FOR EACH ROW WHEN (NEW.user_sub = '{sub}') EXECUTE FUNCTION {name}()"
+            ),
+        ] {
+            run(pool, ddl).await;
+        }
+        let mut shut = pool.begin().await.expect("begin");
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {wait}")))
+            .execute(&mut *shut)
+            .await
+            .expect("lock");
+        Self { shut, table, name }
+    }
+
+    async fn open(self, pool: &PgPool, inserts: impl Future<Output = ()>) {
+        self.shut.rollback().await.expect("release");
+        inserts.await;
+        run(
+            pool,
+            format!("DROP TRIGGER {} ON {}", self.name, self.table),
+        )
+        .await;
+        run(pool, format!("DROP FUNCTION {}()", self.name)).await;
+    }
+}
+
+async fn run(pool: &PgPool, ddl: String) {
+    sqlx::query(sqlx::AssertSqlSafe(ddl))
+        .execute(pool)
+        .await
+        .expect("DDL");
+}
+
+/// A row that is written but not committed is invisible to the revoke, which
+/// has to wait for it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_revoke_ends_the_login_whose_row_is_being_written() {
+    let mut login = Login::start().await;
+    let direct = state_pool().await;
+    let mut survivors = Vec::new();
+    for table in TABLES {
+        login.cleanup().await;
+        login.unknown_subject();
+        let gate = Gate::shut(&direct, table, &login.sub).await;
+        let insert = tokio::spawn(login.store_first(table));
+        login.wait_for_queue(&direct, 1).await;
+        let revoke = tokio::spawn(login.revoke());
+        login
+            .wait_for_queue_or(&direct, 2, || revoke.is_finished())
+            .await;
+        gate.open(&direct, async { insert.await.expect("join") })
+            .await;
+        revoke.await.expect("join");
+        let left = login.left().await;
+        if left != (0, 0, 0, 0) {
+            survivors.push((table, left));
+        }
+    }
+    login.cleanup().await;
+    assert_eq!(survivors, Vec::new());
+}
+
+/// The other order. The login has stored nothing that the revoke could end, so
+/// it is let in after it, as one is that the IdP answers a moment later.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_login_behind_a_revoke_is_a_new_one() {
+    let mut login = Login::start().await;
+    let direct = state_pool().await;
+    for table in TABLES {
+        login.cleanup().await;
+        login.unknown_subject();
+        let revoke = login.revoke_held_open(&direct).await;
+        let insert = tokio::spawn(login.store_first(table));
+        login.wait_for_queue(&direct, 1).await;
+        revoke.commit().await.expect("commit the revoke");
+        insert.await.expect("join");
+        let (sessions, tokens, codes, consents) = login.left().await;
+        assert_eq!(sessions + tokens + codes + consents, 1, "{table}");
+    }
+    login.cleanup().await;
+}
+
 /// The approval has read its consent and waits to store the code when the
 /// revoke runs from start to end.
 #[tokio::test]
@@ -253,17 +411,10 @@ async fn a_redemption_that_fails_during_a_revoke_leaves_no_code() {
 async fn an_approval_overtaken_by_a_revoke_releases_no_code() {
     let login = Login::start().await;
     let direct = state_pool().await;
-    let mut lock = direct.begin().await.expect("begin");
-    // What every new code queues for.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('oauth_auth_codes', 0))")
-        .execute(&mut *lock)
-        .await
-        .expect("lock");
-
+    let revoke = login.revoke_held_open(&direct).await;
     let approve = tokio::spawn(login.approve());
     login.wait_for_queue(&direct, 1).await;
-    login.revoke().await;
-    lock.rollback().await.expect("release");
+    revoke.commit().await.expect("commit the revoke");
     let answer = approve.await.expect("join");
 
     let (location, left) = (answer.headers().get("location"), login.left().await);

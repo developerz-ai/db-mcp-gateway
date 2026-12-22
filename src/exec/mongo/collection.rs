@@ -1,13 +1,13 @@
 //! One collection of a `describe_schema`: its row, its indexes and its
-//! sample. What the role cannot read is marked `withheld`, never left out or
-//! shown empty, and never sinks the listing.
+//! sample. What the server refuses to read is marked `withheld`, never left out
+//! or shown empty, and never sinks the listing.
 
 use serde_json::{Value, json};
 
 use super::super::adapter::ExecError;
 use super::super::budget::digested;
 use super::super::query::{SchemaDetail, SchemaQuery};
-use super::super::rejection::RejectionKind;
+use super::super::rejection::{DbRejection, RejectionKind};
 use super::MongoAdapter;
 use super::infer::{field_list, infer_fields};
 use super::missing::NAMESPACE_NOT_FOUND;
@@ -17,8 +17,14 @@ use super::rejector::is_system_collection;
 /// pathological reply.
 const MAX_INDEXES: u32 = 64;
 
-/// Why a collection's sample or indexes are `withheld`.
-const NOT_READABLE: &str = "not readable by the database role";
+/// Why a collection's sample or indexes are `withheld`: in the gateway's own
+/// words, as everything a [`DbRejection`] says.
+fn why_withheld(refused: &DbRejection) -> String {
+    if refused.kind() == RejectionKind::PermissionDenied {
+        return "not readable by the database role".to_owned();
+    }
+    format!("{} (code {})", refused.message(), refused.sqlstate())
+}
 
 impl MongoAdapter {
     /// One collection's row at `query.detail`, or `None` when `query.search`
@@ -72,16 +78,12 @@ impl MongoAdapter {
         Ok(Some(row))
     }
 
-    /// The inferred fields of `collection`'s sample. A collection the role
-    /// may list but not read is still listed, its sample withheld: one
-    /// unreadable collection never sinks the whole listing.
+    /// The inferred fields of `collection`'s sample. One the server refuses to
+    /// read (the role may not, or it is a view whose pipeline fails) is still
+    /// listed, its sample withheld: it never sinks the whole listing.
     async fn sample(&self, collection: &str, query: &SchemaQuery<'_>) -> Result<Value, ExecError> {
         match self.sampled_fields(collection, query).await {
-            Err(ExecError::Rejected(rejection))
-                if rejection.kind() == RejectionKind::PermissionDenied =>
-            {
-                Ok(withheld_sample(NOT_READABLE))
-            }
+            Err(ExecError::Rejected(refused)) => Ok(withheld_sample(&why_withheld(&refused))),
             sampled => sampled,
         }
     }
@@ -105,9 +107,9 @@ impl MongoAdapter {
         }))
     }
 
-    /// `[{name, key, unique}]` for one collection; `None` when it is gone. A
-    /// role that may not list them still gets the collection, its indexes
-    /// marked `withheld` — an empty list would claim it has none.
+    /// `[{name, key, unique}]` for one collection; `None` when it is gone.
+    /// Refused, as to a role that may not list them, they are marked
+    /// `withheld` — an empty list would claim it has none.
     async fn indexes(
         &self,
         collection: &str,
@@ -118,10 +120,8 @@ impl MongoAdapter {
             Err(ExecError::Rejected(refused)) if refused.sqlstate() == NAMESPACE_NOT_FOUND => {
                 return Ok(None);
             }
-            Err(ExecError::Rejected(refused))
-                if refused.kind() == RejectionKind::PermissionDenied =>
-            {
-                return Ok(Some(json!([{ "withheld": NOT_READABLE }])));
+            Err(ExecError::Rejected(refused)) => {
+                return Ok(Some(json!([{ "withheld": why_withheld(&refused) }])));
             }
             listed => listed?,
         };
@@ -142,7 +142,7 @@ impl MongoAdapter {
 }
 
 /// The `sample` of a collection that is not read: a `system.*` one (server
-/// state, not application data — see the rejector), or one the role cannot.
+/// state, not application data — see the rejector), or one the server refuses.
 fn withheld_sample(why: &str) -> Value {
     json!({ "sampled": 0, "fields": [], "truncated": false, "withheld": why })
 }

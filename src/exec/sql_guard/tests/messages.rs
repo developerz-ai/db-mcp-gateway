@@ -56,7 +56,12 @@ const REFUSED: &[(&str, Place, &[&str])] = &[
     (
         "EXPLAIN ANALYZE DELETE FROM t",
         None,
-        &["`EXPLAIN ANALYZE` of a write", "drop ANALYZE"],
+        &["statement `DELETE`", "query_write"],
+    ),
+    (
+        "SELECT * FROM (VALUES (1)) schedule(day)",
+        Some((1, 28)),
+        &["`schedule` before a parenthesis", "write `AS` before it"],
     ),
     (
         "EXPLAIN SHOW server_version",
@@ -141,6 +146,22 @@ fn a_refusal_names_the_construct_its_place_and_the_way_out() {
         }
         for name in *names {
             assert!(message.contains(name), "`{sql}`: no {name:?} in {message}");
+        }
+    }
+}
+
+/// "Drop ANALYZE" is said only to a caller whose statement then passes.
+#[test]
+fn advice_on_a_write_to_be_analyzed_depends_on_the_grant() {
+    for sql in [
+        "EXPLAIN ANALYZE DELETE FROM t",
+        "EXPLAIN (ANALYZE, FORMAT JSON) DELETE FROM t",
+    ] {
+        for access in [Access::ReadOnly, Access::ReadWrite] {
+            let refused = crate::exec::sql_guard::check_sql(sql, access);
+            let advised = refused.expect_err(sql).to_string().contains("drop ANALYZE");
+            let without = check_sql("EXPLAIN DELETE FROM t", access);
+            assert_eq!(advised, without.is_ok(), "{access:?} `{sql}`: {without:?}");
         }
     }
 }

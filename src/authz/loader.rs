@@ -9,6 +9,8 @@
 //! Soft-deleted users and databases drop inside that query, so a re-created
 //! `(server, db_name)` never silently inherits old grants.
 
+use chrono::{DateTime, Utc};
+
 use crate::config::{Action, Constraints, Grant};
 use crate::state::permissions::{GrantAction, LiveGrant, PermissionsRepo, RepoError};
 
@@ -35,10 +37,17 @@ pub enum LoadError {
          grants; revoke it or rename the row"
     )]
     ReservedName { grant_id: uuid::Uuid },
+    /// The task that loads ended without an answer: it panicked, or the
+    /// runtime is shutting down.
+    #[error("grants load task failed")]
+    Task(#[source] tokio::task::JoinError),
 }
 
 /// Load the live DB grants attached to `user_sub`. Empty when the subject has
 /// no live `permissions_users` row — the normal state for YAML-only users.
+///
+/// An expired row is left out before it is read: evaluation would pass over its
+/// grant, so one nobody can read must not fail the load either.
 ///
 /// A wildcard grant on server `*` stands, with a warning at every load. Unlike
 /// a row *named* `*` it says what it means (`db_name_wildcard`), and the admin
@@ -48,7 +57,9 @@ pub async fn load_db_grants_for(
     repo: &dyn PermissionsRepo,
     user_sub: &str,
 ) -> Result<Vec<Grant>, LoadError> {
-    let live = repo.live_grants_for_sub(user_sub).await?;
+    let mut live = repo.live_grants_for_sub(user_sub).await?;
+    let now = Utc::now();
+    live.retain(|row| !has_expired(row, now));
     for grant in live
         .iter()
         .filter(|g| g.db_name.is_none() && g.server == "*")
@@ -61,6 +72,12 @@ pub async fn load_db_grants_for(
         );
     }
     live.into_iter().map(to_config_grant).collect()
+}
+
+/// Whether `row` decides nothing any more at `now`, as [`Grant::is_live_at`]
+/// judges the grant it holds: the instant it expires is expired.
+pub fn has_expired(row: &LiveGrant, now: DateTime<Utc>) -> bool {
+    row.expires_at.is_some_and(|at| at <= now)
 }
 
 /// Project one store row. A wildcard becomes `database: "*"`, which the
@@ -131,5 +148,24 @@ mod tests {
         assert!(!named.covers_database("prod-1-shard"), "a literal, no glob");
         let wildcard = to_config_grant(row("prod", None)).unwrap();
         assert_eq!(wildcard.database, "*");
+    }
+
+    /// A row expires when its grant does, to the instant.
+    #[test]
+    fn a_row_expires_with_the_grant_it_holds() {
+        let now = Utc::now();
+        let moment = chrono::Duration::microseconds(1);
+        for (expires_at, expired) in [
+            (None, false),
+            (Some(now + moment), false),
+            (Some(now), true),
+            (Some(now - moment), true),
+        ] {
+            let mut row = row("prod", None);
+            row.expires_at = expires_at;
+            assert_eq!(has_expired(&row, now), expired, "{expires_at:?}");
+            let grant = to_config_grant(row).unwrap();
+            assert_eq!(!grant.is_live_at(now), expired, "{expires_at:?}");
+        }
     }
 }

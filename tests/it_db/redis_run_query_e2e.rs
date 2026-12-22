@@ -218,23 +218,26 @@ async fn every_other_per_database_tool_is_unsupported_backend() {
 }
 
 /// `max_bytes` cuts a page after its cursor was chosen: the cursor is
-/// withheld, and doing what the hint says finds every member.
+/// withheld, and doing what the hint says finds every member. So it is with
+/// room for many rows, for one of two, and for none at all.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_scan_page_cut_by_max_bytes_gives_no_cursor_past_the_cut() {
     let f = Fixture::new().await;
-    for flavor in Flavor::ALL {
+    let cases = [(300, 100, 3_000), (2, 40, 64), (2, 40, 2)];
+    for (flavor, (size, length, max_bytes)) in Flavor::ALL
+        .into_iter()
+        .flat_map(|flavor| cases.map(|case| (flavor, case)))
+    {
         let mut side = admin(flavor).await;
         let set = unique_key("bytecap");
-        let members: Vec<String> = (0..300)
-            .map(|i| format!("{i:03}{}", "x".repeat(97)))
-            .collect();
+        let members: Vec<String> = (0..size).map(|i| format!("{i:x<length$}")).collect();
         let mut argv = vec!["SADD", &set];
         argv.extend(members.iter().map(String::as_str));
         admin_cmd(&mut side, &argv).await;
 
         let (mut seen, mut cursor, mut limit) = (Vec::new(), "0".to_string(), 1_000_usize);
-        let mut cuts = 0;
+        let (mut cuts, mut room) = (0, max_bytes);
         loop {
             let sql = json!(["SSCAN", set, cursor]).to_string();
             let body = f
@@ -242,7 +245,7 @@ async fn a_scan_page_cut_by_max_bytes_gives_no_cursor_past_the_cut() {
                     "run_query",
                     json!({
                         "server": flavor.name(), "database": DB_INDEX, "sql": sql,
-                        "limit": limit, "max_bytes": 3_000
+                        "limit": limit, "max_bytes": room
                     }),
                 )
                 .await;
@@ -253,8 +256,14 @@ async fn a_scan_page_cut_by_max_bytes_gives_no_cursor_past_the_cut() {
                 assert!(cuts < 50, "{}: never fits", flavor.name());
                 assert!(rows.iter().all(|row| row[0].is_null()), "{page}");
                 let hint = page["hint"].as_str().expect("hint");
-                assert!(hint.contains(&format!("`limit` {}", rows.len())), "{hint}");
-                limit = rows.len();
+                assert!(hint.contains("send the cursor you sent again"), "{hint}");
+                if rows.is_empty() {
+                    assert!(hint.contains("a larger `max_bytes`"), "{hint}");
+                    room *= 2;
+                } else {
+                    assert!(hint.contains(&format!("`limit` {}", rows.len())), "{hint}");
+                    limit = rows.len();
+                }
                 continue;
             }
             seen.extend(
@@ -270,11 +279,14 @@ async fn a_scan_page_cut_by_max_bytes_gives_no_cursor_past_the_cut() {
         let audit = f.latest("run_query", flavor.name()).await;
         delete_keys(&mut side, &[&set]).await;
 
+        let name = flavor.name();
         assert_eq!(audit.outcome, "success");
-        assert!(cuts > 0, "{}: nothing was cut", flavor.name());
+        assert!(cuts > 0, "{name}: nothing was cut to {max_bytes} bytes");
         seen.sort();
         seen.dedup();
-        assert_eq!(seen, members, "{}", flavor.name());
+        let mut members = members;
+        members.sort();
+        assert_eq!(seen, members, "{name}: {max_bytes} bytes");
     }
     f.finish().await;
 }

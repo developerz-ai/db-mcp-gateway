@@ -26,6 +26,13 @@ fn good_token(suffix: &str) -> String {
     format!("{TOKEN_PREFIX}{body}")
 }
 
+/// The one thing `accounts` fail the build for.
+fn refusal(accounts: &[ServiceAccount]) -> ServiceTokenError {
+    let mut errors = ServiceTokenStore::from_config(accounts).expect_err("must fail the build");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    errors.remove(0)
+}
+
 #[test]
 fn authenticates_a_configured_token() {
     let store = ServiceTokenStore::from_config(&[
@@ -70,72 +77,36 @@ fn empty_store_matches_nothing() {
     assert!(store.authenticate(&good_token("a")).is_none());
 }
 
+/// Only the exact shape boots a store. Each token breaks one rule of it.
 #[test]
-fn prefixless_token_is_rejected_at_boot() {
-    let err = ServiceTokenStore::from_config(&[account(
-        "ci-bot",
-        "svc-ci",
-        "0123456789abcdef0123456789abcdef",
-    )])
-    .expect_err("missing prefix must fail the build");
-    assert!(matches!(&err, ServiceTokenError::WeakToken(name) if name == "ci-bot"));
-    // The operator-facing message names the mint verb — and no token bytes.
-    let rendered = format!("{err}");
-    assert!(rendered.contains("bin/mint-service-token"), "{rendered}");
-    assert!(!rendered.contains("0123456789abcdef"), "{rendered}");
-}
-
-#[test]
-fn short_token_is_rejected_at_boot() {
-    let weak = format!("{TOKEN_PREFIX}tooshort");
-    let err = ServiceTokenStore::from_config(&[account("ci-bot", "svc-ci", &weak)])
-        .expect_err("short token must fail the build");
-    assert!(matches!(err, ServiceTokenError::WeakToken(name) if name == "ci-bot"));
-}
-
-/// 32-character hex body — the old minimum — must now be rejected so
-/// only the exact 64-hex shape can boot a store.
-#[test]
-fn thirty_two_char_body_is_rejected_at_boot() {
-    let body = "0".repeat(32);
-    let weak = format!("{TOKEN_PREFIX}{body}");
-    let err = ServiceTokenStore::from_config(&[account("ci-bot", "svc-ci", &weak)])
-        .expect_err("32-char body must fail the build");
-    assert!(matches!(err, ServiceTokenError::WeakToken(name) if name == "ci-bot"));
-}
-
-/// Overlong body — even if every byte is hex — must be rejected so a
-/// paste-of-junk-from-an-issue can't reach the compare loop.
-#[test]
-fn overlong_body_is_rejected_at_boot() {
-    let body = "a".repeat(TOKEN_BODY_CHARS + 8);
-    let weak = format!("{TOKEN_PREFIX}{body}");
-    let err = ServiceTokenStore::from_config(&[account("ci-bot", "svc-ci", &weak)])
-        .expect_err("overlong body must fail the build");
-    assert!(matches!(err, ServiceTokenError::WeakToken(name) if name == "ci-bot"));
-}
-
-/// A 64-char body that includes a non-hex byte must be rejected —
-/// `is_ascii_hexdigit` is the body-shape rule. Pinned with a body
-/// length that matches `TOKEN_BODY_CHARS` so the test isolates the
-/// hex rule from the length rule.
-#[test]
-fn non_hex_body_is_rejected_at_boot() {
-    let mut body = "a".repeat(TOKEN_BODY_CHARS - 1);
-    body.push('z'); // `z` is not an ASCII hex digit.
-    let weak = format!("{TOKEN_PREFIX}{body}");
-    let err = ServiceTokenStore::from_config(&[account("ci-bot", "svc-ci", &weak)])
-        .expect_err("non-hex body must fail the build");
-    assert!(matches!(err, ServiceTokenError::WeakToken(name) if name == "ci-bot"));
+fn a_token_of_another_shape_is_rejected_at_boot() {
+    let hex = "0123456789abcdef".repeat(4);
+    for (weak, rule) in [
+        (hex.clone(), "the prefix"),
+        (format!("{TOKEN_PREFIX}{}", &hex[..32]), "the length"),
+        (format!("{TOKEN_PREFIX}{hex}{}", &hex[..8]), "the length"),
+        (format!("{TOKEN_PREFIX}{}z", &hex[1..]), "hex digits"),
+        (format!("{TOKEN_PREFIX}{}", hex.to_uppercase()), "lowercase"),
+    ] {
+        let err = refusal(&[account("ci-bot", "svc-ci", &weak)]);
+        assert!(
+            matches!(&err, ServiceTokenError::WeakToken(name) if name == "ci-bot"),
+            "{rule}: {err:?}"
+        );
+        // The operator-facing message names the mint verb — and no token bytes.
+        let rendered = err.to_string();
+        assert!(rendered.contains("bin/mint-service-token"), "{rendered}");
+        assert!(!rendered.contains(&hex[..16]), "{rendered}");
+        assert!(!rendered.contains(&hex.to_uppercase()), "{rendered}");
+    }
 }
 
 #[test]
 fn duplicate_token_value_is_rejected_at_boot() {
-    let err = ServiceTokenStore::from_config(&[
+    let err = refusal(&[
         account("ci-bot", "svc-ci", &good_token("a")),
         account("ci-bot-2", "svc-ci", &good_token("a")),
-    ])
-    .expect_err("a shared token value breaks audit attribution");
+    ]);
     assert!(
         matches!(&err, ServiceTokenError::DuplicateToken(first, second)
             if first == "ci-bot" && second == "ci-bot-2")
@@ -155,9 +126,7 @@ fn unresolved_reference_is_a_boot_error_without_material() {
         max_concurrent_requests: None,
         require_upstream: false,
     }];
-    let err =
-        ServiceTokenStore::from_config(&accounts).expect_err("unset env ref must fail the build");
-    match err {
+    match refusal(&accounts) {
         ServiceTokenError::Resolve(name, SecretError::EnvNotSet(var)) => {
             assert_eq!(name, "ci-bot");
             assert_eq!(var, missing);
@@ -184,7 +153,7 @@ fn no_error_repeats_a_name_that_looks_like_a_credential() {
         (weak, "lowercase hexadecimal"),
         (duplicate, "the same token value"),
     ] {
-        let err = ServiceTokenStore::from_config(&[good.clone(), broken]).expect_err(rule);
+        let err = refusal(&[good.clone(), broken]);
         let rendered = format!("{err} {err:?}");
         assert!(rendered.contains(rule), "{rendered}");
         assert!(rendered.contains("`1`"), "{rendered}");
@@ -275,7 +244,7 @@ fn a_token_repeated_within_one_account_is_rejected_at_boot() {
     twice
         .tokens
         .push(Password::Literal(SecretString::from(good_token("a"))));
-    let err = ServiceTokenStore::from_config(&[twice]).expect_err("repeat must fail");
+    let err = refusal(&[twice]);
     assert!(
         matches!(err, ServiceTokenError::DuplicateToken(..)),
         "{err:?}"
@@ -289,8 +258,25 @@ fn a_weak_second_token_is_rejected_at_boot() {
     rotating
         .tokens
         .push(Password::Literal(SecretString::from("dbmcp_svc_short")));
-    let err = ServiceTokenStore::from_config(&[rotating]).expect_err("weak must fail");
+    let err = refusal(&[rotating]);
     assert!(matches!(err, ServiceTokenError::WeakToken(name) if name == "ci-bot"));
+}
+
+/// An operator fixes all of them before the next start, not one per start.
+#[test]
+fn every_refused_token_is_reported() {
+    let errors = ServiceTokenStore::from_config(&[
+        account("weak", "svc-ci", "short"),
+        account("good", "svc-ci", &good_token("a")),
+        account("repeats", "svc-ci", &good_token("a")),
+        account("weak-too", "svc-ci", ""),
+    ])
+    .expect_err("three are refused");
+    let told: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    assert_eq!(told.len(), 3, "{told:?}");
+    for (error, name) in told.iter().zip(["`weak`", "`repeats`", "`weak-too`"]) {
+        assert!(error.contains(name), "{told:?}");
+    }
 }
 
 #[test]

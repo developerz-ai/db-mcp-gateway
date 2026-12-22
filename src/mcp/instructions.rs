@@ -65,7 +65,7 @@ pub(super) fn build() -> String {
          Postgres only. describe_schema, sample_table: not Redis.\n\
          \n\
          Limits: {default} rows unless you pass `limit` (max {ceiling}; a grant may lower \
-         both), {cap} per result; past either `truncated` is true: narrow the query or page \
+         both), {cap} per result; past either `truncated` is true: narrow a read or page \
          on a key. Timeout {timeout}.\n\
          \n\
          Pass `reason` (why you call) when the grant sets require_reason.\n\

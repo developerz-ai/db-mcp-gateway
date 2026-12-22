@@ -24,6 +24,7 @@ use metrics_util::MetricKindMask;
 use tokio_util::sync::CancellationToken;
 
 use super::boot_error::BindError;
+use super::serve::{IDLE_BOUNDS, bounded, http, log_accept_errors};
 
 /// Fixed buckets so the series aggregate across replicas (summaries do not).
 /// Spans a fast catalog read to the slowest statement timeout.
@@ -48,6 +49,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// `install_recorder` starts no upkeep task; without one, histogram samples
 /// recorded between scrapes accumulate unbounded.
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// What a scrape under way at shutdown has left to end.
+const LAST_SCRAPE: Duration = Duration::from_secs(5);
 const PROM_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// The recorder configuration the gateway ships with.
@@ -129,9 +132,17 @@ async fn spawn_listener_with(
             source,
         })?;
     let local = listener.local_addr()?;
+    let running = axum_server::Handle::new();
+    let server = bounded(http(listener.into_std()?)?, IDLE_BOUNDS)
+        .accept_error_handler(log_accept_errors("METRICS_BIND"))
+        .handle(running.clone());
     tokio::spawn(async move {
-        let served = axum::serve(listener, router(handle, probe))
-            .with_graceful_shutdown(shutdown.cancelled_owned())
+        shutdown.cancelled().await;
+        running.graceful_shutdown(Some(LAST_SCRAPE));
+    });
+    tokio::spawn(async move {
+        let served = server
+            .serve(router(handle, probe).into_make_service())
             .await;
         if let Err(error) = served {
             tracing::error!(%error, "metrics listener stopped");

@@ -106,4 +106,4 @@ logging:
       host: syslog.example.internal
       port: 6514
       transport: tls
-      ca_file: tests/data/check/full.yaml
+      ca_file: tests/data/test_ca.pem

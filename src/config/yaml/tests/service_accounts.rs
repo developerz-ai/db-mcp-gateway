@@ -1,7 +1,8 @@
 //! `service_accounts:` (spec 14).
 
+use crate::config::ConfigLoadError;
 use crate::config::secret::SecretError;
-use crate::config::yaml::{ConfigFile, ConfigFileError, ConfigLoadError};
+use crate::config::yaml::{ConfigFile, ConfigFileError};
 
 // ------------------------------------------------------------------
 // service_accounts (spec 14)

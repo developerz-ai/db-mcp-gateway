@@ -1,5 +1,8 @@
 //! What a connection is given: every write at once, and only so long to do
-//! nothing.
+//! nothing. `heads` has the limits on the head of a request.
+
+#[path = "serve_head_tests.rs"]
+mod heads;
 
 use std::sync::Arc;
 
@@ -67,7 +70,7 @@ async fn serve_within(bounds: IdleBounds, app: axum::Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
     let addr = listener.local_addr().expect("has an address");
     let server = http(listener.into_std().expect("std")).expect("server");
-    tokio::spawn(bound_idle(server, bounds).serve(app.into_make_service()));
+    tokio::spawn(bounded(server, bounds).serve(app.into_make_service()));
     addr
 }
 
@@ -124,6 +127,8 @@ struct H2Client {
     stream: TcpStream,
     answers_pings: bool,
     pings: u32,
+    /// Kind and payload of every frame read.
+    frames: Vec<(u8, Vec<u8>)>,
 }
 
 impl H2Client {
@@ -133,6 +138,7 @@ impl H2Client {
             stream,
             answers_pings,
             pings: 0,
+            frames: Vec::new(),
         };
         let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         client.stream.write_all(preface).await.expect("sends");
@@ -173,6 +179,7 @@ impl H2Client {
                 if self.stream.read_exact(&mut payload).await.is_err() {
                     return false;
                 }
+                self.frames.push((kind, payload.clone()));
                 if kind == PING && flags & ACK == 0 {
                     self.pings += 1;
                     if self.answers_pings {

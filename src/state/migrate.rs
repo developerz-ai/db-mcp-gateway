@@ -10,10 +10,11 @@
 use std::time::Duration;
 
 use sqlx::migrate::{MigrateError, Migrator};
-use sqlx::{Executor, MySqlPool, PgConnection, PgPool};
+use sqlx::{Connection, Executor, MySqlPool, PgConnection, PgPool};
 use tokio::time::Instant;
 
-use super::stall::is_lock_not_available;
+use super::ACQUIRE_TIMEOUT;
+use super::stall::{is_lock_not_available, within};
 
 const NEWEST_APPLIED_SQL: &str = "SELECT max(version) FROM _sqlx_migrations";
 
@@ -24,8 +25,22 @@ const NEWEST_APPLIED_SQL: &str = "SELECT max(version) FROM _sqlx_migrations";
 /// insert of the release still running queues behind the `ALTER TABLE`.
 const MIGRATION_SESSION_SQL: &str = "SET statement_timeout = 0; SET lock_timeout = '3s'";
 
-/// How long boot keeps coming back for a lock it did not get, the migrator's
-/// own (another replica is migrating) included, and the pause that lets the
+/// One replica migrates at a time, under a lock of its own and not the
+/// driver's, which belongs to the session: a pooler in front of the state DB
+/// may keep the server's session when its client goes, and pgcat hands it on
+/// with the lock. A boot that failed there, or was killed, would lock every
+/// later one out. Letting go of all of a session's locks is no cure: a killed
+/// process does not come to it, and they need not all be the gateway's. A
+/// transaction ends with its client, whoever is in between.
+///
+/// It is open for as long as the migrations take, and says nothing meanwhile.
+const TURN_SQL: &str = "BEGIN; SET LOCAL lock_timeout = '3s'; SET LOCAL statement_timeout = 0; \
+     SET LOCAL idle_in_transaction_session_timeout = 0";
+const TAKE_TURN_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended('state_db_migrations', 0))";
+
+/// How long boot keeps coming back for a lock it did not get, the turn itself
+/// (another replica is migrating) included, and the pause that lets the
 /// writers queued behind a try through.
 const LOCK_PATIENCE: Duration = Duration::from_secs(60);
 const LOCK_RETRY_EVERY: Duration = Duration::from_secs(1);
@@ -33,8 +48,9 @@ const LOCK_RETRY_EVERY: Duration = Duration::from_secs(1);
 pub(super) async fn state_db(pool: &PgPool) -> Result<(), MigrateError> {
     let mut migrator = sqlx_macros::migrate!("./migrations");
     migrator.set_ignore_missing(true);
+    migrator.set_locking(false);
     let give_up_at = Instant::now() + LOCK_PATIENCE;
-    while let Err(err) = run_on_own_connection(pool, &migrator).await {
+    while let Err(err) = migrate_in_turn(pool, &migrator).await {
         if !could_not_lock(&err) || Instant::now() > give_up_at {
             return Err(err);
         }
@@ -49,33 +65,27 @@ pub(super) async fn state_db(pool: &PgPool) -> Result<(), MigrateError> {
     Ok(())
 }
 
+/// The turn is held on a second connection, not one of the pool, which may
+/// have room for only one: each migration commits a transaction of its own.
+async fn migrate_in_turn(pool: &PgPool, migrator: &Migrator) -> Result<(), MigrateError> {
+    let options = pool.connect_options();
+    let mut own = within(ACQUIRE_TIMEOUT, PgConnection::connect_with(&options)).await?;
+    let mut turn = within(ACQUIRE_TIMEOUT, own.begin_with(TURN_SQL)).await?;
+    let take = sqlx::query(TAKE_TURN_SQL).execute(&mut *turn);
+    within(ACQUIRE_TIMEOUT, take).await?;
+    run_on_own_connection(pool, migrator).await?;
+    // Migrated, whatever becomes of the lock: it ends with the connection.
+    let _ = within(ACQUIRE_TIMEOUT, turn.rollback()).await;
+    Ok(())
+}
+
 /// Migrate on a connection that never goes back to the pool: its settings are
-/// not a request's, and the migrator keeps its advisory lock on an error.
+/// not a request's.
 async fn run_on_own_connection(pool: &PgPool, migrator: &Migrator) -> Result<(), MigrateError> {
     let mut conn = pool.acquire().await?;
     conn.close_on_drop();
     conn.execute(MIGRATION_SESSION_SQL).await?;
-    if is_current(&mut conn, migrator).await? {
-        // All that is left to run is the driver's `CREATE TABLE IF NOT EXISTS
-        // _sqlx_migrations`, whose "already exists, skipping" was logged on
-        // every boot. With a migration pending, its notices are kept.
-        conn.execute("SET client_min_messages = warning").await?;
-    }
     migrator.run(&mut *conn).await
-}
-
-/// Whether every migration this binary knows is already applied.
-async fn is_current(conn: &mut PgConnection, migrator: &Migrator) -> Result<bool, sqlx::Error> {
-    let migrated: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
-        .fetch_one(&mut *conn)
-        .await?;
-    if !migrated {
-        return Ok(false);
-    }
-    let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
-        .fetch_all(conn)
-        .await?;
-    Ok(migrator.iter().all(|m| applied.contains(&m.version)))
 }
 
 /// A migration that ran into its `lock_timeout` rolled back whole.

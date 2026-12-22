@@ -86,6 +86,12 @@ fn operands_are_those_of_the_comparison_pointed_at() {
             vec!["status"],
             false,
         ),
+        // Nor are those of a query it is compared with.
+        (
+            "SELECT 1 FROM t WHERE a @= (SELECT max(b) FROM u WHERE c = $1) + d",
+            vec!["a", "d"],
+            false,
+        ),
         // Another branch of the CASE, and a type, are none of it.
         (
             "SELECT CASE WHEN status = 'new' THEN @'x'::int ELSE id END",

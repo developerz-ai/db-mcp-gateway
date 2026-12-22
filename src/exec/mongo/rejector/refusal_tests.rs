@@ -115,6 +115,16 @@ fn a_malformed_extended_json_value_is_located_not_quoted() {
     }
 }
 
+/// The form `multi-db.md` gives for the one kind of value an answer does not
+/// spell as a filter takes it.
+#[test]
+fn a_filter_takes_generic_binary_as_extended_json() {
+    let command = r#"{"find":"c","filter":{"b":{"$binary":{"base64":"3q0=","subType":"00"}}}}"#;
+    let sent = parse_command(command).expect("accepted");
+    let filter = sent.get_document("filter").expect("filter");
+    assert_eq!(filter.get_binary_generic("b").ok(), Some(&vec![222, 173]));
+}
+
 #[test]
 fn an_oversized_key_is_cut_in_the_echo() {
     let key = "x".repeat(500);

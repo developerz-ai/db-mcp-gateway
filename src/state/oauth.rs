@@ -30,7 +30,7 @@ pub use login_flows::{
     ConsentCaps, ConsentRow, NewConsent, delete_expired_login_flows, insert_consent, insert_flow,
     take_consent, take_flow,
 };
-pub(crate) use start::{begin, connection};
+pub(crate) use start::{begin, begin_for, connection};
 
 /// A refresh-token row to upsert. `token_hash` is the SHA-256 of the bearer
 /// value — the raw token never reaches the DB.
@@ -151,12 +151,12 @@ pub async fn lock_chain(conn: impl PgExecutor<'_>, chain_id: Uuid) -> Result<(),
     Ok(())
 }
 
-/// Serialise every grant change of one subject — mint, rotation, logout,
-/// admin revoke — until the transaction ends. Without it a subject-wide
-/// revocation overlapping an uncommitted rotation misses the rotation's new
-/// session and token: they are invisible to its statements, and the row
-/// locks it waits on are the old pair's. Take it before any row of the
-/// subject is written, and before [`lock_chain`].
+/// Serialise every grant change of one subject — a login's first row, mint,
+/// rotation, logout, admin revoke — until the transaction ends. Without it a
+/// subject-wide revocation overlapping an uncommitted insert misses the new
+/// row: it is invisible to the revocation's statements, which wait for the
+/// locks of older rows at most. Take it before any row of the subject is
+/// written, and before [`lock_chain`] and a table's own lock.
 pub async fn lock_subject(conn: impl PgExecutor<'_>, user_sub: &str) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('oauth_subject:' || $1, 0))")
         .bind(user_sub)

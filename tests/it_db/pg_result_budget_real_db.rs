@@ -1,11 +1,14 @@
 //! Real-DB tests for the byte cap: what a result may cost the gateway to
 //! hold, weighed before it is held. Target: `target-db` (`bin/dev up`).
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use db_mcp_gateway::exec::{Access, DbAdapter, ExecQuery, ExecResult, PgAdapter};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::common::pg_target::adapter;
+use crate::common::pg_target::{adapter, single_connection_adapter};
 
 async fn run(adapter: &PgAdapter, sql: &str) -> ExecResult {
     let query = ExecQuery {
@@ -73,4 +76,44 @@ async fn a_cell_past_the_byte_cap_is_truncated_away() {
     let result = run(&a, "SELECT repeat('x', 40000000) AS big").await;
     assert!(result.truncated);
     assert!(result.rows.is_empty());
+}
+
+/// What this process has in memory.
+#[cfg(target_os = "linux")]
+fn resident() -> usize {
+    let statm = std::fs::read_to_string("/proc/self/statm").expect("statm");
+    let pages = statm.split(' ').nth(1).expect("resident pages");
+    pages.parse::<usize>().expect("a count") * 4096
+}
+
+/// A call dropped in the middle of a huge row leaves the rest for the reset to
+/// read, and the connection keeps none of it for the next caller. Alone in its
+/// process, whose memory is what it measures.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(world, state)]
+async fn a_dropped_call_does_not_leave_its_row_in_memory() {
+    const ROW: usize = 192 * 1024 * 1024;
+    let a = Arc::new(single_connection_adapter().await);
+    let backend = "SELECT pg_backend_pid()";
+    let before = run(&a, backend).await.rows;
+    let base = resident();
+    let dropped = tokio::spawn({
+        let a = a.clone();
+        async move { run(&a, &format!("SELECT repeat('x', {ROW})")).await }
+    });
+    let by = Instant::now() + Duration::from_secs(30);
+    while resident() < base + ROW / 3 {
+        assert!(Instant::now() < by, "the row never came");
+        assert!(!dropped.is_finished(), "the row came whole");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    dropped.abort();
+    let ended = dropped.await;
+    assert!(ended.is_err_and(|err| err.is_cancelled()), "it had ended");
+
+    // Served once the connection has been reset, on the same one.
+    assert_eq!(run(&a, backend).await.rows, before);
+    let kept = resident().saturating_sub(base);
+    assert!(kept < ROW / 3, "{} MiB kept", kept >> 20);
 }

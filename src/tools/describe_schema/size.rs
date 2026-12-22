@@ -20,12 +20,6 @@ const LARGE_BYTES: usize = 48_000;
 /// Entries past the cap still named.
 const MAX_OMITTED_NAMES: usize = 500;
 
-/// Tables past the scan's own cap are in no list and no count here, so nothing
-/// said beside it may promise the rest.
-const SCAN_CUT: &str = "the catalog holds more than one call reads, so there are tables that are \
-                        not named here: reach them with `schema`, `table` or a `search` that \
-                        matches fewer names";
-
 /// One table or collection of a listing, as a call names it.
 pub(super) trait Listed {
     /// `None` on an engine without schemas.
@@ -49,11 +43,13 @@ pub(super) struct Completeness {
 }
 
 /// Keep the leading `entries` whose JSON array fits the cap. `scan_cut`: the
-/// catalog read stopped at its own row cap before this one.
+/// catalog read stopped at its own row cap before this one, and how to reach
+/// what it left. That is in no list and no count here, so nothing said beside
+/// it may promise the rest.
 pub(super) fn fit<T: Serialize + Listed>(
     entries: &mut Vec<T>,
     max_bytes: Option<MaxBytes>,
-    scan_cut: bool,
+    scan_cut: Option<&'static str>,
 ) -> Completeness {
     let cap = max_bytes.map_or(DEFAULT_MAX_BYTES, MaxBytes::get);
     // `[` and `]`, then each entry and its comma but the last.
@@ -66,9 +62,9 @@ pub(super) fn fit<T: Serialize + Listed>(
         }
     }
     let dropped = entries.split_off(keep);
-    let hint = match after_cut(&dropped, keep, cap, (!scan_cut).then_some(whole)) {
+    let hint = match after_cut(&dropped, keep, cap, scan_cut.ok_or(whole)) {
         Some(hint) => Some(hint),
-        None if scan_cut => Some(SCAN_CUT.to_owned()),
+        None if scan_cut.is_some() => scan_cut.map(str::to_owned),
         // A lone entry cannot be narrowed further.
         None if max_bytes.is_none() && whole > LARGE_BYTES && keep > 1 => Some(format!(
             "complete, but {whole} bytes: call with `table`, or a `search` that matches fewer \
@@ -77,7 +73,7 @@ pub(super) fn fit<T: Serialize + Listed>(
         None => None,
     };
     Completeness {
-        truncated: scan_cut || !dropped.is_empty(),
+        truncated: scan_cut.is_some() || !dropped.is_empty(),
         hint,
         omitted: dropped
             .iter()
@@ -87,27 +83,28 @@ pub(super) fn fit<T: Serialize + Listed>(
     }
 }
 
-/// How to get at what the size cap dropped, if it did. `whole`: the size that
-/// returns everything, `None` when the scan was cut and no size does.
+/// How to get at what the size cap dropped, if it did. `rest`: how to reach
+/// what the scan left, or, when it left nothing, the size that returns
+/// everything.
 fn after_cut<T: Serialize + Listed>(
     dropped: &[T],
     kept: usize,
     cap: usize,
-    whole: Option<usize>,
+    rest: Result<&'static str, usize>,
 ) -> Option<String> {
     let first = dropped.first()?;
     let count = dropped.len();
-    let alone = count + kept == 1 && whole.is_some();
+    let alone = count + kept == 1 && rest.is_err();
     let next = next_call(first, alone, cap);
     let which = if count > 1 {
         " for the first of them"
     } else {
         ""
     };
-    let rest = match whole {
-        None => format!("; {SCAN_CUT}"),
-        Some(_) if alone => String::new(),
-        Some(bytes) => format!(", or with `max_bytes`: {bytes} for everything"),
+    let rest = match rest {
+        Ok(scan_cut) => format!("; {scan_cut}"),
+        Err(_) if alone => String::new(),
+        Err(bytes) => format!(", or with `max_bytes`: {bytes} for everything"),
     };
     let named = if count > MAX_OMITTED_NAMES {
         format!("the first {MAX_OMITTED_NAMES} of them in `omitted`")

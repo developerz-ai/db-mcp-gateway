@@ -11,7 +11,7 @@ metadata:
   labels:
     {{- include "gateway.labels" . | nindent 4 }}
 spec:
-  {{- if not .Values.autoscaling.enabled }}
+  {{- if not (.Values.autoscaling).enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   selector:
@@ -65,11 +65,14 @@ spec:
               protocol: TCP
           env:
             {{- include "gateway.env" . | nindent 12 }}
+          {{- /* Kubernetes refuses a sleep of nothing. */}}
+          {{- with .Values.preStopSleepSeconds }}
           lifecycle:
             preStop:
               # Native sleep action (no shell in the distroless image).
               sleep:
-                seconds: {{ .Values.preStopSleepSeconds }}
+                seconds: {{ . }}
+          {{- end }}
           # Startup and liveness ask the metrics listener: it answers from the
           # start of boot, while the gateway port opens only after the state DB
           # is reached and migrated. Asked there, a migration longer than the

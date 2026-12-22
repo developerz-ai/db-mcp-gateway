@@ -50,8 +50,64 @@ async fn set_algebra_past_the_row_limit_is_refused() {
     }
 }
 
-/// A value past the byte budget is never fetched: zero rows, `truncated`.
-/// `SETRANGE` builds the 32 MiB + 1 string server-side in one command.
+/// Forty members of a megabyte are few and still no answer: weighed by the
+/// memory their set takes, they are refused before any is sent.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn set_algebra_past_the_byte_budget_is_refused() {
+    for flavor in Flavor::ALL {
+        let a = adapter(flavor, PoolSizing::default()).await;
+        let mut side = admin(flavor).await;
+        let (heavy, light) = (unique_key("sheavy"), unique_key("slight"));
+        let value = "x".repeat(1_000_000);
+        for n in 0..40 {
+            admin_cmd(&mut side, &["SADD", &heavy, &format!("{n}{value}")]).await;
+        }
+        admin_cmd(&mut side, &["SADD", &light, "a", "b"]).await;
+        // Twice these are past the budget, and once they are not; more than
+        // the heavy ones, and lighter.
+        let (half, many) = (unique_key("shalf"), unique_key("smany"));
+        for n in 0..20 {
+            admin_cmd(&mut side, &["SADD", &half, &format!("{n}{value}")]).await;
+        }
+        let members: Vec<String> = (0..60).map(|n| n.to_string()).collect();
+        seed(&mut side, &["SADD", &many], &members).await;
+
+        let algebra = async |name: &str, x: &str, y: &str| {
+            run(&a, &format!(r#"["{name}","{x}","{y}"]"#), 1_000).await
+        };
+        let refused = [
+            ("SUNION", algebra("SUNION", &light, &heavy).await),
+            ("SINTER", algebra("SINTER", &heavy, &heavy).await),
+            ("SDIFF", algebra("SDIFF", &heavy, &light).await),
+        ];
+        // Bounded by the light one.
+        let inter = algebra("SINTER", &heavy, &light).await;
+        let diff = algebra("SDIFF", &light, &heavy).await;
+        let fewer_but_heavy = algebra("SINTER", &heavy, &many).await;
+        let twice = algebra("SUNION", &half, &half).await;
+        delete_keys(&mut side, &[&heavy, &light, &half, &many]).await;
+
+        for (name, result) in refused {
+            let what = format!("{}: {name}", flavor.name());
+            match result {
+                Err(ExecError::Forbidden(why)) => {
+                    assert!(why.contains("32 MiB") && why.contains("SSCAN"), "{why}");
+                }
+                other => panic!("{what}: {:?}", other.map(|answer| answer.rows.len())),
+            }
+        }
+        assert!(inter.expect("the light set bounds it").rows.is_empty());
+        assert_eq!(diff.expect("the light set bounds it").rows.len(), 2);
+        let none = fewer_but_heavy.expect("the lightest set bounds it");
+        assert!(none.rows.is_empty());
+        assert_eq!(twice.expect("one set, named twice").rows.len(), 20);
+    }
+}
+
+/// What fits beside a value past the byte budget is read; the value itself is
+/// not (refused: `redis_bounded_real_db.rs`). `SETRANGE` builds the
+/// 32 MiB + 1 string server-side in one command.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_value_past_the_byte_budget_is_not_fetched() {
@@ -66,8 +122,6 @@ async fn a_value_past_the_byte_budget_is_not_fetched() {
         .await;
         admin_cmd(&mut side, &["SET", &small, "tiny"]).await;
 
-        let get = ok(&a, flavor, &format!(r#"["GET","{big}"]"#), 10).await;
-        let whole_range = ok(&a, flavor, &format!(r#"["GETRANGE","{big}",0,-1]"#), 10).await;
         let slice = ok(&a, flavor, &format!(r#"["GETRANGE","{big}",-1,-1]"#), 10).await;
         let mget = ok(
             &a,
@@ -80,11 +134,6 @@ async fn a_value_past_the_byte_budget_is_not_fetched() {
         let hget = ok(&a, flavor, &format!(r#"["HGET","{h}","f"]"#), 10).await;
         delete_keys(&mut side, &[&big, &small]).await;
 
-        for (label, result) in [("GET", &get), ("GETRANGE 0 -1", &whole_range)] {
-            assert_eq!(result.columns, ["value"], "{label}");
-            assert!(result.rows.is_empty(), "{}: {label}", flavor.name());
-            assert!(result.truncated, "{label}");
-        }
         assert_eq!(
             slice.rows,
             vec![vec![json!("x")]],
@@ -134,7 +183,7 @@ async fn the_server_is_never_asked_for_an_unbounded_reply() {
         ];
         ok(&a, flavor, &format!(r#"["HGETALL","{h}"]"#), 20).await;
         ok(&a, flavor, &format!(r#"["SMEMBERS","{set}"]"#), 20).await;
-        let get = ok(&a, flavor, &format!(r#"["GET","{big}"]"#), 20).await;
+        let get = run(&a, &format!(r#"["GET","{big}"]"#), 20).await;
         let after = [
             calls(&mut side, "hgetall").await,
             calls(&mut side, "smembers").await,
@@ -152,7 +201,7 @@ async fn the_server_is_never_asked_for_an_unbounded_reply() {
         assert!(after[3] > before[3], "{name}: no HSCAN");
         assert!(after[4] > before[4], "{name}: no SSCAN");
         assert!(after[5] > before[5], "{name}: no STRLEN precheck");
-        assert!(get.rows.is_empty() && get.truncated);
+        assert!(matches!(get, Err(ExecError::Forbidden(_))), "{name}");
         large_elements_are_not_read_past_the_byte_budget(flavor).await;
         values_behind_an_empty_page_are_weighed_first(flavor).await;
     }
@@ -249,9 +298,9 @@ async fn values_behind_an_empty_page_are_weighed_first(flavor: Flavor) {
     );
 }
 
-/// Two thousand elements of 100 KB fit the row limit and are 200 MB: neither
-/// a list nor a hash of them is read past what the result can hold. The byte
-/// counter is server-wide, so only a serial test may call this.
+/// Two thousand elements of 100 KB fit the row limit and are 200 MB: whatever
+/// holds them is not read past what the result can hold, whole or by the page.
+/// The byte counter is server-wide, so only a serial test may call this.
 async fn large_elements_are_not_read_past_the_byte_budget(flavor: Flavor) {
     const ELEMENTS: usize = 2_000;
     const EACH: usize = 100_000;
@@ -259,32 +308,37 @@ async fn large_elements_are_not_read_past_the_byte_budget(flavor: Flavor) {
     let a = adapter(flavor, PoolSizing::default()).await;
     let mut side = admin(flavor).await;
     let value = "x".repeat(EACH);
-    for (write, read) in [("RPUSH", "LRANGE"), ("HSET", "HGETALL")] {
+    for (write, read, rest) in [
+        ("RPUSH", "LRANGE", r#",0,-1"#),
+        ("HSET", "HGETALL", ""),
+        ("SADD", "SSCAN", r#","0""#),
+        ("ZADD", "ZSCAN", r#","0""#),
+    ] {
         let key = unique_key("heavy");
         for chunk in (0..ELEMENTS).collect::<Vec<_>>().chunks(50) {
             let mut cmd = redis::cmd(write);
             cmd.arg(&key);
             for n in chunk {
-                if write == "HSET" {
+                // The field of a hash, the score of a sorted set.
+                if matches!(write, "HSET" | "ZADD") {
                     cmd.arg(n);
                 }
-                cmd.arg(&value);
+                cmd.arg(format!("{n}{value}"));
             }
             cmd.exec_async(&mut side).await.expect("seed");
         }
-        let argv = match read {
-            "LRANGE" => format!(r#"["LRANGE","{key}",0,-1]"#),
-            _ => format!(r#"["HGETALL","{key}"]"#),
-        };
+        let argv = format!(r#"["{read}","{key}"{rest}]"#);
         let before = sent_bytes(&mut side).await;
         let result = run(&a, &argv, 5_000).await;
         let sent = sent_bytes(&mut side).await - before;
         delete_keys(&mut side, &[&key]).await;
 
         let result = result.unwrap_or_else(|err| panic!("{name}: {read}: {err:?}"));
-        assert!(result.truncated, "{name}: {read}");
+        // What a page leaves out is behind its cursor.
+        let paged = read.ends_with("SCAN");
+        assert_eq!(result.truncated, !paged, "{name}: {read}");
         assert!(
-            result.rows.len() > 250,
+            result.rows.len() > if paged { 50 } else { 250 },
             "{name}: {read}: {} rows",
             result.rows.len()
         );

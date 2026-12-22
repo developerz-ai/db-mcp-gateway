@@ -12,6 +12,10 @@ use super::super::tabular::caps::MaxBytes;
 use super::Detail;
 use super::size::{Completeness, Listed, fit};
 
+const SCAN_CUT: &str = "the catalog holds more than one call reads, so there are tables that are \
+                        not named here: reach them with `schema`, `table` or a `search` that \
+                        matches fewer names";
+
 #[derive(Debug, Serialize)]
 struct ColumnView {
     name: String,
@@ -144,7 +148,11 @@ struct Beside {
 fn to_json<T: Serialize + Listed>(mut tables: Vec<T>, beside: Beside) -> Result<Listing, ()> {
     // Before the cut: what it drops is still named.
     let data_notice = (!tables.is_empty()).then_some(DATA_NOTICE);
-    let mut completeness = fit(&mut tables, beside.max_bytes, beside.scan_cut);
+    let mut completeness = fit(
+        &mut tables,
+        beside.max_bytes,
+        beside.scan_cut.then_some(SCAN_CUT),
+    );
     completeness.hint = completeness.hint.or(beside.otherwise);
     let (count, truncated) = (tables.len(), completeness.truncated);
     let payload = Payload {

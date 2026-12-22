@@ -10,22 +10,28 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use rustls::{ClientConfig, RootCertStore};
 
+use crate::config::path_name;
+
 /// The rustls client configuration a TLS syslog sink connects with. Built
 /// once (boot or reload) so a bad CA file fails there, not per row.
 #[derive(Debug, Clone)]
 pub struct SyslogTls(Arc<ClientConfig>);
 
+/// Names the file, but not a credential pasted under `ca_file:`.
 #[derive(Debug, thiserror::Error)]
 pub enum SyslogTlsError {
-    #[error("syslog CA file {} could not be read", path.display())]
+    #[error("syslog CA file {} could not be read", path_name(path))]
     Read {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("syslog CA file {} holds no PEM certificate", path.display())]
+    #[error("syslog CA file {} holds no PEM certificate", path_name(path))]
     NoCertificate { path: PathBuf },
-    #[error("syslog CA file {} holds a certificate rustls rejects", path.display())]
+    #[error(
+        "syslog CA file {} holds a certificate rustls rejects",
+        path_name(path)
+    )]
     BadCertificate {
         path: PathBuf,
         #[source]

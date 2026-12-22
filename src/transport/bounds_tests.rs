@@ -45,6 +45,22 @@ async fn other_routes_time_out_in_their_own_error_shape() {
     assert_eq!(admin["error"]["request_id"], id.to_string());
 }
 
+/// A handler counts from where its timeout does, not from its own start.
+#[tokio::test]
+async fn a_request_knows_when_its_timeout_began() {
+    let waited = || async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        request_clock::began().elapsed().as_millis().to_string()
+    };
+    let router = Router::new().route("/", post(waited));
+    let app = Bounds::Mcp.apply(router);
+    let request = Request::post("/").body(Body::empty()).unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let elapsed: u64 = std::str::from_utf8(&body).unwrap().parse().unwrap();
+    assert!(elapsed >= 30, "{elapsed} ms");
+}
+
 #[test]
 fn mcp_timeout_outlasts_every_wait_a_call_stacks() {
     let statement = Duration::from_millis(u64::from(DEFAULT_STATEMENT_TIMEOUT_MS) + 500);

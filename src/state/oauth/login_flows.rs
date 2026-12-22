@@ -86,9 +86,10 @@ pub struct ConsentCaps {
 
 /// Insert a consent, first evicting the subject's soonest-expiring consents
 /// down to `per_subject - 1` and then the table's down to `total - 1`, in
-/// `tx` so the evictions and the insert land together. An advisory lock held
-/// to the end of `tx` serialises consent inserts across replicas: without it
-/// two racing inserts each evict for themselves and both caps overshoot.
+/// `tx` so the evictions and the insert land together. `tx` holds the subject's
+/// lock already. An advisory lock held to its end serialises consent inserts
+/// across replicas: without it two racing inserts each evict for themselves
+/// and both caps overshoot.
 pub async fn insert_consent(
     tx: &mut Transaction<'_, Postgres>,
     consent: &NewConsent<'_>,

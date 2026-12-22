@@ -19,9 +19,8 @@ use crate::state::fences::Fence;
 use super::ToolCtx;
 use super::args::{LIMIT_AT_LEAST_ONE, parse_arguments};
 use super::audit_dispatch::{
-    AuditHeader, Outcome, ToolErrorMessages, WriteEffect, audit_outcome, invalid_arguments,
-    note_timeout_limit, outcome_from_exec_error, reject_arguments, run_audited_with_params,
-    write_state,
+    AuditHeader, Outcome, ToolErrorMessages, audit_outcome, invalid_arguments, reject_arguments,
+    run_audited_with_params,
 };
 use super::fence::{self, FenceArg};
 use super::query_params::{parse_params, unsupported_for};
@@ -225,18 +224,20 @@ async fn compute_outcome(
     if let Err(refused) = record_intent(ctx, header, &target, access, stored).await {
         return *refused;
     }
+    let asked = Instant::now();
     // Held across the send: no newer epoch is recorded until it returns.
     let mut hold = match fence {
         Some(fence) => match fence::hold_for_write(ctx, &target, fence).await {
             Ok(hold) => Some(hold),
-            Err(refused) => return *refused,
+            Err(refused) => return fence::timed(*refused, asked),
         },
         None => None,
     };
 
     // Start the wall clock BEFORE pool open so error paths (timeout,
     // unavailable, syntax_error) still surface `duration_ms` in the audit
-    // row — spec 07 requires it for every tool invocation.
+    // row — spec 07 requires it for every tool invocation. A refusal of the
+    // fence counts from before the hold.
     let started = Instant::now();
     let query = ExecQuery {
         sql: &args.sql,
@@ -251,7 +252,7 @@ async fn compute_outcome(
         Ok(adapter) => {
             // Dropping `hold` on a refusal rolls it back.
             if let Err(refused) = fence::confirm(ctx, &target, hold.as_mut()).await {
-                return *refused;
+                return fence::timed(*refused, asked);
             }
             adapter.execute_with_params(query, params).await
         }
@@ -260,29 +261,13 @@ async fn compute_outcome(
     if let Some(hold) = hold {
         fence::release(ctx, hold).await;
     }
-    let state = write_state(&executed, args.dry_run);
-    let (mut outcome, rows_affected) = match executed {
-        Ok(result) => {
-            let rows_affected = result.rows_affected;
-            (
-                result_outcome(id, result, shaping, args.dry_run),
-                rows_affected,
-            )
-        }
-        Err(err) => {
-            let mut outcome = outcome_from_exec_error(err, started, &ERROR_MESSAGES);
-            note_timeout_limit(&mut outcome, timeout_ms);
-            (outcome, None)
-        }
+    let sent = Sent {
+        access,
+        dry_run: args.dry_run,
+        timeout_ms,
+        started,
     };
-    if access == Access::ReadWrite {
-        outcome.write = Some(WriteEffect {
-            rows_affected: rows_affected.map(|rows| i64::try_from(rows).unwrap_or(i64::MAX)),
-            state,
-        });
-        note_indeterminate_write(&mut outcome, args.dry_run);
-    }
-    outcome
+    ended(id, executed, shaping, sent)
 }
 
 #[path = "run_query_access.rs"]
@@ -291,7 +276,7 @@ use access::{mongo_access, redis_access, statement_access};
 
 #[path = "run_query_result.rs"]
 mod result;
-use result::{note_indeterminate_write, result_outcome};
+pub(in crate::tools) use result::{Sent, ended};
 
 #[cfg(test)]
 #[path = "run_query_tests.rs"]

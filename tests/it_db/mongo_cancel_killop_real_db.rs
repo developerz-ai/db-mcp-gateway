@@ -1,41 +1,42 @@
 //! Real-mongo test for the cancel-on-drop guard (#141).
 //!
 //! Targets the `target-mongo` service from `docker-compose.dev.yml` (mongo:7
-//! on localhost:27018). The dev container's `app` user is the Mongo root
-//! user (`MONGO_INITDB_ROOT_USERNAME`), so it already holds the `killOp`
-//! privilege — this test exercises the full kill path exactly as an
-//! operator who has opted into the privilege documented in
-//! `config-reference.md` §Mongo would see it, not just the best-effort
-//! fallback. One test does it as a role holding `read` and nothing else,
-//! which is what a deployment configures.
+//! on localhost:27018).
 //!
 //! Property under test: dropping a `MongoAdapter::execute` future mid-query
 //! (agent disconnect) causes `cancel::KillOpOnDrop` to fire `currentOp` +
 //! `killOp`, and the operation actually stops running server-side — not just
-//! "the client gave up on it".
+//! "the client gave up on it". And the other way round: what a call answers
+//! whose operation somebody else killed.
 //!
-//! Audit assertion intentionally skipped in both tests: they exercise the
-//! exec layer (`MongoAdapter::execute`) in isolation. The `outcome: cancelled`
-//! audit row is written by the backend-agnostic drop guard in
-//! `tools::audit_dispatch`, which this file never enters. Audit coverage for
-//! cancellation lives in the tool-dispatch integration tests
-//! (see `tests/it_db/cancellation_real_db.rs`).
+//! Audit assertion intentionally skipped in the tests that drop a future or
+//! complete one: they exercise the exec layer (`MongoAdapter::execute`) in
+//! isolation. The `outcome: cancelled` audit row is written by the
+//! backend-agnostic drop guard in `tools::audit_dispatch`, which they never
+//! enter. Audit coverage for cancellation lives in the tool-dispatch
+//! integration tests (see `tests/it_db/cancellation_real_db.rs`).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mongodb::Client;
 use mongodb::bson::{Document, doc};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::common::audit::latest_audit;
+use crate::common::cleanup::delete_audit_calls;
+use crate::common::gateway::spawn_logged_in;
+use crate::common::idp::MockUser;
+use crate::common::mcp::call_tool;
 use crate::common::mongo_target::{
-    TARGET_DB, TARGET_HOST, adapter, database, drop_collection, server, side_client, target_port,
-    unique_collection,
+    TARGET_DB, TARGET_HOST, adapter, config_yaml, database, drop_collection, server, side_client,
+    target_port, unique_collection, wire_message,
 };
 use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::config::{Database, Password};
-use db_mcp_gateway::exec::{Access, DbAdapter, ExecError, ExecQuery, MongoAdapter, PoolSizing};
+use db_mcp_gateway::exec::{Access, DbAdapter, ExecQuery, MongoAdapter, PoolSizing};
 
 const SERVER_NAME: &str = "mongo-cancel-test";
 
@@ -91,117 +92,23 @@ fn slow_aggregate(collection: &str) -> String {
     )
 }
 
-/// Poll `op_running_against` until it returns `want` or the deadline passes.
-/// Returns the last observed value. Reuses the caller's `Client` — see
-/// `op_running_against` for why.
+/// Whether the operation against `collection` shows up in `currentOp` within
+/// five seconds. Reuses the caller's `Client` — see `op_running_against` for
+/// why.
 ///
 /// 20 ms cadence — a currentOp round-trip on localhost is a couple of ms, and
-/// the "did the op appear" check needs to sample fast enough that a sub-100ms
-/// aggregate on a fast CI runner still gets caught in-flight. 50 ms turned out
-/// to be too coarse in practice.
-async fn poll_until(client: &Client, collection: &str, want: bool, deadline: Duration) -> bool {
+/// this needs to sample fast enough that a sub-100ms aggregate on a fast CI
+/// runner still gets caught in-flight. 50 ms turned out to be too coarse in
+/// practice.
+async fn appears(client: &Client, collection: &str) -> bool {
     let start = std::time::Instant::now();
     loop {
         let seen = op_running_against(client, collection).await;
-        if seen == want || start.elapsed() >= deadline {
+        if seen || start.elapsed() >= Duration::from_secs(5) {
             return seen;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-}
-
-/// Dropping a `MongoAdapter::execute` future mid-aggregation fires
-/// `cancel::KillOpOnDrop`, and the operation actually stops running on the
-/// mongo server — not just "the driver-side future was abandoned".
-///
-/// An unindexed sort over enough documents runs long enough to observe it
-/// in `currentOp` before the test aborts the task. `statement_timeout_ms`
-/// is generous (30s) so `maxTimeMS` cannot be what stops it — only the
-/// cancel guard's `killOp` can.
-#[tokio::test]
-#[serial_test::parallel(world)]
-async fn dropped_execute_future_kills_the_mongo_op() {
-    let monitor = side_client();
-    let coll = unique_collection("mongocancel");
-    // Enough documents that an unindexed sort on a per-doc computed field
-    // takes a comfortable few hundred ms to a couple of seconds — long enough
-    // to observe in currentOp before the test aborts, short enough not to
-    // make CI slow. On a fast CI runner a trivial sort of a few hundred k
-    // trivial docs finishes inside a single poll interval, so the pipeline
-    // adds `$addFields` + `$reduce` per doc to guarantee CPU-bound work
-    // regardless of runner speed.
-    seed(&monitor, &coll, 200_000).await;
-
-    let adapter = Arc::new(adapter(SERVER_NAME).await);
-    // `$reduce` walks a 500-element `$range` per doc → ~100M cheap ops for
-    // 200k docs, dominating the pipeline cost. Sort on the computed field
-    // `h` prevents any index shortcut.
-    let sql = slow_aggregate(&coll);
-
-    let adapter_task = adapter.clone();
-    let sql_task = sql.clone();
-    let task = tokio::spawn(async move {
-        adapter_task
-            .execute(ExecQuery {
-                sql: &sql_task,
-                binds: &[],
-                statement_timeout_ms: Some(30_000),
-                row_limit: 1,
-                access: Access::ReadOnly,
-                dry_run: false,
-                request_id: uuid::Uuid::new_v4(),
-            })
-            .await
-    });
-
-    // Wait until the aggregation is actually visible as running server-side
-    // before we abort — otherwise the abort could race the op even starting.
-    let started = poll_until(&monitor, &coll, true, Duration::from_secs(5)).await;
-
-    // Drop the future — same mechanism as an agent disconnecting mid-query.
-    // `MongoAdapter::execute`'s `tokio::time::timeout` wraps `dispatch`,
-    // which owns `kill_guard`; aborting the task drops both. Safe to run
-    // even if `started == false` — abort of a task that never reached the
-    // DB is a no-op.
-    task.abort();
-
-    // Await the aborted handle to distinguish "truly cancelled mid-execute"
-    // from "execute finished on its own before abort took effect". `abort()`
-    // is non-blocking; if the aggregation completed first, the JoinHandle
-    // yields `Ok(_)` and this run did NOT exercise `KillOpOnDrop` — the
-    // currentOp-disappearance check would still pass but for the wrong
-    // reason. Held for assertion after cleanup so drop_collection always runs.
-    let join_result = task.await;
-
-    // Poll for the op to disappear from currentOp. `killOp` is two
-    // round-trips (currentOp lookup + killOp itself) on a detached spawn,
-    // so give it more headroom than the pg cancellation test's single
-    // `pg_cancel_backend` call.
-    let still_running = poll_until(&monitor, &coll, false, Duration::from_secs(5)).await;
-
-    // Drop the 200k-doc collection BEFORE asserting: an early panic here
-    // would otherwise leave it behind on the shared dev mongo, and reruns
-    // would accumulate.
-    drop_collection(&monitor, &coll).await;
-
-    assert!(
-        started,
-        "aggregate against {coll} never appeared in currentOp — \
-         is target-mongo up? (run `bin/dev up`) or did 200k docs sort too fast?"
-    );
-    assert!(
-        matches!(&join_result, Err(e) if e.is_cancelled()),
-        "expected the spawned execute task to be cancelled mid-query, got \
-         {join_result:?} — MongoAdapter::execute finished before abort took \
-         effect, so this run did NOT exercise KillOpOnDrop. Increase pipeline \
-         cost or seed size."
-    );
-    assert!(
-        !still_running,
-        "aggregate against {coll} still running in currentOp after abort — \
-         KillOpOnDrop did not fire, or killOp lacks privilege (dev's `app` \
-         user is mongo root and should have it — see side_client())"
-    );
 }
 
 /// A command that finishes normally must NOT trigger a kill attempt — the
@@ -263,10 +170,9 @@ async fn lingering_proxy() -> (u16, Arc<Mutex<Vec<u8>>>) {
                 let (mut from_client, mut to_client) = client.into_split();
                 let (mut from_target, mut to_target) = target.into_split();
                 tokio::spawn(async move {
-                    let mut answer = vec![0; 64 * 1024];
-                    while let Ok(n @ 1..) = from_target.read(&mut answer).await {
-                        heard.lock().unwrap().extend_from_slice(&answer[..n]);
-                        let _ = to_client.write_all(&answer[..n]).await;
+                    while let Some(answer) = wire_message(&mut from_target).await {
+                        heard.lock().unwrap().extend_from_slice(&answer);
+                        let _ = to_client.write_all(&answer).await;
                     }
                 });
                 let mut request = vec![0; 64 * 1024];
@@ -282,8 +188,13 @@ async fn lingering_proxy() -> (u16, Arc<Mutex<Vec<u8>>>) {
     (port, answers)
 }
 
-/// A user may see and kill its own operations with no cluster privilege, so
-/// the plain `read` role the docs ask for cancels too.
+/// Dropping a `MongoAdapter::execute` future mid-aggregation fires
+/// `cancel::KillOpOnDrop`, and the operation stops for that. The driver
+/// closes the connection of a dropped command, for which `mongod` ends the
+/// operation too, so it is the proxy that makes this a proof. As the plain
+/// `read` role the docs ask for: a user may see and kill its own operations
+/// with no cluster privilege. `statement_timeout_ms` is generous (30s) so
+/// `maxTimeMS` cannot be what stops it.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_read_only_role_kills_its_own_abandoned_operation() {
@@ -331,7 +242,7 @@ async fn a_read_only_role_kills_its_own_abandoned_operation() {
             .await
     });
 
-    let started = poll_until(&monitor, &coll, true, Duration::from_secs(5)).await;
+    let started = appears(&monitor, &coll).await;
     task.abort();
     let join_result = task.await;
     // That it stopped is not enough: it may have come to its end. The
@@ -365,48 +276,69 @@ async fn a_read_only_role_kills_its_own_abandoned_operation() {
 
 /// An operator (or another tool) kills the operation while the caller still
 /// waits: the server answers `Interrupted`, which is a cancellation and not
-/// something wrong with the command.
+/// something wrong with the command. Neither the answer nor the audit row
+/// lays it to `cancel_query`, which there is none of on Mongo.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn an_operation_killed_on_the_server_is_cancelled() {
+    const YAML: &str = r#"
+servers:
+  - name: mongo
+    kind: mongo
+    host: localhost
+    port: __MONGO_PORT__
+    tls: insecure
+    databases:
+      - { name: app, role: app, password: app-dev-only, auth_database: admin }
+permissions:
+  - group: readers
+    grants:
+      - { server: mongo, database: app, action: query_read }
+"#;
     let monitor = side_client();
     let coll = unique_collection("mongokilled");
     seed(&monitor, &coll, 200_000).await;
-    let adapter = adapter(SERVER_NAME).await;
-    let sql = slow_aggregate(&coll);
-    let task = tokio::spawn(async move {
-        adapter
-            .execute(ExecQuery {
-                sql: &sql,
-                binds: &[],
-                statement_timeout_ms: Some(30_000),
-                row_limit: 1,
-                access: Access::ReadOnly,
-                dry_run: false,
-                request_id: uuid::Uuid::new_v4(),
+    let user = MockUser {
+        sub: unique_collection("mongo-killed"),
+        email: "mongo-killed@example.com".to_owned(),
+        groups: vec!["readers".to_owned()],
+    };
+    let gateway = spawn_logged_in(&config_yaml(YAML), user).await;
+
+    let arguments =
+        json!({ "server": "mongo", "database": TARGET_DB, "sql": slow_aggregate(&coll) });
+    let kill = async {
+        let started = appears(&monitor, &coll).await;
+        let admin = monitor.database("admin");
+        let running = admin
+            .run_command(doc! {
+                "currentOp": 1,
+                "$ownOps": false,
+                "ns": format!("{TARGET_DB}.{coll}"),
             })
             .await
-    });
-
-    let started = poll_until(&monitor, &coll, true, Duration::from_secs(5)).await;
-    let admin = monitor.database("admin");
-    let running = admin
-        .run_command(doc! {
-            "currentOp": 1,
-            "$ownOps": false,
-            "ns": format!("{TARGET_DB}.{coll}"),
-        })
-        .await
-        .expect("currentOp lookup");
-    for op in running.get_array("inprog").expect("inprog") {
-        let opid = op.as_document().and_then(|op| op.get("opid"));
-        let _ = admin
-            .run_command(doc! { "killOp": 1, "op": opid.expect("opid").clone() })
-            .await;
-    }
-    let outcome = task.await.expect("the call returns");
+            .expect("currentOp lookup");
+        for op in running.get_array("inprog").expect("inprog") {
+            let opid = op.as_document().and_then(|op| op.get("opid"));
+            let _ = admin
+                .run_command(doc! { "killOp": 1, "op": opid.expect("opid").clone() })
+                .await;
+        }
+        started
+    };
+    let (response, started) = tokio::join!(call_tool(&gateway, "run_query", arguments), kill);
     drop_collection(&monitor, &coll).await;
+    let row = latest_audit(&gateway.state_db, &gateway.user_sub, "run_query", "killed").await;
+    delete_audit_calls(&gateway.state_db, &gateway.user_sub).await;
 
     assert!(started, "the aggregate never appeared in currentOp");
-    assert!(matches!(outcome, Err(ExecError::Cancelled)), "{outcome:?}");
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("tool result: {response}"));
+    let answer: Value = serde_json::from_str(text).expect("JSON payload");
+    assert_eq!(answer["code"], "cancelled", "{answer}");
+    assert_eq!(answer["message"], "query was cancelled on the server");
+    assert_eq!(row.outcome, "cancelled");
+    let audited = row.error_message.as_deref();
+    assert_eq!(audited, Some("query was cancelled on the server"));
 }

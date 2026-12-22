@@ -4,9 +4,11 @@
 use db_mcp_gateway::audit::drain::{DRAIN_TIMEOUT, DetachedTasks};
 use db_mcp_gateway::audit::stream::StreamSinks;
 use db_mcp_gateway::audit::{AuditRow, latest_for_user_tool};
-use db_mcp_gateway::config::StreamSinkConfig;
+use db_mcp_gateway::config::{Ready, StreamSinkConfig};
 use db_mcp_gateway::tools::audit_dispatch::AuditStore;
 use sqlx::PgPool;
+
+use super::gateway::{EMPTY_YAML, config_file};
 
 /// The caller's latest `tool` row, if any.
 pub async fn find_audit(pool: &PgPool, user_sub: &str, tool: &str) -> Option<AuditRow> {
@@ -47,9 +49,11 @@ pub struct DispatchSinks {
 }
 
 impl DispatchSinks {
-    pub fn new(config: &[StreamSinkConfig]) -> Self {
+    pub fn new(sinks: &[StreamSinkConfig]) -> Self {
+        let mut config = config_file(EMPTY_YAML);
+        config.logging.stream = sinks.to_vec();
         Self {
-            sinks: StreamSinks::from_config(config).expect("test sinks build"),
+            sinks: Ready::of(config).expect("test sinks build").audit_sinks,
             tasks: DetachedTasks::new(),
         }
     }

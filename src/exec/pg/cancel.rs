@@ -96,7 +96,10 @@ impl fmt::Display for BackendTag {
 /// pooler may send a `Parse` and the `Bind` after it to two backends, and
 /// the `Bind` would then run whatever another caller last parsed there.
 /// `pg_stat_activity` shows the caller's own backends in full, and the
-/// cancel pool connects as the same role.
+/// cancel pool connects as the same role. Only that role's are looked at: any
+/// login can see a tag and set it as its own `application_name`, and
+/// signalling another role's backend is an error, which ends the cancel. The
+/// view shows who logged in: `session_user`, whatever role that login takes.
 ///
 /// An idle connection is not pinged first, the cancel itself finds out
 /// whether it still works: signalling twice is harmless, a round trip more
@@ -108,7 +111,8 @@ pub(super) async fn cancel_backend(
     tag: &BackendTag,
 ) -> Result<(), sqlx::Error> {
     let sql = format!(
-        "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = '{tag}'"
+        "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+         WHERE usename = session_user AND application_name = '{tag}'"
     );
     if ask_idle(cancel_pool, &sql).await.is_some() {
         return Ok(());

@@ -84,11 +84,12 @@ fn describe(args: &Arguments) -> String {
 
 async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     let resource = Resource::served(&args.resource);
-    let whole = match resource {
-        Some(resource) if !resource.namespaced => &NO_NAMESPACE,
-        _ => &EVERY_NAMESPACE,
+    let (namespace, whole) = match resource {
+        // A grant on the namespace it is asked with does not reach it.
+        Some(resource) if !resource.namespaced => (None, &NO_NAMESPACE),
+        _ => (args.namespace.as_deref(), &EVERY_NAMESPACE),
     };
-    let cluster = call.read(&args.server, args.namespace.as_deref(), whole)?;
+    let cluster = call.read(&args.server, namespace, whole)?;
     let Some(resource) = resource else {
         let served: Vec<&str> = SERVED.iter().map(|resource| resource.plural).collect();
         return Err(call.invalid(&format!("`resource` must be one of {}", served.join(", "))));
@@ -111,8 +112,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     match (&args.namespace, resource.namespaced, &args.name) {
         (Some(_), false, _) => {
             return Err(call.invalid(&format!(
-                "{} belong to no namespace; drop `namespace`, which then needs a cluster_wide \
-                 grant",
+                "{} belong to no namespace; drop `namespace`",
                 resource.plural
             )));
         }

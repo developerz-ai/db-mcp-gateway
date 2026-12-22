@@ -293,6 +293,10 @@ async fn a_commit_the_pooler_answered_is_unknown() {
         // The session ended: not the rollback these codes mean as an `ERROR`.
         ("FATAL", false, "40001"),
         ("FATAL", false, "25P03"),
+        // Codes that are a refusal when the server raises them.
+        ("ERROR", true, "40001"),
+        ("ERROR", true, "23514"),
+        ("ERROR", true, "XX000"),
         ("ERROR", true, "57014"),
     ] {
         pooler.arm(Refusal {
@@ -324,7 +328,8 @@ async fn a_commit_the_pooler_answered_is_unknown() {
 
 /// The server's own refusal of a `COMMIT`, here a deferred trigger's, rolled
 /// the write back: that much is known, whatever the code. Only `53`, also
-/// raised where the server ran out in the middle, stays unknown.
+/// raised where the server ran out in the middle, and an internal error,
+/// which does not say how far it got, stay unknown.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_commit_the_server_refused_is_not_applied() {
@@ -350,6 +355,7 @@ async fn a_commit_the_server_refused_is_not_applied() {
         ("28000", "unavailable", "not_applied"),
         ("40001", "unavailable", "not_applied"),
         ("53100", "unavailable", "unknown"),
+        ("XX000", "unavailable", "unknown"),
     ] {
         let sql = format!("INSERT INTO {name} VALUES ('{sqlstate}')");
         let answer = run_query(&gw, &sql, json!({})).await;

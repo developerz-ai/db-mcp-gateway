@@ -60,6 +60,17 @@ fn a_distinct_reply_is_used_up_and_not_copied() {
     assert!(rows.truncated);
     assert!(most < 64 * 1024, "{most} bytes beside the reply");
 
+    // Not even the text of one large value, kept or not, however deep it is.
+    let text = "x".repeat(15 * 1024 * 1024);
+    let reply = doc! { "values": [{ "a": [{ "b": text }] }, 1] };
+    let (rows, _, most) = measure(|| distinct_rows(reply, 1).unwrap());
+    assert_eq!(
+        rows.rows[0][0]["a"][0]["b"].as_str().map(str::len),
+        Some(15 * 1024 * 1024)
+    );
+    assert!(rows.truncated);
+    assert!(most < 64 * 1024, "{most} bytes beside a large value");
+
     let mixed = doc! { "values": [Bson::Null, "a", { "b": [1, 2.5] }, [3]] };
     let rows = distinct_rows(mixed, 4).unwrap();
     assert!(!rows.truncated);

@@ -210,6 +210,8 @@ const ADMITTED: &[&str] = &[
     "SELECT \"relname\", c.\"oid\" FROM pg_catalog.\"pg_class\" c WHERE relname = 'pg_stat_activity'",
     "SELECT * FROM generate_series(1, 3)",
     "SELECT g FROM generate_series(1, 3) AS g, LATERAL unnest(ARRAY[g]) u",
+    "WITH a AS (SELECT 1), schedule(day) AS (SELECT 2) SELECT * FROM schedule",
+    "WITH a AS (SELECT 1), schedule(day, hour) AS (VALUES (1, 2)) SELECT * FROM a, schedule",
 ];
 
 #[tokio::test]
@@ -222,6 +224,46 @@ async fn admitted_statements_read_the_same_to_postgres() {
             .await
             .unwrap_or_else(|| panic!("the target accepts {sql:?}"));
         assert_same_reading(sql, &reading);
+    }
+}
+
+/// The guard takes `name (a) AS (SELECT …` for a CTE whatever the name, so
+/// Postgres must read no call there. A call is followed by `AS (` too, but then
+/// by column definitions: those are the controls.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn no_call_is_followed_by_a_query_in_parentheses() {
+    let mut conn = connect().await;
+    let call = |after: &str| {
+        format!("SELECT 1 FROM (SELECT '{{}}'::json AS j) t, json_to_record(j) {after}")
+    };
+    for after in [
+        "AS (a int)",
+        "AS (values int)",
+        "AS materialized (a int)",
+        "AS materialized (values int)",
+    ] {
+        let sql = call(after);
+        let reading = as_postgres_reads(&mut conn, &sql).await;
+        let reading = reading.unwrap_or_else(|| panic!("the target accepts {sql:?}"));
+        assert!(calls(&reading).contains("json_to_record"), "{reading}");
+    }
+    for after in [
+        "AS (SELECT int)",
+        "AS (SELECT 1)",
+        "AS (WITH int)",
+        "AS (VALUES (1))",
+        "AS (values (int))",
+        "AS ((SELECT int))",
+        "AS ((a int))",
+        "AS materialized (SELECT int)",
+        "AS materialized (VALUES (1))",
+        "AS NOT MATERIALIZED (a int)",
+        "AS NOT MATERIALIZED (SELECT int)",
+    ] {
+        let sql = call(after);
+        let reading = as_postgres_reads(&mut conn, &sql).await;
+        assert_eq!(reading, None, "Postgres reads a call in {sql:?}");
     }
 }
 

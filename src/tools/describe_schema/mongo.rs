@@ -18,6 +18,15 @@ use super::size::{Completeness, Listed, fit};
 const SAMPLE_NEEDS_QUERY_READ: &str =
     "fields are inferred from sampled documents, which needs query_read; listed without them";
 
+/// A `search` looks only through what the listing reads, so past its cap it
+/// finds nothing. `names` reads the most.
+const SCAN_CUT: &str = "the database holds more collections than one call reads, so there are some \
+                        that are not named here: reach one with `table` set to its exact name";
+const SCAN_CUT_AT_FULL: &str = "the database holds more collections than one call reads at this \
+                                `detail`, so there are some that are not named here: find one \
+                                with a `search` at `detail`: \"names\", which reads more of them, \
+                                or set `table` to its exact name";
+
 #[derive(Debug, Serialize)]
 struct CollectionView<'a> {
     database: &'a str,
@@ -71,7 +80,12 @@ pub(super) fn render(
         .collect::<Result<Vec<_>, ()>>()?;
     // Before the cut: what it drops is still named.
     let data_notice = (!collections.is_empty()).then_some(DATA_NOTICE);
-    let mut completeness = fit(&mut collections, max_bytes, result.truncated);
+    let scan_cut = match detail {
+        Detail::Full => SCAN_CUT_AT_FULL,
+        Detail::Names | Detail::Columns => SCAN_CUT,
+    };
+    let scan_cut = result.truncated.then_some(scan_cut);
+    let mut completeness = fit(&mut collections, max_bytes, scan_cut);
     completeness.hint = completeness.hint.or(on_miss);
     let (count, truncated) = (collections.len(), completeness.truncated);
     let payload = DescribeCollectionsResult {
@@ -203,6 +217,29 @@ mod tests {
         assert_eq!(cut["data_notice"], DATA_NOTICE);
         let missed = rendered(Detail::Names, Vec::new(), false);
         assert!(missed.get("data_notice").is_none(), "{missed}");
+    }
+
+    /// `schema` means nothing here, and a `search` past the scan's cap finds
+    /// nothing at the detail that was cut.
+    #[test]
+    fn a_scan_cut_leads_to_a_call_that_reaches_the_rest() {
+        let cut = |detail| {
+            let result = ExecResult {
+                truncated: true,
+                ..result(Vec::new())
+            };
+            let listing = render(detail, &result, false, None, Some("a miss".into()));
+            let listing: Value = serde_json::from_str(&listing.expect("renders").text).unwrap();
+            assert_eq!(listing["truncated"], true);
+            listing["hint"].as_str().expect("hint").to_owned()
+        };
+        let full = cut(Detail::Full);
+        assert!(full.contains("`search` at `detail`: \"names\""), "{full}");
+        for hint in [&full, &cut(Detail::Columns), &cut(Detail::Names)] {
+            assert!(hint.contains("`table`"), "{hint}");
+            assert!(!hint.contains("`schema`"), "{hint}");
+        }
+        assert!(!cut(Detail::Names).contains("`search`"));
     }
 
     #[test]

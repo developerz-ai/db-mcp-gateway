@@ -1,0 +1,18 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Sections the chart cannot do without. Helm drops a default that is set to null; for these that is refused by name, so that it never reads as `off`.",
+  "type": "object",
+  "required": ["image", "config", "secrets", "oidc", "stateDb", "tls", "service", "metrics", "probes", "networkPolicy"],
+  "properties": {
+    "image": { "type": "object" },
+    "config": { "type": "string" },
+    "secrets": { "type": "object" },
+    "oidc": { "type": "object" },
+    "stateDb": { "type": "object" },
+    "tls": { "type": "object" },
+    "service": { "type": "object" },
+    "metrics": { "type": "object" },
+    "probes": { "type": "object" },
+    "networkPolicy": { "type": "object" }
+  }
+}

@@ -6,7 +6,7 @@ const LARGE: usize = 10 * MIB;
 const CHARGED: usize = LARGE + SENT_AHEAD_BYTES - UNCOUNTED_BYTES;
 
 fn taken(pool: &Pool) -> usize {
-    pool.taken.load(Ordering::Acquire)
+    pool.taken()
 }
 
 #[test]
@@ -66,13 +66,24 @@ fn a_refused_call_holds_nothing_any_more() {
         .expect("room that the refused call gave back");
 }
 
-/// However closely the two meet: the one that is refused has given back what it
-/// held by the time the other can see that there is no room.
+/// However closely the two meet, and whichever budget is short: their caller's
+/// share, or the process's for what others hold.
 #[test]
 fn two_calls_never_refuse_each_other() {
-    let budget = AnswerBudget::new(5 * CHARGED);
+    for (room, others) in [(5, 0), (6, LARGE + 3 * LARGE / 4)] {
+        let budget = AnswerBudget::new(room * CHARGED);
+        let held = [(); 2].map(|()| budget.call(&budget.share()));
+        for call in &held {
+            call.hold(others).expect("room");
+        }
+        race_for_the_room_left(&budget);
+    }
+}
+
+fn race_for_the_room_left(budget: &AnswerBudget) {
     let share = budget.share();
-    for round in 0..20_000 {
+    let others = taken(&budget.0);
+    for round in 0..10_000 {
         let (one, two) = (budget.call(&share), budget.call(&share));
         one.hold(LARGE).expect("room");
         two.hold(LARGE).expect("room");
@@ -89,9 +100,10 @@ fn two_calls_never_refuse_each_other() {
             let second = ask(&two);
             (first.join().expect("asks"), second)
         });
-        assert!(first.is_ok() || second.is_ok(), "both, in round {round}");
+        let one_is_answered = first.is_ok() || second.is_ok();
+        assert!(one_is_answered, "neither in round {round}, others {others}");
     }
-    assert_eq!((taken(&budget.0), taken(&share.0)), (0, 0));
+    assert_eq!((taken(&budget.0), taken(&share.0)), (others, 0));
 }
 
 #[test]

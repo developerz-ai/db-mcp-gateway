@@ -10,7 +10,7 @@
 //! - [`Access::ReadOnly`] (the `query_read` default) accepts only:
 //!   - a single `SELECT` (with or without CTEs), recursively read-only
 //!   - a single non-`ANALYZE` `EXPLAIN` wrapping one of the above
-//!   - a single `SHOW` of one setting
+//!   - a single `SHOW`, of one setting or `ALL`
 //! - [`Access::ReadWrite`] (requires a `query_write` grant) additionally
 //!   accepts a single top-level `INSERT` / `UPDATE` / `DELETE` — **data
 //!   writes only**. Schema modification stays blocked in *both* modes:
@@ -228,7 +228,7 @@ fn inspect(
         }
     };
 
-    let stmt = unwrap_explain(statement, explained, opens_with)?;
+    let stmt = unwrap_explain(statement, (access, explained), opens_with)?;
     check_statement_shape(stmt, access, opens_with)?;
     if matches!(stmt, Statement::ShowVariable { .. }) {
         check_show(sql, lexemes)?;
