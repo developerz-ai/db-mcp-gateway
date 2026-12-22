@@ -15,9 +15,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use db_mcp_gateway::auth::jwt::SessionJwt;
 use db_mcp_gateway::auth::oauth::{AuthCodes, AuthFacade, PendingFlows, RefreshTokens};
-use db_mcp_gateway::auth::{AuthConfig, OidcClient, ServiceTokenStore, SessionStore};
+use db_mcp_gateway::auth::{AuthConfig, OidcClient, SessionStore};
 use db_mcp_gateway::config::reload::{ReloadError, ReloadTargets, reload};
-use db_mcp_gateway::config::{Config, ConfigFile};
+use db_mcp_gateway::config::{Config, ConfigFile, Ready};
 use db_mcp_gateway::transport::{self, AppState};
 use sqlx::PgPool;
 use tempfile::NamedTempFile;
@@ -55,13 +55,18 @@ impl Harness {
     fn new(pool: PgPool, initial: &str) -> Self {
         let file = NamedTempFile::new().expect("temp config");
         std::fs::write(file.path(), initial).expect("write config");
-        let config = ConfigFile::load(file.path()).expect("initial config loads");
+        let config = ConfigFile::from_file(file.path()).expect("initial config loads");
+        let Ready {
+            config,
+            service_tokens,
+            permissions_dsn: _,
+            audit_sinks: _,
+        } = Ready::of(config).expect("initial config is served from");
         let auth_config = AuthConfig {
             issuer: "http://idp.invalid".to_string(),
             client_id: "test".to_string(),
             ..AuthConfig::default()
         };
-        let tokens = ServiceTokenStore::from_config(&config.service_accounts).expect("tokens");
         let auth = AuthFacade {
             jwt: SessionJwt::new(&auth_config.session_signing_key),
             config: Arc::new(auth_config.clone()),
@@ -70,7 +75,7 @@ impl Harness {
             flows: PendingFlows::default(),
             codes: AuthCodes::default(),
             refresh: RefreshTokens::default(),
-            service_tokens: Arc::new(ArcSwap::from_pointee(tokens)),
+            service_tokens: Arc::new(ArcSwap::from_pointee(service_tokens)),
         };
         let state = AppState::for_tests(config, pool, auth);
         let targets = ReloadTargets {

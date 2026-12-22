@@ -76,13 +76,15 @@ pub(super) fn rows_outcome<E: Serialize>(
     shaping: RowShaping,
     extra: E,
 ) -> Outcome {
-    let (rows, sizing) = caps::shape(
+    let (mut rows, mut sizing) = caps::shape(
         result.rows,
         result.truncated,
         shaping.limit,
         shaping.caps,
         shaping.kind,
+        &result.columns,
     );
+    sizing.withhold_cursor(shaping.kind, &result.columns, &mut rows);
     let payload = RowsPayload {
         columns: &result.columns,
         column_types: &result.column_types,

@@ -9,14 +9,14 @@ You rarely need one: the gateway already pools per `(server, database)` — at m
 Every tool call that touches the database is one explicit transaction on one connection:
 
 ```sql
-BEGIN;
+-- one simple-query message, so one round trip
 BEGIN READ ONLY;                      -- READ WRITE for a query_write call
 SET LOCAL statement_timeout = <ms>;
 SET LOCAL application_name = 'dbmcp-<request-id>-<nonce>';
 SET LOCAL standard_conforming_strings = on;
-SELECT pg_backend_pid();
+
 <the statement>                       -- the protocol's unnamed statement; a read of the caller's is described first, then parsed again and run once
-COMMIT;                               -- ROLLBACK for dry_run / errors
+COMMIT;                               -- ROLLBACK for dry_run / errors / a read cut at its cap
 ```
 
 Each step is a round trip the caller waits for, so the distance to the target counts that many times over:
@@ -36,9 +36,9 @@ A connection a NAT, firewall or load balancer dropped without telling either end
 
 Healthy is one round trip, so 2 s leaves room for two packets lost in a row on a 300 ms link. A transaction-mode pooler that is out of server connections is the exception: it is alive and holds the opening back. A call that waits there for more than 2 s gives up its place in the pooler's queue once and joins it again over a new connection; when that gets no server connection in time either, the call is `unavailable` and nothing of it ran. If that shows (`an idle target connection was lost` with `error_kind=pool_timed_out` in the log), give the pooler more server connections.
 
-**A refused statement is followed by one catalog lookup** when a near name, a signature or a type would help the caller: a single simple-query message (`SET TRANSACTION READ ONLY; SET LOCAL …; SELECT …`), which the server runs as one transaction that ends with the message. It goes over the connection the statement failed on and is given up after 500 ms.
+**A refused statement is followed by one catalog lookup** when a near name, a signature or a type would help the caller: a single simple-query message (`SET TRANSACTION READ ONLY; SET LOCAL …; SELECT …`), which the server runs as one transaction that ends with the message. It always runs as the read `role`: after a refused read it goes over the connection the read failed on, after a statement refused on a `write_role` connection over one of the read pool. It is given up after 500 ms, the wait for a connection included.
 
-When the connection goes back to the gateway's pool it runs one simple-query batch outside an explicit transaction: `RESET ALL; RESET SESSION AUTHORIZATION; RESET ROLE; DEALLOCATE ALL; DISCARD SEQUENCES; DISCARD TEMP; SET standard_conforming_strings = on; SELECT pg_advisory_unlock_all()`. The caller does not wait for it; a connection not reset within 5 s is closed, so one whose link died gives its place in the pool up. On an agent disconnect, a read still running past its row or byte cap, or a `cancel_query`, a **separate** connection (same role) runs `SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = '…'` as a simple query (`cancel_query` matches the request's tag prefix). The idle ones among these connections get 0.5 s to answer, all together, then a new one is opened. A read that ends within 20 ms of its cap is let finish instead. Nothing is parsed or bound outside a transaction, so a pooler never splits a `Parse` from its `Bind`.
+When the connection goes back to the gateway's pool it runs one simple-query batch outside an explicit transaction: `RESET ALL; RESET SESSION AUTHORIZATION; RESET ROLE; DEALLOCATE ALL; DISCARD SEQUENCES; DISCARD TEMP; SET standard_conforming_strings = on; SELECT pg_advisory_unlock_all()`. The caller does not wait for it; a connection not reset within 5 s is closed, so one whose link died gives its place in the pool up. On an agent disconnect, a read still running past its row or byte cap, or a `cancel_query`, a **separate** connection (same role) runs `SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE usename = session_user AND application_name = '…'` as a simple query (`cancel_query` matches the request's tag prefix). The idle ones among these connections get 0.5 s to answer, all together, then a new one is opened. A read that ends within 20 ms of its cap is let finish instead. Nothing is parsed or bound outside a transaction, so a pooler never splits a `Parse` from its `Bind`.
 
 ## The contract
 

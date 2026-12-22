@@ -126,6 +126,63 @@ fn token_rules_hold_whatever_the_tree_holds() {
     }
 }
 
+/// Each is a call to Postgres, or could be one, and looks like a CTE or an
+/// alias with its columns.
+const CALLS_LIKE_A_NAMING: &[(&str, &str)] = &[
+    // A call that returns records takes a list of column definitions.
+    (
+        "SELECT * FROM dblink('host=x', 'SELECT 1') AS (a int)",
+        "dblink*",
+    ),
+    ("SELECT * FROM dblink(a) AS (a int)", "dblink*"),
+    ("SELECT * FROM dblink(a, b) AS (\"select\" int)", "dblink*"),
+    ("SELECT * FROM dblink(a) AS (values int, b text)", "dblink*"),
+    ("SELECT * FROM dblink(a) AS materialized (a int)", "dblink*"),
+    (
+        "SELECT * FROM dblink(a) AS materialized (values int)",
+        "dblink*",
+    ),
+    ("SELECT * FROM ROWS FROM (dblink(a) AS (a int))", "dblink*"),
+    ("SELECT * FROM t, dblink(a) AS (a int)", "dblink*"),
+    (
+        "SELECT (SELECT 1), pg_notify(a, b) AS select_ FROM t",
+        "pg_notify",
+    ),
+    // A call straight after a closing parenthesis.
+    ("SELECT DISTINCT ON (a) pg_notify(a, b) FROM t", "pg_notify"),
+    (
+        "SELECT DISTINCT ON ((SELECT 1)) pg_notify(a, b) FROM t",
+        "pg_notify",
+    ),
+    ("SELECT DISTINCT ON (values) lo_creat(a) FROM t", "lo_*"),
+    ("SELECT 1 OPERATOR(pg_catalog.+) lo_creat(a)", "lo_*"),
+    // In a CTE's columns, or in its query.
+    (
+        "WITH a AS (SELECT 1), b(c) AS (SELECT pg_notify('c', 'p')) SELECT * FROM b",
+        "pg_notify",
+    ),
+    (
+        "WITH a AS (SELECT 1), schedule(day) AS (SELECT lo_creat(1)) SELECT 1",
+        "lo_*",
+    ),
+];
+
+/// By the guard as a whole, and by its token rules without the tree.
+#[test]
+fn a_call_that_looks_like_a_naming_is_refused() {
+    for (sql, name) in CALLS_LIKE_A_NAMING {
+        for access in ACCESSES {
+            let got = check_sql(sql, access);
+            let refused =
+                matches!(got, Err(Refusal::Parse(_))) || got == Err(Refusal::DeniedFunction(name));
+            assert!(refused, "{access:?} `{sql}`: {got:?}");
+        }
+        let lexemes = pg_scan::scan(sql).expect("scans");
+        let got = check_tokens(sql, &lexemes).map_err(Refusal::from);
+        assert_eq!(got, Err(Refusal::DeniedFunction(name)), "`{sql}`");
+    }
+}
+
 #[test]
 fn table_commands_name_a_relation() {
     for sql in [
@@ -169,6 +226,11 @@ fn labels_aliases_and_columns_stay_admitted() {
         "SELECT * FROM generate_series(1, 3) AS lo_n(x)",
         "WITH schedule(day) AS (SELECT 1) SELECT * FROM schedule",
         "WITH RECURSIVE schedule(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM schedule) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), schedule(day) AS (SELECT 2) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), \"schedule\" (day, \"to\") AS ((SELECT 2, 3)) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), schedule(day) AS MATERIALIZED (SELECT 2) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), schedule(day) AS not materialized (values (2), (3)) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), schedule(day) AS (WITH b AS (SELECT 2) SELECT * FROM b) SELECT * FROM schedule",
         "SELECT treat, t.treat FROM t",
         "SELECT substring(a FROM 1 FOR 2), overlay(a PLACING b FROM 1 FOR 2) FROM t",
         "SELECT substring(a FOR 2) FROM t",

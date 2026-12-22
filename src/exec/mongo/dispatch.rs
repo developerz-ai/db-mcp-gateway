@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use mongodb::bson::{Bson, Document, RawBson, RawDocument, doc};
+use mongodb::bson::{Bson, Document, RawDocument, doc};
 use mongodb::error::{Error as MongoError, ErrorKind};
 use serde_json::Value;
 
@@ -13,7 +13,7 @@ use super::super::adapter::{
 };
 use super::super::budget::{ResultBudget, RowWeight};
 use super::super::query::ExecQuery;
-use super::bson_json::{Unrendered, raw_value_to_json};
+use super::bson_json::{Unrendered, decoded_to_json};
 use super::cancel::{self, Reservation};
 use super::{CONNECT_TIMEOUT, MongoAdapter, rejector};
 
@@ -189,7 +189,7 @@ impl MongoAdapter {
 
 /// `distinct` answers with every value in one array; the budget applies to it
 /// value by value. The driver has decoded the reply (it gives the bytes of one
-/// to a cursor only), so it is used up here and not written out again whole.
+/// to a cursor only), so it is used up here and no value written out again.
 fn distinct_rows(mut reply: Document, row_limit: u32) -> Result<Rows, ExecError> {
     let Some(Bson::Array(values)) = reply.remove("values") else {
         return Err(ExecError::Decode);
@@ -197,11 +197,8 @@ fn distinct_rows(mut reply: Document, row_limit: u32) -> Result<Rows, ExecError>
     let mut budget = ResultBudget::new(row_limit);
     let mut truncated = false;
     for value in values {
-        truncated = !budget.has_row_left() || {
-            let value = RawBson::try_from(value).map_err(|_| ExecError::Decode)?;
-            let value = value.as_raw_bson_ref();
-            !keep(&mut budget, |weight| raw_value_to_json(value, weight))?
-        };
+        truncated =
+            !budget.has_row_left() || !keep(&mut budget, |weight| decoded_to_json(value, weight))?;
         if truncated {
             break;
         }

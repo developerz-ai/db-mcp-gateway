@@ -37,27 +37,25 @@ const NOT_AN_ALIAS: &[&str] = &[
 
 /// The other words told apart here.
 const OPENS: &[&str] = &[
-    "conflict", "delete", "from", "insert", "into", "lateral", "only", "update",
+    "delete", "from", "insert", "into", "lateral", "only", "update",
 ];
 
 /// Bare words after which a `FROM` list is over.
 const ENDS_FROM: &[&str] = &[
-    "except",
     "fetch",
     "for",
     "group",
     "having",
-    "intersect",
     "limit",
     "offset",
     "order",
     "returning",
-    "set",
-    "union",
-    "when",
     "where",
     "window",
 ];
+
+/// The first word of a query.
+const STARTS_QUERY: &[&str] = &["delete", "insert", "select", "update", "values", "with"];
 
 /// A keyword of the clauses told apart here.
 pub(super) fn is_keyword(word: &str) -> bool {
@@ -67,6 +65,11 @@ pub(super) fn is_keyword(word: &str) -> bool {
 /// Whether `name` behind a table can be what the query calls it.
 pub(super) fn is_alias(name: &Name) -> bool {
     name.quoted || !NOT_AN_ALIAS.contains(&name.text.as_str())
+}
+
+/// Whether `word` is a query's first.
+pub(super) fn starts_query(word: &str) -> bool {
+    STARTS_QUERY.contains(&word)
 }
 
 /// Whether a `FROM` list is over at `word`.

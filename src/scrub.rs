@@ -3,19 +3,16 @@
 //! the binary). Built once per process by [`shared`]; the boot calls it first
 //! and refuses to start when it cannot be built.
 
+mod names;
 mod patterns;
 #[cfg(test)]
 mod tests;
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
-use base64::Engine as _;
-use base64::alphabet;
-use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use regex::{Captures, Regex};
-use serde_json::{Map, Value};
-
-use patterns::SENSITIVE_JSON_KEYS;
+use regex::Regex;
+use serde_json::{Map, Value, json};
 
 /// Sentinel substituted for every detected secret.
 pub const REDACTED: &str = "***REDACTED***";
@@ -39,9 +36,10 @@ pub struct ScrubberError {
 /// branch on at send time.
 #[derive(Debug)]
 pub struct Scrubber {
-    basic: Regex,
-    /// Applied in order; each replaces only the secret portion of its match.
-    passes: Vec<(Regex, String)>,
+    marker: Regex,
+    /// Each with the secret between its first group and its group `end`.
+    logins: [Regex; 4],
+    token: Regex,
 }
 
 impl Scrubber {
@@ -50,74 +48,70 @@ impl Scrubber {
     /// (`unicode-case` for `(?i)`, `unicode-perl` for `\w`/`\s`/`\b`) — a
     /// dependency defect, surfaced at boot, which calls [`shared`] first.
     pub fn new() -> Result<Self, ScrubberError> {
-        let whole = REDACTED;
-        // Of the groups before the secret only those that matched are there.
-        let after_key = &format!("${{1}}${{2}}${{3}}{REDACTED}");
-        let userinfo = &format!("${{1}}{REDACTED}@");
-        let env = &format!("${{1}}={REDACTED}");
-        // Self-identifying tokens go first so they are caught wherever they
-        // sit; then URL userinfo, so `dsn: postgres://u:p@h` loses `u:p` even
-        // though `dsn:` also matches a later pass; then the env-name
-        // allowlist (whole value); then secrets named by a keyword.
-        let passes = [
-            ("PEM_KEY", patterns::PEM_KEY, whole),
-            ("SERVICE_TOKEN", patterns::SERVICE_TOKEN, whole),
-            ("JWT", patterns::JWT, whole),
-            ("BEARER", patterns::BEARER, after_key),
-            ("URL_CREDS", patterns::URL_CREDS, userinfo),
-            ("ENCODED_URL_CREDS", patterns::ENCODED_URL_CREDS, userinfo),
-            ("SQL_PASSWORD", patterns::SQL_PASSWORD, after_key),
-            ("SENSITIVE_KEY", patterns::SENSITIVE_KEY, env),
-            ("AUTHORIZATION", patterns::AUTHORIZATION, after_key),
-            ("COOKIE", patterns::COOKIE, after_key),
-            ("SECRET", patterns::SECRET, after_key),
-            ("FLAG", patterns::FLAG, after_key),
-            ("REDIS_AUTH", patterns::REDIS_AUTH, after_key),
-            ("BARE_CREDS", patterns::BARE_CREDS, userinfo),
-        ];
-        let compiled = passes
-            .into_iter()
-            .map(|(name, pattern, replacement)| {
-                Ok((compile(name, pattern)?, replacement.to_owned()))
-            })
-            .collect::<Result<_, ScrubberError>>()?;
         Ok(Self {
-            basic: compile("BASIC", patterns::BASIC)?,
-            passes: compiled,
+            marker: compile("marker", &patterns::marker())?,
+            logins: [
+                compile("URL", patterns::URL)?,
+                compile("CUT_URL", patterns::CUT_URL)?,
+                compile("LOGIN", patterns::LOGIN)?,
+                compile("MYSQL_LOGIN", patterns::MYSQL_LOGIN)?,
+            ],
+            token: compile("TOKEN", patterns::TOKEN)?,
         })
     }
 
-    /// Redact credentials in `s`. Text that matches nothing comes back
+    /// Redact credentials in `s`: all of it behind the first marker of one, and
+    /// logins and tokens before that. Text without any comes back
     /// byte-identical.
     pub fn scrub_str(&self, s: &str) -> String {
-        let basic = self.basic.replace_all(s, |found: &Captures<'_>| {
-            if is_basic_credential(&found[2]) {
-                format!("{}{REDACTED}", &found[1])
-            } else {
-                found[0].to_owned()
-            }
+        let logins = self.logins.iter().flat_map(|login| login.captures_iter(s));
+        let logins =
+            logins.filter_map(|found| Some(found.get(1)?.end()..found.name("end")?.start()));
+        // One sign right behind the name stays; a second one is the value.
+        let marked = self.first_marker(s).map(|marker| {
+            let sign = s[marker.start..].starts_with(['=', ':']);
+            marker.start + usize::from(sign)..s.len()
         });
-        self.passes
-            .iter()
-            .fold(basic.into_owned(), |text, (pattern, replacement)| {
-                pattern
-                    .replace_all(&text, replacement.as_str())
-                    .into_owned()
-            })
+        let marked = marked.filter(|value| !s[value.clone()].trim().is_empty());
+        let tokens = self.token.find_iter(s).map(|token| token.range());
+        mask(s, logins.chain(marked).chain(tokens).collect())
     }
 
     /// Redact a JSON tree: the whole value under a sensitive key, every other
-    /// string leaf (and object key) by pattern.
+    /// string (and object key) as text. A list is one text, not many: behind
+    /// `"--password"` or `"AUTH"` all of it goes. So does the `value` of an
+    /// object that names it (`{"name": "DB_PASSWORD", "value": …}`).
     pub fn scrub_json(&self, value: &mut Value) {
         match value {
             Value::String(s) => *s = self.scrub_str(s),
-            Value::Array(items) => items.iter_mut().for_each(|v| self.scrub_json(v)),
+            Value::Array(items) => {
+                let mut marked = false;
+                for item in items {
+                    if marked {
+                        redact(item);
+                        continue;
+                    }
+                    marked = self.marks_the_next(item);
+                    self.scrub_json(item);
+                }
+            }
             Value::Object(map) => {
+                let is_value = |key: &str| key.eq_ignore_ascii_case("value");
+                // Whatever the label's own field is called; the `type` of an
+                // exception is none.
+                let is_label = |key: &str| !is_value(key) && !key.eq_ignore_ascii_case("type");
+                let named = map.keys().any(|key| is_value(key))
+                    && map.iter().any(|(key, name)| {
+                        is_label(key)
+                            && name
+                                .as_str()
+                                .is_some_and(|name| self.is_sensitive_key(name))
+                    });
                 let scrubbed: Map<String, Value> = std::mem::take(map)
                     .into_iter()
                     .map(|(key, mut v)| {
-                        if is_sensitive_key(&key) {
-                            redact_all(&mut v);
+                        if self.is_sensitive_key(&key) || (named && is_value(&key)) {
+                            redact(&mut v);
                         } else {
                             self.scrub_json(&mut v);
                         }
@@ -129,53 +123,60 @@ impl Scrubber {
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
     }
-}
 
-/// Whether a JSON object key names a credential (see [`SENSITIVE_JSON_KEYS`]).
-fn is_sensitive_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    normalized == "pass"
-        || SENSITIVE_JSON_KEYS
-            .iter()
-            .any(|needle| normalized.contains(needle))
-}
-
-/// Whether `encoded` is the `user:password` of HTTP Basic auth, and not the
-/// second word of "basic authentication": in either base64 alphabet, padded or
-/// not, and also when a log line cut it short.
-fn is_basic_credential(encoded: &str) -> bool {
-    const LENIENT: GeneralPurpose = GeneralPurpose::new(
-        &alphabet::STANDARD,
-        GeneralPurposeConfig::new()
-            .with_decode_allow_trailing_bits(true)
-            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
-    );
-    let mut standard = encoded
-        .trim_end_matches('=')
-        .replace('-', "+")
-        .replace('_', "/");
-    // One leftover digit encodes no byte: the rest still decodes without it.
-    if standard.len() % 4 == 1 {
-        standard.pop();
+    /// The first marker in `text`, from behind the name in it.
+    fn first_marker(&self, text: &str) -> Option<Range<usize>> {
+        let mut at = 0;
+        while let Some(found) = self.marker.captures_at(text, at) {
+            let end = found.get(0)?.end();
+            if let Some(name) = found.iter().skip(1).flatten().next() {
+                return Some(name.end()..end);
+            }
+            at = end;
+        }
+        None
     }
-    LENIENT
-        .decode(standard)
-        .is_ok_and(|credential| credential.contains(&b':'))
+
+    /// Whether a JSON object key names a credential: it holds one of the names,
+    /// or an assignment to it is a marker.
+    fn is_sensitive_key(&self, key: &str) -> bool {
+        names::are_in(key) || self.first_marker(&format!("{key}=x")).is_some()
+    }
+
+    /// Whether `item` makes a credential of what follows it in a list. It is
+    /// judged as the same list in a text would be: the marker has to reach the
+    /// end of the item.
+    fn marks_the_next(&self, item: &Value) -> bool {
+        let Value::String(_) = item else {
+            return false;
+        };
+        let itself = item.to_string().len();
+        self.first_marker(&json!([item, "X1"]).to_string())
+            .is_some_and(|marker| marker.end >= itself)
+    }
 }
 
-/// Replace every string and number beneath `value` with the sentinel. The
-/// shape (objects, arrays, null, bool) survives so typed protocol fields still
-/// deserialise.
-fn redact_all(value: &mut Value) {
-    match value {
-        Value::String(_) | Value::Number(_) => *value = Value::String(REDACTED.to_owned()),
-        Value::Array(items) => items.iter_mut().for_each(redact_all),
-        Value::Object(map) => map.values_mut().for_each(redact_all),
-        Value::Null | Value::Bool(_) => {}
+/// `text` with one sentinel for each stretch of it that `secrets` cover.
+fn mask(text: &str, mut secrets: Vec<Range<usize>>) -> String {
+    secrets.retain(|secret| !secret.is_empty());
+    secrets.sort_unstable_by_key(|secret| secret.start);
+    let mut masked = String::with_capacity(text.len());
+    let mut done = 0;
+    for secret in secrets {
+        if secret.start > done || masked.is_empty() {
+            masked.push_str(&text[done..secret.start]);
+            masked.push_str(REDACTED);
+        }
+        done = done.max(secret.end);
+    }
+    masked.push_str(&text[done..]);
+    masked
+}
+
+/// Replace `value` whole, its keys included: they may be the secret too.
+fn redact(value: &mut Value) {
+    if !matches!(value, Value::Null | Value::Bool(_)) {
+        *value = Value::String(REDACTED.to_owned());
     }
 }
 

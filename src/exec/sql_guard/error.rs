@@ -117,6 +117,9 @@ pub enum GuardError {
 pub enum Call {
     /// `name(…)`.
     Named(&'static str),
+    /// `name(…)` where the parser reads no call: an alias and its columns, or
+    /// something Postgres reads another way.
+    OrAlias(&'static str),
     /// `x.name`, which Postgres resolves to `name(x)` when `x` has no such
     /// column.
     AfterADot(&'static str),

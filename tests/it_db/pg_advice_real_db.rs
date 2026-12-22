@@ -249,6 +249,8 @@ async fn names_that_need_a_table_get_the_tables_of_the_statement() {
         .read(&format!("SELECT orders.id {from}"), |_| true)
         .await;
     let relation = shop.read("SELECT * FROM $s.user", named).await;
+    let cte = "WITH zzrecent AS (SELECT id FROM $s.users) SELECT * FROM zzrecnt";
+    let cte = shop.read(cte, named).await;
     shop.exec("CREATE TABLE $s.\"order\" (id int); GRANT SELECT ON $s.\"order\" TO $r")
         .await;
     let reserved = "SELECT * FROM $s.\"order\" WHERE ordder.id = 1";
@@ -263,6 +265,7 @@ async fn names_that_need_a_table_get_the_tables_of_the_statement() {
     );
     assert!(missing.hint.ends_with("FROM names: o, u"), "{missing:?}");
     assert_eq!(relation.near.first(), Some(&"s.users".to_owned()));
+    assert_eq!(cte.near.first(), Some(&"zzrecent".to_owned()));
     // As it stands in the statement: bare it would not parse.
     assert_eq!(reserved.near, ["\"order\""], "{reserved:?}");
 }
@@ -285,9 +288,106 @@ async fn a_procedure_of_the_name_hides_no_function_like_it() {
     assert!(!told.near.iter().any(|name| name.contains("ruond")));
 }
 
-/// A database of this test's own, with more names before the one meant than
-/// the lookup hands to the gateway. It finds the name all the same, and within
-/// the budget it has.
+/// A database of a test's own: what fills its catalog, or locks it, is met by
+/// no other test.
+struct OwnDatabase {
+    server: PgPool,
+    owner: PgPool,
+    name: String,
+    adapter: PgAdapter,
+}
+
+impl OwnDatabase {
+    /// With what `fixtures` create, every table of it readable.
+    async fn open(fixtures: &[&str]) -> Self {
+        // Provisions the role the grants name.
+        drop(writable_adapter().await);
+        let name = format!("advice{}", Uuid::new_v4().simple());
+        let server_url = owner_url();
+        let own_url = server_url.strip_suffix(TARGET_DB).expect("a database");
+        let own_url = format!("{own_url}{name}");
+        let server_owner = connect(&server_url).await;
+        run(&server_owner, &format!("CREATE DATABASE {name}")).await;
+        let owner = connect(&own_url).await;
+        let readable = format!("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO {READ_ROLE}");
+        run(&owner, &readable).await;
+        for fixture in fixtures {
+            run(&owner, &fixture.replace("$r", READ_ROLE)).await;
+        }
+        let database = Database {
+            name: name.clone(),
+            ..writable_database()
+        };
+        let (sizing, tasks) = (PoolSizing::default(), DetachedTasks::new());
+        let adapter = PgAdapter::open(&server(), &database, sizing, tasks)
+            .await
+            .expect("the test's own database");
+        Self {
+            server: server_owner,
+            owner,
+            name,
+            adapter,
+        }
+    }
+
+    /// The names `sql` is answered with, sent until there are some.
+    async fn near(&self, sql: &str) -> Vec<String> {
+        let refused = self.refused(sql, Access::ReadOnly).await;
+        refused.near_misses().to_vec()
+    }
+
+    /// The refusal of `sql`, sent until it names something, or often enough.
+    async fn refused(&self, sql: &str, access: Access) -> DbRejection {
+        let deadline = Instant::now() + PATIENCE / 4;
+        loop {
+            let query = ExecQuery {
+                sql,
+                binds: &[],
+                statement_timeout_ms: None,
+                row_limit: 10,
+                access,
+                dry_run: true,
+                request_id: Uuid::new_v4(),
+            };
+            match self.adapter.execute(query).await {
+                Err(ExecError::Rejected(rejection))
+                    if !rejection.near_misses().is_empty() || Instant::now() >= deadline =>
+                {
+                    return rejection;
+                }
+                Err(ExecError::Rejected(_)) => {}
+                other => panic!("{sql}: expected a refusal, got {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn close(self) {
+        drop(self.adapter);
+        self.owner.close().await;
+        let drop = format!("DROP DATABASE {} WITH (FORCE)", self.name);
+        run(&self.server, &drop).await;
+    }
+}
+
+async fn connect(url: &str) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url)
+        .await
+        .expect("target-db reachable; run `bin/dev up`")
+}
+
+async fn run(pool: &PgPool, sql: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(pool)
+        .await
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+}
+
+/// More names stand before the one meant than the lookup hands to the gateway,
+/// by their order, their length or what they hold, and more functions share
+/// one. It is found all the same, and within the budget there is.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_name_is_found_however_many_the_catalog_holds() {
@@ -296,114 +396,78 @@ async fn a_name_is_found_however_many_the_catalog_holds() {
     if is_yugabyte() {
         return;
     }
-    // Provisions the role the grants below name.
-    drop(writable_adapter().await);
-    let database = format!("many{}", Uuid::new_v4().simple());
-    let connect = async |url: &str| {
-        PgPoolOptions::new()
-            .max_connections(1)
-            .connect(url)
-            .await
-            .expect("target-db reachable; run `bin/dev up`")
-    };
-    let run = async |pool: &PgPool, sql: String| {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
-            .execute(pool)
-            .await
-            .unwrap_or_else(|err| panic!("{sql}: {err}"));
-    };
-    let server_owner = connect(&owner_url()).await;
-    run(&server_owner, format!("CREATE DATABASE {database}")).await;
-    let url = owner_url();
-    let url = url.strip_suffix(TARGET_DB).expect("the database is last");
-    let owner = connect(&format!("{url}{database}")).await;
-    run(
-        &owner,
-        format!("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO {READ_ROLE}"),
-    )
-    .await;
-    run(
-        &owner,
+    let database = OwnDatabase::open(&[
         "DO $$ BEGIN FOR at IN 1..5000 LOOP \
            EXECUTE format('CREATE VIEW aa_%s AS SELECT 1 AS id', at); \
            IF at % 100 = 0 THEN COMMIT; END IF; \
-         END LOOP; END $$"
-            .to_owned(),
-    )
-    .await;
-    // As long as the one meant, so that nothing but its letters tells it.
-    run(
-        &owner,
+         END LOOP; END $$",
         "DO $$ BEGIN FOR at IN 10000..10250 LOOP \
            EXECUTE format('CREATE VIEW yyy%s AS SELECT 1 AS id', at); \
-         END LOOP; END $$"
-            .to_owned(),
-    )
+           EXECUTE format('CREATE FUNCTION ruond_%s() RETURNS int LANGUAGE sql \
+             AS $f$SELECT 1$f$', at); \
+           EXECUTE format('CREATE FUNCTION ruondxx(%s) RETURNS int LANGUAGE sql \
+             AS $f$SELECT 1$f$', (SELECT string_agg(CASE WHEN at & (1 << bit) = 0 \
+               THEN 'int' ELSE 'text' END, ', ') FROM generate_series(0, 7) bit)); \
+         END LOOP; END $$",
+        "CREATE TABLE zzorders (total int); CREATE SCHEMA back; \
+         CREATE TABLE back.zzinvoices (id int); GRANT USAGE ON SCHEMA back TO $r",
+    ])
     .await;
-    run(
-        &owner,
-        format!(
-            "CREATE TABLE zzorders (total int); CREATE SCHEMA back; \
-             CREATE TABLE back.zzinvoices (id int); GRANT USAGE ON SCHEMA back TO {READ_ROLE}"
-        ),
-    )
-    .await;
-    let database_config = Database {
-        name: database.clone(),
-        ..writable_database()
-    };
-    let tasks = DetachedTasks::new();
-    let adapter = PgAdapter::open(&server(), &database_config, PoolSizing::default(), tasks)
-        .await
-        .expect("the test's own database");
     let mut told = Vec::new();
-    for (sql, near) in [
+    for (sql, wanted) in [
         ("SELECT * FROM zzordres", "zzorders"),
         // Left out of the statement was the schema.
         ("SELECT * FROM zzinvoices", "back.zzinvoices"),
         ("SELECT * FROM public.zzinvoices", "back.zzinvoices"),
         ("SELECT * FROM archived_zzorders", "zzorders"),
+        // Bare it would be the CTE.
+        (
+            "WITH zzorders AS (SELECT 1) SELECT * FROM public.zzordres",
+            "public.zzorders",
+        ),
+        ("SELECT ruond(1.5)", "round"),
         // Its own table is no CTE to it.
         (
             "WITH zzorders AS (SELECT totla FROM zzorders) SELECT * FROM zzorders",
             "total",
         ),
     ] {
-        let deadline = Instant::now() + PATIENCE;
-        let answer = loop {
-            let query = ExecQuery {
-                sql,
-                binds: &[],
-                statement_timeout_ms: None,
-                row_limit: 10,
-                access: Access::ReadOnly,
-                dry_run: false,
-                request_id: Uuid::new_v4(),
-            };
-            match adapter.execute(query).await {
-                Err(ExecError::Rejected(rejection))
-                    if !rejection.near_misses().is_empty() || Instant::now() >= deadline =>
-                {
-                    break rejection;
-                }
-                Err(ExecError::Rejected(_)) => {}
-                other => panic!("{sql}: expected a refusal, got {other:?}"),
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        told.push((sql, answer, near));
+        told.push((sql, database.near(sql).await, wanted));
     }
-    drop(adapter);
-    owner.close().await;
-    run(
-        &server_owner,
-        format!("DROP DATABASE {database} WITH (FORCE)"),
-    )
-    .await;
-    for (sql, answer, near) in told {
-        let first = answer.near_misses().first().map(String::as_str);
-        assert_eq!(first, Some(near), "{sql}: {answer:?}");
+    database.close().await;
+    for (sql, near, wanted) in told {
+        assert_eq!(
+            near.first().map(String::as_str),
+            Some(wanted),
+            "{sql}: {near:?}"
+        );
     }
+}
+
+/// What the catalog has answered is told, though it fails at the next
+/// question: here the types of the columns, which it keeps waiting for.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_answer_outlives_the_failure_of_the_next() {
+    // YugabyteDB takes no such lock.
+    if is_yugabyte() {
+        return;
+    }
+    let database = OwnDatabase::open(&["CREATE TABLE orders (total float8)"]).await;
+    let mut locked = database.owner.begin().await.expect("a transaction");
+    sqlx::raw_sql("LOCK TABLE pg_catalog.pg_enum IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .expect("the lock");
+    let near = database
+        .near("SELECT round(o.total, 2) FROM orders o")
+        .await;
+    locked.rollback().await.expect("the lock given back");
+    database.close().await;
+    assert!(
+        near.contains(&"round(numeric,integer)".to_owned()),
+        "{near:?}"
+    );
 }
 
 #[tokio::test]
@@ -430,6 +494,16 @@ async fn a_type_mistake_is_answered_with_the_types() {
     let not_label = shop.read(not_label, typed).await;
     let sum = shop
         .refused("SELECT 1 + $1", &text, Access::ReadOnly, |_| true)
+        .await;
+    shop.exec(
+        "DO $$ BEGIN EXECUTE 'CREATE TYPE $s.many AS ENUM (''a, b'', ' || (SELECT \
+           string_agg(quote_literal('l' || at), ', ' ORDER BY at) FROM generate_series(1, 60) at) \
+           || ')'; END $$; \
+         CREATE TABLE $s.many_kinds (kind $s.many); GRANT SELECT ON $s.many_kinds TO $r",
+    )
+    .await;
+    let many = shop
+        .read("SELECT 1 FROM $s.many_kinds WHERE kind = 'x'", typed)
         .await;
     let number = "SELECT id FROM $s.orders WHERE id = 'abc'";
     let number = shop.read(number, typed).await;
@@ -460,6 +534,11 @@ async fn a_type_mistake_is_answered_with_the_types() {
     assert_eq!(label.message, "22P02 not a value of the enum type");
     assert_eq!(label.hint, "status takes 'new', 'paid', 'shipped'");
     assert_eq!(not_label.hint, label.hint);
+    assert!(
+        many.hint.starts_with("kind takes 'a, b', 'l1', 'l2',"),
+        "{many:?}"
+    );
+    assert!(many.hint.ends_with(", 'l39' and more"), "{many:?}");
     assert_eq!(number.message, "22P02 invalid input syntax for an integer");
     assert_eq!(number.hint, "id is bigint");
     assert!(aggregate.message.contains("HAVING"), "{aggregate:?}");
@@ -495,6 +574,46 @@ async fn no_answer_names_a_hidden_column_or_a_value() {
             "{sql}: {answer:?}"
         );
     }
+}
+
+/// A refused write is looked up by the read role, whose search path and
+/// schemas are its own: a bare name is told of when it can be one table only,
+/// a table by its schema, and nothing of a schema this role may not use.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_refused_write_is_answered_from_the_table_it_named() {
+    let database = OwnDatabase::open(&[
+        "CREATE SCHEMA sales; CREATE SCHEMA shut; GRANT USAGE ON SCHEMA sales TO $r; \
+         CREATE TABLE sales.orders (net_total int); CREATE TABLE public.orders (gross_total int); \
+         CREATE TABLE sales.pg_class (note text); \
+         CREATE TABLE sales.bills (email text); CREATE TABLE shut.notes (email text)",
+        "DO $$ BEGIN EXECUTE format('ALTER ROLE %I IN DATABASE %I SET search_path = sales, pg_catalog', \
+           current_user, current_database()); END $$",
+    ])
+    .await;
+    let write = async |sql: &str| {
+        let written = database.refused(sql, Access::ReadWrite).await;
+        (
+            written.near_misses().to_vec(),
+            written.hint().map(str::to_owned),
+        )
+    };
+    let unknown = write("UPDATE orders SET totla = 1").await;
+    let shadowed = write("UPDATE pg_class SET relnme = 'x'").await;
+    let single = write("UPDATE bills SET emial = 'x'").await;
+    let shut = "UPDATE bills b SET email = n.email FROM shut.notes n WHERE b.emial = 'x'";
+    let shut = write(shut).await;
+    let relation = write("UPDATE ordesr SET x = 1").await;
+    database.close().await;
+    assert_eq!(unknown, (vec![], None), "either table could be meant");
+    assert_eq!(shadowed, unknown, "sales has a pg_class of its own");
+    assert_eq!(single.0, ["email"], "{single:?}");
+    assert_eq!(shut.0, ["b.email"], "{shut:?}");
+    assert_eq!(
+        relation.0,
+        ["public.orders", "sales.orders"],
+        "{relation:?}"
+    );
 }
 
 /// `explain` refuses for the same reasons, and is answered the same.

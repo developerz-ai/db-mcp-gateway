@@ -46,14 +46,15 @@ pub const FENCE_KEY_MAX_BYTES: usize = 256;
 pub const FENCE_EPOCH_MAX: u64 = (1 << 53) - 1;
 
 /// `SET LOCAL` for every fence transaction. The request pool's 10 s
-/// statement timeout would fail an advance queued behind a fenced write that
-/// is still running, and its 30 s idle-in-transaction timeout would end a
+/// statement timeout and 4.5 s lock timeout would fail an advance queued
+/// behind a fenced write that is still running, and its 30 s
+/// idle-in-transaction timeout would end a
 /// hold mid-send — releasing the lock while the write is in flight, so a
 /// newer epoch could be recorded before an older write lands. 120 s is above
 /// the longest fenced send: target pool acquire and caller slot (5 s each),
 /// plus the 30 s statement ceiling.
-const FENCE_TX_SQL: &str =
-    "SET LOCAL statement_timeout = '120s'; SET LOCAL idle_in_transaction_session_timeout = '120s'";
+const FENCE_TX_SQL: &str = "SET LOCAL statement_timeout = '120s'; SET LOCAL lock_timeout = '120s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '120s'";
 
 const ADVANCE_SQL: &str = "INSERT INTO write_fences (server_name, database_name, fence_key, epoch) \
      VALUES ($1, $2, $3, $4) \

@@ -1,17 +1,22 @@
-//! How boot migrates a state DB that is large, busy, or already current:
-//! without the request pool's statement ceiling, without holding up the
-//! release that is still writing, and without a log line for nothing.
-//! `migrations_real_db` covers what the migrations create.
+//! How boot migrates a state DB that is large, busy, or shared with other
+//! replicas: without the request pool's statement ceiling, without holding up
+//! the release that is still writing, and one replica at a time, whatever
+//! became of the one before. `migrations_real_db` covers what the migrations
+//! create.
 
 use std::num::NonZeroU32;
+use std::time::Duration;
 
-use crate::audit_state_support::ScratchDatabase;
+use crate::audit_state_support::{ScratchDatabase, SessionPooler};
 use crate::permissions_listener_liveness_real_db::{capture_logs, eventually};
 use db_mcp_gateway::state;
 use sqlx::{Connection, Executor, PgConnection, PgPool};
+use tokio::time::timeout;
 
 const TWO: NonZeroU32 = NonZeroU32::new(2).expect("2 is non-zero");
-const NOTICE: &str = "already exists, skipping";
+/// Boot on a current schema, on a loaded machine. Far less than the minute it
+/// waits for another replica.
+const BOOTS_WITHIN: Duration = Duration::from_secs(20);
 
 /// Undo migration 0027, an index on `audit_calls`, so that boot has one to run
 /// that needs a lock on a table in use.
@@ -40,10 +45,10 @@ async fn a_migration_has_no_statement_ceiling_but_a_short_lock_wait() {
                description TEXT NOT NULL, installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), \
                success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, \
                execution_time BIGINT NOT NULL); \
-             CREATE TABLE ran_under (statement TEXT, lock TEXT, messages TEXT); \
+             CREATE TABLE ran_under (statement TEXT, lock TEXT); \
              CREATE FUNCTION note_settings() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
                INSERT INTO ran_under VALUES (current_setting('statement_timeout'), \
-                 current_setting('lock_timeout'), current_setting('client_min_messages')); \
+                 current_setting('lock_timeout')); \
                RETURN NEW; END $$; \
              CREATE TRIGGER note_settings BEFORE INSERT ON _sqlx_migrations \
                FOR EACH ROW EXECUTE FUNCTION note_settings();",
@@ -53,8 +58,8 @@ async fn a_migration_has_no_statement_ceiling_but_a_short_lock_wait() {
     setup.close().await.unwrap();
 
     let pool = state::connect(&scratch.url, TWO).await.expect("migrates");
-    let ran_under: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT DISTINCT statement, lock, messages FROM ran_under")
+    let ran_under: Vec<(String, String)> =
+        sqlx::query_as("SELECT DISTINCT statement, lock FROM ran_under")
             .fetch_all(&pool)
             .await
             .unwrap();
@@ -66,37 +71,78 @@ async fn a_migration_has_no_statement_ceiling_but_a_short_lock_wait() {
     pool.close().await;
     scratch.drop_database().await;
 
-    assert_eq!(ran_under, [("0".into(), "3s".into(), "notice".into())]);
+    assert_eq!(ran_under, [("0".into(), "3s".into())]);
     assert_eq!(serving, "10s");
 }
 
-/// Boot on a current schema says nothing. A boot that has a migration to run
-/// still reports every notice the server sends.
+/// Replicas started together on an empty database create each object once.
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_current_schema_boots_without_a_notice() {
+async fn replicas_that_boot_together_migrate_one_after_the_other() {
+    let scratch = ScratchDatabase::create().await;
+    let boot = || state::connect(&scratch.url, TWO);
+    let (first, second, third) = tokio::join!(boot(), boot(), boot());
+    for booted in [first, second, third] {
+        booted.expect("boots").close().await;
+    }
+    scratch.drop_database().await;
+}
+
+/// pgcat keeps a server connection when its client goes, with the locks of
+/// its session. A replica that failed to migrate, or was killed at it, must
+/// not lock out those that boot after it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn no_boot_leaves_its_lock_in_a_pooler() {
     let scratch = ScratchDatabase::create().await;
     let pool = state::connect(&scratch.url, TWO).await.expect("migrates");
-    let (logs, _guard) = capture_logs();
+    for killed in [false, true] {
+        undo_0027(&pool).await;
+        let (logs, _guard) = capture_logs();
+        let mut writer = PgConnection::connect(&scratch.url).await.unwrap();
+        let mut held = writer.begin().await.unwrap();
+        held.execute("LOCK TABLE audit_calls IN ROW EXCLUSIVE MODE")
+            .await
+            .unwrap();
 
-    state::connect(&scratch.url, TWO)
-        .await
-        .expect("boots on a current schema")
-        .close()
-        .await;
-    let on_current = logs.count(NOTICE);
-    undo_0027(&pool).await;
-    state::connect(&scratch.url, TWO)
-        .await
-        .expect("applies the one pending migration")
-        .close()
-        .await;
-    let with_one_pending = logs.count(NOTICE);
+        let pooler = SessionPooler::start(&scratch.url).await;
+        let through = pooler.url(&scratch.url);
+        let mut boot = Box::pin(state::connect(&through, TWO));
+        let second_try = async {
+            eventually("a try at the lock runs out", || async {
+                logs.contains("could not get its lock yet")
+            })
+            .await;
+            eventually("the next one waits", || waits_for_audit_calls(&pool)).await;
+        };
+        tokio::select! {
+            booted = &mut boot => panic!("migrated a locked table: {booted:?}"),
+            () = second_try => {}
+        }
+        if killed {
+            drop(boot);
+            held.rollback().await.unwrap();
+        } else {
+            held.rollback().await.unwrap();
+            boot.await.expect("boots").close().await;
+        }
+
+        let next = timeout(BOOTS_WITHIN, state::connect(&scratch.url, TWO)).await;
+        let next = next.unwrap_or_else(|_| panic!("locked out, killed: {killed}"));
+        next.expect("boots").close().await;
+    }
     pool.close().await;
     scratch.drop_database().await;
+}
 
-    assert_eq!(on_current, 0);
-    assert_eq!(with_one_pending, 1);
+async fn waits_for_audit_calls(pool: &PgPool) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks \
+         WHERE relation = 'audit_calls'::regclass AND NOT granted)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 /// While a migration's lock is taken, boot asks for it again and again instead

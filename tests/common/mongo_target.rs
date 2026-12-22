@@ -8,6 +8,7 @@ use db_mcp_gateway::exec::{MongoAdapter, PoolSizing};
 use mongodb::Client;
 use mongodb::bson::doc;
 use mongodb::options::{ClientOptions, Credential, ServerAddress};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use uuid::Uuid;
 
 pub const TARGET_HOST: &str = "localhost";
@@ -89,6 +90,18 @@ pub fn side_client() -> Client {
         .default_database(TARGET_DB.to_string())
         .build();
     Client::with_options(options).expect("side client builds")
+}
+
+/// The next whole message on a connection to or from Mongo, as sent: what a
+/// proxy looks for in one may be split over two reads. Each starts with its
+/// length, which counts itself. `None` when the connection has ended.
+pub async fn wire_message(from: &mut (impl AsyncRead + Unpin)) -> Option<Vec<u8>> {
+    let mut length = [0; 4];
+    from.read_exact(&mut length).await.ok()?;
+    let mut message = length.to_vec();
+    message.resize(i32::from_le_bytes(length).try_into().ok()?, 0);
+    from.read_exact(message.get_mut(4..)?).await.ok()?;
+    Some(message)
 }
 
 /// Fresh collection name, so concurrent runs never share data.

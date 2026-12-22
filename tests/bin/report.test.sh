@@ -205,6 +205,8 @@ SLEEPER
 await_grandchild() { for _ in $(seq 100); do [[ -s grandchild.pid ]] && return; sleep 0.05; done; fail 'the command never started'; }
 stopped() {
   [[ $rc == "$2" ]] && grep -qF "bin/x --flag: INTERRUPTED (exit $2) in " out || fail "$1: rc=$rc"
+  # Killed is not gone: whoever inherited it has yet to reap it.
+  for _ in $(seq 40); do kill -0 "$(<grandchild.pid)" 2>/dev/null || break; sleep 0.05; done
   ! kill -0 "$(<grandchild.pid)" 2>/dev/null || { kill -KILL "$(<grandchild.pid)"; fail "$1: a hung grandchild outlived the script"; }
   flock -n lock true || fail "$1: the lock is still held"
   rm grandchild.pid

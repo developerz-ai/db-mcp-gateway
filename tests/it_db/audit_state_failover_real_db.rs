@@ -203,6 +203,25 @@ async fn a_poolers_own_error_costs_no_call_its_answer() {
     delete_audit_calls(&direct, &user).await;
 }
 
+/// The intent commits and the answer is lost. The next try finds its own row
+/// there, which is what the call was asked for: refused, a call whose intent
+/// is durable would not run.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_intent_whose_answer_is_lost_is_written_once_and_accepted() {
+    const USER: &str = "failover-intent-answer-lost";
+    let (proxy, direct) = (StallProxy::start().await, state_pool().await);
+    let (pool, request_id) = (just_used(&proxy).await, Uuid::new_v4());
+    // Among the bound values, so in the message that runs the statement.
+    proxy.when_sent(USER, Fault::LoseAnswer);
+    assert_eq!(write_intent(&pool, request_id, USER).await, Ok(()));
+    assert!(proxy.fault_met());
+    let met_its_row = proxy.conns().iter().any(|conn| conn.has_heard("23505"));
+    assert!(met_its_row, "the first try did not commit");
+    let written = find_intent(&direct, &request_id.to_string()).await;
+    assert_eq!(written.as_deref(), Some("read"));
+}
+
 /// The standby lags: it has not heard of a session opened just before the
 /// failover. That session is not an unknown one, and a replica that took it
 /// for one would go on refusing it after the failover.

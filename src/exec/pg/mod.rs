@@ -28,7 +28,7 @@
 //! `sqlx::Error` → `ExecError`, `config` owns password resolution and
 //! `PgConnectOptions` construction, `release` owns the session reset between
 //! callers, `call` owns one call from pool to answer, `run` the transaction
-//! it runs in,
+//! it runs in, `ending` how that ends,
 //! `stream` owns row collection against the result budget, `describe` owns
 //! what a read returns, asked before it runs, `recast` owns the text cast of
 //! columns the driver cannot take, `advice` owns what a refused statement is
@@ -45,6 +45,7 @@ mod catalog_full;
 mod config;
 mod decode;
 mod describe;
+mod ending;
 mod error;
 mod explain;
 mod introspect;

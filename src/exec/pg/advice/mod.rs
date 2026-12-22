@@ -11,13 +11,13 @@
 //!
 //! Split by responsibility: `scan` and `sources` read the statement by its
 //! `keywords`, `trouble` says what is wrong with it, `lookup` and `nearby` ask
-//! the catalog, `suggest` words the answer, `nearness` compares names and
-//! `names` lists them.
+//! the catalog, `suggest` and `types` word the answer, `nearness` compares names
+//! and `names` lists them.
 //!
 //! The lookup is best-effort under its own small budget: a slow or failed one
-//! leaves the advice that needs no catalog, never an error. It runs on the
-//! connection the statement failed on, which is open, and holds no other: a
-//! pool where every caller mistypes is no fuller for it.
+//! leaves the advice that needs no catalog, never an error. A read's runs on
+//! the connection the statement failed on, which is open, and holds no other:
+//! a pool where every caller mistypes is no fuller for it.
 //!
 //! Everything else is done where the refusal is answered, with no thread of
 //! its own and no deadline: a statement is read once from end to end, and the
@@ -34,6 +34,7 @@ mod sources;
 mod statement;
 mod suggest;
 mod trouble;
+mod types;
 
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::Postgres;
@@ -67,31 +68,32 @@ impl PgAdapter {
             return rejection;
         };
         let questions = trouble.questions(&statement);
-        let found = if questions.is_empty() {
-            Vec::new()
-        } else {
-            let lookup = self.look_up(conn, &questions, request_id);
-            let found = tokio::time::timeout(LOOKUP_BUDGET, lookup).await;
-            found.ok().flatten().unwrap_or_else(|| {
+        let mut found = Vec::new();
+        if !questions.is_empty() {
+            let lookup = self.look_up(conn, &questions, request_id, &mut found);
+            let answered = tokio::time::timeout(LOOKUP_BUDGET, lookup).await;
+            if answered.ok().flatten().is_none() {
                 tracing::debug!(%request_id, "the advice lookup gave up");
-                Vec::new()
-            })
-        };
+            }
+        }
         let advice = advise(&trouble, &statement, &found);
         rejection
             .with_near_misses(advice.near_misses)
-            .with_advice(&advice.hint, &self.read.role)
+            .with_advice(&advice.hints, &self.read.role)
     }
 
-    /// `None` when the catalog could not be asked.
+    /// `None` when the catalog could not be asked, or not all of it: `found`
+    /// is what it answered until then.
     async fn look_up(
         &self,
         conn: Option<PoolConnection<Postgres>>,
         questions: &[String],
         request_id: Uuid,
-    ) -> Option<Vec<Entry>> {
+        found: &mut Vec<Entry>,
+    ) -> Option<()> {
         let tier = &self.read;
         // The caller's share is already counted for the connection it brings.
+        let own_path = conn.is_some();
         let _slot = match conn {
             Some(_) => None,
             None => tier.callers.take(POOL_ACQUIRE_TIMEOUT).await.ok()?,
@@ -103,9 +105,9 @@ impl PgAdapter {
         let tag = BackendTag::for_request(request_id);
         let mut cancel =
             CancelOnDrop::armed(tier.cancel_pool.clone(), tag.clone(), self.detached.clone());
-        let found = lookup::ask(&mut conn, &tag, questions).await;
+        let asked = lookup::ask(&mut conn, &tag, own_path, questions, found).await;
         cancel.disarm();
-        found
+        asked
             .inspect_err(|err| {
                 // Not a warning: the call has its answer without it.
                 tracing::debug!(%request_id, error_kind = error_kind(err), "advice lookup failed");
