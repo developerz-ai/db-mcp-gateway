@@ -4,7 +4,6 @@
 
 use std::time::{Duration, Instant};
 
-use futures::FutureExt as _;
 use serde::Deserialize;
 
 use crate::config::{Action, Grant};
@@ -174,18 +173,15 @@ pub(super) async fn confirm(
     };
     let unsent = |refused: Box<Outcome>| Box::new(not_applied(*refused));
     loop {
-        let before = load_grants(ctx).await.map_err(unsent)?;
-        let cached = load_grants(ctx).now_or_never().is_some();
+        let changes = ctx.permissions_cache.changes();
+        let grants = load_grants(ctx).await.map_err(unsent)?;
         let proven = hold.confirm().await;
         proven.map_err(|err| unsent(Box::new(refused(ctx, &err))))?;
-        // That was the last wait. Grants that left the cache during it were
-        // changed: once more. Where nothing is cached, those from before do.
-        let grants = match load_grants(ctx).now_or_never() {
-            Some(now) => now.map_err(unsent)?,
-            None if cached => continue,
-            None => before,
-        };
-        return still_granted(ctx, target, Action::QueryRead, &grants).map_err(unsent);
+        // That was the last wait before the send. If a grant was changed since
+        // these were read, they are read again, and the hold proven again.
+        if ctx.permissions_cache.changes() == changes {
+            return still_granted(ctx, target, Action::QueryRead, &grants).map_err(unsent);
+        }
     }
 }
 

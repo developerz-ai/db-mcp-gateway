@@ -23,7 +23,7 @@ pub struct StallProxy {
     stalled: Arc<AtomicBool>,
     refusing: Arc<AtomicBool>,
     conns: Arc<Mutex<Vec<Arc<Conn>>>>,
-    armed: Arc<Mutex<Option<(&'static str, Fault)>>>,
+    armed: Arc<Mutex<Option<(String, Fault)>>>,
 }
 
 /// What becomes of the connection that sends a chosen text.
@@ -56,7 +56,7 @@ impl Fault {
 pub struct Conn {
     flowing: watch::Sender<bool>,
     cut: watch::Sender<bool>,
-    armed: Arc<Mutex<Option<(&'static str, Fault)>>>,
+    armed: Arc<Mutex<Option<(String, Fault)>>>,
     losing: AtomicBool,
     sent: Mutex<Vec<u8>>,
     heard: Mutex<Vec<u8>>,
@@ -172,12 +172,10 @@ impl StallProxy {
         }
     }
 
-    /// While the others are held back, deliver what the connection has that
-    /// sent `needle`; or, if `cut`, break it.
-    pub fn single_out(&self, needle: &str, cut: bool) {
+    /// Every connection that has sent `needle` breaks.
+    pub fn cut_who_sent(&self, needle: &str) {
         for conn in self.conns().iter().filter(|conn| conn.has_sent(needle)) {
-            let of = if cut { &conn.cut } else { &conn.flowing };
-            of.send_replace(true);
+            conn.cut.send_replace(true);
         }
     }
 
@@ -199,8 +197,8 @@ impl StallProxy {
     }
 
     /// `fault` befalls the next connection that sends `needle`, once.
-    pub fn when_sent(&self, needle: &'static str, fault: Fault) {
-        *self.armed.lock().unwrap() = Some((needle, fault));
+    pub fn when_sent(&self, needle: &str, fault: Fault) {
+        *self.armed.lock().unwrap() = Some((needle.to_owned(), fault));
     }
 
     /// The fault [`Self::when_sent`] ordered has befallen a connection.

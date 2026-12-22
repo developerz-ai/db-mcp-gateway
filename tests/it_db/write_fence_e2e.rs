@@ -756,18 +756,18 @@ async fn a_grant_changed_while_the_call_waits_stops_it() {
 }
 
 /// The grant runs out, or is revoked, while the hold is asked for its last sign
-/// of life.
+/// of life; the latter also where grants are never cached.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_grant_that_ends_during_the_last_check_stops_the_write() {
-    for revoked in [false, true] {
-        ends_during_the_last_check(revoked).await;
+    for (revoked, ttl) in [(false, 600), (true, 600), (true, 0)] {
+        ends_during_the_last_check(revoked, Duration::from_secs(ttl)).await;
     }
 }
 
-async fn ends_during_the_last_check(revoked: bool) {
+async fn ends_during_the_last_check(revoked: bool, ttl: Duration) {
     let proxy = StallProxy::start().await;
-    let (fx, repo, grant, cache) = writer_by_store_grant(&proxy).await;
+    let (fx, repo, grant, cache) = writer_with_grants_cached_for(&proxy, ttl).await;
     let ends = chrono::Utc::now() + Duration::from_secs(3);
     if !revoked {
         change_grant(&fx, &cache, (grant, "expires_at", ends.to_rfc3339())).await;
@@ -809,11 +809,11 @@ async fn a_hold_lost_while_the_grants_are_read_again_stops_the_write() {
     eventually("the hold is checked", || async { proxy.fault_met() }).await;
     let change = PermissionsChange::User(fx.gw.user_sub.clone());
     cache.apply(&change).await;
-    proxy.stall();
-    proxy.single_out("SELECT 1\0", false);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!write.is_finished(), "the grants cannot be read yet");
-    proxy.single_out("SELECT 1\0", true);
+    // The caller's name goes to the state DB with that read alone.
+    proxy.when_sent(&fx.gw.user_sub, Fault::GoSilent);
+    proxy.resume();
+    eventually("the grants are read again", || async { proxy.fault_met() }).await;
+    proxy.cut_who_sent("SELECT 1\0");
     proxy.resume();
 
     let resp = write.await.unwrap();
