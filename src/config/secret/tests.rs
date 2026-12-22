@@ -57,6 +57,26 @@ fn rejects_unknown_braced_payloads() {
     }
 }
 
+/// A reference is the whole value. Anything else holding one is a literal, and
+/// told apart from a password that only looks unusual.
+#[test]
+fn a_reference_with_something_around_it_is_a_broken_one() {
+    for (literal, broken) in [
+        ("${ENV:PW} ", true),
+        (" ${FILE:/run/pw}", true),
+        ("${ENV:PW", true),
+        ("pg-${ENV:PW}", true),
+        ("${x9!", false),
+        ("$ENV:PW", false),
+    ] {
+        let parsed = Password::parse(literal).expect("2.x takes it as a literal");
+        assert!(matches!(&parsed, Password::Literal(s) if s.expose_secret() == literal));
+        assert_eq!(parsed.is_broken_reference(), broken, "{literal}");
+    }
+    let whole = Password::parse("${ENV:PW}").expect("a reference");
+    assert!(!whole.is_broken_reference());
+}
+
 /// Defends the non-negotiable "no creds in logs/errors/responses":
 /// `format!("{:?}", literal)` must never print the plaintext.
 #[test]

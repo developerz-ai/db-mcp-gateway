@@ -40,7 +40,9 @@ servers:
       ca_file: tests/data/test_ca.pem
       token_file: /var/run/secrets/db-mcp-gateway/token
       loki_url: http://loki.example.internal:3100
+      loki_selector: { label: cluster, value: prod }
       prometheus_url: http://prometheus.example.internal:9090
+      prometheus_selector: { label: cluster, value: prod }
       job_run:
         - namespace: web
           cronjob: nightly-report
@@ -73,6 +75,7 @@ permissions:
       - server: cluster
         action: cluster_act
         scope: { namespaces: [web] }
+        expires_at: 2030-01-31T18:00:00Z
       - server: cluster
         action: mint
         scope: { namespaces: [web] }

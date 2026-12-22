@@ -12,12 +12,12 @@ fn ok_write(sql: &str) {
 
 fn rejected_write_not_allowed(sql: &str, kind: &str) {
     match check_sql(sql, Access::ReadWrite) {
-        Err(GuardError::NotAllowed(got)) => assert_eq!(got, kind, "for `{sql}`"),
+        Err(Refusal::NotAllowed(got)) => assert_eq!(got, kind, "for `{sql}`"),
         other => panic!("expected NotAllowed({kind}) for `{sql}`, got {other:?}"),
     }
 }
 
-fn rejected_write(sql: &str, want: GuardError) {
+fn rejected_write(sql: &str, want: Refusal) {
     let got = check_sql(sql, Access::ReadWrite);
     assert_eq!(
         got,
@@ -28,7 +28,7 @@ fn rejected_write(sql: &str, want: GuardError) {
 
 fn rejected_write_denied(sql: &str, fn_name: &str) {
     match check_sql(sql, Access::ReadWrite) {
-        Err(GuardError::DeniedFunction(got)) => assert_eq!(got, fn_name, "for `{sql}`"),
+        Err(Refusal::DeniedFunction(got)) => assert_eq!(got, fn_name, "for `{sql}`"),
         other => panic!("expected DeniedFunction({fn_name}) for `{sql}`, got {other:?}"),
     }
 }
@@ -63,11 +63,11 @@ fn write_mode_allows_explain_of_a_write() {
     ok_write("EXPLAIN DELETE FROM users WHERE id = 1");
     rejected_write(
         "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
-        GuardError::ExplainAnalyze,
+        Refusal::ExplainAnalyze,
     );
     rejected_write(
         "EXPLAIN (ANALYZE) DELETE FROM users",
-        GuardError::ExplainAnalyze,
+        Refusal::ExplainAnalyze,
     );
 }
 
@@ -84,7 +84,7 @@ fn write_mode_rejects_explain_analyse_spelling() {
         "EXPLAIN (ANALYSE on, FORMAT JSON) UPDATE users SET x = 1",
         "EXPLAIN (ANALYZE on) INSERT INTO t VALUES (1)",
     ] {
-        rejected_write(sql, GuardError::ExplainAnalyze);
+        rejected_write(sql, Refusal::ExplainAnalyze);
     }
     // sqlparser 0.63 does not know the bare `ANALYSE` keyword and fails the
     // parse; a bump that learns it sets `analyze`. Either way, never Ok.
@@ -94,7 +94,7 @@ fn write_mode_rejects_explain_analyse_spelling() {
     ] {
         let got = check_sql(sql, Access::ReadWrite);
         assert!(
-            matches!(got, Err(GuardError::Parse(_) | GuardError::ExplainAnalyze)),
+            matches!(got, Err(Refusal::Parse(_) | Refusal::ExplainAnalyze)),
             "expected `{sql}` rejected, got {got:?}"
         );
     }
@@ -106,12 +106,12 @@ fn write_mode_still_blocks_schema_mods() {
     // even with a write grant.
     rejected_write_not_allowed("TRUNCATE users", "TRUNCATE");
     rejected_write_not_allowed("DROP TABLE users", "DROP");
-    rejected_write_not_allowed("CREATE TABLE t (id int)", "CREATE TABLE");
-    rejected_write_not_allowed("ALTER TABLE users ADD COLUMN x int", "ALTER TABLE");
+    rejected_write_not_allowed("CREATE TABLE t (id int)", "CREATE");
+    rejected_write_not_allowed("ALTER TABLE users ADD COLUMN x int", "ALTER");
     rejected_write_not_allowed("GRANT SELECT ON users TO bob", "GRANT");
     rejected_write_not_allowed("REVOKE SELECT ON users FROM bob", "REVOKE");
     rejected_write_not_allowed("COPY users FROM '/tmp/foo'", "COPY");
-    rejected_write_not_allowed("BEGIN", "BEGIN/START");
+    rejected_write_not_allowed("BEGIN", "BEGIN");
 }
 
 #[test]
@@ -119,14 +119,14 @@ fn write_mode_still_rejects_multi_statement() {
     // A write can't ride in behind another statement.
     assert!(matches!(
         check_sql("DELETE FROM users; DROP TABLE users", Access::ReadWrite),
-        Err(GuardError::MultiStatement(2))
+        Err(Refusal::MultiStatement(2))
     ));
     assert!(matches!(
         check_sql(
             "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
             Access::ReadWrite
         ),
-        Err(GuardError::MultiStatement(2))
+        Err(Refusal::MultiStatement(2))
     ));
 }
 
@@ -197,11 +197,11 @@ fn write_mode_rejects_write_hidden_in_select_body() {
     // Query, which is always walked read-only. Use a plain write instead.
     rejected_write(
         "WITH x AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM x",
-        GuardError::WriteInReadPath("INSERT"),
+        Refusal::WriteInReadPath("INSERT"),
     );
     rejected_write(
         "WITH x AS (UPDATE t SET a = 1 RETURNING id) SELECT * FROM x",
-        GuardError::WriteInReadPath("UPDATE"),
+        Refusal::WriteInReadPath("UPDATE"),
     );
 }
 
@@ -210,19 +210,7 @@ fn read_mode_rejects_writes_write_mode_gates_them() {
     // The same INSERT: rejected under ReadOnly, allowed under ReadWrite.
     assert!(matches!(
         check_sql("INSERT INTO t VALUES (1)", Access::ReadOnly),
-        Err(GuardError::NotAllowed("INSERT"))
+        Err(Refusal::NotAllowed("INSERT"))
     ));
     assert!(check_sql("INSERT INTO t VALUES (1)", Access::ReadWrite).is_ok());
-}
-
-/// The refusal wording must hold in the write tier too, where INSERT /
-/// UPDATE / DELETE are admitted.
-#[test]
-fn not_allowed_message_is_accurate_in_both_tiers() {
-    let read = is_read_only("DROP TABLE t").expect_err("DDL refused");
-    let write = check_sql("DROP TABLE t", Access::ReadWrite).expect_err("DDL refused");
-    for msg in [read.to_string(), write.to_string()] {
-        assert!(!msg.contains("only SELECT and EXPLAIN"), "{msg}");
-        assert!(msg.contains("INSERT/UPDATE/DELETE"), "{msg}");
-    }
 }

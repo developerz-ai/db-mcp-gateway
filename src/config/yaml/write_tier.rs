@@ -6,7 +6,7 @@
 //! cannot write" a property of the database's own privileges rather than of
 //! the SQL guard.
 
-use crate::config::schema::{Action, Database, Permission, Server, ServerKind};
+use crate::config::schema::{Action, Database, Grant, Server, ServerKind, Subject};
 
 use super::ConfigFileError;
 use super::roles::{reject_superuser_role, validate_role};
@@ -43,7 +43,7 @@ pub(super) fn validate_write_role(db: &Database, server: &Server) -> Result<(), 
     // reach the boot log.
     if validate_role(role).is_err() {
         return Err(invalid(format!(
-            "{} : `write_role` must match ^[a-zA-Z_][a-zA-Z0-9_]*$",
+            "{}: `write_role` must match ^[a-zA-Z_][a-zA-Z0-9_]*$",
             where_()
         )));
     }
@@ -61,33 +61,29 @@ pub(super) fn validate_write_role(db: &Database, server: &Server) -> Result<(), 
 /// Every database a `query_write` grant matches must declare a `write_role`,
 /// wildcards expanded against the configured databases. Fails boot instead
 /// of failing every write at request time.
-pub(super) fn validate_write_grants(
-    permissions: &[Permission],
+pub(super) fn validate_write_grant(
+    subject: &Subject,
+    grant: &Grant,
     servers: &[Server],
 ) -> Result<(), ConfigFileError> {
-    for permission in permissions {
-        for grant in permission
-            .grants
-            .iter()
-            .filter(|g| g.action == Action::QueryWrite)
-        {
-            let read_only = servers
-                .iter()
-                .filter(|s| grant.server == "*" || grant.server == s.name)
-                .flat_map(|s| s.databases.iter().map(move |d| (s, d)))
-                .filter(|(_, d)| grant.covers_database(&d.name))
-                .find(|(_, d)| d.write_credentials().is_none());
-            if let Some((server, db)) = read_only {
-                return Err(invalid(format!(
-                    "permission {} grants `query_write` on database `{}` of \
-                     server `{}`, which has no `write_role`; add `write_role` + \
-                     `write_password` or narrow the grant",
-                    permission.subject, db.name, server.name
-                )));
-            }
-        }
+    if grant.action != Action::QueryWrite {
+        return Ok(());
     }
-    Ok(())
+    let read_only = servers
+        .iter()
+        .filter(|s| grant.server == "*" || grant.server == s.name)
+        .flat_map(|s| s.databases.iter().map(move |d| (s, d)))
+        .filter(|(_, d)| grant.covers_database(&d.name))
+        .find(|(_, d)| d.write_credentials().is_none());
+    match read_only {
+        None => Ok(()),
+        Some((server, db)) => Err(invalid(format!(
+            "permission {subject} grants `query_write` on database `{}` of \
+             server `{}`, which has no `write_role`; add `write_role` + \
+             `write_password` or narrow the grant",
+            db.name, server.name
+        ))),
+    }
 }
 
 fn invalid(message: String) -> ConfigFileError {

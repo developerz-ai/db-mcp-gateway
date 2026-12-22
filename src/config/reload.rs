@@ -84,3 +84,7 @@ async fn load_off_runtime(path: &Path) -> Result<ConfigFile, ReloadError> {
     let path = path.to_path_buf();
     Ok(tokio::task::spawn_blocking(move || ConfigFile::load(&path)).await??)
 }
+
+#[cfg(test)]
+#[path = "reload_tests.rs"]
+mod tests;

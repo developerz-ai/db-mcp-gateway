@@ -11,6 +11,7 @@ use crate::config::schema::{
 use crate::exec::k8s::name::{is_label, is_subdomain};
 
 use super::ConfigFileError;
+use super::faults::{Faults, Place};
 
 pub(super) fn validate_kubernetes(server: &Server) -> Result<(), ConfigFileError> {
     let Some(target) = &server.kubernetes else {
@@ -83,9 +84,9 @@ fn backends(
 /// a selector there, all on one label, each with a value of its own. A
 /// namespace alone would read every cluster's pods of that name, and two equal
 /// values would read each other's.
-pub(super) fn validate_shared_backends(servers: &[Server]) -> Vec<ConfigFileError> {
+pub(super) fn validate_shared_backends(servers: &[Server], faults: &mut Faults) {
     let mut groups: BTreeMap<(&'static str, String), Vec<Member<'_>>> = BTreeMap::new();
-    for server in servers {
+    for (index, server) in servers.iter().enumerate() {
         let Some(target) = &server.kubernetes else {
             continue;
         };
@@ -93,32 +94,32 @@ pub(super) fn validate_shared_backends(servers: &[Server]) -> Vec<ConfigFileErro
             if let Some(url) = url {
                 let endpoint = url.as_str().trim_end_matches('/').to_owned();
                 let group = groups.entry((field, endpoint)).or_default();
-                group.push((server.name.as_str(), selector));
+                group.push((index, selector));
             }
         }
     }
-    groups
-        .into_iter()
-        .filter(|(_, members)| members.len() > 1)
-        .filter_map(|((field, _), members)| {
-            shared_fault(&members).map(|what| (field, members, what))
-        })
-        .map(|(field, members, what)| {
-            let names: Vec<String> = members
-                .iter()
-                .map(|(name, _)| format!("`{name}`"))
-                .collect();
-            invalid(format!(
-                "kubernetes servers {} share one `{field}_url`: {what}; give each a \
-                 `{field}_selector` on one common label with a value of its own",
-                names.join(", ")
-            ))
-        })
-        .collect()
+    for ((field, _), members) in groups {
+        let [(first, _), _, ..] = members.as_slice() else {
+            continue;
+        };
+        let Some(what) = shared_fault(&members) else {
+            continue;
+        };
+        let names: Vec<String> = members
+            .iter()
+            .map(|(index, _)| format!("`{}`", servers[*index].name))
+            .collect();
+        let shared = invalid(format!(
+            "kubernetes servers {} share one `{field}_url`: {what}; give each a \
+             `{field}_selector` on one common label with a value of its own",
+            names.join(", ")
+        ));
+        faults.add(Place::Server(*first), shared);
+    }
 }
 
-/// One server on a shared backend: its name and its selector there.
-type Member<'a> = (&'a str, Option<&'a ClusterSelector>);
+/// One server on a shared backend: its index and its selector there.
+type Member<'a> = (usize, Option<&'a ClusterSelector>);
 
 /// What is wrong with the selectors of servers that share one backend.
 fn shared_fault(members: &[Member<'_>]) -> Option<&'static str> {

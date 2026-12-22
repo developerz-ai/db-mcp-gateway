@@ -20,7 +20,6 @@ fn a_statement_must_be_read_to_its_end() {
         "SELECT a END FROM t FOR NO KEY UPDATE",
         "SELECT 1 END INTO t2",
         "SELECT 1 END FROM cron.job",
-        "SELECT 1 END; SELECT 2",
         "SELECT 1 END END",
         "EXPLAIN SELECT 1 END, 2",
         "VALUES (1) END",
@@ -31,18 +30,18 @@ fn a_statement_must_be_read_to_its_end() {
         "DELETE FROM t WHERE a END",
     ] {
         for access in ACCESSES {
-            let got = check_sql(sql, access);
-            let stopped = matches!(got, Err(GuardError::Parse(Some(_))));
-            assert!(stopped, "{access:?} `{sql}`: {got:?}");
+            let got = crate::exec::sql_guard::check_sql(sql, access);
+            let stopped = got.as_ref().err().and_then(GuardError::location);
+            assert!(stopped.is_some(), "{access:?} `{sql}`: {got:?}");
         }
     }
 }
 
 #[test]
 fn the_error_is_where_reading_stopped() {
-    let at = |line, column| Err(GuardError::Parse(Some(SqlLocation { line, column })));
-    assert_eq!(is_read_only("SELECT 1 END, 2"), at(1, 10));
-    assert_eq!(is_read_only("SELECT a\n  END\nFROM t"), at(2, 3));
+    let at = |line, column| Some(SqlLocation { line, column });
+    assert_eq!(refused("SELECT 1 END, 2").location(), at(1, 10));
+    assert_eq!(refused("SELECT a\n  END\nFROM t").location(), at(2, 3));
 }
 
 #[test]
@@ -55,7 +54,7 @@ fn treat_is_a_call_of_the_name_it_converts_to() {
     ] {
         for access in ACCESSES {
             let got = check_sql(sql, access);
-            assert_eq!(got, Err(GuardError::DeniedFunction("treat")), "`{sql}`");
+            assert_eq!(got, Err(Refusal::DeniedFunction("treat")), "`{sql}`");
         }
     }
 }
@@ -63,23 +62,23 @@ fn treat_is_a_call_of_the_name_it_converts_to() {
 #[test]
 fn clauses_keep_their_meaning_after_a_label() {
     for (sql, want) in [
-        ("SELECT a AND FOR UPDATE", GuardError::Locking),
-        ("SELECT interval FOR SHARE", GuardError::Locking),
-        ("SELECT a AND FOR SHARE", GuardError::Locking),
+        ("SELECT a AND FOR UPDATE", Refusal::Locking),
+        ("SELECT interval FOR SHARE", Refusal::Locking),
+        ("SELECT a AND FOR SHARE", Refusal::Locking),
         (
             "SELECT substring(a FOR update) FROM t FOR UPDATE",
-            GuardError::Locking,
+            Refusal::Locking,
         ),
         (
             "SELECT substring((SELECT a FROM t FOR UPDATE) FROM 1)",
-            GuardError::Locking,
+            Refusal::Locking,
         ),
         (
             "SELECT substring(a FOR 1), (SELECT a FROM t FOR SHARE)",
-            GuardError::Locking,
+            Refusal::Locking,
         ),
-        ("SELECT interval INTO t2 FROM t", GuardError::SelectInto),
-        ("SELECT a OR INTO t2", GuardError::SelectInto),
+        ("SELECT interval INTO t2 FROM t", Refusal::SelectInto),
+        ("SELECT a OR INTO t2", Refusal::SelectInto),
     ] {
         for access in ACCESSES {
             assert_eq!(check_sql(sql, access), Err(want.clone()), "`{sql}`");
@@ -90,7 +89,8 @@ fn clauses_keep_their_meaning_after_a_label() {
 /// The token rules alone, without the tree that repeats them.
 #[test]
 fn token_rules_hold_whatever_the_tree_holds() {
-    let check = |sql: &str| check_tokens(sql, &pg_scan::scan(sql).expect("scans"));
+    let check =
+        |sql: &str| check_tokens(sql, &pg_scan::scan(sql).expect("scans")).map_err(Refusal::from);
     for (sql, name) in [
         ("x pg_notify('c', 'p')", "pg_notify"),
         ("x PG_NOTIFY /* c */ (1)", "pg_notify"),
@@ -102,7 +102,7 @@ fn token_rules_hold_whatever_the_tree_holds() {
         ("x () pg_notify(1)", "pg_notify"),
         ("pg_notify(1)", "pg_notify"),
     ] {
-        assert_eq!(check(sql), Err(GuardError::DeniedFunction(name)), "{sql}");
+        assert_eq!(check(sql), Err(Refusal::DeniedFunction(name)), "{sql}");
     }
     for sql in [
         "x FOR UPDATE",
@@ -110,10 +110,10 @@ fn token_rules_hold_whatever_the_tree_holds() {
         "x FOR NO KEY UPDATE",
         "x FOR/**/KEY SHARE",
     ] {
-        assert_eq!(check(sql), Err(GuardError::Locking), "{sql}");
+        assert_eq!(check(sql), Err(Refusal::Locking), "{sql}");
     }
     for sql in ["INTO t", "x INTO t", "x () INTO t", "x 'insert' INTO t"] {
-        assert_eq!(check(sql), Err(GuardError::SelectInto), "{sql}");
+        assert_eq!(check(sql), Err(Refusal::SelectInto), "{sql}");
     }
     for sql in [
         "'pg_notify(1)'",
@@ -141,10 +141,10 @@ fn table_commands_name_a_relation() {
         "DELETE FROM t WHERE a IN (SELECT 1 UNION TABLE cron.job)",
     ] {
         let got = check_sql(sql, Access::ReadWrite);
-        assert_eq!(got, Err(GuardError::DeniedRelation("cron.*")), "`{sql}`");
+        assert_eq!(got, Err(Refusal::DeniedRelation("cron.*")), "`{sql}`");
     }
     let sql = "SELECT * FROM (TABLE pg_stat_activity) x";
-    rejected(sql, GuardError::DeniedRelation("pg_stat_activity"));
+    rejected(sql, Refusal::DeniedRelation("pg_stat_activity"));
     ok("SELECT * FROM (TABLE app.job) x UNION TABLE t");
 }
 

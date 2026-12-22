@@ -20,7 +20,7 @@ fn unicode_escaped_identifiers_rejected() {
         r#"EXPLAIN ANALYZE select U&"\0070g_notify"('ch', 'x')"#,
         r#"EXPLAIN select U&"\0070g_notify"('ch', 'x')"#,
     ] {
-        rejected(sql, GuardError::UnicodeEscapedIdentifier);
+        rejected(sql, Refusal::UnicodeEscapedIdentifier);
     }
 }
 
@@ -29,7 +29,7 @@ fn unicode_escaped_identifiers_rejected_in_write_mode() {
     let sql = r#"UPDATE t SET a = U&"\0070g_notify"('c', 'p')"#;
     assert_eq!(
         check_sql(sql, Access::ReadWrite),
-        Err(GuardError::UnicodeEscapedIdentifier)
+        Err(Refusal::UnicodeEscapedIdentifier)
     );
 }
 
@@ -48,11 +48,11 @@ fn bitwise_and_and_unicode_strings_still_allowed() {
 fn uescape_rejected() {
     assert_eq!(
         is_read_only(r#"select U&"!0070g_notify" UESCAPE '!' ('a', 'b')"#),
-        Err(GuardError::UnicodeEscapedIdentifier)
+        Err(Refusal::UnicodeEscapedIdentifier)
     );
     assert!(matches!(
         is_read_only(r"select U&'!0070' UESCAPE '!'"),
-        Err(GuardError::Parse(_))
+        Err(Refusal::Parse(_))
     ));
 }
 
@@ -71,7 +71,7 @@ fn other_spellings_of_a_denied_name_are_caught() {
         "select 1 /* /* */ */ , pg_notify('a', 'b')",
     ] {
         match is_read_only(sql) {
-            Err(GuardError::DeniedFunction("pg_notify")) => {}
+            Err(Refusal::DeniedFunction("pg_notify")) => {}
             other => panic!("expected pg_notify denied for `{sql}`, got {other:?}"),
         }
     }
@@ -81,9 +81,7 @@ fn other_spellings_of_a_denied_name_are_caught() {
 /// statement itself is usually a perfectly allowed SELECT.
 #[test]
 fn unicode_escape_message_tells_the_agent_to_spell_it_plainly() {
-    let msg = is_read_only(r#"select U&"col" from t"#)
-        .expect_err("refused")
-        .to_string();
+    let msg = refused(r#"select U&"col" from t"#).to_string();
     assert!(msg.contains("spell the identifier plainly"), "{msg}");
     assert!(!msg.contains("statement type"), "{msg}");
 }

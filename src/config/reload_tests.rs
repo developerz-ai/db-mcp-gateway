@@ -1,0 +1,62 @@
+//! What a refused reload tells the operator, and what it leaves running. The
+//! service-token and audit side is `tests/it_db/config_reload.rs`.
+
+use super::*;
+
+const GOOD: &str = "servers:\n  - { name: s, kind: postgres, host: h1 }\n";
+
+fn targets(path: &Path) -> ReloadTargets {
+    std::fs::write(path, GOOD).expect("write");
+    let config = ConfigFile::load(path).expect("the first config loads");
+    ReloadTargets {
+        path: path.to_path_buf(),
+        config: Arc::new(ArcSwap::from_pointee(config)),
+        audit_sinks: Arc::new(ArcSwap::from_pointee(
+            StreamSinks::from_config(&[]).expect("no sinks"),
+        )),
+        service_tokens: Arc::new(ArcSwap::from_pointee(ServiceTokenStore::default())),
+        permissions_cache: PermissionsCache::yaml_only(),
+        adapter_registry: AdapterRegistry::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_reload_names_every_reason_and_keeps_the_old_config() {
+    let file = tempfile::NamedTempFile::new().expect("temp config");
+    let targets = targets(file.path());
+    let path = file.path().display();
+    let databases = "[{ name: a, role: ro, password: \"${FILE:/nonexistent/a}\" }, \
+                     { name: b, role: ro, password: \"${FILE:/nonexistent/b}\" }]";
+    for (yaml, reasons) in [
+        (
+            "servers:\n  - { name: s, kind: duckdb, host: h2 }\n".to_string(),
+            vec![
+                format!("{path}:2:"),
+                format!("gateway {}", env!("CARGO_PKG_VERSION")),
+            ],
+        ),
+        (
+            "servers:\n  - { name: s, kind: postgres, host: h2 }\n  - { name: s, kind: postgres, \
+             host: \"\" }\n  - { name: t, kind: mysql, host: h2 }\n"
+                .to_string(),
+            vec![format!("{path}:3:5:"), format!("{path}:4:5:")],
+        ),
+        (
+            format!(
+                "servers:\n  - {{ name: s, kind: postgres, host: h2, databases: {databases} }}\n"
+            ),
+            vec!["/nonexistent/a".to_string(), "/nonexistent/b".to_string()],
+        ),
+    ] {
+        std::fs::write(file.path(), &yaml).expect("write");
+        let error = reload(&targets).await.expect_err(&yaml).to_string();
+        for reason in reasons {
+            assert!(error.contains(&reason), "{reason}: {error}");
+        }
+        assert_eq!(targets.config.load().servers[0].host, "h1", "{yaml}");
+    }
+
+    std::fs::write(file.path(), GOOD.replace("h1", "h2")).expect("write");
+    reload(&targets).await.expect("a good file still lands");
+    assert_eq!(targets.config.load().servers[0].host, "h2");
+}

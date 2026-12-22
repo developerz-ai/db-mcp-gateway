@@ -9,57 +9,121 @@
 mod boot_env;
 mod budget;
 pub(in crate::cli) mod env_names;
+mod secret_refs;
 mod warnings;
 
+use std::io::Read as _;
 use std::path::Path;
 
-use db_mcp_gateway::config::ConfigFile;
+use db_mcp_gateway::config::{ConfigFile, ConfigFileError};
+use serde::Serialize;
 
 pub use budget::{cancel_pool_size, server_budget};
 pub use warnings::tls_warnings;
 
-use super::{EXIT_FAILED, EXIT_OK};
+use super::{CheckArgs, CliError, EXIT_FAILED, EXIT_OK};
+use secret_refs::SecretRef;
 
-pub fn run(path: &Path, no_secrets: bool) -> u8 {
-    println!("config: {}", path.display());
-    let config = match ConfigFile::from_file(path) {
-        Ok(config) => config,
-        Err(err) => {
-            let mut errors: Vec<String> = err.into_list().iter().map(ToString::to_string).collect();
-            errors.extend(env_errors());
-            print_lines("error", &errors);
-            print_result(errors.len(), 0);
-            return EXIT_FAILED;
+/// What `--check` found. Printed as text, or whole as JSON (`--json`): the
+/// field names are what CI jobs parse.
+#[derive(Debug, Serialize)]
+struct Report {
+    gateway_version: &'static str,
+    git_sha: String,
+    config: String,
+    valid: bool,
+    /// `false` with `--no-secrets`, or when the config itself is invalid.
+    secrets_resolved: bool,
+    errors: Vec<String>,
+    warnings: Vec<String>,
+    secret_refs: Vec<SecretRef>,
+    #[serde(skip)]
+    parsed: Option<ConfigFile>,
+}
+
+pub fn run(args: &CheckArgs) -> Result<u8, CliError> {
+    let report = check(args)?;
+    if args.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| CliError::Invalid(format!("could not render the report: {err}")))?;
+        println!("{json}");
+    } else {
+        print(&report, args.no_secrets);
+    }
+    Ok(if report.valid { EXIT_OK } else { EXIT_FAILED })
+}
+
+fn check(args: &CheckArgs) -> Result<Report, CliError> {
+    let mut report = Report {
+        gateway_version: env!("CARGO_PKG_VERSION"),
+        git_sha: crate::startup::git_sha(),
+        config: args.config.display().to_string(),
+        valid: false,
+        secrets_resolved: false,
+        errors: Vec::new(),
+        warnings: Vec::new(),
+        secret_refs: Vec::new(),
+        parsed: None,
+    };
+    match load(&args.config)? {
+        Ok((config, deprecated)) => {
+            report.errors = deprecated.iter().map(ToString::to_string).collect();
+            if !args.no_secrets {
+                let unresolved = config.secret_errors();
+                report.secrets_resolved = unresolved.is_empty();
+                let unresolved = unresolved.iter().map(ToString::to_string);
+                report.errors.extend(unresolved);
+            }
+            let env: Vec<String> = std::env::vars_os()
+                .filter_map(|(name, _)| name.into_string().ok())
+                .collect();
+            report.warnings = warnings::collect(&config, &env);
+            report.secret_refs = secret_refs::collect(&config);
+            report.parsed = Some(config);
         }
-    };
-    let mut errors: Vec<String> = if no_secrets {
+        Err(err) => report.errors = err.into_list().iter().map(ToString::to_string).collect(),
+    }
+    report.errors.extend(env_errors());
+    report.valid = report.errors.is_empty();
+    Ok(report)
+}
+
+/// The config, and the mistakes boot only warns about until 3.0: errors here,
+/// where failing costs no outage.
+type Checked = Result<(ConfigFile, Vec<ConfigFileError>), ConfigFileError>;
+
+/// The outer error is stdin's alone: a file that cannot be read is a finding
+/// about the config, like any other.
+fn load(path: &Path) -> Result<Checked, CliError> {
+    if path != Path::new("-") {
+        return Ok(ConfigFile::check_file(path));
+    }
+    let mut yaml = String::new();
+    std::io::stdin()
+        .read_to_string(&mut yaml)
+        .map_err(|source| CliError::io("read the config from stdin", source))?;
+    Ok(ConfigFile::check_text(&yaml, Path::new("<stdin>")))
+}
+
+fn print(report: &Report, no_secrets: bool) {
+    println!("config: {}", report.config);
+    if report.parsed.is_some() && no_secrets {
         println!("secrets: not resolved (--no-secrets)");
-        Vec::new()
-    } else {
-        config
-            .secret_errors()
-            .iter()
-            .map(ToString::to_string)
-            .collect()
-    };
-    let env: Vec<String> = std::env::vars_os()
-        .filter_map(|(name, _)| name.into_string().ok())
-        .collect();
-    let warnings = warnings::collect(&config, &env);
-    errors.extend(env_errors());
+    }
+    print_lines("error", &report.errors);
+    print_lines("warning", &report.warnings);
     // An invalid PG_CANCEL_POOL_SIZE is already an env error above.
-    let cancel = budget::cancel_pool_size().ok();
-    print_lines("error", &errors);
-    print_lines("warning", &warnings);
-    if let Some(cancel) = cancel {
-        budget::print(&config, cancel);
+    if let Some(config) = &report.parsed
+        && let Ok(cancel) = budget::cancel_pool_size()
+    {
+        budget::print(config, cancel);
     }
-    print_result(errors.len(), warnings.len());
-    if errors.is_empty() {
-        EXIT_OK
-    } else {
-        EXIT_FAILED
-    }
+    let verdict = if report.valid { "valid" } else { "invalid" };
+    println!(
+        "result: {verdict} ({} error(s), {} warning(s))",
+        report.errors.len(),
+        report.warnings.len()
+    );
 }
 
 /// One line per invalid variable: its name, never its value.
@@ -73,9 +137,4 @@ fn print_lines(label: &str, lines: &[String]) {
     for line in lines {
         println!("{label}: {line}");
     }
-}
-
-fn print_result(errors: usize, warnings: usize) {
-    let verdict = if errors == 0 { "valid" } else { "invalid" };
-    println!("result: {verdict} ({errors} error(s), {warnings} warning(s))");
 }

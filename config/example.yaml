@@ -120,6 +120,28 @@ servers:
   #       password: ${FILE:/run/secrets/redis-gateway-ro-password}
   #       pool: { max_connections: 4 }
 
+  # MongoDB target, read-only. `role` / `password` / `pool` set on the server are
+  # the defaults of every database below it, so an entry may be a bare name.
+  # `connect_name` is the database's real name when `name` (what grants, tools
+  # and the audit log say) differs; `auth_database` is where the role lives when
+  # that is not the database itself. `tls_ca_file` replaces the system roots,
+  # needs `tls: verify_full`, and is read at boot.
+  # - name: documents
+  #   kind: mongo
+  #   description: "Product catalogue"
+  #   host: mongo.db.internal
+  #   port: 27017
+  #   tls: verify_full
+  #   tls_ca_file: /run/secrets/mongo/ca.crt
+  #   role: mcp_gateway_ro
+  #   password: ${ENV:MONGO_RO_PASSWORD}
+  #   pool: { max_connections: 4, min_connections: 0, idle_timeout_s: 300 }
+  #   databases:
+  #     - catalogue
+  #     - name: reviews
+  #       connect_name: reviews_v2
+  #       auth_database: admin
+
   # A Kubernetes cluster (spec 15): no databases, its own tools, its own
   # actions. `ca_file` is the only trust root; `token_file` is read again for
   # every call. Without a `job_run` / `mint_service_accounts` entry the
@@ -156,6 +178,21 @@ servers:
 #   group: db-mcp-gateway-admins
 #   session_max_age_secs: 3600   # optional: tighten admin group staleness bound
 
+# Where grants made through the admin API live. Absent = `pg`, the state DB.
+# `mysql` reads them from a store your own tooling fills (PERMISSIONS_DB_DSN)
+# and `none` means this file is the only source; neither works with the admin
+# API. Fixed at boot: a reload cannot change it.
+# permissions_store:
+#   driver: pg
+
+# Named constraint sets for `profile:` on a grant. The profile and the grant's
+# own `constraints:` merge, the tighter value of each winning.
+# constraint_profiles:
+#   careful:
+#     require_reason: true
+#     row_limit: 500
+#     statement_timeout_ms: 5000
+
 permissions:
   - group: backend-engineers
     grants:
@@ -180,6 +217,24 @@ permissions:
         constraints:
           row_limit: 10000
 
+  # `except:` takes databases out of a `"*"` grant; `history_read` (the caller's
+  # own past calls) is implied by no other action. Needs the `careful` profile
+  # above.
+  # - group: support
+  #   grants:
+  #     - { server: prod, database: "*", except: [billing], action: query_read, profile: careful }
+  #     - { server: prod, database: app, action: history_read }
+
+  # One person, by SSO subject, for a grant that fits no group. `expires_at` (on
+  # any grant; RFC 3339 with an offset) ends it by itself, without a reload. An
+  # expired grant left here gives nothing and is a warning at boot.
+  # - user: "00u1contractor"
+  #   grants:
+  #     - server: staging
+  #       database: app
+  #       action: query_read
+  #       expires_at: 2030-01-31T18:00:00Z
+
   # Writes are opt-in per (server, database) via `action: query_write`. This
   # permits single-statement INSERT / UPDATE / DELETE on the named DB only —
   # data writes, never schema changes (CREATE/ALTER/DROP/TRUNCATE stay blocked).
@@ -196,11 +251,12 @@ permissions:
 
   # Cluster and mint grants (spec 15) name their server and carry a `scope`;
   # a "*" never covers them. Act and mint tools also need the caller's
-  # `x-dbmcp-run-id`, so they serve service tokens only.
+  # `x-dbmcp-run-id`, so they serve service tokens only. These actions exist in
+  # this file alone: `expires_at` is how to lend one for an incident.
   # - group: svc-incident-agents
   #   grants:
   #     - { server: prod-cluster, action: cluster_read, scope: cluster_wide }
-  #     - { server: prod-cluster, action: cluster_act, scope: { namespaces: [web] } }
+  #     - { server: prod-cluster, action: cluster_act, scope: { namespaces: [web] }, expires_at: 2030-01-31T18:00:00Z }
   #     - { server: prod-cluster, action: mint, scope: { namespaces: [web] } }
 
   # Service-token group (spec 14). Each entry is the single permissions
@@ -235,6 +291,12 @@ permissions:
 #     token: ${ENV:SERVICE_TOKEN_CI_BOT}
 #     max_concurrent_requests: 64
 #     require_upstream: true
+#   # `tokens:` instead of `token:` while rotating: old and new both work.
+#   - name: nightly
+#     group: svc-ci-bot
+#     tokens:
+#       - ${ENV:SERVICE_TOKEN_NIGHTLY}
+#       - ${ENV:SERVICE_TOKEN_NIGHTLY_NEXT}
 
 # Hot-tier retention (the pruner's TTL) is still env-driven — AUDIT_RETENTION_DAYS,
 # default 90 — pending #16's full config-to-YAML migration. `logging.stream` below is
@@ -247,3 +309,9 @@ logging:
     - kind: syslog       # RFC 5424 over UDP — fire-and-forget, never blocks a request.
       host: syslog.internal
       port: 514
+    # The same over TLS. Only `ca_file` is trusted, never the system roots.
+    # - kind: syslog
+    #   host: syslog-tls.internal
+    #   port: 6514
+    #   transport: tls    # udp (default) | tcp | tls
+    #   ca_file: /run/secrets/syslog/ca.crt

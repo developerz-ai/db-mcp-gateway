@@ -5,6 +5,8 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
 use super::denylist::denied_relation;
+use super::error::Placed;
+use super::parse::malformed;
 use super::pg_scan::{self, Kind, Lexeme};
 use super::{GuardError, SqlLocation};
 
@@ -31,16 +33,24 @@ const DIFFERENT_TOKENS: &str = "Postgres would split this text into different to
 pub(super) fn check_lexical(sql: &str) -> Result<Vec<Lexeme>, GuardError> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
         .tokenize_with_location()
-        .map_err(|err| GuardError::Parse(SqlLocation::of(err.location)))?;
+        .map_err(malformed)?;
     let escaped = tokens
         .windows(3)
-        .any(|w| is_unicode_escaped_identifier(&w[0], &w[1], &w[2]));
-    if escaped {
-        return Err(GuardError::UnicodeEscapedIdentifier);
+        .find(|w| is_unicode_escaped_identifier(&w[0], &w[1], &w[2]));
+    if let Some(escaped) = escaped {
+        let at = SqlLocation::of(escaped[0].span.start);
+        return Err(GuardError::UnicodeEscapedIdentifier(at));
     }
     let postgres = pg_scan::scan(sql)?;
-    if located(sql, &tokens).as_ref() != Some(&postgres) {
-        return Err(GuardError::AmbiguousTokens(DIFFERENT_TOKENS));
+    let parsers = located(sql, &tokens).unwrap_or_default();
+    if parsers != postgres {
+        let agreed = parsers.iter().zip(&postgres).take_while(|(a, b)| a == b);
+        let at = postgres.get(agreed.count()).map(|lexeme| lexeme.start);
+        let at = at.and_then(|at| SqlLocation::of_byte(sql, at));
+        return Err(GuardError::AmbiguousTokens(Placed::new(
+            DIFFERENT_TOKENS,
+            at,
+        )));
     }
     match tokens.iter().find_map(denied_relation_name) {
         Some(denied) => Err(GuardError::DeniedRelation(denied)),
@@ -52,11 +62,12 @@ pub(super) fn check_lexical(sql: &str) -> Result<Vec<Lexeme>, GuardError> {
 /// AST: sqlparser does not put every relation Postgres reads where a walk
 /// finds it (`FROM ONLY t` parses as a table `ONLY` aliased `t`), and no
 /// query needs one of these names as an alias.
-fn denied_relation_name(token: &TokenWithSpan) -> Option<&'static str> {
-    match &token.token {
-        Token::Word(word) => denied_relation(&word.value),
-        _ => None,
-    }
+fn denied_relation_name(token: &TokenWithSpan) -> Option<Placed<&'static str>> {
+    let Token::Word(word) = &token.token else {
+        return None;
+    };
+    let name = denied_relation(&word.value)?;
+    Some(Placed::new(name, SqlLocation::of(token.span.start)))
 }
 
 /// sqlparser's tokens as byte-ranged lexemes, or `None` when its spans do

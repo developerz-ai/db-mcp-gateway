@@ -3,50 +3,48 @@
 
 use std::collections::BTreeMap;
 
-use super::{Constraints, Permission};
+use super::{Constraints, Grant, Subject};
 
 /// `constraint_profiles:` as written: name → constraints.
 pub type ConstraintProfiles = BTreeMap<String, Constraints>;
 
-/// Fold each grant's `profile:` into its `constraints` with the authz merge,
+/// Fold the grant's `profile:` into its `constraints` with the authz merge,
 /// so the most restrictive of the profile and the grant's own values wins —
 /// a profile can tighten a grant, never loosen it. Evaluation then sees only
 /// plain constraints. An unknown profile name is a boot error.
-pub fn apply_constraint_profiles(
+pub fn apply_constraint_profile(
     profiles: &ConstraintProfiles,
-    permissions: &mut [Permission],
+    subject: &Subject,
+    grant: &mut Grant,
 ) -> Result<(), String> {
-    for permission in permissions {
-        let subject = permission.subject.clone();
-        for grant in &mut permission.grants {
-            let Some(name) = &grant.profile else {
-                continue;
-            };
-            let profile = profiles.get(name).ok_or_else(|| {
-                format!(
-                    "permission {subject} grant on `{}`/`{}` names unknown constraint \
-                     profile `{name}`; declare it under `constraint_profiles:`",
-                    grant.server, grant.database
-                )
-            })?;
-            grant.constraints = crate::authz::merge(profile, &grant.constraints);
-        }
-    }
+    let Some(name) = &grant.profile else {
+        return Ok(());
+    };
+    let profile = profiles.get(name).ok_or_else(|| {
+        format!(
+            "permission {subject} grant on `{}`/`{}` names unknown constraint \
+             profile `{name}`; declare it under `constraint_profiles:`",
+            grant.server, grant.database
+        )
+    })?;
+    grant.constraints = crate::authz::merge(profile, &grant.constraints);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::schema::{Action, Grant, Subject};
+    use crate::config::schema::Action;
 
-    fn block(profile: Option<&str>, constraints: Constraints) -> Vec<Permission> {
+    fn folded(
+        profiles: &ConstraintProfiles,
+        profile: Option<&str>,
+        constraints: Constraints,
+    ) -> Result<Constraints, String> {
         let mut grant = Grant::new("s", "*", Action::QueryRead, constraints);
         grant.profile = profile.map(str::to_string);
-        vec![Permission {
-            subject: Subject::Group("g".into()),
-            grants: vec![grant],
-        }]
+        apply_constraint_profile(profiles, &Subject::Group("g".into()), &mut grant)?;
+        Ok(grant.constraints)
     }
 
     #[test]
@@ -59,7 +57,8 @@ mod tests {
                 statement_timeout_ms: Some(5_000),
             },
         )]);
-        let mut perms = block(
+        let merged = folded(
+            &profiles,
             Some("strict"),
             Constraints {
                 row_limit: Some(10),
@@ -67,9 +66,8 @@ mod tests {
                 ..Constraints::default()
             },
         );
-        apply_constraint_profiles(&profiles, &mut perms).unwrap();
         assert_eq!(
-            perms[0].grants[0].constraints,
+            merged.unwrap(),
             Constraints {
                 require_reason: true,
                 row_limit: Some(10),
@@ -80,11 +78,10 @@ mod tests {
 
     #[test]
     fn unknown_profile_is_rejected_and_no_profile_is_untouched() {
-        let mut perms = block(Some("nope"), Constraints::default());
-        let err = apply_constraint_profiles(&ConstraintProfiles::new(), &mut perms).unwrap_err();
+        let none = ConstraintProfiles::new();
+        let err = folded(&none, Some("nope"), Constraints::default()).unwrap_err();
         assert!(err.contains("unknown constraint profile `nope`"), "{err}");
-        let mut plain = block(None, Constraints::default());
-        apply_constraint_profiles(&ConstraintProfiles::new(), &mut plain).unwrap();
-        assert_eq!(plain[0].grants[0].constraints, Constraints::default());
+        let plain = folded(&none, None, Constraints::default());
+        assert_eq!(plain.unwrap(), Constraints::default());
     }
 }

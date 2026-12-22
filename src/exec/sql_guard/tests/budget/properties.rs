@@ -98,7 +98,10 @@ proptest! {
             }))
         });
         if let Ok((parsed, work)) = parsed {
-            let spent = parsed == Err(GuardError::TooMuchWork { limit: work.allowance });
+            let spent = parsed
+                == Err(GuardError::TooMuchWork {
+                    limit: work.allowance,
+                });
             prop_assert_eq!(spent, work.steps > work.allowance, "{:?}", work);
             prop_assert!(!spent || verdict.is_err(), "{}", what);
         }

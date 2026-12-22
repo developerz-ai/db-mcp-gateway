@@ -1,8 +1,11 @@
-//! Real-DB evidence for the guard's Unicode-escaped identifier refusal:
-//! Postgres decodes `U&"\0070g_terminate_backend"` to `pg_terminate_backend`,
-//! and the read role — shared by every identity on the read tier — may
-//! terminate another session of the same role. So one identity's read can
-//! kill another identity's query unless the guard refuses the form.
+//! Real-DB evidence for the guard's refusal of two spellings that call
+//! `pg_terminate_backend` without writing that call: a Unicode-escaped
+//! identifier (Postgres decodes `U&"\0070g_terminate_backend"`), and the name
+//! after a dot (`pid.pg_terminate_backend` is `pg_terminate_backend(pid)`,
+//! `pid` being a function in FROM). The read role — shared by every identity
+//! on the read tier — may terminate another session of the same role. So one
+//! identity's read can kill another identity's query unless the guard refuses
+//! the form.
 
 use std::time::Duration;
 
@@ -13,7 +16,7 @@ use crate::common::pg_target::{
     READ_ROLE, READ_ROLE_PASSWORD, TARGET_DB, TARGET_HOST, await_active_query, target_port,
     writable_adapter,
 };
-use db_mcp_gateway::exec::sql_guard::{GuardError, check_sql};
+use db_mcp_gateway::exec::sql_guard::{Call, GuardError, check_sql};
 use db_mcp_gateway::exec::{Access, DbAdapter, ExecQuery};
 
 fn read_query(sql: &str) -> ExecQuery<'_> {
@@ -28,9 +31,10 @@ fn read_query(sql: &str) -> ExecQuery<'_> {
     }
 }
 
-#[tokio::test]
-#[serial_test::parallel(world)]
-async fn unicode_escaped_terminate_kills_another_identitys_query_so_the_guard_refuses_it() {
+/// Runs `terminate(pid)` on the unguarded read path while another identity's
+/// query, on backend `pid`, sleeps; returns the statement once that query is
+/// proven dead.
+async fn kills_another_identitys_query(terminate: impl Fn(i32) -> String) -> String {
     let attacker = writable_adapter().await;
 
     // Another identity's query: same read role, its own backend.
@@ -58,7 +62,7 @@ async fn unicode_escaped_terminate_kills_another_identitys_query_so_the_guard_re
     });
     await_active_query(&marker).await;
 
-    let sql = format!(r#"SELECT current_user::text, U&"\0070g_terminate_backend"({pid})"#);
+    let sql = terminate(pid);
     let result = attacker
         .execute(read_query(&sql))
         .await
@@ -71,11 +75,40 @@ async fn unicode_escaped_terminate_kills_another_identitys_query_so_the_guard_re
         .expect("victim ended long before its sleep")
         .expect("victim task joins");
     assert!(victim_outcome.is_err(), "victim's query was terminated");
+    sql
+}
 
+fn assert_refused(sql: &str, expected: fn(&GuardError) -> bool) {
     for access in [Access::ReadOnly, Access::ReadWrite] {
-        assert_eq!(
-            check_sql(&sql, access),
-            Err(GuardError::UnicodeEscapedIdentifier)
-        );
+        let refused = check_sql(sql, access).expect_err("refused");
+        assert!(expected(&refused), "{access:?}: {sql:?}: {refused:?}");
     }
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn unicode_escaped_terminate_kills_another_identitys_query_so_the_guard_refuses_it() {
+    let sql = kills_another_identitys_query(|pid| {
+        format!(r#"SELECT current_user::text, U&"\0070g_terminate_backend"({pid})"#)
+    })
+    .await;
+    assert_refused(&sql, |refused| {
+        matches!(refused, GuardError::UnicodeEscapedIdentifier(_))
+    });
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn terminate_after_a_dot_kills_another_identitys_query_so_the_guard_refuses_it() {
+    let sql = kills_another_identitys_query(|pid| {
+        format!(
+            "SELECT current_user::text, pid.pg_terminate_backend \
+             FROM generate_series({pid}, {pid}) AS pid"
+        )
+    })
+    .await;
+    assert_refused(&sql, |refused| match refused {
+        GuardError::DeniedFunction(call) => call.part == Call::AfterADot("pg_terminate_backend"),
+        _ => false,
+    });
 }

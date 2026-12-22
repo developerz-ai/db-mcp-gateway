@@ -1,67 +1,64 @@
-//! Structural validation run on every parse, one function per YAML section.
-//! Sections are checked in file order; later ones cross-reference the names
-//! collected by earlier ones.
+//! Structural validation run on every parse, one function per YAML section,
+//! sections in file order.
 
 use std::collections::HashSet;
 
-use crate::config::schema::{Permission, Server, StreamSinkConfig, SyslogTransportKind};
+use crate::config::schema::{
+    Grant, Permission, Server, StreamSinkConfig, Subject, SyslogTransportKind,
+};
 
 use super::cluster::{validate_database_grant, validate_named_grant};
+use super::faults::{Faults, Place};
 use super::limits::validate_constraint_values;
+use super::outline::Outline;
 use super::service_accounts::validate_service_accounts;
 use super::targets::validate_servers;
-use super::validate_profiles::validate_o13_shapes;
-use super::write_tier::validate_write_grants;
+use super::validate_profiles::validate_except;
+use super::write_tier::validate_write_grant;
 use super::{
     AdminConfig, ConfigFile, ConfigFileError, PermissionsStoreBlock, PermissionsStoreDriver,
 };
 
 impl ConfigFile {
-    /// Every failure at once ([`ConfigFileError::Many`] past one), so an
-    /// operator fixes a config in one pass instead of one boot per mistake.
-    pub(super) fn validate(&self) -> Result<(), ConfigFileError> {
-        ConfigFileError::from_errors(self.validation_errors()).map_or(Ok(()), Err)
-    }
-
-    /// Sections, servers, databases and sinks are checked independently; a
-    /// section's own rules still stop at its first failure.
-    fn validation_errors(&self) -> Vec<ConfigFileError> {
-        let admin = &self.admin;
-        let mut errors = Vec::new();
-        keep_err(
-            &mut errors,
-            validate_permissions_store(self.permissions_store.as_ref(), admin),
+    /// Every failure in it, so an operator fixes a config in one pass instead
+    /// of one boot per mistake. Each server, database, grant, account and sink
+    /// is checked on its own and stops at its first failure.
+    pub(super) fn faults(&self, outline: &Outline) -> Faults {
+        let mut faults = Faults::default();
+        self.admin.deprecations(&mut faults);
+        faults.keep(
+            Place::PermissionsStore,
+            validate_permissions_store(self.permissions_store.as_ref(), &self.admin),
         );
-        let server_names = validate_servers(&self.servers, &mut errors);
-        let group_names = validate_permissions(&self.permissions, &self.servers, &server_names)
-            .unwrap_or_else(|err| {
-                errors.push(err);
-                self.permissions
-                    .iter()
-                    .filter_map(Permission::group)
-                    .collect()
-            });
-        keep_err(
-            &mut errors,
-            validate_o13_shapes(&self.permissions, &self.servers),
+        validate_servers(&self.servers, &mut faults);
+        validate_permissions(&self.permissions, &self.servers, &mut faults);
+        validate_service_accounts(
+            &self.service_accounts,
+            &self.permissions,
+            &self.admin,
+            &mut faults,
         );
-        keep_err(
-            &mut errors,
-            validate_write_grants(&self.permissions, &self.servers),
-        );
-        keep_err(
-            &mut errors,
-            validate_service_accounts(&self.service_accounts, &group_names, admin),
-        );
-        validate_stream_sinks(&self.logging.stream, &mut errors);
-        keep_err(&mut errors, self.reject_production_literals());
-        errors
+        for (index, sink) in self.logging.stream.iter().enumerate() {
+            faults.keep(Place::Sink(index), validate_stream_sink(index, sink));
+            if matches!(sink, StreamSinkConfig::Stdout) {
+                deprecate_ignored_keys(index, outline, &mut faults);
+            }
+        }
+        self.check_literals(&mut faults);
+        faults
     }
 }
 
-fn keep_err(errors: &mut Vec<ConfigFileError>, result: Result<(), ConfigFileError>) {
-    if let Err(err) = result {
-        errors.push(err);
+/// serde skips the other keys of a unit variant, `deny_unknown_fields` or not:
+/// under `kind: stdout` left above a syslog `host:`, the receiver hears nothing.
+fn deprecate_ignored_keys(index: usize, outline: &Outline, faults: &mut Faults) {
+    let place = Place::Sink(index);
+    for key in outline.keys(place).filter(|key| *key != "kind") {
+        let what = format!(
+            "logging.stream[{index}] is `kind: stdout`, which ignores `{key}`; remove it, or \
+             write the `kind` it belongs to"
+        );
+        faults.deprecate(place, key, what);
     }
 }
 
@@ -96,75 +93,90 @@ fn validate_permissions_store(
     }
 }
 
-/// Returns the declared permission group names for the service-account checks.
-/// `user:` blocks are checked in `validate_profiles` and declare no group.
-fn validate_permissions<'a>(
-    permissions: &'a [Permission],
-    servers: &[Server],
-    server_names: &HashSet<&str>,
-) -> Result<HashSet<&'a str>, ConfigFileError> {
-    let mut group_names: HashSet<&str> = HashSet::new();
-    for permission in permissions {
-        // An empty/whitespace group name would silently grant this block to
-        // any identity carrying a blank group claim. Same meaning-when-present
-        // rule as `admin.group` and `auth_database` — reject at boot.
-        if let Some(group) = permission.group() {
-            if group.trim().is_empty() {
-                return Err(ConfigFileError::Invalid(
-                    "permission group name must be non-empty".to_string(),
-                ));
-            }
-            if !group_names.insert(group) {
-                return Err(ConfigFileError::Invalid(format!(
-                    "duplicate permission group `{group}`"
-                )));
-            }
+fn validate_permissions(permissions: &[Permission], servers: &[Server], faults: &mut Faults) {
+    let mut subjects: HashSet<&Subject> = HashSet::new();
+    for (index, permission) in permissions.iter().enumerate() {
+        let duplicate = !subjects.insert(&permission.subject);
+        faults.keep(
+            Place::Permission(index),
+            validate_subject(&permission.subject, duplicate),
+        );
+        for (at, grant) in permission.grants.iter().enumerate() {
+            faults.keep(
+                Place::Grant(index, at),
+                validate_grant(&permission.subject, grant, servers),
+            );
         }
-        validate_grants(permission, servers, server_names)?;
-        validate_constraint_values(permission)?;
     }
-    Ok(group_names)
 }
 
-fn validate_grants(
-    permission: &Permission,
+/// A blank group would silently grant its block to any identity carrying a
+/// blank group claim, and a blank `user:` matches nobody (an SSO `sub` is
+/// never empty). Two blocks for one subject would split what an operator reads
+/// as one grant set.
+fn validate_subject(subject: &Subject, duplicate: bool) -> Result<(), ConfigFileError> {
+    if subject.name().is_empty() {
+        return Err(ConfigFileError::Invalid(match subject {
+            Subject::Group(_) => "permission group name must be non-empty".to_string(),
+            Subject::User(_) => "permission `user:` subject must be non-empty".to_string(),
+        }));
+    }
+    if duplicate {
+        return Err(ConfigFileError::Invalid(format!(
+            "duplicate permission {subject}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_grant(
+    subject: &Subject,
+    grant: &Grant,
     servers: &[Server],
-    server_names: &HashSet<&str>,
 ) -> Result<(), ConfigFileError> {
-    for grant in &permission.grants {
-        if grant.action.is_named_only() {
-            validate_named_grant(&permission.subject, grant, servers)?;
-            continue;
-        }
-        validate_database_grant(&permission.subject, grant, servers)?;
-        // Empty/whitespace `server`/`database` would otherwise surface as
-        // a cryptic "unknown server ``" from the existence checks below;
-        // reject up front for a clear boot error. (`*` is the wildcard.)
-        if grant.server.trim().is_empty() {
+    if grant.action.is_named_only() {
+        validate_named_grant(subject, grant, servers)?;
+    } else {
+        validate_database_grant(subject, grant, servers)?;
+        validate_grant_target(subject, grant, servers)?;
+        validate_except(subject, grant, servers)?;
+        validate_write_grant(subject, grant, servers)?;
+    }
+    validate_constraint_values(subject, grant)
+}
+
+/// `server` and `database` each name something declared, or are the `*`
+/// wildcard. Blank is refused first: the checks below would report it as an
+/// unknown server ``.
+fn validate_grant_target(
+    subject: &Subject,
+    grant: &Grant,
+    servers: &[Server],
+) -> Result<(), ConfigFileError> {
+    for (field, value) in [("server", &grant.server), ("database", &grant.database)] {
+        if value.trim().is_empty() {
             return Err(ConfigFileError::Invalid(format!(
-                "permission {} has a grant with an empty `server`",
-                permission.subject
+                "permission {subject} has a grant with an empty `{field}`"
             )));
         }
-        if grant.database.trim().is_empty() {
-            return Err(ConfigFileError::Invalid(format!(
-                "permission {} has a grant with an empty `database`",
-                permission.subject
-            )));
-        }
-        if grant.server != "*" && !server_names.contains(grant.server.as_str()) {
-            return Err(ConfigFileError::Invalid(format!(
-                "permission {} grants on unknown server `{}`",
-                permission.subject, grant.server
-            )));
-        }
-        if grant.database != "*" && !grant_database_exists(servers, &grant.server, &grant.database)
-        {
-            return Err(ConfigFileError::Invalid(format!(
-                "permission {} grants on unknown database `{}` of server `{}`",
-                permission.subject, grant.database, grant.server
-            )));
-        }
+    }
+    if grant.server != "*" && !servers.iter().any(|s| s.name == grant.server) {
+        return Err(ConfigFileError::Invalid(format!(
+            "permission {subject} grants on unknown server `{}`",
+            grant.server
+        )));
+    }
+    // A wildcard server still needs the database to exist somewhere: a typo
+    // would otherwise surface only as calls that are refused.
+    let declared = servers
+        .iter()
+        .filter(|s| grant.server == "*" || grant.server == s.name)
+        .any(|s| s.databases.iter().any(|d| d.name == grant.database));
+    if grant.database != "*" && !declared {
+        return Err(ConfigFileError::Invalid(format!(
+            "permission {subject} grants on unknown database `{}` of server `{}`",
+            grant.database, grant.server
+        )));
     }
     Ok(())
 }
@@ -177,12 +189,6 @@ fn validate_grants(
 /// Failures land as typed variants (`SyslogSinkBlankHost`,
 /// `SyslogSinkZeroPort`) rather than free-text `Invalid`, so callers can
 /// distinguish "blank host" from "port 0" without parsing text.
-fn validate_stream_sinks(sinks: &[StreamSinkConfig], errors: &mut Vec<ConfigFileError>) {
-    for (index, sink) in sinks.iter().enumerate() {
-        keep_err(errors, validate_stream_sink(index, sink));
-    }
-}
-
 fn validate_stream_sink(index: usize, sink: &StreamSinkConfig) -> Result<(), ConfigFileError> {
     let StreamSinkConfig::Syslog {
         host,
@@ -208,20 +214,4 @@ fn validate_stream_sink(index: usize, sink: &StreamSinkConfig) -> Result<(), Con
         }
         _ => Ok(()),
     }
-}
-
-fn grant_database_exists(servers: &[Server], server_name: &str, db_name: &str) -> bool {
-    // Wildcard server still requires the database name to exist somewhere —
-    // otherwise typos like `database: app-typo` are accepted silently and
-    // surface only as cryptic runtime auth misses.
-    if server_name == "*" {
-        return servers
-            .iter()
-            .any(|s| s.databases.iter().any(|d| d.name == db_name));
-    }
-    servers
-        .iter()
-        .find(|s| s.name == server_name)
-        .map(|s| s.databases.iter().any(|d| d.name == db_name))
-        .unwrap_or(false)
 }

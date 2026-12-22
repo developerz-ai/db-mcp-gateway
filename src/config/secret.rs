@@ -25,7 +25,7 @@
 
 use std::path::{Path, PathBuf};
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -107,7 +107,9 @@ pub enum SecretError {
     #[error("env var `{0}` referenced in config holds an invalid UTF-8 value")]
     EnvNotUtf8(String),
 
-    #[error("secret file `{path}` referenced in config could not be read")]
+    /// Names the cause too: "no such file" is a mount that is not there yet,
+    /// "permission denied" one that is there for another user.
+    #[error("secret file `{path}` referenced in config could not be read: {source}")]
     FileUnreadable {
         path: PathBuf,
         #[source]
@@ -198,6 +200,17 @@ impl Password {
             }
         }
         Ok(Password::Literal(SecretString::from(s)))
+    }
+
+    /// A literal that holds a reference (`${ENV:PW} `, `pg-${ENV:PW}`, a lost
+    /// brace): almost surely meant as one, and used as the password, spelled
+    /// as it stands.
+    pub fn is_broken_reference(&self) -> bool {
+        let Password::Literal(text) = self else {
+            return false;
+        };
+        let text = text.expose_secret();
+        text.contains("${ENV:") || text.contains("${FILE:")
     }
 
     /// Resolve the reference to a plaintext password.

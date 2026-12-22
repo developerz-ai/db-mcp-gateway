@@ -19,6 +19,7 @@ pub(crate) use background::{
 };
 pub(crate) use boot::build_app_state;
 pub(crate) use logging::{init_logging, spawn_dropped_lines_exporter};
+pub(crate) use metrics::loaded::git_sha;
 pub(crate) use metrics::state_pools::spawn_state_pool_sampler;
 pub(crate) use metrics::{install_recorder, spawn_listener as spawn_metrics_listener};
 pub(crate) use serve::serve;

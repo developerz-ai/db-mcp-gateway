@@ -39,7 +39,8 @@ pub const EXIT_ERROR: u8 = 3;
 )]
 pub struct Cli {
     /// Path to the YAML config file (servers + permissions). Required to
-    /// serve; spec 08-config.md says no half-loaded state.
+    /// serve; spec 08-config.md says no half-loaded state. With `--check`,
+    /// `-` reads it from stdin.
     #[arg(
         long,
         env = "DB_MCP_GATEWAY_CONFIG",
@@ -54,6 +55,10 @@ pub struct Cli {
     /// so CI can validate a config without its secrets.
     #[arg(long, requires = "check")]
     pub no_secrets: bool,
+    /// With `--check`: print one JSON object, for a CI job to parse. It also
+    /// names this build and every secret the config needs at boot.
+    #[arg(long, requires = "check")]
+    pub json: bool,
     /// Probe this host's own `/healthz` (from `GATEWAY_BIND`) and exit 0 when
     /// it answers 200, 1 otherwise — a healthcheck for the distroless image.
     #[arg(long)]
@@ -105,9 +110,17 @@ pub enum Action {
 
 #[derive(Debug)]
 pub enum Tool {
-    Check { config: PathBuf, no_secrets: bool },
+    Check(CheckArgs),
     Healthcheck,
     Command(Command),
+}
+
+/// `--check` and the flags that go with it.
+#[derive(Debug)]
+pub struct CheckArgs {
+    pub config: PathBuf,
+    pub no_secrets: bool,
+    pub json: bool,
 }
 
 impl Cli {
@@ -124,10 +137,11 @@ impl Cli {
             .config
             .ok_or_else(|| CliError::Usage("--config is required".to_string()))?;
         if self.check {
-            return Ok(Action::Tool(Tool::Check {
+            return Ok(Action::Tool(Tool::Check(CheckArgs {
                 config,
                 no_secrets: self.no_secrets,
-            }));
+                json: self.json,
+            })));
         }
         Ok(Action::Serve(config))
     }
@@ -136,17 +150,20 @@ impl Cli {
 /// Run one CLI command to completion on its own small runtime.
 pub fn run(tool: Tool) -> ExitCode {
     let code = match tool {
-        Tool::Check { config, no_secrets } => Ok(check::run(&config, no_secrets)),
+        Tool::Check(args) => check::run(&args),
         Tool::Healthcheck => block_on(healthcheck::run()),
         Tool::Command(command) => run_command(command),
     };
     match code {
         Ok(code) => ExitCode::from(code),
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::from(err.exit_code())
-        }
+        Err(err) => fail(&err),
     }
+}
+
+/// Print why a command could not run, and its exit code.
+pub fn fail(err: &CliError) -> ExitCode {
+    eprintln!("error: {err}");
+    ExitCode::from(err.exit_code())
 }
 
 fn run_command(command: Command) -> Result<u8, CliError> {

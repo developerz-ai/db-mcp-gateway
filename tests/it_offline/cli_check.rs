@@ -33,7 +33,9 @@ fn check(fixture: &str, extra: &[&str], env: &[(&str, &str)]) -> (i32, String) {
     let mut env = env.to_vec();
     env.push(("TLS_DISABLED", "true"));
     let output = gateway(&args, &env);
-    (output.status.code().expect("exit code"), stdout(&output))
+    // A golden must outlive the next release.
+    let out = stdout(&output).replace(env!("CARGO_PKG_VERSION"), "<version>");
+    (output.status.code().expect("exit code"), out)
 }
 
 fn assert_golden(name: &str, actual: &str) {

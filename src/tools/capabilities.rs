@@ -3,10 +3,11 @@
 //! namespace list reads as the operator wrote it, and only tools this caller
 //! could get an answer from. Discovery only; a call is judged by `authz` alone.
 
+use chrono::Utc;
 use serde::Serialize;
 
 use crate::auth::{Identity, IdentityKind};
-use crate::authz::subject_matches;
+use crate::authz::live_grants;
 use crate::config::{Action, ConfigFile, Grant, GrantScope, Server};
 use crate::mcp::protocol::{
     JOB_RUN_TOOL, LOGS_QUERY_TOOL, METRICS_QUERY_TOOL, MINT_KUBE_TOKEN_TOOL,
@@ -37,11 +38,8 @@ pub(super) fn capabilities_on(
     config: &ConfigFile,
     server: &Server,
 ) -> Vec<Capability> {
-    config
-        .permissions
-        .iter()
-        .filter(|permission| subject_matches(&permission.subject, identity))
-        .flat_map(|permission| &permission.grants)
+    live_grants(identity, &config.permissions, &[], Utc::now())
+        .map(|held| held.grant)
         .filter(|grant| grant.action.is_named_only() && grant.server == server.name)
         .filter_map(|grant| capability(identity, server, grant))
         .collect()

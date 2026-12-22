@@ -31,4 +31,13 @@ impl GrantScope {
             }
         }
     }
+
+    /// Whether any target at all is covered. Boot refuses a list for which
+    /// this is false.
+    pub fn reaches_something(&self) -> bool {
+        match self {
+            Self::ClusterWide => true,
+            Self::Namespaces(names) => names.iter().any(|name| self.covers_namespace(name)),
+        }
+    }
 }

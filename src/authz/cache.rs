@@ -3,7 +3,9 @@
 //! Hot path: [`PermissionsCache::get_for`] returns the cached grant set with
 //! no DB round trip while the entry is fresh. Cold path: one load per subject
 //! at a time (single flight), cached only if no invalidation of that subject
-//! landed while it ran (per-subject revision).
+//! landed while it ran (per-subject revision). Whoever waited for that load
+//! takes its outcome where it may ([`Flown::answers`]): a queue in which each
+//! ran its own would pay for every slow or failed load before it.
 //!
 //! Invalidation: an admin commit applies its [`PermissionsChange`] here and
 //! `NOTIFY`s every other replica, which applies it too. The TTL bounds what
@@ -14,8 +16,8 @@
 //! every lookup is empty and nothing is cached.
 //!
 //! Concurrency: `tokio::sync` only. The map lock is held for map edits,
-//! never across a load; the per-subject flight lock is held across exactly
-//! one load.
+//! never across a load; the per-subject flight lock is held across one
+//! caller's turn to load.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,17 +37,52 @@ use super::loader::{LoadError, load_db_grants_for};
 /// mid-load; churn that persistent must not pin a request in a loop.
 const MAX_LOAD_ATTEMPTS: u32 = 3;
 
+/// A turn this long is not repeated either. A lost listener flushes the cache
+/// every 5 s, so against a stalled store every load is overtaken, and three of
+/// them at the read deadline would hold up everyone queued for 45 s.
+const RETRY_WITHIN: Duration = Duration::from_secs(1);
+
+/// Shared by every caller that waited for one load, hence the [`Arc`]s.
+type Grants = Result<Arc<Vec<Grant>>, Arc<LoadError>>;
+
 #[derive(Debug, Default)]
 struct Slot {
     /// Bumped by every invalidation of this subject. A load that started on
     /// an older revision may predate the change, so it is not cached.
     revision: u64,
     entry: Option<CacheEntry>,
-    flight: Arc<Mutex<()>>,
+    /// Held by the caller loading, over what the turn before it came to.
+    flight: Arc<Mutex<Option<Flown>>>,
+}
+
+/// One caller's finished turn: its last load.
+#[derive(Debug)]
+struct Flown {
+    began: Instant,
+    ended: Instant,
+    grants: Grants,
+}
+
+impl Flown {
+    /// The outcome, if it can stand for a caller that has waited since
+    /// `arrived`. Grants only from a load that began after that: an older one
+    /// may have read the store before a revoke this caller came after, and it
+    /// was not cached for that very reason. A failure only denies, so it
+    /// stands for everyone who was waiting for it.
+    fn answers(&self, arrived: Instant) -> Option<Grants> {
+        let since = match self.grants {
+            Ok(_) => self.began,
+            Err(_) => self.ended,
+        };
+        (since >= arrived).then(|| self.grants.clone())
+    }
 }
 
 #[derive(Debug)]
 struct CacheEntry {
+    /// When the load *began*. The store's answer is at least that old when it
+    /// arrives, so a load a stalled store held for seconds must not get them
+    /// on top of the TTL.
     loaded_at: Instant,
     grants: Arc<Vec<Grant>>,
 }
@@ -103,7 +140,7 @@ impl PermissionsCache {
     /// A service identity's authority is exactly its YAML group (spec 14),
     /// so it never reads the store — a DB grant seeded for `service:<name>`
     /// is inert.
-    pub async fn get_for(&self, identity: &Identity) -> Result<Arc<Vec<Grant>>, LoadError> {
+    pub async fn get_for(&self, identity: &Identity) -> Grants {
         if identity.kind == IdentityKind::Service {
             return Ok(Arc::new(Vec::new()));
         }
@@ -111,25 +148,56 @@ impl PermissionsCache {
             return Ok(Arc::new(Vec::new()));
         };
         let sub = identity.user_sub.as_str();
+        let arrived = Instant::now();
         if let Some(hit) = self.fresh(sub).await {
             return Ok(hit);
         }
         let flight = self.flight_for(sub).await;
-        let _flight = flight.lock().await;
-        // The flight we queued behind may have filled the entry.
+        let mut last = flight.lock().await;
+        // The turn we queued behind may have filled the entry, or have come to
+        // something no one may cache but we may take.
         if let Some(hit) = self.fresh(sub).await {
             return Ok(hit);
         }
+        if let Some(shared) = last.as_ref().and_then(|flown| flown.answers(arrived)) {
+            return shared;
+        }
+        let flown = self.load(repo, sub).await;
+        let grants = flown.grants.clone();
+        *last = Some(flown);
+        grants
+    }
+
+    /// One caller's turn: load until the answer can be cached, or trying
+    /// again is not worth the wait.
+    async fn load(&self, repo: &dyn PermissionsRepo, sub: &str) -> Flown {
+        let turn = Instant::now();
         let mut attempt = 1;
         loop {
             let revision = self.revision(sub).await;
-            let grants = Arc::new(load_db_grants_for(repo, sub).await?);
-            // Out of attempts: the load ran concurrently with the writes that
-            // kept invalidating it, so serving it uncached is as current as
-            // this request can be ordered — caching it would not be.
-            if self.insert_if_current(sub, revision, &grants).await || attempt == MAX_LOAD_ATTEMPTS
-            {
-                return Ok(grants);
+            let began = Instant::now();
+            let grants = load_db_grants_for(repo, sub).await;
+            let grants = grants.map(Arc::new).map_err(Arc::new);
+            let settled = match &grants {
+                Ok(grants) => {
+                    let entry = CacheEntry {
+                        loaded_at: began,
+                        grants: grants.clone(),
+                    };
+                    self.insert_if_current(sub, revision, entry).await
+                }
+                Err(_) => true,
+            };
+            // Not settled, yet the last try: the load ran concurrently with
+            // the writes that kept invalidating it, so serving it uncached is
+            // as current as this request can be ordered — caching it would
+            // not be.
+            if settled || attempt == MAX_LOAD_ATTEMPTS || turn.elapsed() >= RETRY_WITHIN {
+                return Flown {
+                    began,
+                    ended: Instant::now(),
+                    grants,
+                };
             }
             attempt += 1;
         }
@@ -164,7 +232,7 @@ impl PermissionsCache {
         (entry.loaded_at.elapsed() < self.ttl).then(|| entry.grants.clone())
     }
 
-    async fn flight_for(&self, sub: &str) -> Arc<Mutex<()>> {
+    async fn flight_for(&self, sub: &str) -> Arc<Mutex<Option<Flown>>> {
         let mut slots = self.slots.write().await;
         slots.entry(sub.to_string()).or_default().flight.clone()
     }
@@ -176,9 +244,9 @@ impl PermissionsCache {
         slots.get(sub).map_or(0, |slot| slot.revision)
     }
 
-    /// Cache `grants` unless `sub` was invalidated since `revision` was read;
+    /// Cache `entry` unless `sub` was invalidated since `revision` was read;
     /// sweep expired idle slots on the way out.
-    async fn insert_if_current(&self, sub: &str, revision: u64, grants: &Arc<Vec<Grant>>) -> bool {
+    async fn insert_if_current(&self, sub: &str, revision: u64, entry: CacheEntry) -> bool {
         let mut slots = self.slots.write().await;
         let Some(slot) = slots.get_mut(sub) else {
             return false;
@@ -186,10 +254,7 @@ impl PermissionsCache {
         if slot.revision != revision {
             return false;
         }
-        slot.entry = Some(CacheEntry {
-            loaded_at: Instant::now(),
-            grants: grants.clone(),
-        });
+        slot.entry = Some(entry);
         let ttl = self.ttl;
         slots.retain(|_, slot| {
             Arc::strong_count(&slot.flight) > 1

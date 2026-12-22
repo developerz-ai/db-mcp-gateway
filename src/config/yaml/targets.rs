@@ -8,26 +8,28 @@ use crate::exec::RedisDbIndex;
 
 use super::ConfigFileError;
 use super::cluster::{validate_kubernetes, validate_shared_backends};
-use super::limits::validate_server_values;
+use super::faults::{Faults, Place};
+use super::limits::{deprecate_unusable_ca, validate_database_values, validate_server_values};
 use super::roles::{reject_superuser_role, validate_role};
+use super::validate_profiles::validate_connect_name;
 use super::write_tier::validate_write_role;
 
-/// Returns the declared server names for the grant cross-checks; each
-/// server's failures land in `errors`.
-pub(super) fn validate_servers<'a>(
-    servers: &'a [Server],
-    errors: &mut Vec<ConfigFileError>,
-) -> HashSet<&'a str> {
+pub(super) fn validate_servers(servers: &[Server], faults: &mut Faults) {
     let mut server_names: HashSet<&str> = HashSet::new();
-    for server in servers {
+    for (index, server) in servers.iter().enumerate() {
         let duplicate = !server_names.insert(&server.name);
-        if let Err(err) = validate_server(server, duplicate) {
-            errors.push(err);
+        faults.keep(Place::Server(index), validate_server(server, duplicate));
+        deprecate_unusable_ca(server, Place::Server(index), faults);
+        let mut db_names: HashSet<&str> = HashSet::new();
+        for (at, db) in server.databases.iter().enumerate() {
+            let duplicate = !db_names.insert(&db.name);
+            faults.keep(
+                Place::Database(index, at),
+                validate_database(server, db, duplicate),
+            );
         }
-        validate_databases(server, errors);
     }
-    errors.extend(validate_shared_backends(servers));
-    server_names
+    validate_shared_backends(servers, faults);
 }
 
 fn validate_server(server: &Server, duplicate: bool) -> Result<(), ConfigFileError> {
@@ -57,21 +59,12 @@ fn validate_server(server: &Server, duplicate: bool) -> Result<(), ConfigFileErr
     Ok(())
 }
 
-fn validate_databases(server: &Server, errors: &mut Vec<ConfigFileError>) {
-    let mut db_names: HashSet<&str> = HashSet::new();
-    for db in &server.databases {
-        let duplicate = !db_names.insert(&db.name);
-        if let Err(err) = validate_database(server, db, duplicate) {
-            errors.push(err);
-        }
-    }
-}
-
 fn validate_database(
     server: &Server,
     db: &Database,
     duplicate: bool,
 ) -> Result<(), ConfigFileError> {
+    validate_database_values(server, db)?;
     reject_wildcard_name("database", &db.name)?;
     if duplicate {
         return Err(ConfigFileError::Invalid(format!(
@@ -105,7 +98,7 @@ fn validate_database(
             db.name, server.name
         )));
     }
-    Ok(())
+    validate_connect_name(server, db)
 }
 
 /// A Redis database is a logical index: `name` must be its canonical decimal

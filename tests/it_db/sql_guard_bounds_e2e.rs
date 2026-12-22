@@ -198,17 +198,20 @@ async fn a_statement_past_the_parser_work_budget_is_refused_and_audited_and_othe
 
     // As many held in their guarded parse as there are workers: the other
     // caller is answered meanwhile.
-    let holds: Vec<_> = (0..2)
-        .map(|_| {
+    let third = signed_in(&gateway).await;
+    let (holds, held): (Vec<_>, Vec<_>) = [&caller, &third]
+        .map(|caller| {
             let marker = format!("m{}", Uuid::new_v4().simple());
             let held = format!("SELECT {marker}, {}x", "NOT (a).".repeat(40));
             let held = format!("{held}{}", ",a".repeat((CAP - held.len()) / 2));
-            (hold(&marker), held)
+            (hold(&marker), (caller, held))
         })
-        .collect();
-    let (holds, held): (Vec<_>, Vec<_>) = holds.into_iter().unzip();
-    let in_guard =
-        futures::future::join_all(held.iter().map(|sql| call(&caller, "run_query", sql)));
+        .into_iter()
+        .unzip();
+    let in_guard = futures::future::join_all(held.iter().map(|(caller, sql)| async move {
+        let called = call(caller, "run_query", sql).await;
+        assert_refused(caller, &called, "forbidden_sql", "parser work budget").await;
+    }));
     let meanwhile = async {
         let entered = tokio::task::spawn_blocking(move || {
             let wait = Duration::from_secs(20);
@@ -224,14 +227,77 @@ async fn a_statement_past_the_parser_work_budget_is_refused_and_audited_and_othe
             .expect("answered while the other statements are held");
         drop(holds);
     };
-    let (called, ()) = tokio::time::timeout(Duration::from_secs(60), async {
-        tokio::join!(in_guard, meanwhile)
-    })
-    .await
-    .expect("all answered");
-    for called in called {
-        assert_refused(&caller, &called, "forbidden_sql", "parser work budget").await;
+    let both = async { tokio::join!(in_guard, meanwhile) };
+    tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .expect("all answered");
+}
+
+/// `sql` at the length cap: guarded on the threads kept for long statements.
+fn long(sql: &str) -> String {
+    format!("{sql}{}", " ".repeat(CAP - sql.len()))
+}
+
+/// One caller's long statements never keep another caller's waiting for more
+/// than one of them.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_callers_long_statements_leave_room_for_another_callers() {
+    let gateway = GatewayBuilder::new(&config_yaml(YAML))
+        .spawn(state_pool().await)
+        .await;
+    let (caller, other) = (signed_in(&gateway).await, signed_in(&gateway).await);
+    let markers =
+        ["run_query", "explain"].map(|tool| (tool, format!("m{}", Uuid::new_v4().simple())));
+    let holds = markers.clone().map(|(_, marker)| hold(&marker));
+    let own = futures::future::join_all(markers.iter().map(|(tool, marker)| {
+        let (caller, sql) = (&caller, long(&format!("SELECT 1 AS {marker}")));
+        async move { call(caller, tool, &sql).await }
+    }));
+    let others = async {
+        let mut started = 0;
+        while started == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            started = holds
+                .iter()
+                .filter(|hold| hold.entered.try_recv().is_ok())
+                .count();
+        }
+        let called = call(&other, "run_query", &long("SELECT 41 + 1 AS n")).await;
+        assert_eq!(called.body["rows"], json!([[42]]), "{}", called.body);
+        let more = holds.iter().any(|hold| hold.entered.try_recv().is_ok());
+        assert!(started == 1 && !more, "one caller had every thread");
+        drop(holds);
+    };
+    let both = async { tokio::join!(own, others) };
+    let (own, ()) = tokio::time::timeout(Duration::from_secs(50), both)
+        .await
+        .expect("all answered");
+    for called in own {
+        assert!(!called.is_error, "{}", called.body);
     }
+}
+
+/// More of them than there are threads: none is lost to a panic.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_panic_in_the_guard_fails_its_own_call_and_is_audited_and_the_next_call_runs() {
+    let gateway = boot().await;
+    for _ in 0..4 {
+        let marker = format!("m{}", Uuid::new_v4().simple());
+        let held = hold(&marker);
+        let panics = tokio::task::spawn_blocking(move || {
+            let entered = held.entered.recv_timeout(Duration::from_secs(20));
+            held.panics();
+            entered
+        });
+        let called = call(&gateway, "run_query", &long(&format!("SELECT {marker}"))).await;
+        panics.await.expect("waits").expect("held in the guard");
+        assert_refused(&gateway, &called, "internal", "internal error").await;
+        assert_still_serving(&gateway).await;
+    }
+    let called = call(&gateway, "run_query", &long("SELECT 41 + 1 AS n")).await;
+    assert_eq!(called.body["rows"], json!([[42]]), "{}", called.body);
 }
 
 /// What the target makes of a chain the guard admitted.
@@ -286,9 +352,12 @@ const REFUSED: &[(&str, &str)] = &[
     ("SELECT 1 END", "could not parse SQL at line 1, column 10"),
     ("SELECT 1 END, pg_notify('c', 'p')", "column 10"),
     ("SELECT 1 END FROM pg_class FOR UPDATE", "column 10"),
-    ("SELECT 1 end; SELECT 2", "column 10"),
+    (
+        "SELECT 1 end; SELECT 2",
+        "a second statement at line 1, column 15",
+    ),
     ("SELECT TREAT(1 AS pg_advisory_lock)", "`treat`"),
-    ("SELECT a AND FOR UPDATE", "FOR UPDATE/SHARE"),
+    ("SELECT a AND FOR UPDATE", "`FOR UPDATE`"),
     ("SELECT * FROM (TABLE cron.job) j", "`cron.*`"),
 ];
 

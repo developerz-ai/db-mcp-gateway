@@ -4,10 +4,13 @@
 //! check the guard against Postgres's tokenization (`pg_scan`); the same
 //! soup is run through a real Postgres in `tests/it_db/sql_guard_differential.rs`.
 
+use super::tests::Refusal;
 use super::*;
 use proptest::prelude::*;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+
+mod attribute_notation;
 
 /// Pieces the two lexers are most likely to read differently: quotes,
 /// escapes, string prefixes, comment openers, operator characters, line
@@ -37,6 +40,10 @@ fn as_postgres_tokens(sql: &str) -> Option<String> {
     Some(texts.join(" "))
 }
 
+fn refusal(sql: &str) -> Option<Refusal> {
+    is_read_only(sql).err().map(Refusal::from)
+}
+
 fn is_one_read_statement(sql: &str) -> bool {
     let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
         return false;
@@ -62,6 +69,7 @@ fn arbitrary_safe_select() -> impl Strategy<Value = String> {
         "WITH x AS (SELECT 1) SELECT * FROM x",
         "EXPLAIN SELECT 1",
         "EXPLAIN (FORMAT JSON) SELECT now()",
+        "SHOW server_version",
     ])
     .prop_map(|s| s.to_string())
 }
@@ -171,7 +179,7 @@ proptest! {
     fn never_panics_on_arbitrary_strings(s in ".{0,200}") {
         // We don't care about the result — just that the parser path
         // never aborts. RecursionLimitExceeded is fine; it's a typed
-        // GuardError::Parse, not a panic.
+        // Refusal::Parse, not a panic.
         let _ = is_read_only(&s);
     }
 
@@ -216,19 +224,19 @@ proptest! {
     #[test]
     fn writes_always_rejected(sql in arbitrary_write_or_ddl()) {
         prop_assert!(
-            matches!(is_read_only(&sql), Err(GuardError::NotAllowed(_))),
+            matches!(refusal(&sql), Some(Refusal::NotAllowed(_))),
             "wrongly allowed: {sql}"
         );
     }
 
-    /// Combining safe + unsafe via `;` always rejects on MultiStatement
-    /// regardless of order — never short-circuits to "first one was OK".
+    /// Combining safe + unsafe via `;` always rejects on MultiStatement —
+    /// never short-circuits to "first one was OK".
     #[test]
     fn safe_then_unsafe_rejected(safe in arbitrary_safe_select(), unsafe_ in arbitrary_write_or_ddl()) {
         let combined = format!("{safe}; {unsafe_}");
-        let got = is_read_only(&combined);
+        let got = refusal(&combined);
         prop_assert!(
-            matches!(got, Err(GuardError::MultiStatement(_)) | Err(GuardError::NotAllowed(_)) | Err(GuardError::Parse(_))),
+            matches!(got, Some(Refusal::MultiStatement(2))),
             "wrongly handled: `{combined}` → {got:?}"
         );
     }
@@ -236,7 +244,7 @@ proptest! {
     #[test]
     fn denied_functions_always_rejected(sql in arbitrary_denied_function()) {
         prop_assert!(
-            matches!(is_read_only(&sql), Err(GuardError::DeniedFunction(_))),
+            matches!(refusal(&sql), Some(Refusal::DeniedFunction(_))),
             "wrongly allowed: {sql}"
         );
     }

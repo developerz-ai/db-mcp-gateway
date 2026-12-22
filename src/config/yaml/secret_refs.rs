@@ -8,8 +8,8 @@ use crate::config::secret::{Password, SecretSite, SiteSecretError};
 use super::{ConfigFile, ConfigLoadError};
 
 impl ConfigFile {
-    /// Boot's twin of [`Self::resolve_secrets`]: tries every reference and
-    /// reports all failures, each naming its server/database/tier.
+    /// What boot and a reload check: tries every reference and reports all
+    /// failures, each naming its server/database/tier.
     pub fn resolve_all_secrets(&self) -> Result<(), ConfigLoadError> {
         let errors = self.secret_errors();
         if errors.is_empty() {

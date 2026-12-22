@@ -6,7 +6,7 @@ fn ambiguous(sql: &str) {
     for access in [Access::ReadOnly, Access::ReadWrite] {
         let got = check_sql(sql, access);
         assert!(
-            matches!(got, Err(GuardError::AmbiguousTokens(_))),
+            matches!(got, Err(Refusal::AmbiguousTokens(_))),
             "expected `{sql}` refused as ambiguous, got {got:?}"
         );
     }
@@ -27,9 +27,7 @@ fn comment_opening_inside_an_operator_rejected() {
     ] {
         ambiguous(sql);
     }
-    let msg = is_read_only("SELECT 1 >-- c\n 2")
-        .expect_err("refused")
-        .to_string();
+    let msg = refused("SELECT 1 >-- c\n 2").to_string();
     assert!(msg.contains("put a space"), "{msg}");
 }
 
@@ -51,9 +49,7 @@ fn string_literals_split_by_a_line_break_rejected() {
     ] {
         ambiguous(sql);
     }
-    let msg = is_read_only("SELECT 'a'\n'b'")
-        .expect_err("refused")
-        .to_string();
+    let msg = refused("SELECT 'a'\n'b'").to_string();
     assert!(msg.contains("join them with ||"), "{msg}");
 }
 

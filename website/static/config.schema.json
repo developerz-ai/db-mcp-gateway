@@ -53,7 +53,7 @@
         },
         "session_max_age_secs": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1
         }
       },
       "description": "Spec 12 \u00a7Admin API."
@@ -333,6 +333,11 @@
               ]
             }
           ]
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 with an offset; from this instant on the grant gives nothing. Absent: never."
         }
       },
       "required": [
@@ -502,10 +507,18 @@
           "format": "uri",
           "description": "Loki base URL behind `logs_query`."
         },
+        "loki_selector": {
+          "$ref": "#/$defs/cluster_selector",
+          "description": "The stream label that is this cluster's; required when another server has the same `loki_url`."
+        },
         "prometheus_url": {
           "type": "string",
           "format": "uri",
           "description": "Prometheus base URL behind `metrics_query`."
+        },
+        "prometheus_selector": {
+          "$ref": "#/$defs/cluster_selector",
+          "description": "As `loki_selector`, for Prometheus."
         },
         "job_run": {
           "type": "array",
@@ -551,6 +564,24 @@
       "required": [
         "ca_file",
         "token_file"
+      ]
+    },
+    "cluster_selector": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "label",
+        "value"
       ]
     }
   }

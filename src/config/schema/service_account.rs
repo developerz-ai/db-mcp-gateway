@@ -52,7 +52,8 @@ impl ServiceAccountSpec {
         };
         Ok(ServiceAccount {
             name: self.name,
-            group: self.group,
+            // As `permissions:` group names are, so the two still compare equal.
+            group: self.group.trim().to_string(),
             tokens,
             max_concurrent_requests: self.max_concurrent_requests,
             require_upstream: self.require_upstream,

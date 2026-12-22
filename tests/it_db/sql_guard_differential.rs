@@ -297,6 +297,34 @@ async fn names_admitted_after_a_dot_are_columns_to_postgres() {
     assert!(calls(&reading).contains("row_to_json"), "{reading}");
 }
 
+/// What the guard admits of `SHOW` the target describes as one text column,
+/// or refuses: never another statement.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_admitted_show_reads_one_setting() {
+    let mut conn = connect().await;
+    let mut described = 0;
+    for sql in [
+        "SHOW server_version",
+        "SHOW \"TimeZone\";",
+        "SHOW TIME ZONE",
+        "SHOW TRANSACTION ISOLATION LEVEL",
+        "SHOW SESSION AUTHORIZATION",
+        "SHOW no.such.setting",
+        "SHOW \"a b\"",
+        "SHOW tables",
+    ] {
+        if is_read_only(sql).is_err() {
+            continue;
+        }
+        if let Some(columns) = columns_postgres_describes(&mut conn, sql).await {
+            assert_eq!(columns.len(), 1, "{sql:?}: {columns:?}");
+            described += 1;
+        }
+    }
+    assert_eq!(described, 5);
+}
+
 /// The columns the guard's parser gives a `SELECT`: a name, or `None` where
 /// only Postgres knows it. `None` altogether for a wildcard or another shape.
 fn columns_the_guard_reads(sql: &str) -> Option<Vec<Option<String>>> {

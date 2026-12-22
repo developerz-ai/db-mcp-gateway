@@ -10,6 +10,7 @@ use super::env_names::{GATEWAY_ENV_PREFIXES, KNOWN_ENV};
 pub fn collect(config: &ConfigFile, env: &[String]) -> Vec<String> {
     let mut warnings = tls_warnings(config);
     warnings.extend(inert_constraints(config));
+    warnings.extend(config.expired_grants(chrono::Utc::now()));
     warnings.extend(unknown_env(config, env));
     warnings
 }

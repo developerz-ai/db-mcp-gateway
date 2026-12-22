@@ -1,12 +1,13 @@
 //! Zero and blank values that parse cleanly but mean nothing (or something
 //! dangerous) at runtime. Rejected at boot with the field named.
 
-use crate::config::schema::{Constraints, Permission, Server, Tls};
+use crate::config::schema::{Constraints, Database, Grant, Server, Subject, Tls};
 use crate::exec::PoolSizing;
 
 use super::ConfigFileError;
+use super::faults::{Faults, Place};
 
-/// Blank server/database names and hosts, port 0.
+/// Blank server name and host, port 0, TLS and pool settings that disagree.
 pub(super) fn validate_server_values(server: &Server) -> Result<(), ConfigFileError> {
     if server.name.trim().is_empty() {
         return Err(invalid("server `name` must be non-blank"));
@@ -30,23 +31,32 @@ pub(super) fn validate_server_values(server: &Server) -> Result<(), ConfigFileEr
             server.name
         )));
     }
-    // The merged sizing exec will open with (database → server → default), so
-    // a min from one level above a max from another fails boot too.
-    for db in &server.databases {
-        PoolSizing::resolve(server, db).map_err(|err| {
-            invalid(format!(
-                "database `{}` in server `{}`: merged {err}",
-                db.name, server.name
-            ))
-        })?;
-    }
-    if let Some(db) = server.databases.iter().find(|db| db.name.trim().is_empty()) {
+    Ok(())
+}
+
+/// A blank name, and the pool sizing exec will open with (database → server →
+/// default merged), so a min from one level above a max from another fails
+/// boot too.
+pub(super) fn validate_database_values(
+    server: &Server,
+    db: &Database,
+) -> Result<(), ConfigFileError> {
+    if db.name.trim().is_empty() {
         return Err(invalid(format!(
-            "server `{}` has a database with a blank `name` (role `{}`)",
-            server.name, db.role
+            "server `{}` has a database with a blank `name`",
+            server.name
         )));
     }
-    Ok(())
+    // A server pool that is wrong by itself is the server's failure alone.
+    if server.pool.is_some_and(|pool| pool.min_exceeds_max()) {
+        return Ok(());
+    }
+    PoolSizing::resolve(server, db).map(|_| ()).map_err(|err| {
+        invalid(format!(
+            "database `{}` in server `{}`: merged {err}",
+            db.name, server.name
+        ))
+    })
 }
 
 /// `tls_ca_file` only means something under `tls: verify_full`, and an
@@ -71,26 +81,53 @@ fn validate_target_tls(server: &Server) -> Result<(), ConfigFileError> {
     Ok(())
 }
 
+/// A `tls_ca_file` that is there but holds no bundle this user can read, such
+/// as a directory: every connection to the server fails.
+pub(super) fn deprecate_unusable_ca(server: &Server, place: Place, faults: &mut Faults) {
+    let unusable = server.tls_ca_file.as_deref().and_then(|ca_file| {
+        // The kind first: opening a pipe would wait.
+        let found = std::fs::metadata(ca_file).ok()?;
+        if !found.is_file() {
+            return Some((ca_file, "not a regular file".to_string()));
+        }
+        let error = std::fs::File::open(ca_file).err()?;
+        Some((ca_file, error.to_string()))
+    });
+    if let Some((ca_file, why)) = unusable {
+        faults.deprecate(
+            place,
+            "tls_ca_file",
+            format!(
+                "server `{}` `tls_ca_file` `{}` cannot be read ({why}), so every connection \
+                 to it fails",
+                server.name,
+                ca_file.display()
+            ),
+        );
+    }
+}
+
 /// `row_limit: 0` returns nothing; `statement_timeout_ms: 0` is "no timeout"
 /// to Postgres. Neither is what an operator writing a constraint means.
-pub(super) fn validate_constraint_values(permission: &Permission) -> Result<(), ConfigFileError> {
-    for grant in &permission.grants {
-        let Constraints {
-            row_limit,
-            statement_timeout_ms,
-            ..
-        } = &grant.constraints;
-        for (field, value) in [
-            ("row_limit", row_limit),
-            ("statement_timeout_ms", statement_timeout_ms),
-        ] {
-            if *value == Some(0) {
-                return Err(invalid(format!(
-                    "permission {} grant on `{}`/`{}` has `{field}: 0`; \
-                     omit the constraint or set a positive value",
-                    permission.subject, grant.server, grant.database
-                )));
-            }
+pub(super) fn validate_constraint_values(
+    subject: &Subject,
+    grant: &Grant,
+) -> Result<(), ConfigFileError> {
+    let Constraints {
+        row_limit,
+        statement_timeout_ms,
+        ..
+    } = &grant.constraints;
+    for (field, value) in [
+        ("row_limit", row_limit),
+        ("statement_timeout_ms", statement_timeout_ms),
+    ] {
+        if *value == Some(0) {
+            return Err(invalid(format!(
+                "permission {subject} grant on `{}`/`{}` has `{field}: 0`; \
+                 omit the constraint or set a positive value",
+                grant.server, grant.database
+            )));
         }
     }
     Ok(())

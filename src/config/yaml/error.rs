@@ -1,9 +1,10 @@
-//! `ConfigFileError` and the parser-message filtering that keeps config
-//! bytes out of it.
+//! `ConfigFileError`: every way a config file is refused.
 
 use std::path::PathBuf;
 
 use crate::config::schema::ServerKind;
+
+use super::parse_detail::parse_detail;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigFileError {
@@ -33,20 +34,30 @@ pub enum ConfigFileError {
     /// variant re-opens it — the leak is one attribute away, which is why there
     /// is a test for it.
     ///
-    /// [`Self::expected`] survives because it is derived from our own schema
-    /// (variant and field names), never from user input — see
-    /// [`schema_expectation`].
-    #[error("{path}{location}: invalid configuration{expected}")]
+    /// [`Self::Parse::detail`] survives because it holds only our own schema's
+    /// names and our own words — see [`parse_detail`].
+    #[error("{path}{location}: invalid configuration{detail}")]
     Parse {
         path: PathBuf,
         /// `:line:column` when the parser knows it, empty otherwise.
         location: String,
-        /// `" (expected one of …)"` when the parser named the schema's
-        /// alternatives, empty otherwise. Safe to render: schema-derived.
-        expected: String,
+        /// What the schema expected there, empty when nothing safe is known.
+        detail: String,
+    },
+    /// A failure found after the parse, and the item it is about. Only a
+    /// config read from a file has a position to give.
+    #[error("{position}: {error}")]
+    At {
+        /// `path:line:column`.
+        position: String,
+        error: Box<ConfigFileError>,
     },
     #[error("invalid config: {0}")]
     Invalid(String),
+    /// A mistake a released 2.x boots with: a warning at boot and at a reload,
+    /// an error in `--check`, refused from 3.0 on.
+    #[error("{0}; gateway 2.x still boots with it, 3.0 will not")]
+    Deprecated(String),
     /// CLAUDE.md: "Never run as DB superuser. Per-DB read-only roles, full
     /// stop." Split out from `Invalid` so callers (structured loggers, tests,
     /// future admin surfaces) classify this outcome by variant rather than
@@ -112,16 +123,13 @@ fn render_each(errors: &[ConfigFileError]) -> String {
 }
 
 impl ConfigFileError {
-    /// `None` when `errors` is empty, the error itself when there is one, and
-    /// [`Self::Many`] otherwise — so callers matching one variant keep working
-    /// for a config with one mistake.
-    pub(super) fn from_errors(errors: Vec<ConfigFileError>) -> Option<Self> {
-        let mut flat: Vec<ConfigFileError> = errors.into_iter().flat_map(Self::into_list).collect();
-        match flat.len() {
-            0 => None,
-            1 => flat.pop(),
-            _ => Some(Self::Many(flat)),
+    /// The error itself when there is one, [`Self::Many`] otherwise — so
+    /// callers matching one variant keep working for a config with one mistake.
+    pub(super) fn from_errors(mut errors: Vec<ConfigFileError>) -> Self {
+        if errors.len() == 1 {
+            return errors.remove(0);
         }
+        Self::Many(errors)
     }
 
     /// Every individual failure this error carries, in file order.
@@ -134,83 +142,17 @@ impl ConfigFileError {
 
     /// Build a `Parse` error with location information extracted up-front.
     /// Operators read `Display` first; making them dig through `source()`
-    /// for line numbers is the polish #16 is fixing.
+    /// for line numbers is the polish #16 is fixing. `source` is read, then
+    /// dropped: storing it would put the file's own bytes into the error.
     pub(super) fn parse_from(path: PathBuf, source: serde_saphyr::Error) -> Self {
         let location = source
             .location()
             .map(|loc| format!(":{}:{}", loc.line(), loc.column()))
             .unwrap_or_default();
-        // `source` is read for position and expectations, then dropped. Storing
-        // it would put the file's own bytes back into the error — see the
-        // `Parse` doc comment.
-        let expected = schema_expectation(&source.to_string())
-            .map(|list| format!(" ({list})"))
-            .unwrap_or_default();
         ConfigFileError::Parse {
             path,
             location,
-            expected,
+            detail: parse_detail(&source),
         }
-    }
-}
-
-/// Pull the schema-derived tail out of a parser message, discarding everything
-/// before it.
-///
-/// serde puts the *input* token first and the *schema's* alternatives second —
-/// ``unknown variant `hunter2`, expected one of postgres, mysql`` — so only the
-/// text after the **last** `expected one of ` marker is kept: a token that
-/// itself contains the marker sits before the real one. A message with no
-/// schema list (``invalid type: string "… expected one of …", expected u16``)
-/// can still carry the marker inside the token, so the kept list must also
-/// parse as comma-separated identifiers, which a quoted scalar never does.
-///
-/// The safety therefore does not rest on redacting the token. It rests on never
-/// copying the part of the string the token can appear in. A denylist would
-/// have to keep pace with the parser's phrasing; this cannot silently start
-/// leaking if that phrasing changes — it can only stop finding the list and
-/// return `None`.
-fn schema_expectation(message: &str) -> Option<String> {
-    const MARKER: &str = "expected one of ";
-    let tail = &message[message.rfind(MARKER)? + MARKER.len()..];
-    // serde-saphyr appends its own " at line N, column M"; ours is already in
-    // `location`, so drop the duplicate.
-    let list = tail.split(" at line ").next().unwrap_or(tail);
-    let list = list.trim_end_matches([' ', ',']);
-    list.split(", ")
-        .all(is_schema_identifier)
-        .then(|| format!("{MARKER}{list}"))
-}
-
-fn is_schema_identifier(item: &str) -> bool {
-    !item.is_empty()
-        && item
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-#[cfg(test)]
-mod tests {
-    use super::schema_expectation;
-
-    #[test]
-    fn keeps_the_schema_list_after_the_last_marker() {
-        let message = "unknown variant `x, expected one of hunter2`, expected one of \
-                       query_read, schema_read at line 3, column 5";
-        assert_eq!(
-            schema_expectation(message).as_deref(),
-            Some("expected one of query_read, schema_read")
-        );
-    }
-
-    #[test]
-    fn drops_a_marker_that_only_appears_inside_a_quoted_scalar() {
-        let message = "invalid type: string \"expected one of hunter2\", expected u16";
-        assert_eq!(schema_expectation(message), None);
-    }
-
-    #[test]
-    fn no_marker_means_no_expectation() {
-        assert_eq!(schema_expectation("missing field `host`"), None);
     }
 }
