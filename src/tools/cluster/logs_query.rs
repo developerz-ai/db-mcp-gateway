@@ -36,10 +36,10 @@ struct Arguments {
     #[serde(default, deserialize_with = "args::matchers")]
     matchers: Vec<Matcher>,
     /// Keep lines holding every one of these texts.
-    #[serde(default, deserialize_with = "args::texts")]
+    #[serde(default, deserialize_with = "args::filters")]
     contains: Vec<String>,
     /// Drop lines holding any of these.
-    #[serde(default, deserialize_with = "args::texts")]
+    #[serde(default, deserialize_with = "args::filters")]
     excludes: Vec<String>,
     /// Free LogQL, instead of a namespace and its parts.
     #[serde(default)]
@@ -169,7 +169,7 @@ async fn newest(
     let (start, end) = (start.to_rfc3339(), end.to_rfc3339());
     // A metric query, which starts with a function, has no lines to limit:
     // asked again it would be as large.
-    let of_lines = query.trim_start().starts_with('{');
+    let of_lines = !query.trim_start().starts_with(char::is_alphabetic);
     let mut lines = limit;
     loop {
         let asked = lines.to_string();

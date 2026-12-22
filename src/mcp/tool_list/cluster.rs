@@ -84,8 +84,8 @@ fn k8s_get() -> Tool {
             "resource":  { "type": "string", "enum": served },
             "namespace": { "type": "string", "description": NAMESPACE_OR_ALL },
             "name":      { "type": "string" },
-            "label_selector": { "type": "string" },
-            "field_selector": { "type": "string" },
+            "label_selector": { "type": "string", "description": "Of a list, not with `name`." },
+            "field_selector": { "type": "string", "description": "Of a list, not with `name`." },
             "limit":     { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
             "continue":  { "type": "string",
                            "description": "The last answer's `continue`, with the same arguments." }
@@ -239,13 +239,19 @@ fn metrics_query() -> Tool {
             "function":  { "type": "string",
                            "enum": ["rate", "increase", "avg_over_time", "max_over_time",
                                     "min_over_time"] },
-            "window_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 300 },
+            // No `default` for this and the step: a client may send one along,
+            // and each is refused without its partner.
+            "window_seconds": { "type": "integer", "minimum": 1, "maximum": 86400,
+                                "description": "Needs `function`, which looks back over it; \
+                                                300 when left out." },
             "aggregate": { "type": "string", "enum": ["sum", "avg", "max", "min", "count"] },
             "by":        { "type": "array", "items": { "type": "string" },
                            "description": "Labels to group by; needs `aggregate`." },
             "query":     { "type": "string", "description": "PromQL; cluster_wide grants only." },
             "since_seconds": { "type": "integer", "minimum": 1, "maximum": 604800 },
-            "step_seconds":  { "type": "integer", "minimum": 1, "default": 60 },
+            "step_seconds":  { "type": "integer", "minimum": 1,
+                               "description": "Needs `since_seconds`: between the points of \
+                                               that range; 60 when left out." },
             "limit":     { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100,
                            "description": "Series returned." }
         }),

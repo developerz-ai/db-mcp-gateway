@@ -9,6 +9,8 @@ use uuid::Uuid;
 use crate::exec::adapter::effective_timeout_ms;
 use crate::exec::{DbAdapter, ExecError, ExecResult, SchemaDetail, SchemaQuery};
 
+use super::MAX_CATALOG_ROWS;
+
 #[derive(Debug)]
 pub(super) struct Catalog {
     pub result: ExecResult,
@@ -41,6 +43,8 @@ pub(super) async fn read(
 ) -> Result<Catalog, ExecError> {
     let schemas = SchemaQuery {
         detail: SchemaDetail::Schemas,
+        // Not the listing's, which at `full` is for far heavier rows.
+        row_limit: MAX_CATALOG_ROWS,
         ..query
     };
     let result = adapter.describe_schema(query).await?;
@@ -76,13 +80,15 @@ pub(super) async fn read(
     })
 }
 
-/// The schemas in `listed`; `None` where they could not be read, unless
+/// The schemas in `listed`; `None` where they could not all be read, unless
 /// because the call was cancelled.
 fn names_in(
     listed: Result<ExecResult, ExecError>,
     request_id: Uuid,
 ) -> Result<Option<Vec<String>>, ExecError> {
     match listed {
+        // Some of them would read as all there are.
+        Ok(listed) if listed.truncated => Ok(None),
         Ok(listed) => {
             let names = listed.rows.iter();
             let names = names.filter_map(|row| row.first()?.as_str().map(str::to_owned));

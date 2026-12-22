@@ -212,11 +212,12 @@ fn a_dry_run_says_what_shows_more() {
         (Cut::Grant, "your grant caps how many of them are shown"),
         (
             Cut::Bytes,
-            "RETURNING fewer or narrower columns shows more of what it would return",
+            "RETURNING fewer or narrower columns, or a larger `max_bytes` where you set one, shows \
+             more of what it would return",
         ),
         (
             Cut::Cell,
-            "RETURNING fewer or narrower columns shows more of what it would return",
+            "a larger `max_cell_bytes` shows the cut cells whole",
         ),
     ] {
         let body = succeeded(cut, true);

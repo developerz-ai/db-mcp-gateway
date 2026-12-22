@@ -101,7 +101,7 @@ Beyond queries, ask for:
 
 ## When something requires a reason
 
-Some grants require a reason string (typical for prod). Say it with the question ("…for SUPPORT-4421") and the agent sends it along; leave it out and the call is refused with `reason_required`, and the agent asks you in chat. It ends up in the audit log word for word ([example](first-query.md#reason_required)).
+Some grants require a reason string (typical for prod). Say it with the question ("…for SUPPORT-4421") and the agent sends it along; leave it out and the agent gives one of its own, or asks you when it knows none. It ends up in the audit log word for word ([example](first-query.md#reason_required)).
 
 ## Troubleshooting
 

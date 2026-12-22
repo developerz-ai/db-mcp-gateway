@@ -11,7 +11,7 @@ use crate::tools::capabilities::capabilities;
 
 use super::call::{Call, RESULT_MAX_BYTES, Refused, budget};
 use super::failure::{HINT_OPERATOR, HINT_TRANSIENT, refused};
-use super::grant::Cluster;
+use super::grant::{Cluster, listed};
 
 /// Most bytes of one answer read; [`RESULT_MAX_BYTES`] of it are shown.
 pub(super) const ANSWER_MAX_BYTES: usize = 4 * RESULT_MAX_BYTES;
@@ -63,15 +63,9 @@ impl Call<'_> {
     /// as `list_servers` shows them.
     pub fn not_configured(&self, kind: &Kind) -> Refused {
         let mut message = format!("this server has no `{}` configured", kind.field);
-        let mut elsewhere: Vec<String> = capabilities(self.ctx.identity, self.ctx.config)
-            .into_iter()
-            .filter(|held| held.tools.contains(&kind.tool))
-            .map(|held| held.server)
-            .collect();
-        // One entry a grant, in the order of the servers.
-        elsewhere.dedup();
-        if !elsewhere.is_empty() {
-            let servers = elsewhere.join(", ");
+        let held = capabilities(self.ctx.identity, self.ctx.config);
+        let elsewhere = held.iter().filter(|held| held.tools.contains(&kind.tool));
+        if let Some(servers) = listed(elsewhere.map(|held| &held.server)) {
             message.push_str(&format!("; {} works on: {servers}", kind.tool));
         }
         refused(OutcomeCode::UnsupportedBackend, &message, kind.without)
@@ -104,7 +98,8 @@ impl Call<'_> {
                 format!("{name} refuses the gateway"),
                 HINT_OPERATOR,
             ),
-            ClusterError::NotFound => (
+            // No redirect is followed, so one is met again by every call.
+            ClusterError::NotFound | ClusterError::Status(300..=399) => (
                 OutcomeCode::NotFound,
                 format!("nothing answers queries at the configured `{}`", kind.field),
                 HINT_OPERATOR,
@@ -115,7 +110,7 @@ impl Call<'_> {
                 HINT_OPERATOR,
             ),
             ClusterError::Unauthenticated => (
-                OutcomeCode::Unavailable,
+                OutcomeCode::PermissionDenied,
                 format!("{name} asks for credentials, and the gateway sends it none"),
                 HINT_OPERATOR,
             ),

@@ -138,10 +138,12 @@ async fn a_dropped_call_closes_its_connection() {
 /// does not hold the call past it.
 #[tokio::test]
 async fn a_body_that_stalls_ends_with_the_budget() {
-    let (listener, backend) = local(Duration::from_millis(300)).await;
+    // Counted from here on, so it has to last until the call has connected.
+    let (listener, backend) = local(Duration::from_secs(2)).await;
     let started = Instant::now();
     let call = tokio::spawn(async move { backend.get("q", &[], 1024).await });
-    let (mut stream, _) = listener.accept().await.unwrap();
+    let connected = tokio::time::timeout(Duration::from_secs(5), listener.accept());
+    let (mut stream, _) = connected.await.expect("the call connects").unwrap();
     let head = b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"data\":";
     stream.write_all(head).await.unwrap();
     let answer = call.await.unwrap();

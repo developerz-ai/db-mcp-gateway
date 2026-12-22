@@ -71,6 +71,7 @@ mod client_registry_real_db;
 mod cluster_act_e2e;
 mod cluster_authz_e2e;
 mod cluster_read_e2e;
+mod cluster_refusals_e2e;
 mod config_reload;
 mod db_tls_mysql_real_db;
 mod db_tls_real_db;

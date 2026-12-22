@@ -50,7 +50,7 @@ A change whose answer was lost may have happened. The call then answers `write: 
 
 **What is offered is what can be used.** `tools/list` and `capabilities` leave out the act and mint tools for a signed-in person, who could never call one, `logs_query` and `metrics_query` without their backend, and `job_run` and `mint_kube_token` without an entry in their list that the grant reaches. `tools/list` is one list for all servers: a caller with two clusters, one of them without Loki, is offered `logs_query`, and on that one it answers `unsupported_backend` with the names of its servers that have one.
 
-The audit row of a cluster call holds the server, the namespace in `database_name` (`*` when the call spans the cluster), `db_type` `kubernetes`, and in `sql` what was asked, for example `run cronjob/report as job/report-m0a1b2c3d4 dry_run=false`.
+The audit row of a cluster call holds the server, the namespace in `database_name` (`*` when the call spans the cluster), `db_type` `kubernetes`, and in `sql` what was asked, for example `run cronjob/report as job/report-m0a1b2c3d4 dry_run=false`. A kind stands there by its plural, however the call spelled it: every read of a Secret is `get secrets/<name>`.
 
 ## Reading
 
@@ -88,20 +88,20 @@ The namespace confinement rests on the `namespace` label, so two scrape settings
 
 - 1 MiB of result and the 30 s ceiling of every tool. A limit of 0 is refused: to the servers behind the gateway it means none.
 - `k8s_get`: 500 objects a call. `continue` in the answer leads to the rest.
-- `k8s_events`: the newest 500. The API pages events by name, not by time, so the gateway reads up to 5,000 and sorts them; `scan_complete: false` says there were more.
+- `k8s_events`: the newest 500. The API pages events by name, not by time, so the gateway reads up to 5,000, or 8 MiB of them, and sorts them; `scan_complete: false` says there were more.
 - `k8s_logs`: 5,000 lines and 256 KiB, whichever is less, and always the end of the log: the last line written is in every answer. The kubelet applies its own byte limit from the old end of a tail, which drops the newest lines, so the gateway reads up to 4 MiB, asks again for a quarter of the lines where that is not enough, and cuts the older lines itself. Of a line larger than 256 KiB its end is shown. `truncated_by` says what left older lines out: `limit` (`tail_lines`, or its default), `grant_row_limit` (the grant's `row_limit` or the 5,000) or `byte_cap`. The container runtime stores a long line in parts (containerd: 16 KiB), which the kubelet counts as lines, so with lines over 8 KiB `truncated` may also be `true` for a log that is whole. It reads the container's current file only: what the node has rotated away is not counted.
 - `logs_query`: 5,000 lines of at most 24 h. Where that many lines are more than the 4 MiB read of one answer, the gateway asks again for a quarter of them, within the same time budget, and answers the newest with `truncated: true`.
 - `metrics_query`: 1,000 series, at most 7 days, 500 points a series with both ends counted. A smaller `step_seconds` is raised to fit.
 
-An answer of Loki or Prometheus that is not in their format is an error, not an empty result.
+An answer of Loki or Prometheus that is not in their format is an error, not an empty result. What only an operator can mend is not called transient: a URL at which nothing answers queries, a redirect included, is `not_found`, and a backend that refuses the gateway or asks it for credentials is `permission_denied`.
 
 **A call that ends takes its query with it.** The 30 s cover the connection, the query and the whole body. When they pass, or the agent disconnects, the gateway closes the connection, on which Loki and Prometheus stop the query.
 
-**One meaning, several spellings.** Where another form of an argument can mean only one thing, it is taken: `namespace: "*"` is no `namespace` (and needs `cluster_wide` just the same), a `*_seconds` argument may be `"15m"`, `"1h"` or `"7d"`, a list of texts may be one text, and an empty text in `contains` or `excludes` filters nothing. Anything else is `invalid_arguments`, with the argument, the form it takes and an example.
+**One meaning, several spellings.** Where another form of an argument can mean only one thing, it is taken: `namespace: "*"` is no `namespace` (and needs `cluster_wide` just the same), a `*_seconds` argument may be `"15m"`, `"1h"` or `"7d"`, a list of texts may be one text, and an empty text in `contains` or `excludes` filters nothing. Anything else is `invalid_arguments`, with the argument, the form it takes and an example. So is an argument the call has no use for: `window_seconds` without a `function`, `step_seconds` without `since_seconds`, `by` without an `aggregate`, or a selector beside a `name` in `k8s_get`.
 
 **`rollout_status`** takes a Deployment and gives the verdict of `kubectl rollout status`: `complete` when the controller has seen the current spec, every desired replica is updated, every replica is available, and no old one is left; `failed` when, at the current spec, its `Progressing` condition has the reason `ProgressDeadlineExceeded`: the controller has stopped trying, and a caller waiting for `complete` stops there too. A cut list or a pause of a list is not a verdict on a StatefulSet or a DaemonSet, whose rules differ, so neither is served.
 
-**Paging.** A list over the 1 MiB answer, or over the 8 MiB read in all its pages, is cut there and still answers `continue`: it leads on from the last object shown, so nothing is skipped. A first page over the 8 MiB is asked for again with a quarter of the objects. Not so for `k8s_top`: the metrics API answers every object at once, whatever `limit` it is given, so there the call is `invalid_arguments` and says to name a namespace. The token is the API server's own and opaque: send it back unchanged with the same arguments. An expired one is `invalid_arguments`; start the list again.
+**Paging.** A list over the 1 MiB answer, or over the 8 MiB read in all its pages, is cut there and still answers `continue`: it leads on from the last object shown, so nothing is skipped. A first page over the 8 MiB is asked for again with a quarter of the objects. Not so for `k8s_top`: the metrics API answers every object at once, whatever `limit` it is given, so there the call is `invalid_arguments` and says to ask `metrics_query`, or, of the pods of every namespace, to name one. The token is the API server's own and opaque: send it back unchanged with the same arguments. An expired one is `invalid_arguments`; start the list again.
 
 ## Acting
 

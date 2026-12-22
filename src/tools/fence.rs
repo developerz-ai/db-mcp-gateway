@@ -25,7 +25,8 @@ use super::target::{Target, resolve_target};
 /// The longest a fenced write takes from its turn on the key to its answer:
 /// the statement ceiling, 10 s for a place in the caller's share of the
 /// target's connections and for one of them, and 5 s for the round trips
-/// around the statement and the audit row.
+/// around the statement and the audit row. A state DB that takes longer than
+/// that for the row costs the answer: the row then says what may have happened.
 const LONGEST_SEND: Duration = Duration::from_millis(DEFAULT_STATEMENT_TIMEOUT_MS as u64 + 15_000);
 /// How far into its request a fenced call may wait before its write has to be
 /// on its way. One sent later could be cut off with the request, its outcome
@@ -69,23 +70,21 @@ impl FenceArg {
 struct Wait<'a> {
     /// Whose share of the fence pool a held connection counts against.
     caller: Option<&'a str>,
-    send_by: tokio::time::Instant,
     patience: Patience,
 }
 
 impl<'a> Wait<'a> {
     fn begin(caller: Option<&'a str>) -> Self {
-        let send_by = send_by();
         Self {
             caller,
-            send_by,
-            patience: Patience::until(send_by),
+            patience: Patience::until(send_by()),
         }
     }
 }
 
 /// [`PATIENCE`], from when the request began and not from this wait: reading
-/// the body, the grants and the intent row are out of the same 75 s.
+/// the body, the grants, the intent row and opening the target are out of the
+/// same 75 s.
 fn send_by() -> tokio::time::Instant {
     request_clock::began() + PATIENCE
 }
@@ -133,7 +132,7 @@ async fn record_epoch(
     let turn = take_turn(ctx, target, fence, wait).await?;
     turn.release()
         .await
-        .map_err(|err| Box::new(refused(ctx, &err.into())))
+        .map_err(|err| Box::new(refused(ctx, &TurnError::Unconfirmed(err))))
 }
 
 /// The call's turn on the key, unless its grant ended while it waited: a
@@ -145,9 +144,6 @@ async fn take_turn(
     fence: &Fence,
     wait: &mut Wait<'_>,
 ) -> Result<FenceTurn, Box<Outcome>> {
-    if tokio::time::Instant::now() >= wait.send_by {
-        return Err(Box::new(refused(ctx, &TurnError::TooLate)));
-    }
     let scope = FenceScope {
         server: &target.server.name,
         database: &target.database.name,
@@ -195,15 +191,20 @@ async fn still_granted(ctx: ToolCtx<'_>, target: &Target<'_>) -> Result<(), Box<
 
 /// Release a hold once the target call is over. The write's outcome stands
 /// either way: a failed commit only ends the lock early, and the epoch was
-/// already committed by the advance before the send.
-pub(super) async fn release(ctx: ToolCtx<'_>, hold: FenceTurn) {
-    if let Err(err) = hold.release().await {
-        tracing::warn!(
-            class = %crate::state::connect_error_class(&err),
-            request_id = %ctx.request.request_id,
-            "write fence release failed; the lock ended with the transaction"
-        );
-    }
+/// already committed by the advance before the send. So the call does not wait
+/// for it: a session gone silent takes seconds, and the completion row of a
+/// write that is in the target must not be late for it.
+pub(super) fn release(ctx: ToolCtx<'_>, hold: FenceTurn) {
+    let request_id = ctx.request.request_id;
+    ctx.detached.spawn(async move {
+        if let Err(err) = hold.release().await {
+            tracing::warn!(
+                class = %crate::state::connect_error_class(&err),
+                %request_id,
+                "write fence release failed; the lock ended with the transaction"
+            );
+        }
+    });
 }
 
 /// `stale_fence`: a newer holder recorded `recorded`.
@@ -222,7 +223,7 @@ fn stale_outcome(fence: &Fence, recorded: FenceEpoch) -> Outcome {
 fn refused(ctx: ToolCtx<'_>, err: &TurnError) -> Outcome {
     let request_id = &ctx.request.request_id;
     match err {
-        TurnError::State(source) => tracing::error!(
+        TurnError::State(source) | TurnError::Unconfirmed(source) => tracing::error!(
             class = %crate::state::connect_error_class(source),
             %request_id,
             "write fence state call failed; fenced call refused"
@@ -241,13 +242,16 @@ fn refusal(err: &TurnError) -> String {
             PATIENCE.as_secs()
         ),
         TurnError::NoSlot => format!(
-            "too many fenced writes are waiting for their targets (at most {FENCE_SHARE} of one \
-             caller's and {FENCE_POOL_SIZE} in all), and none finished within 5 s"
+            "too many fenced writes are waiting for their targets ({FENCE_POOL_SIZE} in all, or \
+             {FENCE_SHARE} of yours if this call is a write), and none finished within 5 s"
         ),
         TurnError::TooLate => "too little of this call's time is left: waiting for the fence \
                                key, the target or the gateway's own database took the rest"
             .to_owned(),
         TurnError::State(_) => "write fence store unavailable, or the hold on the key lost".into(),
+        TurnError::Unconfirmed(_) => "the write fence store did not confirm the epoch, which may \
+                                      be recorded: call again with the same one"
+            .into(),
     };
     format!("{what}; nothing was sent")
 }

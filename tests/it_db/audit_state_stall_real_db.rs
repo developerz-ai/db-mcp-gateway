@@ -25,7 +25,7 @@ use db_mcp_gateway::state::fences::{
 use db_mcp_gateway::state::permissions::pg::notify::{self, Liveness};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection, PgPool};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 const ONE: NonZeroU32 = NonZeroU32::new(1).expect("1 is non-zero");
@@ -473,7 +473,8 @@ async fn until_only_live_ones_are_left(proxy: &StallProxy, pool: &PgPool) {
 
 /// The last try of a call that waits for a busy key is cut short by the end of
 /// its patience. It waited for the key, and says so: it has learned nothing
-/// about the state DB.
+/// about the state DB. Nor has one that began with too little time left, as
+/// the second turn of a write may.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_try_cut_short_by_the_calls_patience_is_a_busy_key() {
@@ -489,7 +490,7 @@ async fn a_try_cut_short_by_the_calls_patience_is_a_busy_key() {
     let fence = fence_on("work:1");
     let holder = hold(&direct, scope, &fence).await;
 
-    let mut patience = Patience::until(Instant::now() + Duration::from_millis(1500));
+    let mut patience = Patience::until(Instant::now() + Duration::from_secs(5));
     let waiting = fences::take_turn(&pool, None, scope, &fence, &mut patience);
     // Once turned away, the call asks again, and that try is not answered
     // before its patience is over.
@@ -499,13 +500,16 @@ async fn a_try_cut_short_by_the_calls_patience_is_a_busy_key() {
     };
     let (refused, ()) = tokio::join!(waiting, stall);
     assert!(matches!(refused, Err(TurnError::KeyBusy)), "{refused:?}");
+    let mut patience = Patience::until(Instant::now() + Duration::from_millis(100));
+    let late = fences::take_turn(&pool, None, scope, &fence, &mut patience).await;
+    assert!(matches!(late, Err(TurnError::TooLate)), "{late:?}");
     proxy.resume();
     holder.release().await.expect("release");
     forget_fences(&direct, &server).await;
 }
 
-/// A turn that comes too late for its request is not used: opening the target
-/// took the time that was left.
+/// A turn that comes too late for its request is not used: reading the grants
+/// again took the time that was left.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_write_that_no_longer_fits_its_request_is_not_confirmed() {
@@ -516,10 +520,11 @@ async fn a_write_that_no_longer_fits_its_request_is_not_confirmed() {
         database: "app",
     };
     let fence = fence_on("work:1");
-    let mut patience = Patience::until(Instant::now() + Duration::from_secs(1));
+    let send_by = Instant::now() + Duration::from_secs(5);
+    let mut patience = Patience::until(send_by);
     let turn = fences::take_turn(&pool, None, scope, &fence, &mut patience).await;
     let mut turn = turn.expect("fence store answers").expect("not stale");
-    sleep(Duration::from_millis(1100)).await;
+    sleep_until(send_by + Duration::from_millis(1)).await;
     let late = turn.confirm().await;
     assert!(matches!(late, Err(TurnError::TooLate)), "{late:?}");
     turn.release().await.expect("release");

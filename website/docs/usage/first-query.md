@@ -147,14 +147,14 @@ Ask for `whoami` first: it lists every server, database and action you hold now.
 
 ### `reason_required`
 
-Some grants — typically anything against prod — require a one-line reason on every query. The gateway refuses the call with `reason_required`; there is no special client prompt, the agent reads the error and usually asks you in chat, something like:
+Some grants — typically anything against prod — require a one-line reason on every query. The gateway refuses a call without one with `reason_required`; there is no special client prompt. The agent reads the error and calls again with a reason from what you asked it to do. When it knows none it asks you in chat, something like:
 
 ```text
 The gateway requires a reason for this query against prod.
 What should I tell it? (e.g. "investigating ticket SUPPORT-4421")
 ```
 
-Answer it (or put the reason in your request up front) and the agent retries with `reason` set. It lands verbatim in the audit row, so future-you on an audit review will thank present-you for being specific. `"checking stuff"` is a bad reason; `"verifying SUPPORT-4421 root cause"` is a good one.
+Answer it and the agent retries with `reason` set. Put the reason in your request up front if its wording matters to you. It lands verbatim in the audit row, so future-you on an audit review will thank present-you for being specific. `"checking stuff"` is a bad reason; `"verifying SUPPORT-4421 root cause"` is a good one.
 
 ### `timeout` on `run_query`
 

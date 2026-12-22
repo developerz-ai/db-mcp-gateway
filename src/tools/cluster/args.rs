@@ -41,8 +41,15 @@ pub(super) fn count<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u32>, D
     )
 }
 
-/// A list of texts, or one. An empty text says nothing: as a filter it is in
-/// every line, so an empty `excludes` would leave no line at all.
+/// [`texts`] to filter lines by. An empty one says nothing: it is in every
+/// line, so an empty `excludes` would leave no line at all.
+pub(super) fn filters<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    let mut filters = texts(from)?;
+    filters.retain(|text| !text.is_empty());
+    Ok(filters)
+}
+
+/// A list of texts, or one.
 pub(super) fn texts<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
     let texts: Option<Vec<String>> = parsed(
         from,
@@ -52,9 +59,7 @@ pub(super) fn texts<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D
         },
         "`contains`, `excludes` and `by` each take a list of texts, e.g. [\"error\"]",
     )?;
-    let mut texts = texts.unwrap_or_default();
-    texts.retain(|text| !text.is_empty());
-    Ok(texts)
+    Ok(texts.unwrap_or_default())
 }
 
 pub(super) fn matchers<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Matcher>, D::Error> {
@@ -111,8 +116,10 @@ mod tests {
         since_seconds: Option<u32>,
         #[serde(default, deserialize_with = "count")]
         limit: Option<u32>,
-        #[serde(default, deserialize_with = "texts")]
+        #[serde(default, deserialize_with = "filters")]
         contains: Vec<String>,
+        #[serde(default, deserialize_with = "texts")]
+        by: Vec<String>,
         #[serde(default, deserialize_with = "matchers")]
         matchers: Vec<Matcher>,
     }
@@ -156,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn one_text_is_a_list_of_one_and_an_empty_one_is_none() {
+    fn one_text_is_a_list_of_one_and_an_empty_filter_is_none() {
         for (given, texts) in [
             (json!("error"), vec!["error"]),
             (json!(["a", "", "b"]), vec!["a", "b"]),
@@ -169,6 +176,8 @@ mod tests {
             let refused = take(json!({ "contains": bad })).unwrap_err();
             assert!(refused.contains("[\"error\"]"), "{refused}");
         }
+        // No label has an empty name, and dropped it would leave one total.
+        assert_eq!(take(json!({ "by": [""] })).unwrap().by, [""]);
     }
 
     #[test]

@@ -186,7 +186,7 @@ fn denial(
 }
 
 /// `names` once each, as many as a message holds; `None` without any.
-fn listed<'n>(names: impl Iterator<Item = &'n String>) -> Option<String> {
+pub(super) fn listed<'n>(names: impl Iterator<Item = &'n String>) -> Option<String> {
     let mut once: Vec<&str> = Vec::new();
     for name in names {
         if !once.contains(&name.as_str()) {

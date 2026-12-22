@@ -36,3 +36,21 @@ fn only_a_cancellation_of_the_schema_list_ends_the_call() {
     let cancelled = names_in(Err(ExecError::Cancelled), Uuid::nil());
     assert!(matches!(cancelled, Err(ExecError::Cancelled)));
 }
+
+/// Nothing in the answer says that `schemas` is cut, so a cut list is none.
+#[test]
+fn schemas_that_were_cut_are_not_given_as_all_there_are() {
+    let listed = |truncated| {
+        let result = ExecResult {
+            columns: vec!["schema".into()],
+            column_types: Vec::new(),
+            rows: vec![vec!["public".into()]],
+            truncated,
+            elapsed_ms: 0,
+            rows_affected: None,
+        };
+        names_in(Ok(result), Uuid::nil()).expect("not cancelled")
+    };
+    assert_eq!(listed(false), Some(vec!["public".to_owned()]));
+    assert_eq!(listed(true), None);
+}

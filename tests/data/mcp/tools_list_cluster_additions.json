@@ -48,10 +48,12 @@
             "type": "string"
           },
           "label_selector": {
-            "type": "string"
+            "type": "string",
+            "description": "Of a list, not with `name`."
           },
           "field_selector": {
-            "type": "string"
+            "type": "string",
+            "description": "Of a list, not with `name`."
           },
           "limit": {
             "type": "integer",
@@ -427,7 +429,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 86400,
-            "default": 300
+            "description": "Needs `function`, which looks back over it; 300 when left out."
           },
           "aggregate": {
             "type": "string",
@@ -458,7 +460,7 @@
           "step_seconds": {
             "type": "integer",
             "minimum": 1,
-            "default": 60
+            "description": "Needs `since_seconds`: between the points of that range; 60 when left out."
           },
           "limit": {
             "type": "integer",

@@ -98,7 +98,7 @@ fn not_a_database(
         .collect();
     let mut hint = String::new();
     if !here.is_empty() {
-        hint = format!("on this cluster use {}; ", here.join("; "));
+        hint = format!("on this cluster use {}; ", some_of(here.iter(), "; "));
     }
     hint.push_str(&databases_in_reach(identity, config, db_grants));
     directed(OutcomeCode::UnsupportedBackend, &message, hint)

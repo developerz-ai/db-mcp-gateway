@@ -87,6 +87,13 @@ impl Arguments {
                     .into(),
             );
         };
+        if self.window_seconds.is_some() && self.function.is_none() {
+            return Err(
+                "`window_seconds` needs a `function` that looks back over it, e.g. \"function\": \
+                 \"rate\""
+                    .into(),
+            );
+        }
         let window_s = self.window_seconds.unwrap_or(DEFAULT_WINDOW_S);
         if window_s == 0 || window_s > MAX_WINDOW_S {
             return Err("`window_seconds` must be from 1 to 86400, e.g. 300".into());
@@ -171,6 +178,11 @@ async fn compute(
         return Err(call.invalid(
             "`since_seconds` must be from 1 to 604800, 7 days back from now, e.g. 3600; leave it \
              out for the current value",
+        ));
+    }
+    if args.step_seconds.is_some() && args.since_seconds.is_none() {
+        return Err(call.invalid(
+            "`step_seconds` needs a range to step through: pass `since_seconds`, e.g. 3600",
         ));
     }
     if args.step_seconds == Some(0) {
