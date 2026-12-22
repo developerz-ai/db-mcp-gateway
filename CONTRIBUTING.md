@@ -18,7 +18,7 @@ Host prerequisites — `bin/setup` checks these before it installs anything:
 
 - **Bash** and Git. On a Debian/Ubuntu host `bin/setup` installs `build-essential`, `openssl` and `curl` when missing (needs root or non-interactive `sudo`, or have an administrator install them first). On any other host it only checks that `cc`, `make`, `openssl` and `curl` are on `PATH` — install them with your package manager.
 - **Rust**, including Cargo and rustc, with the pinned toolchain and the `rustfmt` and `clippy` components from `rust-toolchain.toml`. Install through your trusted toolchain manager before setup; setup does not bootstrap Rust.
-- **Docker Engine or Docker Desktop** with **Docker Compose v2** (`docker compose`), including support for `up --wait`. Start the daemon and ensure your user can access it without sudo before setup; setup does not install Docker.
+- **Docker Engine 25+ or Docker Desktop** with **Docker Compose 2.24+** (`docker compose`). Start the daemon and ensure your user can access it without sudo before setup; setup does not install Docker.
 - **Network access** to host package repositories, Rust dependency registries and container image registries; available local ports listed below.
 - **cargo-nextest** and **cargo-audit** — `bin/setup` installs CI's pinned versions as prebuilt binaries (`cargo binstall` when present, else nextest's release tarball; `cargo install` as the last resort). `bin/test` falls back to `cargo test` without nextest.
 - **mise** is optional: setup runs `mise install` when available and otherwise uses host tools. A failed mise install stops setup.
@@ -55,7 +55,7 @@ cp .env.example .env
 ./bin/mcp-call run_query '{"server":"local","database":"shop","sql":"select * from orders"}'
 ```
 
-`bin/setup` checks Cargo and Docker before installing missing host packages and tools, fetches Rust dependencies with `cargo fetch --locked`, and starts all six dependency services, waiting for health. Tool output goes to `target/setup.log`; a failed stage prints its message and the log's last 20 lines. The log stays local — it can hold environment values, so never paste it publicly. Without `--hooks` it leaves your git config alone and prints how to opt in.
+`bin/setup` checks Cargo and Docker before installing missing host packages and tools, fetches Rust dependencies with `cargo fetch --locked`, and starts all six dependency services, waiting for health. Tool output goes to `target/setup.log`; a failed stage prints its message and the log's last 20 lines. The log stays local — it can hold environment values, so never paste it publicly. A service whose port is taken moves to the next free one: setup writes the new `*_PORT` to `.env` (and moves a local `STATE_DB_URL`, `TARGET_DB_URL` or `PERMISSIONS_DB_DSN` along), which compose, the `bin/` scripts and the tests all read. A port you configured yourself stays while it is free, and no listener is stopped. Without `--hooks` it leaves your git config alone and prints how to opt in.
 
 Just want to try the gateway, no Rust toolchain? `cd examples/demo && docker compose up -d --wait` runs the published image with a seeded database and a dev-only service token, then `docker compose run --rm ready` prints the `claude mcp add` line.
 
@@ -77,13 +77,17 @@ Neither is the Kubernetes cluster (k3s, ~0.7 GiB RAM), behind the profile `k8s`:
 
 **SSO path:** `bin/run --idp` also starts Dex (compose profile `idp`, [`config/dex.yaml`](config/dex.yaml)) at `http://localhost:5556`, the `OIDC_ISSUER` in `.env.example`. Sign in as `dev@example.com` / `dev-only-password` (group `devs`). The demo's `sso` profile uses the same port, so run one at a time.
 
-**Shared box:** `bin/test`, `bin/test-yugabyte`, `bin/test-k8s`, `bin/lint` (clippy) and `bin/check` queue behind each other on this checkout (`flock` on `.git/dbmcp-heavy.lock`; suites that touch the dev databases also take `.git/dbmcp-db.lock` — in git's dir, so `cargo clean` never unlinks a held lock). A waiting run prints `queued: waiting for <pid: command> (lock <path>)`. Full-suite runs go through the machine-wide `heavy` ledger when it is on `PATH`. Run DB-backed suites through these wrappers, never raw `cargo test`, so two suites never share the dev databases at once. `DBMCP_NO_QUEUE=1` opts out.
+**Where things stand:** `bin/dev status [path...]` is read-only and says what this checkout is missing and how to fix it, whether the dev stack is healthy, who holds the queue, and which checks the paths you name need.
+
+**Shared box:** `bin/test`, `bin/test-yugabyte`, `bin/test-k8s`, `bin/lint` (clippy), `bin/check` and the pre-push hook queue behind each other on this checkout (`flock` on `.git/dbmcp-heavy.lock`; suites that touch the dev databases also take `.git/dbmcp-db.lock` — in git's dir, so `cargo clean` never unlinks a held lock). A waiting run says who holds the lock, for how long, and how many are ahead. Full-suite runs and `bin/snapshot-check` go through the machine-wide `heavy` ledger when it is on `PATH`. Run DB-backed suites through these wrappers, never raw `cargo test`, so two suites never share the dev databases at once. `DBMCP_NO_QUEUE=1` opts out.
+
+**Output:** `bin/test`, `bin/test-yugabyte`, `bin/test-k8s`, `bin/lint`, `bin/check` and `bin/snapshot-check` write everything to a log under `target/logs/` and print the first failure and one verdict line, last: `bin/test: FAILED (exit 100) in 43s: … (log …)`. Under `heavy`, the ledger adds a line of its own after it. `--verbose` as the first argument (or `DBMCP_VERBOSE=1`) streams it all, as a GitHub runner always does; so does `--nocapture`.
 
 **`.env` vs your shell:** every `bin/` script loads `.env` but only fills in variables your shell has not exported, so `TARGET_DB_PORT=5444 bin/test` wins over the file.
 
-`bin/check` first checks required tools and Docker daemon access, then runs `bin/ci` unchanged (format checks, Clippy, integration tests, the SHA-pin and secret-scan parity stages, plus cargo-audit when installed). Exit `75` means a required preflight resource is unavailable and the gate did not run; repair the named prerequisite and retry. Once CI starts, its exit status is preserved: lint, compilation and test failures are not reclassified as infrastructure failures. Exit `0` means the gate passed.
+`bin/check` first checks required tools and Docker daemon access, then runs `bin/ci` unchanged, one line a job (format checks, Clippy, integration tests, the SHA-pin and secret-scan parity stages, plus cargo-audit when installed). It is not all of CI: before the verdict it names the CI jobs it leaves out, each with its command. Exit `75` means a required preflight resource is unavailable and the gate did not run; repair the named prerequisite and retry. Once CI starts, its exit status is preserved: lint, compilation and test failures are not reclassified as infrastructure failures. Exit `0` means every job that ran passed; one whose toolchain is absent is marked `NOT RUN`, not `✓`, and named in the verdict line.
 
-**Check logs:** `bin/dev logs`  
+**Service logs:** `bin/dev logs`  
 **Tear down:** `bin/dev down`  
 **psql into state DB:** `bin/dev psql state`  
 **psql into target DB:** `bin/dev psql target`  
@@ -95,12 +99,12 @@ Neither is the Kubernetes cluster (k3s, ~0.7 GiB RAM), behind the profile `k8s`:
 
 | Hook | Runs | Budget |
 |---|---|---|
-| `pre-commit` | `cargo fmt --check`, a service-token scan of the staged diff (CI's regex and exempt paths), shellcheck on staged scripts when installed | seconds |
+| `pre-commit` | `cargo fmt --check`, `bin/secret-scan --staged` (CI's scan, on what you stage; no path is exempt), shellcheck on staged scripts when installed | seconds |
 | `pre-push` | `cargo clippy --all-targets --all-features -D warnings`, `bin/test --unit` | minutes |
 
-The full gate — integration tests against the dev stack, audit, docs — is `bin/check`, run on demand; CI runs the same jobs on every PR. Fix a failing hook rather than skipping it.
+The full gate — integration tests against the dev stack, audit, docs — is `bin/check`, run on demand. CI runs those jobs and more ([matrix](#local-quality-gate-matrix)), except on a docs-only PR: that gets the Rust tests that need no database, and the full suite only when a database test reads a changed page. `bin/dev status <path>...` names the checks your files need. Fix a failing hook rather than skipping it.
 
-**bacon** (`cargo install --locked bacon`): `bacon` re-runs clippy on save; `bacon unit` the Docker-free tests, `bacon test` the full suite (dev stack up), `bacon run` the gateway via `bin/run`. Jobs live in [`bacon.toml`](bacon.toml).
+**bacon** (`cargo install --locked bacon`): `bacon` re-runs clippy on save; `bacon unit` the Docker-free tests, `bacon test` the full suite (dev stack up), `bacon run` the gateway via `bin/run`. Jobs live in [`bacon.toml`](bacon.toml). bacon calls cargo directly, outside the queue: use it on a box of your own.
 
 **mold (optional, Linux).** Linking dominates incremental rebuilds of the test binaries. With [mold](https://github.com/rui314/mold) and clang installed, add to your **user** config `~/.cargo/config.toml` — not the repo's `.cargo/config.toml`, which CI and the Docker build share:
 
@@ -131,7 +135,8 @@ We follow Rust idioms, enforced by:
 
 ```bash
 bin/fmt             # Format with rustfmt (max_width=100)
-bin/fmt --changed   # Only the .rs files changed vs origin/main, plus untracked ones
+bin/fmt <path>...   # Only the .rs files you name, or under a directory you name
+bin/fmt --changed   # Every .rs file changed vs origin/main, plus untracked ones, whoever changed them
 bin/lint            # Check fmt + clippy -D warnings (CI's two clippy passes)
 bin/lint --lib      # Fast loop: fmt check + one clippy pass over lib + bins
 ```
@@ -189,15 +194,16 @@ It starts the state DB and `target-k3s` (compose profile `k8s`), which applies `
 **Run a single test:**
 ```bash
 bin/test --test <name>      # Integration test by file name
-cargo test <pattern>         # Unit test by pattern
+bin/test --unit <pattern>   # Unit test by pattern
 ```
 
 **Check your files while the tree is mid-edit** (several people or agents in one checkout):
 ```bash
-bin/snapshot-check src/foo.rs tests/it_offline/foo.rs              # clippy + unit tests on HEAD + these files
-bin/snapshot-check src/foo.rs -- cargo test --test it_offline foo   # any command instead
+bin/snapshot-check --slot me --lib src/foo.rs                                # while editing: clippy over lib + bins
+bin/snapshot-check --slot me src/foo.rs tests/it_db/foo_e2e.rs               # when done: clippy + unit tests on HEAD + these files
+bin/snapshot-check --slot me src/foo.rs tests/it_db/foo_e2e.rs -- bin/test --test it_db foo_e2e::   # against the dev stack
 ```
-It exports `HEAD` into `target/snapshot/<slot>/tree`, copies only the listed files over it and runs with its own `CARGO_TARGET_DIR`, so someone else's half-done edit cannot break your check. `--slot NAME` runs beside another snapshot; DB suites stay on `bin/test`.
+It checks out `HEAD` plus the listed files or directories into `target/snapshot/<slot>/tree` and runs there with its own `CARGO_TARGET_DIR`, so someone else's half-done edit cannot break your check. A rerun in the same slot rebuilds only what changed; a new slot starts with the dependencies another build here already compiled. Anything after `--` replaces the default checks. In a slot, `tests/it_*/main.rs` is `HEAD`'s plus the `mod` lines of the test files you list, so list only your own test file; a listed `.rs` file that no target compiled fails the run. A slot unused for two days (an hour, when the disk is nearly full) is deleted.
 
 **Serial tests:** a test in `tests/it_db/` marked `#[serial_test::serial(world)]` must also run alone under nextest. `bin/regen-serial` rewrites that list in `.config/nextest.toml` (`--check` only reports); `it_offline::isolation_guard` fails until it is current.
 
@@ -288,13 +294,22 @@ quality jobs in [ci.yml](.github/workflows/ci.yml) and validation in
 | Workflow job / validation | Local gate |
 |---|---|
 | `ci.yml` / `fmt` | `bin/lint`: `cargo fmt --all -- --check`, then the job's SHA-pin scan — same anchoring, 40-hex allow regex and local-action exemption as the workflow's step; each grep's status is checked on its own, so a scan that cannot read `.github/workflows` fails closed instead of reporting an empty result |
-| `ci.yml` / `clippy` | `bin/lint`: debug all-target/all-feature clippy and release all-feature clippy, both `-D warnings`; `bin/check-scrub-features` checks the non-dev regex feature graph |
+| `ci.yml` / `clippy` | `bin/lint`: all-target/all-feature clippy, then lib + bins with `-C debug-assertions=off` (the shipping cfg), both on `--profile ci` with `-D warnings`; `bin/check-scrub-features` checks the non-dev regex feature graph |
 | `ci.yml` / `test` | `bin/test`: `cargo nextest run --all-targets --all-features` when cargo-nextest is installed, else `cargo test` with the same flags, including bench-harness tests, real-DB setup and argument forwarding |
 | `ci.yml` / `audit` | `cargo audit` — CI's exact command; no advisory is ignored, on the command line or in `.cargo/audit.toml` (the one config cargo-audit reads) |
 | `ci.yml` / `secret-scan` | `bin/secret-scan`, the script the workflow (and `.githooks/pre-commit`, with `--staged`) runs: every tracked file's contents, file names and symlink targets, fail-closed (exit 2) when the scan cannot run, reporting a hit by location (`path:line` or a masked path) and never by the matched credential — plus the regex regression run from the same script CI runs (`bash tests/bin/secret-scan-regex.test.sh`) |
+| `ci.yml` / `public-tree` | `.github/scripts/public_tree.py` and its own test, both run with python3 |
 | `pages.yml` / `build` | In `website/`: `npm run typecheck` and `npm run build` |
 | `pages.yml` / pre-upload artifact guard | Post-build sensitive/config-asset denylist over `website/build/` |
 | Local orchestration regression | `bash tests/bin/check.test.sh`: temporary fixture checkouts and command stubs, no real DB mocks or recursive full-gate execution |
+| `ci.yml` / `yugabyte` | **Not in the gate:** `bin/test-yugabyte` |
+| `ci.yml` / `k8s` | **Not in the gate:** `bin/test-k8s` |
+| `ci.yml` / `deploy` | **Not in the gate:** `bin/check-deploy` |
+| `ci.yml` / `image-check` | **Not in the gate:** `docker build .` |
+| `ci.yml` / `msrv` | **Not in the gate:** `cargo +<rust-version of Cargo.toml> check --locked` |
+| `ci.yml` / `scripts` | **Mostly not in the gate:** each `tests/bin/*.test.sh`, `benchmarks/*.test.sh` and `.github/scripts/test_*.py`; the gate runs six of them |
+
+`bin/dev status <path>...` prints which of these your files need.
 
 The gate installs nothing. It separates two kinds of missing prerequisite:
 
@@ -311,13 +326,14 @@ The gate installs nothing. It separates two kinds of missing prerequisite:
   other job and still reaches a verdict.
 
 A job that runs and fails keeps its own non-zero exit code — a red gate is
-never converted into a skip. Every job that did not run is named in the output
-and repeated in the final summary; the summary then reads
+never converted into a skip. Every job that did not run is named in the output,
+repeated in the final summary and named again in the verdict line
+(`bin/ci: PASSED in 412s: 1 job NOT RUN: cargo audit (log …)`); the exit code
+stays 0. The summary then reads
 `✓ Local quality checks passed for the gates that ran (no publishing or deployment)`
-rather than claiming a full pass. A gate that stops early names the jobs it
-never reached the same way — each gets a `NOT RUN: <job> - <reason>` notice and
-an entry in the final list — so a stopped gate never hides the work that did
-not run.
+rather than claiming a full pass. A gate that stops early lists the
+jobs it never reached, one `NOT RUN: <job> - <reason>` each, so a stopped gate
+never hides the work that did not run.
 
 `bin/setup` prepares native/Rust dependencies, installs cargo-nextest and
 cargo-audit, and starts the six default Compose services; it does **not**
@@ -332,7 +348,9 @@ SHA-pin grep is a port of the workflow's step, and `tests/bin/check.test.sh`
 exercises both stages' verdicts (a pinned ref passes, a mutable tag fails, an
 unreadable workflows directory fails closed; a token hit and a scanner that
 cannot run both fail the gate), so drift between the
-workflow and the gate turns red instead of passing silently.
+workflow and the gate turns red instead of passing silently. The gate sizes its
+compile by CPU and memory, cgroup-aware (`plan_jobs` in `bin/lib/resources.sh`,
+2 GiB a job); a set `CARGO_BUILD_JOBS` wins.
 What the local gate adds beyond `bin/lint` (fmt, both clippy configurations and
 the scrub-feature guard) is the all-target/all-feature test invocation through
 `bin/test`, CI's exact audit command `cargo audit` (no ignores),

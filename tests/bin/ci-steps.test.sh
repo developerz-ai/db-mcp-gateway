@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Runs two ci.yml step scripts verbatim (extracted from the workflow) against
+# Runs ci.yml step scripts verbatim (extracted from the workflow) against
 # fixtures: the `changes` filter turns `msrv` on for a change to build.rs
-# alone and `code` for the operator RBAC example among the docs, and the `merge` job's index staging fails when `imagetools create`
-# fails, even though a previous run's index tag still inspects cleanly.
+# alone, and no PR that touches a file a Rust test reads goes without that
+# test; `offline-tests` names every test target but the stack suites; and the
+# `merge` job's index staging fails when `imagetools create` fails, even though
+# a previous run's index tag still inspects cleanly.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
@@ -30,33 +32,99 @@ print("\n".join(body))
 PY
 }
 
-# changes: a PR touching only build.rs must run the MSRV build.
+STACK_SUITES=$(sed -n 's/^  STACK_SUITES: //p' .github/workflows/ci.yml)
+export STACK_SUITES
+
+# The filter runs in a repository holding the real test sources: it reads them.
 step_script diff > "$work/diff.sh"
 repo=$work/repo
 git init -q "$repo"
+mkdir "$repo/tests"
+cp -R tests/common tests/it_* "$repo/tests/"
 printf 'fn main() {}\n' > "$repo/build.rs"
-git -C "$repo" add build.rs
+git -C "$repo" add -A
 git -C "$repo" commit -q -m base
-printf 'fn main() { println!("cargo:rerun-if-changed=x"); }\n' > "$repo/build.rs"
-git -C "$repo" commit -q -am build-script
-: > "$work/out"
-(cd "$repo" && GITHUB_EVENT_NAME=pull_request GITHUB_OUTPUT="$work/out" RUNNER_TEMP="$work" BEFORE='' \
-  bash -e "$work/diff.sh") > /dev/null
-grep -qx 'msrv=true' "$work/out" || fail "build.rs alone did not trigger msrv: $(<"$work/out")"
 
-# changes: the RBAC example in the docs is held to the tested one by a Rust
-# test, so it is not docs-only; its neighbours are.
-for doc in kubernetes:true logging:false; do
-  page=website/docs/deployment/${doc%:*}.md
-  mkdir -p "$repo/${page%/*}"
-  printf 'x\n' > "$repo/$page"
-  git -C "$repo" add "$page"
-  git -C "$repo" commit -q -m "$page"
+# Run the filter for a PR that changes FILE alone; its answers land in $work/out.
+pr_changing() {
+  mkdir -p "$repo/$(dirname "$1")"
+  printf '// changed\n' >> "$repo/$1"
+  git -C "$repo" add -- "$1"
+  git -C "$repo" commit -q -m "$1"
   : > "$work/out"
   (cd "$repo" && GITHUB_EVENT_NAME=pull_request GITHUB_OUTPUT="$work/out" RUNNER_TEMP="$work" BEFORE='' \
     bash -e "$work/diff.sh") > /dev/null
-  grep -qx "code=${doc#*:}" "$work/out" || fail "$page: wanted code=${doc#*:}: $(<"$work/out")"
+}
+
+# Whether JOB runs on those answers: its `if:` skips on one of them. A job that
+# ci.yml does not have runs nothing.
+runs() {
+  local skips_on
+  skips_on=$(sed -n "/^  $1:\$/,/^    steps:/s/^    if: .*needs\.changes\.outputs\.\([a-z]*\) != '\([a-z]*\)'.*/\1=\2/p" \
+    .github/workflows/ci.yml)
+  [[ -n $skips_on ]] && ! grep -qx -- "$skips_on" "$work/out"
+}
+
+# changes: a PR touching only build.rs must run the MSRV build.
+pr_changing build.rs
+runs msrv || fail "build.rs alone did not trigger msrv: $(<"$work/out")"
+
+# changes: files that look like docs and that a Rust test reads. The filter once
+# let these merge untested, and the drift tests turned `main` red instead.
+untested=() overrun=()
+for file in CLAUDE.md .claude/skills/verify-change/SKILL.md website/docs/deployment/logging.md \
+  website/static/llms.txt website/static/config.schema.json website/docs/deployment/kubernetes.md; do
+  pr_changing "$file"
+  runs test || runs offline-tests || untested+=("$file")
+  ! runs clippy || overrun+=("$file")
 done
+(( ${#untested[@]} == 0 )) || fail "no Rust test runs on a PR that changes: ${untested[*]}"
+(( ${#overrun[@]} == 0 )) || fail "a docs-only PR runs the code jobs for: ${overrun[*]}"
+
+# changes: a page a stack suite embeds needs the databases, not only the
+# offline tests. The pages come from the suites, found another way than by the
+# filter's own search.
+mapfile -t embedded < <(
+  for suite in common $STACK_SUITES; do grep -rhoE 'include_str!\("(\.\./)+[^"]+' "tests/$suite" || true; done \
+    | sed -E 's/^include_str!\("(\.\.\/)+//' | grep -E '^(website/|docs/|\.claude/)|\.md$' | sort -u
+)
+(( ${#embedded[@]} > 0 )) || fail 'no stack suite embeds a doc any more: drop this case and the search in ci.yml'
+for file in "${embedded[@]}"; do
+  pr_changing "$file"
+  runs test || fail "$file: a stack suite reads it and \`test\` does not run: $(<"$work/out")"
+done
+
+# offline-tests: every test target cargo knows but the stack suites, so one
+# added tomorrow (`brand_new`) runs without anybody listing it.
+step_script offline > "$work/offline.sh"
+mkdir -p "$work/tools"
+cat > "$work/tools/cargo" <<'STUB'
+#!/usr/bin/env bash
+[[ $1 != metadata ]] || exec cat "$METADATA"
+printf '%s\n' "$@" > "$CALLS"
+STUB
+chmod +x "$work/tools/cargo"
+targets=(brand_new)
+for target in tests/*.rs tests/*/main.rs; do
+  target=${target#tests/}
+  target=${target%/main.rs}
+  targets+=("${target%.rs}")
+done
+printf '%s\n' "${targets[@]}" | jq -nR '{packages: [
+  {name: "sqlx-sqlite", targets: [{name: "not_ours", kind: ["test"]}]},
+  {name: "db-mcp-gateway", targets: ([{name: "db_mcp_gateway", kind: ["lib"]}, {name: "bench-harness", kind: ["bin"]}]
+    + [inputs | {name: ., kind: ["test"]}])}]}' > "$work/metadata.json"
+PATH="$work/tools:$PATH" METADATA="$work/metadata.json" CALLS="$work/calls" bash -e "$work/offline.sh" \
+  || fail 'the offline-tests step failed'
+for unit in --lib --bins; do
+  grep -qx -- "$unit" "$work/calls" || fail "offline-tests leaves out the unit tests ($unit)"
+done
+expected=$(for target in "${targets[@]}"; do [[ " $STACK_SUITES " == *" $target "* ]] || echo "--test=$target"; done | sort)
+[[ $(grep '^--test' "$work/calls" | sort) == "$expected" ]] || fail "offline-tests runs: $(<"$work/calls")"
+echo '{"packages": []}' > "$work/metadata.json"
+if PATH="$work/tools:$PATH" METADATA="$work/metadata.json" CALLS="$work/calls" bash -e "$work/offline.sh" > /dev/null 2>&1; then
+  fail 'offline-tests passes when cargo lists no target'
+fi
 
 # merge/digest: a failed create on a rerun must not sign the old index.
 step_script digest > "$work/digest.sh"

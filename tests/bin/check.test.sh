@@ -7,12 +7,22 @@
 #                grading the rest and still reaches a verdict (exit 0).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# The caller's own settings win, and bin/ci, which runs this file, has some: here
+# logs belong in the fixture, and the number of build jobs is under test.
+unset CARGO_TARGET_DIR CARGO_BUILD_JOBS
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# A pristine copy per case; built once, because it is some eighty processes.
 fixture() {
   rm -rf "$work/repo" "$work/tools" "$work/calls.ready"
-  mkdir -p "$work/repo"/{bin,tests/bin,website/node_modules/.bin,.github/workflows} "$work/tools"
+  [[ -d $work/template ]] || build_template
+  cp -a "$work/template/." "$work/"
+  : > "$work/calls"
+}
+build_template() {
+  mkdir -p "$work/repo"/{bin,tests/bin,website/node_modules/.bin,.github/workflows,.config} "$work/tools"
+  cp .config/nextest.toml "$work/repo/.config/"
   cp bin/{ci,check,lint,test,check-scrub-features} "$work/repo/bin/"
   # The token scanner itself is pinned by secret-scan.test.sh against a real
   # git index; here only the gate's handling of its exit code is under test.
@@ -61,8 +71,9 @@ WORKFLOW
   # guard's locale probe plus its sed/sort helpers (the sed is the guard's
   # doc-discovery pipeline; the discovery-failure case below swaps in a
   # failing stub). basename is the anchor guard's cross-file link resolver.
-  # mkdir/rm/touch are the external commands the stub itself runs.
-  for tool in bash dirname basename grep find mkdir rm touch tr locale sed sort awk nproc head; do
+  # mkdir/rm/touch are the external commands the stub itself runs; tee and
+  # tail are bin/lib/report.sh's.
+  for tool in bash dirname basename grep find mkdir rm touch tr locale sed sort awk nproc head tee tail sleep; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cat > "$work/tools/stub" <<'STUB'
@@ -79,7 +90,7 @@ case "$name $*" in
   'docker compose '*config*)
     # A malformed compose file is a configuration fault, not an environment one.
     exit "${COMPOSE_CONFIG_RC:-0}" ;;
-  'docker compose -f docker-compose.dev.yml up -d --wait')
+  'docker compose -f docker-compose.dev.yml up -d --wait --no-recreate')
     [[ "$name $*" != "${FAIL_AT:-}" ]] || exit 42
     touch "$CALLS.ready" ;;
   'cargo test '*|'cargo nextest '*)
@@ -106,18 +117,26 @@ STUB
   for tool in cargo cargo-audit docker node npm rustc cc make git python3; do
     ln -s stub "$work/tools/$tool"
   done
-  : > "$work/calls"
+  mkdir "$work/template"
+  mv "$work/repo" "$work/tools" "$work/template/"
 }
 
+# Streams every job's output (DBMCP_VERBOSE=1) unless a case turns it off: most
+# assertions below read a job's own words.
 run_gate() {
   local expected=$1 rc=0
   shift
-  (cd "$work/repo" && env PATH="$work/tools" HOME="$work" CALLS="$work/calls" "$@" bash bin/check) > "$work/output" 2>&1 || rc=$?
+  (cd "$work/repo" && env -u GITHUB_ACTIONS PATH="$work/tools" HOME="$work" CALLS="$work/calls" DBMCP_VERBOSE=1 "$@" bash bin/check) > "$work/output" 2>&1 || rc=$?
   if [[ $rc != "$expected" ]]; then
     printf 'FAIL: expected exit %s, got %s\n' "$expected" "$rc"
     # Output is fixture-only, but avoid printing simulated token diagnostics.
     exit 1
   fi
+}
+run_anchors() {
+  local expected=$1 rc=0
+  (cd "$work/repo" && env PATH="$work/tools" HOME="$work" bash tests/bin/doc-anchors.test.sh) > "$work/output" 2>&1 || rc=$?
+  [[ $rc == "$expected" ]] || { echo "FAIL: doc-anchor guard expected exit $expected, got $rc"; exit 1; }
 }
 called() { grep -qF -- "$1" "$work/calls"; }
 not_called() { if called "$1"; then echo "FAIL: unexpected call $1"; exit 1; fi; }
@@ -146,14 +165,12 @@ assert_summary() {
     exit 1
   fi
 }
-# A job the gate never reached gets the required notice, and the notice is
-# repeated in the final list of jobs that never ran.
+# A job the gate never reached is named in the final list.
 assert_not_run() {
-  local needle=$1 count
-  count=$(grep -cF -- "$needle" "$work/output" || true)
-  if (( count < 2 )); then
-    printf 'FAIL: expected the not-run notice twice (notice + final list), got %s: %s\n' \
-      "$count" "$needle"
+  local section
+  section=$(grep -A 40 '^Jobs not reached (the gate stopped before them):$' "$work/output" || true)
+  if ! grep -qF -- "$1" <<<"$section"; then
+    printf 'FAIL: not in the list of jobs never reached: %s\n' "$1"
     exit 1
   fi
 }
@@ -165,7 +182,7 @@ for call in \
   'cargo clippy --profile ci --all-targets --all-features -- -D warnings' \
   'cargo clippy --profile ci --all-features -- -D warnings -C debug-assertions=off' \
   'cargo tree -e features -i regex-syntax -e no-dev' \
-  'docker compose -f docker-compose.dev.yml up -d --wait' \
+  'docker compose -f docker-compose.dev.yml up -d --wait --no-recreate' \
   'cargo test --all-targets --all-features' \
   'cargo audit' \
   'bin/secret-scan ' \
@@ -191,8 +208,98 @@ called 'weekly image-scan contract'
 # Every job ran: the summary must claim no skip.
 assert_output '✓ Local quality checks passed (no publishing or deployment)'
 not_called 'ps --status running'
+
+# Quiet, the default: one line a job, no job output, a verdict as the last
+# line, and the whole output in the log it names.
+fixture
+run_gate 0 DBMCP_VERBOSE=
+not_output 'no literal service tokens in tracked files'
+for job in 'orchestration regression' 'public-tree guard' 'fmt + clippy' 'test' 'cargo audit' 'secret-scan' \
+  'doc-anchor guard' 'pages artifact-handoff regression' 'weekly image-scan contract' 'pages typecheck/build/artifact guard'; do
+  sed -E 's/ \([0-9]+s\)$//' "$work/output" | grep -qxF "✓ $job" || { echo "FAIL: no line for the job '$job'"; exit 1; }
+done
+(( $(wc -l < "$work/output") <= 17 )) || { echo 'FAIL: a quiet green gate prints more than 17 lines'; exit 1; }
+# The gate is not all of CI, and says which jobs it leaves out: every job of
+# ci.yml is one bin/ci runs, one that only decides or publishes, or named there.
+left_out=$(grep '^Not in this gate, CI runs them: ' "$work/output") || { echo 'FAIL: the gate does not say what it leaves out'; exit 1; }
+while read -r job; do
+  case $job in
+    fmt | clippy | test | offline-tests | audit | secret-scan | public-tree | website | changes | gate | build | merge) ;;
+    *) [[ $left_out == *" $job ("* ]] || { echo "FAIL: bin/ci neither runs nor names ci.yml's job '$job'"; exit 1; } ;;
+  esac
+done < <(sed -nE '/^jobs:/,$ s/^  ([a-z][a-z0-9-]*):$/\1/p' .github/workflows/ci.yml)
+log=$(tail -1 "$work/output" | sed -nE 's/^bin\/ci: PASSED in [0-9]+s \(log ([^)]*)\)$/\1/p')
+[[ -n $log ]] || { echo "FAIL: last line is no verdict: $(tail -1 "$work/output")"; exit 1; }
+grep -qF 'no literal service tokens in tracked files' "$work/repo/$log" || { echo 'FAIL: job output not in the log'; exit 1; }
+# Red: the verdict is last, the failed job's own words are right above it, and
+# the jobs not reached are still named.
+fixture
+run_gate 1 DBMCP_VERBOSE= SECRET_SCAN_RC=1
+[[ $(tail -1 "$work/output") =~ ^bin/ci:\ FAILED\ \(exit\ 1\)\ in\ [0-9]+s:\ secret-scan\ failed\ \(log\  ]] \
+  || { echo "FAIL: wrong red verdict: $(tail -1 "$work/output")"; exit 1; }
+tail -4 "$work/output" | grep -qF 'literal dbmcp_svc_ service token(s) tracked' \
+  || { echo 'FAIL: the failure is not right above the verdict'; exit 1; }
+grep -qE '^✗ secret-scan \([0-9]+s\)$' "$work/output" || { echo 'FAIL: the failed job is not marked'; exit 1; }
+assert_not_run 'NOT RUN: doc-anchor guard - the gate stopped before this job'
+# A job whose tool is absent is not a green one, and the verdict names it: the
+# last line is all an agent may read.
+fixture
+rm "$work/tools/"{python3,cargo-audit,node}
+run_gate 0 DBMCP_VERBOSE=
+for job in 'public-tree guard' 'cargo audit' 'pages typecheck/build/artifact guard'; do
+  grep -qxF -- "- $job NOT RUN" "$work/output" || { echo "FAIL: the skipped job '$job' is not marked"; exit 1; }
+  ! grep -qF "✓ $job" "$work/output" || { echo "FAIL: the skipped job '$job' reads as passed"; exit 1; }
+done
+grep -qE '^✓ secret-scan \([0-9]+s\)$' "$work/output" || { echo 'FAIL: a job after a skipped one is not marked'; exit 1; }
+[[ $(tail -1 "$work/output") == 'bin/ci: PASSED in '*'s: 3 jobs NOT RUN: public-tree guard, cargo audit, pages typecheck/build/artifact guard (log '* ]] \
+  || { echo "FAIL: the verdict hides the skipped jobs: $(tail -1 "$work/output")"; exit 1; }
+fixture
+rm "$work/tools/cargo-audit"
+run_gate 1 DBMCP_VERBOSE= SECRET_SCAN_RC=1
+[[ $(tail -1 "$work/output") == *': secret-scan failed; 1 job NOT RUN: cargo audit (log '* ]] \
+  || { echo "FAIL: the red verdict hides the skipped job: $(tail -1 "$work/output")"; exit 1; }
+# Stopping the gate stops the job it is in, not only the gate.
+fixture
+cat > "$work/repo/bin/lint" <<'STUB'
+#!/usr/bin/env bash
+echo $$ > "$CALLS.lint"
+while :; do sleep 0.1; done
+STUB
+(cd "$work/repo" && exec env -u GITHUB_ACTIONS PATH="$work/tools" HOME="$work" CALLS="$work/calls" DBMCP_VERBOSE= bash bin/check) > "$work/output" 2>&1 &
+gate=$!
+for _ in $(seq 200); do [[ -s $work/calls.lint ]] && break; sleep 0.05; done
+kill -TERM "$gate"
+for _ in $(seq 100); do kill -0 "$gate" 2>/dev/null || break; sleep 0.05; done
+if kill -0 "$gate" 2>/dev/null; then kill -KILL "$gate" "$(<"$work/calls.lint")"; echo 'FAIL: a stopped gate waits for its job'; exit 1; fi
+rc=0; wait "$gate" || rc=$?
+[[ $rc == 143 && $(tail -1 "$work/output") == 'bin/ci: INTERRUPTED (exit 143) in '* ]] || { echo "FAIL: stopped gate: rc=$rc"; exit 1; }
+! kill -0 "$(<"$work/calls.lint")" 2>/dev/null || { kill -KILL "$(<"$work/calls.lint")"; echo 'FAIL: the job outlived the stopped gate'; exit 1; }
+# An unavailable resource keeps 75 and says the change was not graded.
+fixture
+run_gate 75 DBMCP_VERBOSE= FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait --no-recreate'
+assert_output 'Required prerequisite unavailable: dev stack'
+[[ $(tail -1 "$work/output") == 'bin/ci: NOT RUN (exit 75) in '* ]] || { echo 'FAIL: 75 reported as red'; exit 1; }
+
+# The compile is sized by the memory it may use, and says so; a set value wins.
+fixture
+rm "$work/tools/nproc"
+printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc"
+chmod +x "$work/tools/nproc"
+mkdir -p "$work/cap/job"
+printf '0::/job\n' > "$work/cap-proc"
+printf '1 0 0:1 / %s/cap rw - cgroup2 cgroup rw\n' "$work" > "$work/cap-mountinfo"
+printf 'MemTotal: 33554432 kB\n' > "$work/cap-meminfo"
+cap=(DBMCP_VERBOSE= CGROUP_PROC="$work/cap-proc" CGROUP_MOUNTINFO="$work/cap-mountinfo" MEMINFO_PROC="$work/cap-meminfo")
+for want in '34359738368:8 build jobs, 32 GiB' '10737418240:5 build jobs, 10 GiB' '3221225472:1 build jobs, 3 GiB'; do
+  printf '%s\n' "${want%%:*}" > "$work/cap/job/memory.max"
+  rm -f "$work/calls.ready"
+  run_gate 0 "${cap[@]}"
+  assert_output "bin/ci: ${want#*:} memory budget"
+done
+run_gate 0 "${cap[@]}" CARGO_BUILD_JOBS=3
+assert_output 'bin/ci: 3 build jobs'
 # Readiness is rechecked even for an already-started stack; quoted args survive.
-rm "$work/calls.ready"
+fixture
 (cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
   bash bin/test --test smoke -- --nocapture 'filter with spaces')
 called 'cargo test --all-features --test smoke -- --nocapture filter with spaces'
@@ -211,7 +318,7 @@ chmod +x "$work/tools/nproc"
   CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo" \
   bash bin/test --test smoke -- --nocapture 'filter with spaces')
 called 'cargo nextest run --all-features --test smoke -- --nocapture filter with spaces'
-# nextest's width is planned from CPU and memory, never left at one per core...
+# Memory for two tests at a time narrows .config/nextest.toml's width...
 threads=$(<"$work/calls.threads")
 [[ $threads == 2 ]] \
   || { echo "FAIL: NEXTEST_TEST_THREADS=$threads is not a planned width"; exit 1; }
@@ -250,7 +357,7 @@ fixture
 run_gate 1 SECRET_SCAN_RC=2
 assert_output 'secret scan tooling failure (rc=2) — cannot read as clean (fail-closed, #190)'
 fixture
-run_gate 75 FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait'
+run_gate 75 FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait --no-recreate'
 not_called 'cargo test --all-targets --all-features'
 not_called 'cargo audit'
 # The 75 names the unreachable resource instead of one generic message.
@@ -264,7 +371,7 @@ not_output 'target-db'
 fixture
 rc=0
 (cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" \
-  FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait' COMPOSE_CONFIG_RC=1 \
+  FAIL_AT='docker compose -f docker-compose.dev.yml up -d --wait --no-recreate' COMPOSE_CONFIG_RC=1 \
   bash bin/test) > "$work/output" 2>&1 || rc=$?
 [[ $rc == 1 ]] || { echo "FAIL: a malformed compose file must keep its own status, got $rc"; exit 1; }
 assert_output 'docker compose configuration is invalid'
@@ -441,6 +548,8 @@ printf '# Title\n\n## Cross-file heading\n\nSee [across](./other.md#no-such-head
   > "$work/repo/website/docs/cross-broken.md"
 run_gate 1
 assert_output 'resolves to no heading in'
+# The cases below are the guard's own rules: the gate runs it (proved above), so
+# they call the script itself.
 # The page TITLE is not an anchor: Docusaurus renders the level-1 heading
 # without an id, so the guard skips it — if that skip is deleted, `title`
 # becomes an ID, this link resolves and the gate wrongly passes. The real
@@ -450,7 +559,7 @@ fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n## Real heading\n\nSee [top](#title).\n' \
   > "$work/repo/website/docs/h1.md"
-run_gate 1
+run_anchors 1
 assert_output 'resolves to no heading in'
 # A heading inside a FENCED code block is not a heading either: the fence
 # skip keeps it out of the ID inventory. The fenced line is deliberately
@@ -462,7 +571,7 @@ fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n```sh\n## fake heading\n```\n\nSee [fake](#fake-heading).\n' \
   > "$work/repo/website/docs/fenced.md"
-run_gate 1
+run_anchors 1
 assert_output 'resolves to no heading in'
 # A fence is tracked by CHARACTER and LENGTH: inside a four-backtick block a
 # three-backtick example is CONTENT, not a closer, so the ## fake line stays
@@ -474,7 +583,7 @@ fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n````md\n```sh\n## fake heading\n```\n````\n\n## Real heading\n\nSee [fake](#fake-heading) and [real](#real-heading).\n' \
   > "$work/repo/website/docs/fence-nested.md"
-run_gate 1
+run_anchors 1
 assert_output 'resolves to no heading in'
 # An HTML comment hides its whole contents: the commented-out heading is
 # not an anchor, so #hidden-heading fails…
@@ -482,7 +591,7 @@ fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n<!--\n## Hidden heading\n-->\n\n## Real heading\n\nSee [hidden](#hidden-heading) and [real](#real-heading).\n' \
   > "$work/repo/website/docs/commented-heading.md"
-run_gate 1
+run_anchors 1
 assert_output 'resolves to no heading in'
 # …and a commented-out LINK is not a link either: the doc's only dead
 # fragment link sits inside the comment and must not fail the guard.
@@ -490,7 +599,7 @@ fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n<!-- [old](#no-such-heading) -->\n\n## Real heading\n\nSee [real](#real-heading).\n' \
   > "$work/repo/website/docs/commented-link.md"
-run_gate 0
+run_anchors 0
 assert_output 'every heading fragment link resolves to a rendered heading ID'
 # An explicit {#id} renders verbatim instead of a slug of the whole heading
 # text: #custom-id resolves…
@@ -498,14 +607,14 @@ fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n## Heading {#custom-id}\n\nSee [direct](#custom-id).\n' \
   > "$work/repo/website/docs/explicit-id.md"
-run_gate 0
+run_anchors 0
 assert_output 'every heading fragment link resolves to a rendered heading ID'
 # …and the invented whole-string slug no longer exists.
 fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n## Heading {#custom-id}\n\nSee [invented](#heading-custom-id).\n' \
   > "$work/repo/website/docs/explicit-id-broken.md"
-run_gate 1
+run_anchors 1
 assert_output 'resolves to no heading in'
 # github-slugger reserves every id it emits: A, A-1, A render a, a-1 and
 # a-2 — the second A climbs past the a-1 the literal heading emitted, so
@@ -515,7 +624,7 @@ fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n## A\n\n## A-1\n\n## A\n\nSee [a](#a), [a1](#a-1) and [a2](#a-2).\n' \
   > "$work/repo/website/docs/dedupe.md"
-run_gate 0
+run_anchors 0
 assert_output 'every heading fragment link resolves to a rendered heading ID'
 # Lowercase is JavaScript's, not bash's: a final sigma (a capital Σ after a
 # cased character with none following) is ς, so ## ΟΣ renders ος and
@@ -524,14 +633,14 @@ fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n## ΟΣ\n\n## ΟΣ ΑΣ\n\n## ΑΣ\n\nSee [x](#ος), [y](#ος-ας) and [z](#ας).\n' \
   > "$work/repo/website/docs/sigma.md"
-run_gate 0
+run_anchors 0
 assert_output 'every heading fragment link resolves to a rendered heading ID'
 # …and the plain-form σ the bash lowercasing would have produced is a dead
 # anchor and fails.
 fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n## ΟΣ\n\nSee [x](#οσ).\n' > "$work/repo/website/docs/sigma-broken.md"
-run_gate 1
+run_anchors 1
 assert_output 'resolves to no heading in'
 # A backslash inside a heading's code span is deleted like any other
 # punctuation: `a\b` renders ab. The ASCII fast path must delete ONE
@@ -541,7 +650,7 @@ fixture
 mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n## The `a\\b` switch\n\nSee [x](#the-ab-switch).\n' \
   > "$work/repo/website/docs/backslash.md"
-run_gate 0
+run_anchors 0
 assert_output 'every heading fragment link resolves to a rendered heading ID'
 # Link NODES are parsed, not raw ]( lines: a [x](#missing) inside an inline
 # code span is literal text, and an optional title is link syntax — the
@@ -556,7 +665,7 @@ cat > "$work/repo/website/docs/link-nodes.md" <<'DOC'
 Code `[x](#missing)` is text. Titled [x](#real-heading "title"),
 single [y](#real-heading 'title') and angled [z](<#real-heading>).
 DOC
-run_gate 0
+run_anchors 0
 assert_output 'every heading fragment link resolves to a rendered heading ID'
 # An EXTENSIONLESS page URL renders from its markdown source: ./other is
 # other.md, so a dead fragment behind the valid page URL fails instead of
@@ -567,7 +676,7 @@ mkdir -p "$work/repo/website/docs"
 printf '# Title\n\n## Other heading\n' > "$work/repo/website/docs/other.md"
 printf '# Title\n\n## Cross-file heading\n\nSee [ok](./other#other-heading) and [dead](./other#no-such-heading).\n' \
   > "$work/repo/website/docs/cross-ext.md"
-run_gate 1
+run_anchors 1
 assert_output 'resolves to no heading in'
 # The trailing-slash form renders the directory's index page, and a valid
 # fragment behind it resolves rather than being skipped or failing.
@@ -576,7 +685,7 @@ mkdir -p "$work/repo/website/docs/sub"
 printf '# Title\n\n## Sub heading\n' > "$work/repo/website/docs/sub/index.md"
 printf '# Title\n\n## Here\n\nSee [idx](./sub/#sub-heading).\n' \
   > "$work/repo/website/docs/index-link.md"
-run_gate 0
+run_anchors 0
 assert_output 'every heading fragment link resolves to a rendered heading ID'
 # Discovery failing must fail the guard, not grade a partial inventory: as
 # a process substitution the discovery pipeline's exit status was lost, so

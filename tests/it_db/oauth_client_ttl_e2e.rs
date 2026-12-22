@@ -207,7 +207,7 @@ async fn adopted_client_starts_on_the_unused_ttl() {
 /// the way `/authorize` resolves it. None of them may leave eviction range,
 /// so the next `/register` still finds room.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn resolving_every_unused_client_does_not_block_registration() {
     let pool = state_pool().await;
     let prefix = format!("fill-{}-", Uuid::new_v4().simple());
@@ -284,7 +284,7 @@ pub(crate) async fn fail_commits_minting_for(pool: &PgPool, trigger: &str, sub: 
 /// so after either it must not hand the code back: a retry would mint a
 /// second grant for one authorization. The client is told to start over.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn a_mint_whose_commit_errored_keeps_the_code_spent() {
     let pool = state_pool().await;
     let sub = format!("commit-lost-{}", Uuid::new_v4().simple());

@@ -40,7 +40,7 @@ async fn body_for(reader: &mut BufReader<tokio::net::TcpStream>, request_id: &st
 }
 
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn reaped_row_reaches_the_stream_sink() {
     let p = state_pool().await;
     let user = format!("reaper-stream-{}", Uuid::new_v4().simple());

@@ -156,6 +156,8 @@ async fn full_infers_fields_from_a_bounded_sample_without_values() {
     let search = |term: &'static str| SchemaQuery {
         table: None,
         search: Some(term),
+        // Collections listed, not found, and other tests have theirs here.
+        row_limit: 10_000,
         ..schema_query(coll, SchemaDetail::Names, 0)
     };
     let found = a.describe_schema(search("V2.ITEMS")).await;

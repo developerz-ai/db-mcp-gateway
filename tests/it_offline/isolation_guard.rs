@@ -1,26 +1,38 @@
 //! Regression guard for `tests/it_db/`: every module shares one process under
 //! plain `cargo test`, so every test there must declare its isolation on the
-//! `world` key — `#[serial_test::serial(world)]` for a test with a table-wide
-//! or global side effect, `#[serial_test::parallel(world)]` otherwise (see
-//! `tests/it_db/main.rs`). A test with neither would run beside a global
-//! sweep and flake.
+//! `world` key — `#[serial_test::parallel(world)]`, or `serial(world, state)`
+//! for a test whose side effect or count spans the whole state DB,
+//! `serial(world, redis)` for one that pauses or counts on the Redis servers,
+//! `serial(world)` for one that reaches further. A test with none would run
+//! beside a sweep and flake.
 //!
 //! Nextest ignores those attributes (one process per test), so
 //! `.config/nextest.toml` names every `serial(world)` test in its
 //! `threads-required = "num-test-threads"` override; the second guard keeps
 //! that list and the attributes in step; `bin/regen-serial` rewrites it.
-//! `shared_db_group_runs_one_test_at_a_time` pins the `shared-db` group to a
-//! single thread so the port-race flake cannot come back by a config edit.
+//!
+//! The rest, `serial(world, …)` included, run side by side, one process each.
+//! That is safe because no two running tests share a state DB or can be given
+//! the same port, and those on one store take turns. So the last guards keep
+//! every test on the helpers that see to it (`state_db_url`, `reserve_port`)
+//! or in its store's group, and the width within what one Postgres accepts.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::audit_assertion_guard::{Item, closure, items, test_sources};
+use crate::common::env::{parse_slot, slot_database};
+
 const SERIAL: &str = "#[serial_test::serial(world)]";
 const EXCLUSIVE: &str = "threads-required = \"num-test-threads\"";
 
 const ISOLATION: &[&str] = &[
-    "#[serial_test::serial(world)]",
+    SERIAL,
+    // Alone in one process only. Nextest gives each slot a state DB of its own
+    // and lets the Redis tests take turns, so there these run beside the rest.
+    "#[serial_test::serial(world, state)]",
+    "#[serial_test::serial(world, redis)]",
     "#[serial_test::parallel(world)]",
 ];
 
@@ -149,67 +161,243 @@ fn every_serial_world_test_runs_alone_under_nextest() {
     );
 }
 
-/// `max-threads` of the `shared-db` group from the `[test-groups]` table.
-fn shared_db_max_threads(config: &str) -> Option<u32> {
-    let table = config.split("[test-groups]").nth(1)?.split("\n[").next()?;
-    let value = table.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        (key.trim() == "shared-db").then(|| value.trim())
-    })?;
-    value
-        .trim_start_matches('{')
-        .trim()
-        .strip_prefix("max-threads")
-        .and_then(|rest| rest.split_once('='))
-        .map(|(_, value)| value.trim().trim_end_matches('}').trim())
-        .and_then(|value| value.parse().ok())
-}
+/// 24 tests at a time ran out of Postgres's default 100 connections: one that
+/// races callers opens dozens.
+const MAX_WIDTH: i64 = 16;
+/// What docker-compose.dev.yml starts both Postgres servers with, and how each
+/// says so.
+const CONNECTIONS: &str = "max_connections=300";
+const COMMAND: &str = "command: *postgres-command\n";
 
-/// Every `kind(test)` test must land in `shared-db`, and `profile.ci` must inherit
-/// `profile.default`; otherwise CI's `--profile ci` run skips the serialization.
-fn serial_config_applies_to_every_test_and_to_ci(config: &str) -> bool {
+/// `(group, filter)` of the tests that share something no name keeps apart:
+/// the MySQL store's tables, listed from end to end, the Redis servers, paused
+/// and counted on, and one cluster. Each group runs one test at a time, beside
+/// the rest.
+const TAKING_TURNS: [(&str, &str); 3] = [
+    ("mysql", "binary(it_db) & test(/mysql/)"),
+    ("redis", "binary(it_db) & test(/redis/)"),
+    ("k8s", "binary(it_k8s)"),
+];
+
+/// What is wrong with the config's test groups; empty when nothing is.
+/// Every other integration test must be in `shared-db`, at a width Postgres
+/// can serve. CI's `--profile ci` gets all of it by inheriting `default`.
+fn group_faults(config: &str) -> Vec<&'static str> {
     let Ok(config) = toml::from_str::<toml::Value>(config) else {
-        return false;
+        return vec!["it is not TOML"];
     };
-    let catch_all = config
-        .get("profile")
-        .and_then(|p| p.get("default"))
-        .and_then(|p| p.get("overrides"))
-        .and_then(toml::Value::as_array)
-        .is_some_and(|overrides| {
-            overrides.iter().any(|entry| {
-                entry.get("filter").and_then(toml::Value::as_str) == Some("kind(test)")
-                    && entry.get("test-group").and_then(toml::Value::as_str) == Some("shared-db")
+    let at = |path: &[&str]| {
+        path.iter()
+            .try_fold(&config, |table, key| table.get(key))
+            .cloned()
+    };
+    let width = |group| at(&["test-groups", group, "max-threads"]).and_then(|w| w.as_integer());
+    // The group of the first override, as nextest applies them, that names
+    // `filter` and is not limited to a platform.
+    let overrides = at(&["profile", "default", "overrides"]);
+    let overrides = overrides.as_ref().and_then(toml::Value::as_array);
+    let group_of = |filter: &str| {
+        overrides?
+            .iter()
+            .position(|entry| {
+                entry.get("filter").and_then(toml::Value::as_str) == Some(filter)
                     && entry.get("platform").is_none()
             })
-        });
-    let ci_inherits_default = config
-        .get("profile")
-        .and_then(|p| p.get("ci"))
-        .and_then(|p| p.get("inherits"))
-        .and_then(toml::Value::as_str)
-        == Some("default");
-    catch_all && ci_inherits_default
+            .and_then(|index| Some((index, overrides?[index].get("test-group")?.as_str()?)))
+    };
+
+    let mut faults = Vec::new();
+    if !width("shared-db").is_some_and(|w| (1..=MAX_WIDTH).contains(&w)) {
+        faults.push("`shared-db` is wider than Postgres has connections for");
+    }
+    if TAKING_TURNS
+        .iter()
+        .any(|&(group, _)| width(group) != Some(1))
+    {
+        faults.push("`mysql`, `redis` and `k8s` must each run one test at a time");
+    }
+    let rest = group_of("kind(test)").filter(|&(_, group)| group == "shared-db");
+    let in_order = TAKING_TURNS.iter().all(|&(group, filter)| {
+        group_of(filter)
+            .zip(rest)
+            .is_some_and(|((at, found), (rest, _))| found == group && at < rest)
+    });
+    if !in_order {
+        faults.push("the overrides of those groups come first, then `kind(test)` in `shared-db`");
+    }
+    if at(&["profile", "ci", "inherits"]) != Some("default".into()) {
+        faults.push("`[profile.ci]` must inherit `default`");
+    }
+    faults
 }
 
 #[test]
-fn shared_db_group_runs_one_test_at_a_time() {
+fn test_groups_bound_every_integration_test() {
     let config =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(".config/nextest.toml"))
             .expect(".config/nextest.toml is readable");
-    assert_eq!(
-        shared_db_max_threads(&config),
-        Some(1),
-        "`[test-groups] shared-db` must stay at `max-threads = 1`: gateway-booting it_db tests \
-         choose ports by bind-then-drop, so a higher width lets two POST /mcp to each other's \
-         metrics listener and get a bare 404 (boot_network flake). Do not raise it."
-    );
+    let faults = group_faults(&config);
+    assert!(faults.is_empty(), ".config/nextest.toml: {faults:#?}");
+    let compose =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docker-compose.dev.yml"))
+            .expect("docker-compose.dev.yml is readable");
     assert!(
-        serial_config_applies_to_every_test_and_to_ci(&config),
-        "the `kind(test)` catch-all override and `[profile.ci] inherits = \"default\"` must stay: \
-         without them CI's `--profile ci` run leaves tests outside the serial group and the \
-         gateway port race returns."
+        compose.contains(CONNECTIONS) && compose.matches(COMMAND).count() == 2,
+        "state-db and target-db must each start with `{CONNECTIONS}`: {MAX_WIDTH} tests at a time need it"
     );
+}
+
+/// The ways `source` reaches for what other tests hold: a state DB, a port,
+/// their tables.
+fn sharing(source: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let reads_url = ["var", "var_os"]
+        .iter()
+        .any(|read| source.contains(&format!("{read}(\"STATE_DB_URL\")")));
+    if reads_url {
+        found.push("reads STATE_DB_URL: call `common::env::state_db_url`, this process's own DB");
+    }
+    // A listener bound to port 0 and asked for its address in one statement
+    // is dropped at the end of it, and its port with it.
+    let drops_listener = source.split(';').any(|statement| {
+        statement
+            .split_once(":0\")")
+            .is_some_and(|(_, rest)| rest.contains("local_addr()"))
+    });
+    if drops_listener {
+        found.push("picks a port by dropping its listener: call `common::ports::reserve_port`");
+    }
+    if source.contains("ON ALL TABLES IN SCHEMA public") {
+        found.push("grants on other tests' tables, which they drop meanwhile: name your own");
+    }
+    found
+}
+
+#[test]
+fn no_test_shares_its_state_db_or_races_for_a_port_or_a_grant() {
+    let offenders: Vec<_> = test_sources()
+        .into_iter()
+        // The helper itself, and this file's own fixtures.
+        .filter(|path| !path.ends_with("common/env.rs") && !path.ends_with(file!()))
+        .flat_map(|path| {
+            let source = fs::read_to_string(&path).expect("test source is UTF-8");
+            let found = sharing(&source);
+            found.into_iter().map(move |what| (path.clone(), what))
+        })
+        .collect();
+    assert!(offenders.is_empty(), "{offenders:#?}");
+}
+
+/// Those groups go by name, so a test on such a store carries it. `(name,
+/// what a test on the store calls or names)`.
+const NAMED_STORES: [(&str, &[&str]); 2] = [
+    ("mysql", &["mysql_pool(", "mysql_dsn("]),
+    ("redis", &["Flavor::"]),
+];
+
+#[test]
+fn every_test_on_a_store_that_takes_turns_is_named_for_it() {
+    let items: Vec<Item> = test_sources()
+        .iter()
+        .flat_map(|path| {
+            let source = fs::read_to_string(path).expect("test source is UTF-8");
+            items(&path.display().to_string(), &source)
+        })
+        .collect();
+    // Not `redis_target`: its `name()` and `port()` are called the same as
+    // everybody's, and a test on it names a `Flavor` in its own file.
+    let harness = items
+        .iter()
+        .map(|item| item.file.clone())
+        .filter(|file| file.contains("tests/common/") && !file.ends_with("redis_target.rs"))
+        .collect();
+    for (store, markers) in NAMED_STORES {
+        let on_store: Vec<&Item> = closure(&items, &harness, markers)
+            .into_iter()
+            .map(|index| &items[index])
+            .filter(|item| item.test && item.file.contains("tests/it_db/"))
+            .collect();
+        assert!(!on_store.is_empty(), "found no test on {store}");
+        let unnamed: Vec<_> = on_store
+            .iter()
+            .filter(|item| !item.file.contains(store) && !item.name.contains(store))
+            .map(|item| format!("{}::{}", item.file, item.name))
+            .collect();
+        assert!(
+            unnamed.is_empty(),
+            "put `{store}` in these tests' names, or they run beside the others: {unnamed:#?}"
+        );
+    }
+}
+
+#[test]
+fn sharing_is_found_and_the_helpers_are_not() {
+    let picked = "let port = std::net::TcpListener::bind(\"127.0.0.1:0\")\n\
+                  .and_then(|listener| listener.local_addr()).unwrap().port();";
+    assert_eq!(sharing(picked).len(), 1);
+    assert_eq!(sharing("std::env::var(\"STATE_DB_URL\")").len(), 1);
+    assert_eq!(
+        sharing("GRANT SELECT ON ALL TABLES IN SCHEMA public TO r").len(),
+        1
+    );
+    let held = "let listener = TcpListener::bind(\"127.0.0.1:0\").await.unwrap();\n\
+                let port = listener.local_addr().unwrap().port();\n\
+                command.env(\"STATE_DB_URL\", state_db_url());";
+    assert!(sharing(held).is_empty());
+}
+
+#[test]
+fn each_slot_but_the_first_has_its_own_database() {
+    let configured = "postgres://gateway:s3cret@localhost:5433/gateway?sslmode=disable";
+    assert_eq!(slot_database(configured, 0), (configured.into(), None));
+    let (url, database) = slot_database(configured, 3);
+    let database = database.expect("a database of its own");
+    assert_eq!(
+        url,
+        format!("postgres://gateway:s3cret@localhost:5433/{database}?sslmode=disable")
+    );
+}
+
+/// Whatever the configured database is called, a name Postgres would cut, one
+/// a URL escapes, or that of another run's slot: no two slots of a run share
+/// one, nor do two runs.
+#[test]
+fn no_two_slots_share_a_database() {
+    let configured = |name: &str| format!("postgres://gateway:s3cret@localhost:5433/{name}");
+    let sibling = slot_database(&configured("gateway"), 1).1.expect("a slot");
+    let names = [
+        "gateway".into(),
+        "gateway_slot1".into(),
+        "n".repeat(63),
+        format!("{}m", "n".repeat(62)),
+        "my%20state".into(),
+        sibling,
+    ];
+    let mut seen: BTreeSet<String> = names.iter().cloned().collect();
+    // In use by the first name's slot 1 already, as it must be.
+    assert!(seen.remove(&names[5]));
+    for name in &names {
+        for slot in 1..=15 {
+            let database = slot_database(&configured(name), slot).1.expect("a slot");
+            let plain = database
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            assert!(plain && database.len() <= 63, "{database}");
+            assert!(seen.insert(database), "{name}: slot {slot} is taken");
+        }
+    }
+}
+
+#[test]
+fn outside_nextest_the_slot_is_the_first() {
+    assert_eq!(parse_slot(None), 0);
+    assert_eq!(parse_slot(Some("7".into())), 7);
+}
+
+#[test]
+#[should_panic(expected = "is not a slot number")]
+fn an_unreadable_slot_is_refused() {
+    parse_slot(Some("none".into()));
 }
 
 #[test]
@@ -220,79 +408,58 @@ fn guard_fires_on_a_test_without_isolation() {
     assert!(undeclared("x.rs", declared).is_empty());
     let before = "#[serial_test::serial(world)]\n#[test]\nfn t() {}\n";
     assert!(undeclared("x.rs", before).is_empty());
+    let state = "#[test]\n#[serial_test::serial(world, state)]\nfn t() {}\n";
+    assert!(undeclared("x.rs", state).is_empty());
+    // `state` alone would not keep it from the `parallel(world)` tests.
+    let no_world = "#[test]\n#[serial_test::serial(state)]\nfn t() {}\n";
+    assert_eq!(undeclared("x.rs", no_world), vec!["x.rs:1"]);
 }
 
 #[test]
 fn serial_names_come_from_the_fn_after_the_attribute() {
     let source = "#[tokio::test]\n#[serial_test::serial(world)]\nasync fn sweeps() {}\n\
+                  #[tokio::test]\n#[serial_test::serial(world, state)]\nasync fn prunes() {}\n\
                   #[tokio::test]\n#[serial_test::parallel(world)]\nasync fn reads() {}\n";
     assert_eq!(serial_tests("m", source), vec!["m::sweeps"]);
 }
 
 #[test]
-fn shared_db_width_is_parsed_from_the_group_entry() {
-    assert_eq!(
-        shared_db_max_threads("[test-groups]\nshared-db = { max-threads = 1 }\n"),
-        Some(1)
-    );
-    assert_eq!(
-        shared_db_max_threads("[test-groups]\nshared-db = { max-threads = 4 }\n"),
-        Some(4)
-    );
-    assert_eq!(
-        shared_db_max_threads("[profile.default]\nslow-timeout = 1\n"),
-        None
-    );
-}
-
-#[test]
-fn serial_config_detects_a_missing_catch_all_or_ci_inheritance() {
-    let header = "[profile.default]\nfail-fast = false\n\n";
-    let catch_all = "[[profile.default.overrides]]\nfilter = \"kind(test)\"\n\
-                    test-group = \"shared-db\"\n\n";
-    let good = format!("{header}{catch_all}[profile.ci]\ninherits = \"default\"\nretries = 0\n");
-    assert!(serial_config_applies_to_every_test_and_to_ci(&good));
-    let no_catch_all = format!(
-        "{header}[[profile.default.overrides]]\nfilter = \"binary(it_db)\"\n\
-                               test-group = \"shared-db\"\n[profile.ci]\ninherits = \"default\"\n"
-    );
-    assert!(!serial_config_applies_to_every_test_and_to_ci(
-        &no_catch_all
-    ));
-    let no_inheritance = format!("{header}{catch_all}[profile.ci]\nretries = 0\n");
-    assert!(!serial_config_applies_to_every_test_and_to_ci(
-        &no_inheritance
-    ));
-    let moved_to_ci = format!(
-        "{header}[profile.ci]\ninherits = \"default\"\n\
-                              [[profile.ci.overrides]]\nfilter = \"kind(test)\"\n\
-                              test-group = \"shared-db\"\n"
-    );
-    assert!(!serial_config_applies_to_every_test_and_to_ci(&moved_to_ci));
-}
-
-#[test]
-fn shared_db_width_ignores_similarly_named_groups() {
-    let config =
-        "[test-groups]\nshared-db-extra = { max-threads = 1 }\nshared-db = { max-threads = 4 }\n";
-    assert_eq!(shared_db_max_threads(config), Some(4));
-}
-
-#[test]
-fn serial_config_rejects_platform_limited_catch_all() {
-    let config = "[profile.default]\n[[profile.default.overrides]]\nfilter = \"kind(test)\"\ntest-group = \"shared-db\"\nplatform = { host = \"cfg(windows)\" }\n[profile.ci]\ninherits = \"default\"\n";
-    assert!(!serial_config_applies_to_every_test_and_to_ci(config));
-    for key in ["\"platform\"", "'platform'", "\"plat\\u0066orm\""] {
-        let quoted = config.replace("platform =", &format!("{key} ="));
-        assert!(
-            !serial_config_applies_to_every_test_and_to_ci(&quoted),
-            "{key}"
-        );
+fn group_faults_name_what_drifted() {
+    let good = "[test-groups]\nshared-db = { max-threads = 16 }\n\
+                mysql = { max-threads = 1 }\nredis = { max-threads = 1 }\n\
+                k8s = { max-threads = 1 }\n\
+                [[profile.default.overrides]]\nfilter = \"binary(it_db) & test(/mysql/)\"\n\
+                test-group = \"mysql\"\n\
+                [[profile.default.overrides]]\nfilter = \"binary(it_db) & test(/redis/)\"\n\
+                test-group = \"redis\"\n\
+                [[profile.default.overrides]]\nfilter = \"binary(it_k8s)\"\ntest-group = \"k8s\"\n\
+                [[profile.default.overrides]]\nfilter = \"kind(test)\"\ntest-group = \"shared-db\"\n\
+                [profile.ci]\ninherits = \"default\"\n";
+    assert_eq!(group_faults(good), Vec::<&str>::new());
+    for (from, to) in [
+        ("max-threads = 16", "max-threads = 17"),
+        (
+            "shared-db = { max-threads = 16 }",
+            "other = { max-threads = 16 }",
+        ),
+        ("k8s = { max-threads = 1 }", "k8s = { max-threads = 2 }"),
+        ("mysql = { max-threads = 1 }\n", ""),
+        ("test(/mysql/)", "test(/mariadb/)"),
+        ("redis = { max-threads = 1 }", "redis = { max-threads = 2 }"),
+        // Every override is there, but `kind(test)` would match it_k8s first.
+        (
+            "\"binary(it_k8s)\"\ntest-group = \"k8s\"",
+            "\"kind(test)\"\ntest-group = \"shared-db\"",
+        ),
+        ("\"kind(test)\"", "\"binary(it_db)\""),
+        (
+            "test-group = \"shared-db\"",
+            "test-group = \"shared-db\"\nplatform = { host = \"cfg(windows)\" }",
+        ),
+        ("inherits", "# inherits"),
+    ] {
+        let drifted = good.replacen(from, to, 1);
+        assert_ne!(drifted, good, "{from}");
+        assert_eq!(group_faults(&drifted).len(), 1, "{from} -> {to}");
     }
-}
-
-#[test]
-fn serial_config_rejects_commented_inheritance() {
-    let config = "[profile.default]\n[[profile.default.overrides]]\nfilter = \"kind(test)\"\ntest-group = \"shared-db\"\n[profile.ci]\n# inherits = \"default\"\n";
-    assert!(!serial_config_applies_to_every_test_and_to_ci(config));
 }

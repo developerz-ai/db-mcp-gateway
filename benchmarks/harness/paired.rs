@@ -4,8 +4,9 @@
 //! two runs on two machines cannot answer it. Here both gateways are up at
 //! once, each on its own state database, and every round measures both in
 //! mirrored order (`R C C R`, next round `C R R C`), so a host that speeds up
-//! or slows down during a round does it to both. [`crate::verdict`] turns the
-//! per-round ratios into a verdict.
+//! or slows down during a round does it to both. The direct path runs half
+//! before and half after them, so what is subtracted saw the same change.
+//! [`crate::verdict`] turns the per-round ratios into a verdict.
 //!
 //! Two loads, because each hides what the other shows:
 //!
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::driver::{self, Block, Path, Plan};
 use crate::env::Environment;
@@ -40,10 +42,25 @@ const CROWD_REQUESTS: u64 = 200;
 /// interval, so its limit sits well above that.
 const RSS_LIMIT: f64 = 1.20;
 
-/// How long callers may wait, in total, for requests of one path that then
-/// fail, before it counts as down. A healthy run has none; at the client's
-/// timeout of 30 s this is the second.
-pub const PATIENCE: Duration = Duration::from_secs(60);
+/// What a run may spend before it has to come to a verdict: a job that is
+/// killed at its own limit has none.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// How long callers may wait, in total, for requests of one path that then
+    /// fail, before it counts as down.
+    pub patience: Duration,
+    /// How long all of it may take. No request starts after that, and the
+    /// rounds that are complete are judged.
+    pub budget: Duration,
+}
+
+/// A healthy run has no failed request, and measures for 2 minutes on a CI
+/// runner. The second request that runs into the client's timeout of 30 s uses
+/// the patience up. The job builds for about 15 minutes and ends at 60.
+pub const LIMITS: Limits = Limits {
+    patience: Duration::from_secs(60),
+    budget: Duration::from_secs(30 * 60),
+};
 
 /// The three paths of a round.
 pub struct Paths {
@@ -118,13 +135,16 @@ struct Load {
 
 #[derive(Debug, Serialize)]
 pub struct PairedReport {
+    /// This run and no other, so that a copy of its result is known for one.
+    pub run_id: Uuid,
     pub environment: Environment,
-    /// What the reference gateway was built from, as the runner named it.
+    /// The commits the two gateways were built from, as the runner named them.
+    /// `environment` knows only the checkout the run was started in.
+    pub candidate: String,
     pub reference: String,
     pub effective_config: EffectiveConfig,
-    /// Why the candidate never served, when the reference beside it did. There
-    /// are no `shapes` then.
-    pub candidate_down: Option<String>,
+    /// Rounds the lone caller's requests were to be spread over.
+    pub rounds: u32,
     /// The thresholds this verdict was reached with ([`crate::verdict`]).
     pub noise_floor: f64,
     pub limit: f64,
@@ -141,13 +161,16 @@ pub struct ShapeComparison {
     /// Requests per path in one round.
     pub requests_per_round: u64,
     pub comparisons: Vec<Comparison>,
+    /// Failed requests, those of the warm-up included.
     pub direct_errors: u64,
     pub reference_errors: u64,
     pub candidate_errors: u64,
-    /// The first of them, led by the path it came from.
+    /// The first of them, led by the path it came from. One of the warm-up only
+    /// when no measured request failed.
     pub first_error: Option<String>,
+    pub planned_rounds: u32,
     /// Every complete round's distributions, so the ratios can be re-derived.
-    /// Fewer than asked for when a path stopped answering.
+    /// Fewer than planned when a path stopped answering or the time was up.
     pub rounds: Vec<Round>,
 }
 
@@ -224,12 +247,13 @@ pub async fn measure(
     shapes: &[Shape],
     plan: Plan,
     rounds: u32,
-    patience: Duration,
+    limits: Limits,
 ) -> Result<Vec<ShapeComparison>, String> {
+    let until = Instant::now() + limits.budget;
     let paths = Paths {
-        direct: Bounded::wrap(&paths.direct, patience),
-        reference: Bounded::wrap(&paths.reference, patience),
-        candidate: Bounded::wrap(&paths.candidate, patience),
+        direct: Bounded::wrap(&paths.direct, limits.patience),
+        reference: Bounded::wrap(&paths.reference, limits.patience),
+        candidate: Bounded::wrap(&paths.candidate, limits.patience),
     };
     let alone = Load {
         callers: 1,
@@ -253,32 +277,39 @@ pub async fn measure(
     let mut compared = Vec::with_capacity(shapes.len() + 1);
     for (shape, load) in loads {
         eprintln!("── {} ── {} caller(s)", shape.name(), load.callers);
-        let shape = compare_shape(&paths, shape, load).await?;
+        let shape = compare_shape(&paths, shape, load, until).await?;
         for c in &shape.comparisons {
             eprintln!("  {}", c.line());
         }
         if let Some(error) = &shape.first_error {
             eprintln!("  failed requests, first {error}");
         }
-        let complete = shape.rounds.len() == load.rounds as usize;
+        let unfinished = shape.is_unfinished();
+        if unfinished {
+            let complete = shape.rounds.len();
+            eprintln!("  {complete} of {} rounds complete", load.rounds);
+        }
         compared.push(shape);
-        // A path that answers nothing is down, and the verdict is in.
-        if !complete {
+        // A path that answers nothing is down, and the verdict is in. When it
+        // is the time that is up, the shapes left are listed as open questions.
+        if unfinished && Instant::now() < until {
             break;
         }
     }
     Ok(compared)
 }
 
-async fn compare_shape(paths: &Paths, shape: Shape, load: Load) -> Result<ShapeComparison, String> {
+async fn compare_shape(
+    paths: &Paths,
+    shape: Shape,
+    load: Load,
+    until: Instant,
+) -> Result<ShapeComparison, String> {
     let block = Plan {
         concurrency: load.callers,
         requests: load.requests / 2,
         warmup: load.warmup,
     };
-    for path in [&paths.direct, &paths.reference, &paths.candidate] {
-        driver::warm_up(Arc::clone(path), shape, block).await;
-    }
     let mut comparison = ShapeComparison {
         shape,
         callers: load.callers,
@@ -288,17 +319,37 @@ async fn compare_shape(paths: &Paths, shape: Shape, load: Load) -> Result<ShapeC
         reference_errors: 0,
         candidate_errors: 0,
         first_error: None,
-        rounds: Vec::with_capacity(load.rounds as usize),
+        planned_rounds: load.rounds,
+        rounds: Vec::new(),
     };
+    let mut warm_up_error = None;
+    for (name, path, errors) in [
+        ("direct", &paths.direct, &mut comparison.direct_errors),
+        (
+            "reference",
+            &paths.reference,
+            &mut comparison.reference_errors,
+        ),
+        (
+            "candidate",
+            &paths.candidate,
+            &mut comparison.candidate_errors,
+        ),
+    ] {
+        let warm_up = driver::warm_up(Arc::clone(path), shape, block, Some(until)).await?;
+        *errors = warm_up.errors;
+        let error = warm_up.first_error;
+        warm_up_error = warm_up_error.or(error.map(|e| format!("{name}, warm-up: {e}")));
+    }
     for round in 0..load.rounds {
         // Block `nth` of a round asks the same questions on all three paths,
         // and no two blocks of a path ask the same ones.
         let run = |path: &Arc<dyn Path>, nth: u64| {
             let first = load.warmup + u64::from(round) * load.requests + nth * block.requests;
-            driver::run_block(Arc::clone(path), shape, block, first)
+            driver::run_block(Arc::clone(path), shape, block, first, Some(until))
         };
         let (reference, candidate) = (&paths.reference, &paths.candidate);
-        let direct = [run(&paths.direct, 0).await?, run(&paths.direct, 1).await?];
+        let direct = run(&paths.direct, 0).await?;
         let (reference, candidate) = if round % 2 == 0 {
             let first = run(reference, 0).await?;
             let inner = [run(candidate, 0).await?, run(candidate, 1).await?];
@@ -308,9 +359,14 @@ async fn compare_shape(paths: &Paths, shape: Shape, load: Load) -> Result<ShapeC
             let inner = [run(reference, 0).await?, run(reference, 1).await?];
             (inner, [first, run(candidate, 1).await?])
         };
+        let direct = [direct, run(&paths.direct, 1).await?];
         comparison.direct_errors += comparison.count_errors("direct", &direct);
         comparison.reference_errors += comparison.count_errors("reference", &reference);
         comparison.candidate_errors += comparison.count_errors("candidate", &candidate);
+        let mut blocks = direct.iter().chain(&reference).chain(&candidate);
+        if blocks.any(|b| b.asked() < block.requests) {
+            break;
+        }
         let (Some(direct), Some(reference), Some(candidate)) =
             (pooled(direct), pooled(reference), pooled(candidate))
         else {
@@ -322,6 +378,7 @@ async fn compare_shape(paths: &Paths, shape: Shape, load: Load) -> Result<ShapeC
             candidate,
         });
     }
+    comparison.first_error = comparison.first_error.or(warm_up_error);
     let metrics: &[Metric] = if load.callers == 1 {
         &[Metric::AddedP50, Metric::AddedP95]
     } else {
@@ -351,9 +408,16 @@ impl ShapeComparison {
         self.direct_errors + self.reference_errors == 0
     }
 
+    fn is_unfinished(&self) -> bool {
+        self.rounds.len() < self.planned_rounds as usize
+    }
+
+    /// An unfinished shape can prove a slowdown, never that there is none: the
+    /// rounds it did not get to may be the slow ones that used the time up.
     fn compare(&self, metric: Metric) -> Comparison {
         let mut comparison = Comparison::of(metric, &self.rounds);
-        if !self.has_baseline() {
+        let too_early = self.is_unfinished() && comparison.verdict == Verdict::Pass;
+        if !self.has_baseline() || too_early {
             comparison.verdict = Verdict::Inconclusive;
         }
         comparison
@@ -429,8 +493,8 @@ fn median(mut values: Vec<f64>) -> f64 {
 }
 
 impl PeakRss {
-    pub fn of(pids: Pids) -> Self {
-        let read = driver::peak_rss_bytes;
+    /// `read` is [`driver::peak_rss_bytes`], which needs a `/proc`.
+    pub fn of(pids: Pids, read: impl Fn(u32) -> Option<u64>) -> Self {
         Self::between(read(pids.reference), read(pids.candidate))
     }
 
@@ -456,9 +520,10 @@ impl PeakRss {
 impl PairedReport {
     pub fn new(
         environment: Environment,
+        candidate: String,
         reference: String,
         effective_config: EffectiveConfig,
-        candidate_down: Option<String>,
+        rounds: u32,
         shapes: Vec<ShapeComparison>,
         peak_rss: PeakRss,
     ) -> Self {
@@ -466,14 +531,15 @@ impl PairedReport {
             shapes
                 .iter()
                 .map(ShapeComparison::verdict)
-                .chain([peak_rss.verdict])
-                .chain(candidate_down.iter().map(|_| Verdict::Regressed)),
+                .chain([peak_rss.verdict]),
         );
         PairedReport {
+            run_id: Uuid::new_v4(),
             environment,
+            candidate,
             reference,
             effective_config,
-            candidate_down,
+            rounds,
             noise_floor: NOISE_FLOOR,
             limit: LIMIT,
             shapes,

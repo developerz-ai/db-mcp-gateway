@@ -30,7 +30,7 @@ async fn cleanup(pool: &PgPool, client_id: &str) {
 /// A client registered against one registry instance is still resolvable from a
 /// *new* instance over the same pool — i.e. it survives a pod restart.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn registration_survives_a_restart() {
     let pool = state_pool().await;
     let client_id = format!("mcp-test-{}", uuid::Uuid::new_v4().simple());
@@ -61,7 +61,7 @@ async fn registration_survives_a_restart() {
 /// Re-registering an existing `client_id` overwrites its redirect URIs (upsert),
 /// rather than erroring or duplicating the row.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn re_register_updates_redirect_uris() {
     let pool = state_pool().await;
     let client_id = format!("mcp-test-{}", uuid::Uuid::new_v4().simple());
@@ -86,7 +86,7 @@ async fn re_register_updates_redirect_uris() {
 /// background GC (`DELETE ... WHERE expires_at <= now()`). We age the row
 /// directly rather than sleep out the TTL.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn expired_registration_is_swept_and_not_returned() {
     let pool = state_pool().await;
     let stale = format!("mcp-test-{}", uuid::Uuid::new_v4().simple());
@@ -159,7 +159,7 @@ async fn delete_prefixed(pool: &PgPool, prefix: &str) {
 /// instead of failing: an unauthenticated `/register` flood only produces
 /// such rows, so it recycles its own junk rather than wedging registration.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn at_cap_evicts_the_oldest_never_authorised_client_real_db() {
     let pool = state_pool().await;
     let prefix = format!("capjunk-{}-", uuid::Uuid::new_v4().simple());
@@ -185,7 +185,7 @@ async fn at_cap_evicts_the_oldest_never_authorised_client_real_db() {
 /// newcomer gets `StoreFull`, which `/register` surfaces as `503
 /// temporarily_unavailable`.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn at_cap_of_authorised_clients_is_store_full_real_db() {
     let pool = state_pool().await;
     let prefix = format!("capauth-{}-", uuid::Uuid::new_v4().simple());

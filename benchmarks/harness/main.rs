@@ -169,17 +169,17 @@ struct Cli {
 
     /// Base URL of a second gateway, built from the reference commit. Selects
     /// paired mode: `--gateway-url` is the candidate, compared with this one.
-    #[arg(long, requires = "reference")]
+    #[arg(long, requires_all = ["candidate", "reference"])]
     reference_gateway_url: Option<String>,
 
-    /// What the reference gateway was built from, for the result file.
+    /// Paired mode: the commit the candidate gateway was built from, for the
+    /// result file.
+    #[arg(long)]
+    candidate: Option<String>,
+
+    /// Paired mode: the commit the reference gateway was built from.
     #[arg(long)]
     reference: Option<String>,
-
-    /// Why the candidate gateway did not come up although the reference did.
-    /// Nothing is measured then: the result says so and is a regression.
-    #[arg(long, requires = "reference_gateway_url")]
-    candidate_down: Option<String>,
 
     /// Paired mode: how many rounds the lone caller's `--queries` are spread
     /// over, rounded up so that every round is full. Many short rounds beat few
@@ -296,12 +296,11 @@ async fn main() -> anyhow::Result<()> {
              with other tenants and its percentiles describe them too."
         );
     }
-    if environment.git_dirty {
-        eprintln!("WARNING: working tree is dirty; the recorded commit does not identify this run");
-    }
-
     if let Some(url) = &cli.reference_gateway_url {
         return run_paired(&cli, plan, url, &baseline, gw, environment).await;
+    }
+    if environment.git_dirty {
+        eprintln!("WARNING: working tree is dirty; the recorded commit does not identify this run");
     }
 
     let mut measurements = Vec::new();
@@ -445,26 +444,24 @@ async fn run_paired(
         candidate,
     };
     let shapes = Shape::for_backend(cli.backend);
-    let compared = match cli.candidate_down {
-        Some(_) => Vec::new(),
-        None => paired::measure(&paths, &shapes, plan, cli.rounds, paired::PATIENCE)
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?,
-    };
-    let peak_rss = paired::PeakRss::of(pids);
-    close_baseline(baseline, cli.backend).await?;
+    let compared = paired::measure(&paths, &shapes, plan, cli.rounds, paired::LIMITS)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let peak_rss = paired::PeakRss::of(pids, driver::peak_rss_bytes);
 
     let report = paired::PairedReport::new(
         environment,
+        cli.candidate.clone().unwrap_or_default(),
         cli.reference.clone().unwrap_or_default(),
         effective_config(cli, plan),
-        cli.candidate_down.clone(),
+        cli.rounds,
         compared,
         peak_rss,
     );
     report::write_json(&report, &cli.out)?;
     eprintln!("verdict: {:?} → {}", report.verdict, cli.out.display());
-    Ok(())
+    // Last: a cleanup that fails must not cost the verdict.
+    close_baseline(baseline, cli.backend).await
 }
 
 fn pid_from_env(key: &str) -> anyhow::Result<u32> {
@@ -871,41 +868,36 @@ mod tests {
         Cli::parse_from(argv)
     }
 
-    /// The runner measures nothing then, and the result still has to exist.
+    /// `load_gate.sh` refuses the same run twice, and results on other commits.
     #[test]
-    fn a_candidate_that_never_served_is_a_regression() {
-        let cli = cli_with(&[
-            "--reference",
-            "abc",
-            "--reference-gateway-url",
-            "http://127.0.0.1:9002",
-            "--candidate-down",
-            "exited during boot",
-        ]);
+    fn a_paired_result_says_which_run_it_is_and_what_it_compared() {
+        let cli = cli_with(&[]);
         let plan = Plan {
             concurrency: 8,
             requests: 2000,
             warmup: 200,
         };
-        let report = |down: Option<String>| {
-            let own = std::process::id();
-            paired::PairedReport::new(
-                env::Environment::capture(),
-                "abc".into(),
-                effective_config(&cli, plan),
-                down,
-                Vec::new(),
-                paired::PeakRss::of(paired::Pids {
-                    reference: own,
-                    candidate: own,
-                }),
-            )
+        let pids = paired::Pids {
+            reference: 1,
+            candidate: 2,
         };
-        assert_eq!(report(None).verdict, verdict::Verdict::Pass);
-        let down = report(cli.candidate_down.clone());
-        assert_eq!(down.verdict, verdict::Verdict::Regressed);
-        let written = serde_json::to_value(&down).expect("serializes");
-        assert_eq!(written["candidate_down"], "exited during boot");
+        let written = || {
+            serde_json::to_value(paired::PairedReport::new(
+                env::Environment::capture(),
+                "new".into(),
+                "old".into(),
+                effective_config(&cli, plan),
+                cli.rounds,
+                Vec::new(),
+                paired::PeakRss::of(pids, |_| Some(34)),
+            ))
+            .expect("serializes")
+        };
+        let (one, other) = (written(), written());
+        assert!(one["run_id"].is_string());
+        assert_ne!(one["run_id"], other["run_id"]);
+        assert_eq!(one["candidate"], "new");
+        assert_eq!(one["reference"], "old");
     }
 
     /// The effective configuration must name the target the run measured —

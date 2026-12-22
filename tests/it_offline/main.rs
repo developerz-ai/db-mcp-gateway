@@ -30,6 +30,7 @@ mod proptests_inputs;
 mod proptests_rejectors;
 mod rbac_rules;
 mod redis_tls;
+mod reserved_ports;
 mod tls_reload;
 mod transport;
 mod transport_overload;

@@ -5,11 +5,13 @@
 //!
 //! Under plain `cargo test` every module shares this process, so each test
 //! declares its isolation on the `world` key: `#[serial_test::serial(world)]`
-//! when it has a table-wide or global side effect (reaper/pruner/GC sweeps,
-//! cap seeding, global catalog counts) — it then runs alone —, else
+//! when it has a table-wide or global side effect, else
 //! `#[serial_test::parallel(world)]`. `it_offline::isolation_guard` fails a
 //! test that declares neither. Nextest runs each test in its own process, so
-//! there the attributes are inert.
+//! there the attributes are inert, and `.config/nextest.toml` runs a
+//! `serial(world)` test alone. `serial(world, state)` and
+//! `serial(world, redis)` say that the state DB or the Redis servers are all it
+//! reaches: such a test need only be alone within one process.
 
 // CLAUDE.md §Conventions: tests may panic; `[lints.clippy]` denies it for shipped code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

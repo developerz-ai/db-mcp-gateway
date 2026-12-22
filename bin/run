@@ -33,7 +33,7 @@ fi
 reserve_ports || { echo 'bin/run: could not validate target-db port' >&2; exit 2; }
 [[ -n ${TARGET_DB_PORT:-} ]] && export TARGET_DB_PORT
 
-compose=(docker compose -f docker-compose.dev.yml)
+compose=(docker compose -f "${DBMCP_COMPOSE_FILE:-docker-compose.dev.yml}")
 services=(state-db target-db)
 if [[ ${1:-} == --idp ]]; then
   shift

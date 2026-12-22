@@ -106,7 +106,7 @@ async fn a_value_past_the_byte_budget_is_not_fetched() {
 /// value past the byte budget gets a `STRLEN` but never a `GET`. Serial: the
 /// counters are server-wide.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, redis)]
 async fn the_server_is_never_asked_for_an_unbounded_reply() {
     for flavor in Flavor::ALL {
         let a = adapter(flavor, PoolSizing::default()).await;

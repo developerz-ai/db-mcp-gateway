@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 # shellcheck source=bin/lib/dotenv.sh
 . bin/lib/dotenv.sh
 
-compose=(docker compose -f docker-compose.dev.yml)
+compose=(docker compose -f "${DBMCP_COMPOSE_FILE:-docker-compose.dev.yml}")
 user=${TARGET_DB_USER:-app}
 psql=("${compose[@]}" exec -T target-db psql -v ON_ERROR_STOP=1 -q -U "$user")
 

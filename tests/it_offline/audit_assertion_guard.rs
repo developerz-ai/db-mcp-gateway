@@ -30,10 +30,10 @@ const EXEMPT_MARKER: &str = "// audit-guard: exempt — ";
 
 /// One `fn` item: where it lives, whether it is a test, and its body text.
 #[derive(Debug)]
-struct Item {
-    file: String,
-    name: String,
-    test: bool,
+pub(crate) struct Item {
+    pub(crate) file: String,
+    pub(crate) name: String,
+    pub(crate) test: bool,
     exempt: bool,
     /// The item's body minus comments, literals kept: where `"tools/call"`
     /// and the assertion helpers are looked for, so a commented-out
@@ -47,7 +47,7 @@ struct Item {
 /// Every source under `tests/`, including the modules of the grouped binaries
 /// (`tests/<group>/*.rs`) and the `tests/common/` harness (its helpers can
 /// send or assert on a test's behalf).
-fn test_sources() -> Vec<PathBuf> {
+pub(crate) fn test_sources() -> Vec<PathBuf> {
     let mut files = Vec::new();
     collect_sources(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"),
@@ -213,7 +213,7 @@ fn file_header(source: &str) -> String {
 }
 
 /// Every `fn` in `source` with its attribute block's test/exempt flags.
-fn items(file: &str, source: &str) -> Vec<Item> {
+pub(crate) fn items(file: &str, source: &str) -> Vec<Item> {
     let lines: Vec<&str> = source.lines().collect();
     let mut offset = 0;
     let mut found = Vec::new();
@@ -257,45 +257,58 @@ fn items(file: &str, source: &str) -> Vec<Item> {
     found
 }
 
-/// Whether `body` calls `name` — `name(` or `.name(` after a non-ident char.
-fn calls(body: &str, name: &str) -> bool {
-    let needle = format!("{name}(");
-    body.match_indices(&needle)
-        .any(|(at, _)| body[..at].chars().next_back().is_none_or(|c| !is_ident(c)))
+/// The names `code` calls: every identifier with a `(` right after it.
+fn calls(code: &str) -> BTreeSet<&str> {
+    code.match_indices('(')
+        .map(|(paren, _)| {
+            let before = &code[..paren];
+            &before[before.trim_end_matches(is_ident).len()..]
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// Fixpoint of "holds one of `literals`, or calls an item that does": the
 /// indices of every item with the property. A call resolves to the caller's
 /// own file first, else to every item of that name in a shared harness.
-fn closure(items: &[Item], harness: &BTreeSet<String>, literals: &[&str]) -> BTreeSet<usize> {
+pub(crate) fn closure(
+    items: &[Item],
+    harness: &BTreeSet<String>,
+    literals: &[&str],
+) -> BTreeSet<usize> {
     let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, item) in items.iter().enumerate() {
         by_name.entry(&item.name).or_default().push(i);
     }
+    // What each item reaches in one call.
+    let reached: Vec<Vec<usize>> = items
+        .iter()
+        .map(|item| {
+            calls(&item.code)
+                .into_iter()
+                .filter_map(|name| by_name.get(name))
+                .flat_map(|targets| {
+                    let within = |scope: &dyn Fn(&Item) -> bool| -> Vec<usize> {
+                        let in_scope = targets.iter().copied().filter(|&t| scope(&items[t]));
+                        in_scope.collect()
+                    };
+                    let local = within(&|target| target.file == item.file);
+                    if local.is_empty() {
+                        within(&|target| harness.contains(&target.file))
+                    } else {
+                        local
+                    }
+                })
+                .collect()
+        })
+        .collect();
     let mut set: BTreeSet<usize> = (0..items.len())
         .filter(|&i| literals.iter().any(|lit| items[i].body.contains(lit)))
         .collect();
     loop {
         let before = set.len();
-        for (i, item) in items.iter().enumerate() {
-            if set.contains(&i) {
-                continue;
-            }
-            let reaches = by_name.iter().any(|(name, targets)| {
-                let local: Vec<usize> = targets
-                    .iter()
-                    .copied()
-                    .filter(|&t| items[t].file == item.file)
-                    .collect();
-                let shared: Vec<usize> = targets
-                    .iter()
-                    .copied()
-                    .filter(|&t| harness.contains(&items[t].file))
-                    .collect();
-                let scope = if local.is_empty() { &shared } else { &local };
-                scope.iter().any(|t| set.contains(t)) && calls(&item.code, name)
-            });
-            if reaches {
+        for (i, targets) in reached.iter().enumerate() {
+            if targets.iter().any(|target| set.contains(target)) {
                 set.insert(i);
             }
         }

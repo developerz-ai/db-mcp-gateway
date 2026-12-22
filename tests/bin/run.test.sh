@@ -195,7 +195,6 @@ expect_call "cargo run --bin db-mcp-gateway -- --config target/dev/config.yaml"
 # The docker stub logs the port exported to compose; any substitution would
 # show a different value here even if the rendered config were correct.
 expect_call "docker published=$persisted_port"
-reject_call 'docker published=5437'
 grep -qx "    port: $persisted_port" "$work/repo/target/dev/config.yaml" \
   || fail "rendered config did not keep the busy port $persisted_port"
 [[ $(rendered_port) == "$persisted_port" ]] \

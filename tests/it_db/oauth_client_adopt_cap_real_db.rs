@@ -125,7 +125,7 @@ async fn delete_prefixed(pool: &PgPool, prefix: &str) {
 /// — each with its own redirect: every one gets the registration as it
 /// stands, and no row is evicted.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn concurrent_adoptions_of_a_live_client_at_the_cap_evict_nothing() {
     let pool = state_pool().await;
     let prefix = format!("adoptcap-{}-", Uuid::new_v4().simple());
@@ -164,7 +164,7 @@ async fn concurrent_adoptions_of_a_live_client_at_the_cap_evict_nothing() {
 /// Newcomers make room at the cap while others adopt a live, used client:
 /// every adoption of it gets the registration as it stands.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn adoptions_racing_newcomers_at_the_cap_never_rewrite_a_live_client() {
     let pool = state_pool().await;
     let prefix = format!("adoptrace-{}-", Uuid::new_v4().simple());
@@ -224,7 +224,7 @@ async fn adoptions_racing_newcomers_at_the_cap_never_rewrite_a_live_client() {
 /// find the id live — not evict a bystander to make room for a row it never
 /// writes.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn adopting_an_id_another_adoption_is_committing_evicts_no_bystander() {
     let pool = state_pool().await;
     let prefix = format!("adoptsame-{}-", Uuid::new_v4().simple());
@@ -275,7 +275,7 @@ async fn adopting_an_id_another_adoption_is_committing_evicts_no_bystander() {
 /// promotion here skips the registry lock on purpose: the re-test alone
 /// must hold.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn a_victim_promoted_under_the_eviction_is_not_deleted() {
     let pool = state_pool().await;
     let prefix = format!("promoterace-{}-", Uuid::new_v4().simple());
@@ -331,7 +331,7 @@ async fn a_victim_promoted_under_the_eviction_is_not_deleted() {
 /// The production promotion takes the registry lock, so it never commits
 /// between a capped insert's snapshot and its eviction.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn promotion_waits_for_the_registry_lock() {
     let pool = state_pool().await;
     let registry = ClientRegistry::with_db(pool.clone());
@@ -359,7 +359,7 @@ async fn promotion_waits_for_the_registry_lock() {
 /// judges expiry when it gets the lock, not when its transaction began: the
 /// lapsed row is not renewed.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn a_client_that_lapsed_while_promotion_waited_is_not_renewed() {
     let pool = state_pool().await;
     let registry = ClientRegistry::with_db(pool.clone());

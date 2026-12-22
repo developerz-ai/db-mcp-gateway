@@ -2,11 +2,8 @@
 # tests/bin/doc-anchors.test.sh — guard for markdown heading-ANCHOR links in
 # website/docs.
 #
-# Docusaurus validates link PATHS strictly, but a heading ANCHOR fragment
-# (`#some-heading`) is governed by a separate option, `onBrokenAnchors`,
-# which Docusaurus 3.x defaults to 'warn'. A fragment that points at a
-# heading that does not exist therefore only WARNS in the build and still
-# ships a dead anchor. This guard closes that hole: it resolves every
+# The site build fails on a broken anchor too (`onBrokenAnchors: 'throw'`), but
+# needs an npm install and half a minute. This guard needs neither: it resolves every
 # fragment link in website/docs against the heading IDs the build actually
 # renders and fails when a fragment matches no heading. It needs no website
 # toolchain, so it runs even on a box where the Pages job is skipped.

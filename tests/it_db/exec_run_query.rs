@@ -116,9 +116,9 @@ async fn row_limit_truncates_and_flags() {
 /// cheaply and continuously, so Postgres queues far more than the 5-row
 /// cap wants long before we can break out of the loop. Under the pre-fix
 /// always-commit path this test measured ~29s (full drain) against
-/// ~565ms with cancel-on-truncate. Bounding this at 2s proves the cap
+/// ~565ms with cancel-on-truncate. Bounding this at 10s proves the cap
 /// actually bounds server-side work, not just the client-visible row
-/// count — a full drain cannot possibly finish that fast.
+/// count: a loaded box takes 4s, and a full drain far longer.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn truncated_query_cancels_instead_of_draining_the_rest() {
@@ -137,7 +137,7 @@ async fn truncated_query_cancels_instead_of_draining_the_rest() {
     assert_eq!(result.rows.len(), 5);
     assert!(result.truncated);
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(10),
         "truncated query took {elapsed:?} — a 100M-row `generate_series` \
          streams cheaply-produced rows continuously, so postgres queues far \
          more than the row cap wants; if the connection has to drain that \

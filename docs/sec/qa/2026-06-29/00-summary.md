@@ -4,7 +4,7 @@
 **Scope:** Full source tree (`src/`, ~13.1k LOC) at `main` @ `9250579` (v0.1.0).
 **Method:** Six parallel layer-focused audits (auth, authz, SQL exec + tools, credentials + audit, admin API, transport/DoS). Each finding was verified by reading the actual code; the headline `sql_guard` bypass was additionally re-verified by hand.
 
-> **Remediation status (2026-06-30):** All 22 findings closed. See per-finding status column below and per-report banners in 01–06. Exploit payloads redacted from sub-reports; full strings visible in git history at `ac43a61` (original audit commit).
+> **Remediation status (2026-06-30):** All 23 findings closed. See per-finding status column below and per-report banners in 01–06. Exploit payloads redacted from sub-reports; full strings visible in git history at `ac43a61` (original audit commit).
 
 > **Paths as of `9250579`.** Every `file:line` in this report and in 01–06 points at the tree at that commit (v0.1.0). The code has moved since — `src/exec/sql_guard.rs` is now the `src/exec/sql_guard/` module, for one — so read a cited path with `git show 9250579:<path>`, not against `main`.
 

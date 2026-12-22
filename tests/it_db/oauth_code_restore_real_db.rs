@@ -106,7 +106,7 @@ async fn a_failed_promotion_puts_the_code_back_for_any_replica() {
 /// The mint's own statements fail before COMMIT: nothing exists, so the code
 /// is put back and the retry, once the fault clears, redeems it.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn a_mint_failing_before_commit_puts_the_code_back() {
     let pool = state_pool().await;
     let codes = AuthCodes::with_db(pool.clone());

@@ -143,7 +143,7 @@ printf '#!/usr/bin/env bash\n' > "$repo/bin/lib/q.sh"
 printf '#!/usr/bin/env bash\n' > "$repo/bin/wrapper"
 git -C "$repo" add bin/lib bin/wrapper
 hook pre-commit || fail "shell scripts refused: $(<"$work/output")"
-grep -qxF 'shellcheck -x -- bin/lib/q.sh bin/wrapper' "$work/calls" \
+grep -qxF 'shellcheck -x -S warning -- bin/lib/q.sh bin/wrapper' "$work/calls" \
   || fail "shellcheck got the wrong files: $(<"$work/calls")"
 git -C "$repo" rm -q --cached -r bin/lib bin/wrapper
 rm -rf "$repo/bin/lib" "$repo/bin/wrapper"
@@ -158,7 +158,9 @@ cat > "$repo/bin/test" <<'STUB'
 echo "bin/test $*" >> "$CALLS"
 STUB
 chmod +x "$repo/bin/test"
+mkdir -p "$repo/bin/lib" && cp "$root/bin/lib/"{queue,report}.sh "$repo/bin/lib/"
 hook pre-push || fail "pre-push failed: $(<"$work/output")"
+[[ $(tail -1 "$work/output") == 'pre-push: PASSED in '* ]] || fail "no verdict: $(<"$work/output")"
 [[ $(<"$work/calls") == $'cargo clippy --all-targets --all-features -- -D warnings\nbin/test --unit' ]] \
   || fail "unexpected pre-push calls: $(<"$work/calls")"
 

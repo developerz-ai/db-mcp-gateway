@@ -139,7 +139,7 @@ async fn rotation_does_not_slide_the_deadline() {
 
 /// A chain past its absolute TTL does not renew, and GC reaps the row.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn expired_chain_is_rejected_and_swept() {
     let pool = state_pool().await;
     let sub = unique_sub("expired");

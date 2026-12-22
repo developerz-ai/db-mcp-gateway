@@ -81,7 +81,7 @@ async fn intent_exists(pool: &PgPool, request_id: &str) -> bool {
 /// cutoff, so the surviving intent keeps its completion and a reaper sweep
 /// does not invent an `abandoned` row for a call that succeeded.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn pruner_never_orphans_a_surviving_intent() {
     let p = state_pool().await;
     let user = format!("integrity-prune-{}", Uuid::new_v4().simple());
@@ -116,7 +116,7 @@ async fn pruner_never_orphans_a_surviving_intent() {
 /// lock leaves the cursor where it was, and a fresh cursor (a restarted
 /// replica) catches up on everything.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn reaper_cursor_resumes_without_rescanning_or_skipping() {
     let p = state_pool().await;
     let user = format!("integrity-reap-{}", Uuid::new_v4().simple());
@@ -188,7 +188,7 @@ async fn reaper_cursor_resumes_without_rescanning_or_skipping() {
 /// bounded and resumable, yet still records every abandon — and a call that
 /// did complete is never given an `abandoned` row on the way past.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn reaper_records_abandons_across_batch_boundaries() {
     // Production runs the reaper on the background pool, whose 60 s statement
     // timeout covers a 10,000-row batch. The request pool's 10 s ceiling does

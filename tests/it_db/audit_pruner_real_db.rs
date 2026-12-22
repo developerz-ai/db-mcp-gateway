@@ -40,7 +40,7 @@ fn audit_row(user_sub: &str, request_id: &str) -> AuditRow {
 
 /// The acceptance test: an old row gets deleted; a fresh one stays.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn pruner_deletes_only_rows_older_than_ttl() {
     let p = state_pool().await;
     let user = format!("pruner-test-{}", Uuid::new_v4().simple());
@@ -109,7 +109,7 @@ async fn pruner_deletes_only_rows_older_than_ttl() {
 /// A backlog larger than one batch is drained in one run, intents included,
 /// while rows inside the TTL survive.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn pruner_drains_a_backlog_larger_than_one_batch() {
     let p = state_pool().await;
     let user = format!("pruner-batch-{}", Uuid::new_v4().simple());
@@ -166,7 +166,7 @@ async fn pruner_drains_a_backlog_larger_than_one_batch() {
 /// cutoff: a row past the TTL goes, rows inside it — even a day short of it —
 /// stay.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn pruner_deletes_permissions_audit_rows_older_than_ttl() {
     let p = state_pool().await;
     let actor = Uuid::new_v4();

@@ -27,7 +27,7 @@ async fn cleanup(pool: &PgPool, client_id: &str) {
 /// upsert that kept the lapsed `expires_at` left it filtered out of the
 /// lookup, and every retry 503'd until GC ran.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn adopting_a_lapsed_unswept_client_revives_it() {
     let pool = state_pool().await;
     let client_id = format!("mcp-test-{}", uuid::Uuid::new_v4().simple());
@@ -65,7 +65,7 @@ async fn adopting_a_lapsed_unswept_client_revives_it() {
 
 /// Only a lapsed row is reset: re-registering a live client keeps its expiry.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn re_registering_a_live_client_keeps_its_expiry() {
     let pool = state_pool().await;
     let client_id = format!("mcp-test-{}", uuid::Uuid::new_v4().simple());
@@ -163,7 +163,7 @@ async fn cleanup_sub(pool: &PgPool, sub: &str, chains: &[uuid::Uuid]) {
 /// legitimate client then presents the (now rotated-out) original, the whole
 /// chain dies — the thief's fresh token and its session included.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn reusing_a_rotated_refresh_token_revokes_the_chain() {
     let pool = state_pool().await;
     let sub = format!("rt-reuse-{}", uuid::Uuid::new_v4().simple());
@@ -208,7 +208,7 @@ async fn reusing_a_rotated_refresh_token_revokes_the_chain() {
 /// rotation: just `invalid_grant`, and the winning call's new token and
 /// session stay live — no forced re-login.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn replay_inside_the_grace_keeps_the_chain() {
     let pool = state_pool().await;
     let sub = format!("rt-grace-{}", uuid::Uuid::new_v4().simple());
@@ -249,7 +249,7 @@ async fn replay_inside_the_grace_keeps_the_chain() {
 /// Reuse detection must not reach across chains: one user's replay leaves a
 /// sibling chain (another device, same `sub`) alive.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn reuse_revokes_only_its_own_chain() {
     let pool = state_pool().await;
     let sub = format!("rt-sibling-{}", uuid::Uuid::new_v4().simple());
@@ -288,7 +288,7 @@ async fn reuse_revokes_only_its_own_chain() {
 
 /// GC sweeps lapsed tombstones along with lapsed chains.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn gc_sweeps_lapsed_tombstones() {
     let pool = state_pool().await;
     let chain = uuid::Uuid::new_v4();
@@ -321,7 +321,7 @@ async fn gc_sweeps_lapsed_tombstones() {
 /// READ COMMITTED a bare `DELETE … WHERE chain_id` waits on T2's row lock,
 /// re-checks only T2 (now gone) and never sees T3.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn reuse_revocation_waits_for_an_in_flight_rotation() {
     let pool = state_pool().await;
     let sub = format!("rt-race-{}", uuid::Uuid::new_v4().simple());

@@ -28,7 +28,7 @@ whatever it started. A stack that was already running is left alone.
 | `./benchmarks/gateway_overhead.sh --backend postgres-write` | The write path: a single-row `UPDATE … RETURNING` through `run_query` under a `query_write` grant vs the same statement direct |
 | `./benchmarks/gateway_overhead.sh --instances 4` | Boots four gateway processes and spreads the load over them |
 | `./benchmarks/gateway_overhead.sh --mysql-rejection` | Adds the boot-time MySQL query-target rejection check, in its own report section |
-| `./benchmarks/gateway_overhead.sh --reference v2.9.0` | Answers another question: is this checkout slower than that commit? Builds both, interleaves them on this host, writes a verdict (see "Load gate") |
+| `./benchmarks/gateway_overhead.sh --reference v2.9.0` | Answers another question: is `HEAD` slower than that commit? Builds both, interleaves them on this host, writes a verdict (see "Load gate") |
 | `./benchmarks/load_gate.sh RESULT.json...` | Prints the comparison of one or more `--reference` results and exits non-zero unless a majority passed |
 
 | Flag | Default | Meaning |
@@ -43,7 +43,7 @@ whatever it started. A stack that was already running is left alone.
 | `--out PATH` | `benchmarks/results/latest.json` | Where the raw JSON result is written |
 | `--resource-sample-ms N` | `1000` | Interval between gateway resource samples |
 | `--mysql-rejection` | off | Also verify the `kind: mysql` boot-time rejection |
-| `--reference REF` | — | Compare with the gateway built from commit, tag or branch `REF` instead of measuring the overhead |
+| `--reference REF` | — | Compare the gateway of `HEAD` with that of commit, tag or branch `REF` instead of measuring the overhead |
 | `--rounds N` | `100` | How many rounds the lone caller's `--queries` are spread over in a `--reference` run (at least 6) |
 | `-h`, `--help` | — | Usage; exits 0 |
 
@@ -232,10 +232,13 @@ then rotates through. On one connection per build, the same code once stayed 3%
 apart on the aggregate from the first round to the last, which no number of
 rounds averages out. `--concurrent 1` leaves the crowd out.
 
-**How a run measures.** Both gateways are up at once, each on a throwaway
-state database. Each round measures the direct path, then the two builds in
-mirrored order (`R C C R`, next round `C R R C`), so a host that drifts during
-a round drifts under both. Every request moves on to the next key, and all three
+**How a run measures.** Both gateways are built from committed trees, `HEAD`
+and the reference: uncommitted changes in the checkout are not measured, and the
+result names the two commits. Both are up at once, each on a throwaway
+state database. Each round measures the two builds in mirrored order (`R C C R`,
+next round `C R R C`), with half of the direct path before and half after them,
+so a host that drifts during a round drifts under all three. Every request moves
+on to the next key, and all three
 paths go through the same ones. A round yields one ratio per figure. `--queries`
 is rounded up until every round is full, and the result records that number.
 
@@ -248,11 +251,14 @@ sign-test interval:
 | entirely below 1.15, the slowdown it must catch | `pass` |
 | anything else | `inconclusive`: too noisy to rule a 15% slowdown out |
 
-- A candidate that does not start although the reference does, or dies, a failed
-  candidate request, or a peak RSS more than 20% up is a regression whatever the
-  latencies say.
-- A path whose failed requests have cost 60 s, warm-up included, is not asked
-  again: a gateway that hangs ends in a verdict, not at the job's time limit.
+- A failed candidate request, or a peak RSS more than 20% up is a regression
+  whatever the latencies say. A request that fails in the warm-up counts as well.
+  A candidate that is not up a minute after the reference is measured all the
+  same, and fails every request. How long it takes to start is not judged.
+- A path whose failed requests have cost 60 s is not asked again, and measuring
+  ends after 30 minutes: a gateway that hangs or answers seconds late ends in a
+  verdict, not at the job's time limit. What is complete by then is judged. It
+  can prove a regression, never a pass: the missing rounds may be the slow ones.
 - A failed direct or reference request leaves that shape `inconclusive`: what is
   left of the baseline is a selection, and a ratio against it proves nothing.
 - A round in which the reference added nothing measurable has no ratio. It counts
@@ -260,14 +266,14 @@ sign-test interval:
   interval, 40 of 100 leave it open.
 - An open question at p95 is reported and does not block: the tail of one
   round is a single request. A proven p95 regression counts.
-- Three runners measure, all of them the same two commits; `load_gate.sh` refuses
-  results that differ in that. The gate is green only when two of the three pass.
+- Three runners measure, all of them the same two commits under the same load;
+  `load_gate.sh` refuses results that differ in that, and the same run twice.
+  The gate is green only when two of the three pass.
   `REGRESSION` and `NO VERDICT` are both red and say so: the second means
   measure again, not find the slow commit.
 - A green gate still says `PASS, BUT WORSE` and names what got worse when one
-  runner called a regression (latency, memory, failed requests or a gateway that
-  did not start), or two measured the same figure as slower by less than the
-  gate acts on.
+  runner called a regression (latency, memory or failed requests), or two
+  measured the same figure as slower by less than the gate acts on.
 
 **What it said about real binaries**, one run each on a shared 8-CPU host at
 load 7 to 12, `e3dccdf` against builds of the same commit that wait or lock
@@ -284,7 +290,10 @@ just before the target call. Added p50 for one caller, candidate/reference:
 Those runs still asked the same ten questions in every block. With a new key per
 request, at load 13 to 20: the same code gave 0.97 to 1.02 for one caller in four
 runs, three passes and one `inconclusive` (the crowd, 0.94 to 1.15), and
-`sleep(1 ms)` was `regressed` at 1.31 to 1.54.
+`sleep(1 ms)` was `regressed` at 1.31 to 1.54. Up to there the whole direct path
+ran before the two builds. With half of it on either side, at load 5 to 7, the
+same code gave 0.97 to 1.03 in two runs, both passes, and `sleep(1 ms)` was
+`regressed` at 1.51 to 1.76.
 
 **How often it is red for nothing.** Resampling the rounds of the six same-code
 runs, with a fixed delay added to every candidate call:
@@ -309,7 +318,7 @@ one. Do it in the PR that makes an intended performance change, with the
 before and after of a `--reference` run in its description.
 
 `load_gate.test.sh` covers the 2-of-3 decision, `gateway_overhead.test.sh` which
-commit a `--reference` run builds, which databases it touches and what it makes
+commits a `--reference` run builds, which databases it touches and what it makes
 of a gateway that does not start, the harness's unit tests the two loads, the
 measurement order and the verdict.
 

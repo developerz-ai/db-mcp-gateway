@@ -1,9 +1,37 @@
 # Local dev stack. Not for production — see docs/deployment/quickstart.md for that.
 # Brought up by `bin/dev up`. Reads env from .env.
 
+# When the healthchecks run: every second until the service answers, then twice
+# a minute. A check is a client started from scratch, and at one every 3 s
+# mongosh alone kept a fifth of a core busy for as long as the stack was up.
+# `start_interval` needs Docker Engine 25.
+x-check-times: &check-times
+  interval: 30s
+  timeout: 10s
+  retries: 3
+  start_period: 60s
+  start_interval: 1s
+
+# Both Postgres servers. nextest runs 16 tests at a time, and one that races
+# callers opens dozens of connections: more than the default 100 in all.
+x-postgres-command: &postgres-command ["postgres", "-c", "max_connections=300"]
+
+configs:
+  # Run once by Postgres, as the owner, on a new volume. A login costs its client
+  # the password hash's iterations, 4096 by default: 20 ms in a test build, a
+  # quarter of the suite's time. The passwords below are public, so one will do.
+  # Any other password keeps the hash it has.
+  cheap-login:
+    content: |
+      \getenv password POSTGRES_PASSWORD
+      SELECT 'SET scram_iterations = 1', format('ALTER ROLE CURRENT_USER PASSWORD %L', :'password')
+        WHERE :'password' IN ('gateway-dev-only', 'app-dev-only') \gexec
+
 services:
   state-db:
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    command: *postgres-command
+    configs: [{source: cheap-login, target: /docker-entrypoint-initdb.d/cheap-login.sql}]
     environment:
       POSTGRES_USER: ${STATE_DB_USER:-gateway}
       POSTGRES_PASSWORD: ${STATE_DB_PASSWORD:-gateway-dev-only}
@@ -17,13 +45,14 @@ services:
     volumes:
       - state-db-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${STATE_DB_USER:-gateway}"]
-      interval: 3s
-      timeout: 3s
-      retries: 10
+      # Over TCP: while `initdb` runs, a server answers on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\""]
+      <<: *check-times
 
   target-db:
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    command: *postgres-command
+    configs: [{source: cheap-login, target: /docker-entrypoint-initdb.d/cheap-login.sql}]
     environment:
       POSTGRES_USER: ${TARGET_DB_USER:-app}
       POSTGRES_PASSWORD: ${TARGET_DB_PASSWORD:-app-dev-only}
@@ -34,10 +63,8 @@ services:
     volumes:
       - target-db-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${TARGET_DB_USER:-app}"]
-      interval: 3s
-      timeout: 3s
-      retries: 10
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\""]
+      <<: *check-times
 
   # Mysql permissions store for #59. Optional — only opened when
   # `permissions_store.driver = mysql` in YAML. State DB itself stays pg.
@@ -55,9 +82,7 @@ services:
       - permissions-mysql-data:/var/lib/mysql
     healthcheck:
       test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql -h 127.0.0.1 -u \"$$MYSQL_USER\" -D \"$$MYSQL_DATABASE\" -e 'SELECT 1' >/dev/null 2>&1"]
-      interval: 3s
-      timeout: 3s
-      retries: 30
+      <<: *check-times
 
   # Mongo target for #58 integration tests. The root user is what tests
   # connect as — production deployments wire a least-privilege read role
@@ -81,9 +106,7 @@ services:
         - --quiet
         - --eval
         - "db.adminCommand('ping').ok"
-      interval: 3s
-      timeout: 3s
-      retries: 20
+      <<: *check-times
 
   # Redis target (kind: redis). `requirepass` sets the `default` superuser,
   # which the gateway refuses as a role; tests create a least-privilege ACL
@@ -96,16 +119,16 @@ services:
       - "127.0.0.1:${TARGET_REDIS_PORT:-6380}:6379"
     healthcheck:
       test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
+      <<: *check-times
     environment:
       REDIS_PASSWORD: ${TARGET_REDIS_PASSWORD:-redis-dev-only}
 
   # Dragonfly target: Redis-protocol compatible, the same `kind: redis`.
   # The same Redis suite runs against it so a protocol difference fails CI.
   target-dragonfly:
-    image: docker.dragonflydb.io/dragonflydb/dragonfly:v1.39.0@sha256:0fa01a2b929e704c7a9300d23e7f52002ebd39e90996fb8bb63826aed92fa06f
+    # From GHCR: Dependabot cannot read the vendor's own registry, and one image
+    # it cannot read fails its update of the whole file.
+    image: ghcr.io/dragonflydb/dragonfly:v1.39.0@sha256:0fa01a2b929e704c7a9300d23e7f52002ebd39e90996fb8bb63826aed92fa06f
     command: ["dragonfly", "--requirepass=${TARGET_DRAGONFLY_PASSWORD:-dragonfly-dev-only}", "--maxmemory=512mb", "--proactor_threads=2", "--dbfilename="]
     ulimits:
       memlock: -1
@@ -114,9 +137,7 @@ services:
       - "127.0.0.1:${TARGET_DRAGONFLY_PORT:-6381}:6379"
     healthcheck:
       test: ["CMD-SHELL", "redis-cli -a \"$$DF_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
+      <<: *check-times
     environment:
       DF_PASSWORD: ${TARGET_DRAGONFLY_PASSWORD:-dragonfly-dev-only}
 
@@ -173,8 +194,10 @@ services:
           kill -0 "$$yb" 2>/dev/null || exit 1
           sleep 1
         done
-        bin/ysqlsh -h "$$addr" -U yugabyte -d yugabyte -v ON_ERROR_STOP=1 \
-          -v user="$$YB_APP_USER" -v pass="$$YB_APP_PASSWORD" -v db="$$YB_APP_DB" <<'SQL'
+        bin/ysqlsh -h "$$addr" -U yugabyte -d yugabyte -v ON_ERROR_STOP=1 <<'SQL'
+        \getenv user YB_APP_USER
+        \getenv pass YB_APP_PASSWORD
+        \getenv db YB_APP_DB
         SELECT format('CREATE ROLE %I SUPERUSER LOGIN PASSWORD %L', :'user', :'pass')
           WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'user') \gexec
         SELECT format('CREATE DATABASE %I OWNER %I', :'db', :'user')
@@ -188,10 +211,9 @@ services:
     healthcheck:
       # Ready only once YSQL answers as the fixture role in its database.
       test: ["CMD-SHELL", "test -f /tmp/fixtures-ready && PGPASSWORD=\"$$YB_APP_PASSWORD\" bin/ysqlsh -h \"$$(hostname -i | awk '{print $$1}')\" -U \"$$YB_APP_USER\" -d \"$$YB_APP_DB\" -tAc 'SELECT 1' | grep -qx 1"]
-      interval: 3s
-      timeout: 5s
-      retries: 60
-      start_period: 120s
+      <<: *check-times
+      start_period: 300s
+      start_interval: 3s
 
   # A real Kubernetes API server (k3s, one node) for the cluster and minting
   # tools. k3s applies tests/it_k8s/fixtures.yaml at boot. Behind the `k8s`
@@ -212,10 +234,9 @@ services:
     healthcheck:
       # Ready once the fixtures' workload runs, images pulled.
       test: ["CMD-SHELL", "kubectl -n web rollout status deployment/web --timeout=1s && kubectl -n web get pod bare -o jsonpath='{.status.phase}' | grep -qx Running"]
-      interval: 3s
-      timeout: 10s
-      retries: 60
-      start_period: 120s
+      <<: *check-times
+      start_period: 300s
+      start_interval: 3s
 
   # Dev-only OIDC IdP for the SSO path (`bin/run --idp`), at the OIDC_ISSUER
   # .env.example sets. Static user dev@example.com / dev-only-password in group

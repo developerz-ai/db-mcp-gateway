@@ -65,7 +65,7 @@ async fn kill_new_client(side: &mut MultiplexedConnection, before: &BTreeMap<Str
 // Serial: telling the adapter's connection apart by "appeared since
 // `before`" needs no other test opening connections meanwhile (Dragonfly
 // lists no ACL user to filter on).
-#[serial_test::serial(world)]
+#[serial_test::serial(world, redis)]
 async fn a_read_on_a_connection_closed_while_idle_reconnects_once() {
     for flavor in Flavor::ALL {
         let sizing = PoolSizing {

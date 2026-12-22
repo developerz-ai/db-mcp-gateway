@@ -635,7 +635,7 @@ async fn a_lost_hold_fails_its_confirm() {
 
 /// The retention sweep deletes fences idle past the cutoff and keeps the rest.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn the_sweep_deletes_only_idle_fences() {
     let pool = crate::common::env::state_pool().await;
     let suffix = uuid::Uuid::new_v4().simple().to_string();

@@ -176,7 +176,7 @@ async fn able() -> (ClusterStub, AgentGateway, Vec<(&'static str, Value)>) {
 /// The intent row is the record of a change whose completion never comes: no
 /// row, no change.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn without_an_intent_row_nothing_is_sent() {
     let (stub, agent, calls) = able().await;
     let pool = &agent.gw.state_db;
@@ -197,7 +197,7 @@ async fn without_an_intent_row_nothing_is_sent() {
 /// Made, but its outcome could not be recorded: the same code as for a change
 /// refused before it was made, and the rest of the answer tells the two apart.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::serial(world, state)]
 async fn a_change_made_but_not_recorded_says_so() {
     let (stub, agent, calls) = able().await;
     let pool = &agent.gw.state_db;

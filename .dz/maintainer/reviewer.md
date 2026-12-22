@@ -7,7 +7,7 @@
 
 ## Stack
 
-Rust + Cargo. The gate is `bin/check`, run from the repository root: `export PATH="$HOME/.cargo/bin:$PATH" && bin/ci`. A change that does not pass it is not proven, whatever its description says.
+Rust + Cargo. The gate is `bin/check`, run from the repository root: `export PATH="$HOME/.cargo/bin:$PATH" && bin/ci`. A change that does not pass it is not proven, whatever its description says. It is not all of CI: its last lines name the CI jobs it leaves out.
 
 ## Review conventions
 
@@ -27,19 +27,19 @@ Rust + Cargo. The gate is `bin/check`, run from the repository root: `export PAT
 
 ## Gates that matter
 
-- `bin/check` is the gate: `cd` to the repo root, `export PATH="$HOME/.cargo/bin:$PATH"`, then `bin/ci`. The pre-commit hook runs `bin/check`; CI runs the equivalent jobs directly, not `bin/ci` — and its test invocation is wider: `cargo test --all-targets --all-features` where `bin/test` runs `cargo test --all-targets`.
-- `bin/ci` = `bin/lint` + `bin/test` + `cargo audit` (skipped with a `— SKIPPED` notice when `cargo-audit` is absent). `bin/test` boots the dev stack (state DB, target DB, MySQL, Mongo) and runs `cargo test --all-targets`; the target DB is never mocked.
-- `bin/lint` = `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo clippy --release --all-features -- -D warnings`, `bin/check-scrub-features`.
+- `bin/check` is the gate: `cd` to the repo root, `export PATH="$HOME/.cargo/bin:$PATH"`, then `bin/ci`. No git hook runs it: pre-commit checks formatting, scans the staged change with `bin/secret-scan --staged` and shellchecks staged scripts; pre-push runs clippy and `bin/test --unit`. CI runs the equivalent jobs directly, not `bin/ci`, and more: `yugabyte`, `k8s`, `deploy`, `image-check`, `msrv` and most of `scripts` run only there.
+- `bin/ci` = `bin/lint` + `bin/test` + `cargo audit` + the token scan, the doc-anchor and workflow guards and the website build. A job whose tool is absent prints `NOT RUN: <job> - <reason>` and is named in the verdict line; the exit code stays 0. `bin/test` boots the dev stack (state DB, target DB, MySQL, Mongo, Redis, Dragonfly) and runs `cargo nextest run --all-targets --all-features` (`cargo test` with the same flags where nextest is absent), CI's own test invocation; the target DB is never mocked.
+- `bin/lint` = `cargo fmt --all -- --check`, `cargo clippy --profile ci --all-targets --all-features -- -D warnings`, `cargo clippy --profile ci --all-features -- -D warnings -C debug-assertions=off` (the shipping cfg), `bin/check-scrub-features`.
 - CI jobs: every job (incl. `fmt`, `clippy`, `test`, `audit`, `secret-scan`, `yugabyte`, `deploy`) feeds `gate`, and `merge` publishes only behind `gate`; `secret-scan` has no skip. `cargo audit` ignores no advisory — a new ignore is a finding.
 - `secret-scan` runs `bin/secret-scan` over the index (file contents, file names and symlink targets; the same script backs `.githooks/pre-commit --staged`) for every tracked path, none exempt, for `dbmcp_svc_[0-9a-f]{64}`, reports `path:line` or a masked path only, and fails closed when the scan itself errors. A hit is a leaked service token. Only a plain dummy (32 equal digits in a row) passes, and only under `tests/`.
-- The suite is 591 passing tests across 41 binaries. A new MCP tool without an integration test asserting its audit row is incomplete.
+- A new MCP tool without an integration test asserting its audit row is incomplete.
 
 ## Never flag
 
 - Generated and vendored output only: the Docusaurus build output (`website/build/`, `website/.docusaurus/`, `website/node_modules/` — gitignored, never committed) and vendored artefacts such as `website/package-lock.json`. Everything else under `website/` is authored, not generated: `website/docs/initial-idea/` is the canonical spec and `website/docs/usage/` is public API — review both, and review `.github/workflows/pages.yml` like any other workflow.
 - Style a formatter owns: rustfmt (edition 2024, max_width 100, Unix newlines) and clippy's `-D warnings` floor — `bin/lint` decides.
 - `bench-harness` and `test-support` off by default, and `benchmarks/results/` gitignored: a benchmark that does not ship is deliberate.
-- The `cargo audit` `— SKIPPED` notice in `bin/ci`: the tool was missing on that box, not the audit passed.
+- A `NOT RUN: <job>` notice in `bin/ci`'s output: the job's tool was missing on that box. It is neither a failure nor a pass.
 - A dummy service token under `tests/` (32 equal digits in a row, which `bin/secret-scan` lets through there): a placeholder no server ever issued. Any other `dbmcp_svc_` token, in any path, is a LIVE credential: report it. CLAUDE.md's credential non-disclosure rule applies to all paths.
 - The service-account exception to per-call SSO verification (spec 14): deliberate, audited as `service:<name>` — flag a change that drops the audit contract, not the exception.
 - The pinned toolchain in `rust-toolchain.toml` and the SHA-pinned GitHub Actions — deliberate; flag drift between the Dockerfile and the toolchain file, not the pinning itself.
