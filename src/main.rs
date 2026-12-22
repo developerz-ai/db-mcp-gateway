@@ -2,6 +2,9 @@
 //! Every other mode (`--check`, `--healthcheck`, the operator subcommands) is
 //! dispatched to `cli` before any of that starts.
 
+// Only tests need any: they set environment variables and raise signals.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 mod cli;
 mod sentry_scrub;
 mod startup;

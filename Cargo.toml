@@ -24,8 +24,8 @@ path = "src/main.rs"
 [features]
 # Test-only helpers (e.g. `transport::test_router`, which mounts /mcp without
 # bearer auth). Off by default so the auth-bypassing harness never reaches the
-# normal library surface; this crate's integration tests enable it via the self
-# dev-dependency below.
+# normal library surface; the integration tests need it, so test commands pass
+# `--all-features`.
 test-support = []
 # Builds `benchmarks/harness` (see benchmarks/README.md). Off by default so the
 # load generator never enters a release build or the runtime image — it exists
@@ -51,7 +51,6 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] 
 # TLS syslog stream sink (`src/audit/stream/syslog/`): async client side of
 # the rustls stack above, same aws-lc-rs provider.
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
-tower = "0.5"
 futures = "0.3.32"            # Stream combinators for the SSE response
 
 # serialization + config
@@ -69,15 +68,20 @@ clap = { version = "4", features = ["derive", "env"] }
 # db
 # `default-features = false` drops sqlx's default `any` feature: the gateway
 # targets Postgres and MySQL (Mongo is a separate adapter) and no `sqlx::any`
-# API is used. Every feature the default set supplied — `macros`, `migrate`,
-# `json` — is named explicitly below, so `any` is the only thing lost.
-# `macros` and `migrate` are load-bearing: `sqlx::migrate!` and the
-# `#[derive(sqlx::FromRow)]` uses need them, and `sqlx::migrate!` expands to
+# API is used. `migrate` and `json` are named explicitly below.
+#
+# `macros` stays off, and `migrate!` and `derive(FromRow)` come from
+# `sqlx-macros` directly. Through the umbrella, `macros` (or `derive`) also
+# turns on `sqlx-macros?/postgres`, `/mysql` and the TLS backend, which
+# compiles both drivers, tokio, rustls and `rsa` a second time for the build
+# host, only for the `query!` macros nothing here uses. The macros expand to
 # `::sqlx::migrate::…`, so the umbrella's `migrate` feature cannot be dropped.
 #
 # sqlx 0.9 split the combined `runtime-tokio-rustls` feature: the runtime
 # (`runtime-tokio`) and the TLS backend are named separately.
-# `tls-rustls-ring-webpki` is what `runtime-tokio-rustls` selected in 0.8.
+# `tls-rustls-aws-lc-rs` keeps the webpki roots 0.8 used, on the provider the
+# rest of the stack already links; the `ring` variant was the only thing
+# putting `ring` in the shipping graph.
 #
 # `mysql-rsa` is load-bearing on MySQL 8: sqlx 0.9's `mysql` feature no longer
 # pulls `rsa`, and without the opt-in a `caching_sha2_password` full
@@ -106,9 +110,11 @@ clap = { version = "4", features = ["derive", "env"] }
 # The version is pinned exactly, not to a range: the stub satisfies only
 # sqlx's `sqlx-sqlite = "=0.9.1"` requirement, so a `cargo update` that moved
 # sqlx to 0.9.2 would leave the patch unused — the real driver, and
-# `libsqlite3-sys` with it, would return to the lock. Bump sqlx and the stub's
-# version in the same commit.
-sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "json", "postgres", "mysql", "mysql-rsa", "uuid", "chrono", "bigdecimal"] }
+# `libsqlite3-sys` with it, would return to the lock. Bump sqlx, `sqlx-macros` and
+# the stub's version in the same commit.
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "migrate", "json", "postgres", "mysql", "mysql-rsa", "uuid", "chrono", "bigdecimal"] }
+# Pinned with sqlx: the macros expand to paths of exactly this sqlx release.
+sqlx-macros = { version = "=0.9.1", features = ["derive", "migrate"] }
 sqlparser = { version = "0.64", features = ["visitor"] }
 # The SQL guard's parser stack (`src/exec/sql_guard/bounds.rs`). Already in the
 # graph through sqlparser.
@@ -198,14 +204,15 @@ tokio-util = { version = "0.7.18", features = ["rt"] }
 arc-swap = "1.9.4"
 
 [dev-dependencies]
-# Self dev-dependency: enables `test-support` for this crate's own integration
-# tests (feature unification) without exposing it to downstream consumers.
-db-mcp-gateway = { path = ".", features = ["test-support"] }
+# No self dev-dependency for `test-support`: it made the unit-test build wait
+# for the whole library build. Every bin/ and CI command passes
+# `--all-features`; by hand, add `--features test-support`.
 proptest = "1"
 serial_test = "3"            # Serialize real-DB tests that share one global table (cap, GC)
 tempfile = "3"
 toml = "1"
-rcgen = "0.14"                # Self-signed certs for the TLS+SIGHUP integration test
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }  # Self-signed certs for the TLS+SIGHUP integration test
+tower = { version = "0.5", features = ["util"] }  # `ServiceExt::oneshot` on a router
 libc = "0.2"                  # `raise(SIGHUP)` from the integration test (in-process signal)
 
 # CLAUDE.md §Conventions "No panics": a panic in a hot path crashes every
@@ -233,6 +240,12 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 opt-level = 1
 debug = false
+
+# Optimising mongodb took 7% of a cold build's compile CPU, for code the tests
+# only drive over a socket. Not sqlparser, the other expensive one: unoptimised,
+# its frames overflow the stack `src/exec/sql_guard/bounds.rs` sizes.
+[profile.dev.package.mongodb]
+opt-level = 0
 
 # CI builds once per job and never rebuilds incrementally, so incremental state
 # is wasted disk and cache upload; without DWARF the ~40 test binaries link

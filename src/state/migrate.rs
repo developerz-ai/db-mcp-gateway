@@ -13,7 +13,7 @@ use sqlx::{MySqlPool, PgPool};
 const NEWEST_APPLIED_SQL: &str = "SELECT max(version) FROM _sqlx_migrations";
 
 pub(super) async fn state_db(pool: &PgPool) -> Result<(), MigrateError> {
-    let mut migrator = sqlx::migrate!("./migrations");
+    let mut migrator = sqlx_macros::migrate!("./migrations");
     migrator.set_ignore_missing(true);
     migrator.run(pool).await?;
     let newest_applied = sqlx::query_scalar(NEWEST_APPLIED_SQL)
@@ -25,7 +25,7 @@ pub(super) async fn state_db(pool: &PgPool) -> Result<(), MigrateError> {
 }
 
 pub(super) async fn permissions_mysql(pool: &MySqlPool) -> Result<(), MigrateError> {
-    let mut migrator = sqlx::migrate!("./migrations-mysql");
+    let mut migrator = sqlx_macros::migrate!("./migrations-mysql");
     migrator.set_ignore_missing(true);
     migrator.run(pool).await?;
     let newest_applied = sqlx::query_scalar(NEWEST_APPLIED_SQL)

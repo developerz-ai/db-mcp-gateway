@@ -132,7 +132,7 @@ pub async fn insert_consent(
 
 /// A taken consent. `groups` and `bridge` decode through `Json`, so a
 /// malformed column is a `sqlx::Error`, never a silently empty value.
-#[derive(sqlx::FromRow)]
+#[derive(sqlx_macros::FromRow)]
 pub struct ConsentRow {
     pub csrf_hash: Vec<u8>,
     pub user_sub: String,
