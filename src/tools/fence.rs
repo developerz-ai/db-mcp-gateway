@@ -174,11 +174,16 @@ pub(super) async fn confirm(
         return Ok(());
     };
     let proof = async {
-        let grants = load_grants(ctx).await?;
-        let proven = hold.confirm().await;
-        proven.map_err(|err| Box::new(refused(ctx, &err)))?;
-        // After both waits: a grant can run out during either.
-        still_granted(ctx, target, Action::QueryRead, &grants)
+        loop {
+            let proven = hold.confirm().await;
+            proven.map_err(|err| Box::new(refused(ctx, &err)))?;
+            let at = Instant::now();
+            // Last: it can end in that wait. Read slowly, it ages the proof.
+            still_granted(ctx, target, Action::QueryRead, &load_grants(ctx).await?)?;
+            if at.elapsed() < Duration::from_secs(1) {
+                return Ok(());
+            }
+        }
     };
     proof
         .await
@@ -210,9 +215,8 @@ fn still_granted(
 
 /// Release a hold once the target call is over. The write's outcome stands
 /// either way: a failed commit only ends the lock early, and the epoch was
-/// already committed by the advance before the send. So the call does not wait
-/// for it: a session gone silent takes seconds, and the completion row of a
-/// write that is in the target must not be late for it.
+/// committed before the send. So the call does not wait for it, and the
+/// completion row of a write in the target is not late for a silent session.
 pub(super) fn release(ctx: ToolCtx<'_>, hold: FenceTurn) {
     let request_id = ctx.request.request_id;
     ctx.detached.spawn(async move {

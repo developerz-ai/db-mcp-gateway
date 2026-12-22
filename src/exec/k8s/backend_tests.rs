@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 use super::*;
 use crate::exec::answer_memory::{AnswerBudget, Full};
 
-const REFUSALS: [(&str, QueryFault); 17] = [
+const REFUSALS: [(&str, QueryFault); 18] = [
     (
         "parse error at line 1, col 17: syntax error: unexpected $end, expecting } or ,",
         QueryFault::Syntax(Some((1, 17))),
@@ -61,6 +61,11 @@ const REFUSALS: [(&str, QueryFault); 17] = [
     (
         r#"{"errorType":"execution","error":"found duplicate series for the match group {job=\"s3cr3t\"}"}"#,
         QueryFault::Unknown,
+    ),
+    // Cut off after what was read of it.
+    (
+        r#"{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": 1:4: parse error: unexpected s3cr3"#,
+        QueryFault::Syntax(Some((1, 4))),
     ),
     // What a label says is no reason, nor is a place in it one in the query.
     (

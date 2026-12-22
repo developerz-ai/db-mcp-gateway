@@ -173,10 +173,13 @@ fn endpoint(base: &Url, path: &str) -> Url {
 /// What each says, in Loki 3 and Prometheus 2 and 3. A regular expression and
 /// an empty selector are parse errors too, so they come first. Read up to its
 /// first brace only: there it starts to quote a series, whose labels can hold
-/// any of these phrases.
+/// any of these phrases. Prometheus' JSON is searched as text, since a long one
+/// comes without its end.
 fn fault_of(refusal: &str) -> QueryFault {
-    let said: Value = serde_json::from_str(refusal).unwrap_or_default();
-    let refusal = said["error"].as_str().unwrap_or(refusal);
+    let refusal = match refusal.split_once(r#""error":""#) {
+        Some((before, said)) if before.starts_with('{') => said,
+        _ => refusal,
+    };
     let refusal = refusal.split('{').next().unwrap_or_default();
     let says = |phrases: &[&str]| phrases.iter().any(|phrase| refusal.contains(phrase));
     if says(&["error parsing regexp"]) {

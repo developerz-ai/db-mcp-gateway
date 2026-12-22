@@ -224,18 +224,15 @@ async fn compute_outcome(
         request_id: ctx.request.request_id,
     };
     let list = list_schemas(target.server.kind, args);
-    // Known only once the tables are read, so the intent row cannot say it:
-    // the completion row does.
-    let listing = || {
-        read.name(format!(
-            "{} [schemas listed]",
-            header.sql.unwrap_or_default()
-        ));
-    };
-    let catalog = match catalog::read(adapter.as_ref(), query, list, listing).await {
+    let catalog = match catalog::read(adapter.as_ref(), query, list).await {
         Ok(catalog) => catalog,
         Err(err) => return outcome_from_exec_error(err, started, &ERROR_MESSAGES),
     };
+    if catalog.schemas.is_some() {
+        // Not known before, so the intent row does not say it.
+        let scope = header.sql.unwrap_or_default();
+        read.name(format!("{scope} [schemas listed]"));
+    }
     let missed = catalog.result.rows.is_empty();
     let rendered = if mongo {
         let unsampled = args.detail == Detail::Full && sampling.is_none();

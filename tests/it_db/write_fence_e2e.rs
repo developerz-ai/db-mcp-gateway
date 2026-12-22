@@ -748,20 +748,32 @@ async fn a_grant_changed_while_the_call_waits_stops_it() {
     }
 }
 
-/// The grant runs out while the hold is asked for its last sign of life.
+/// The grant runs out, or is revoked, while the hold is asked for its last sign
+/// of life.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_grant_that_ends_during_the_last_check_stops_the_write() {
+    for revoked in [false, true] {
+        ends_during_the_last_check(revoked).await;
+    }
+}
+
+async fn ends_during_the_last_check(revoked: bool) {
     let proxy = StallProxy::start().await;
     let (fx, repo, grant, cache) = writer_by_store_grant(&proxy).await;
     let ends = chrono::Utc::now() + Duration::from_secs(3);
-    change_grant(&fx, &cache, (grant, "expires_at", ends.to_rfc3339())).await;
+    if !revoked {
+        change_grant(&fx, &cache, (grant, "expires_at", ends.to_rfc3339())).await;
+    }
     proxy.when_sent("SELECT 1\0", Fault::GoSilent);
     let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
     let fence = json!({ "key": fx.key, "epoch": 1 });
     let write = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
     eventually("the hold is checked", || async { proxy.fault_met() }).await;
-    while chrono::Utc::now() <= ends {
+    if revoked {
+        revoke_grant(&fx, &repo, grant, &cache).await;
+    }
+    while !revoked && chrono::Utc::now() <= ends {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     proxy.resume();

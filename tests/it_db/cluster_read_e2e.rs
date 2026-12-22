@@ -841,6 +841,13 @@ async fn more_log_than_is_read_answers_its_newest_lines() {
         .collect();
     assert_eq!(asked, ["5000", "1250", "312"]);
 
+    let sent = stub.seen().len();
+    let commented = "# the long ones\n({a=\"long\"})";
+    let args = json!({ "server": "k", "query": commented, "limit": 5000 });
+    let (code, body) = agent.call(None, "logs_query", args).await;
+    assert_eq!(code, "ok", "{}", body["message"]);
+    assert_eq!(stub.seen().len(), sent + 3);
+
     // A metric query has no lines to ask fewer of: once is enough.
     for query in [
         "rate({a=\"long\"}[1m])",
