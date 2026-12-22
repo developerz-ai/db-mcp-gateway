@@ -755,21 +755,34 @@ async fn a_grant_changed_while_the_call_waits_stops_it() {
     }
 }
 
-/// The grant runs out, or is revoked, while the hold is asked for its last sign
-/// of life; the latter also where grants are never cached.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    RunsOut,
+    Revoked,
+    /// In a store whose changes nothing announces: only the cache's TTL ends it.
+    RevokedInSilence,
+}
+
+/// The grant ends while the hold is asked for its last sign of life; also
+/// where grants are never cached.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_grant_that_ends_during_the_last_check_stops_the_write() {
-    for (revoked, ttl) in [(false, 600), (true, 600), (true, 0)] {
-        ends_during_the_last_check(revoked, Duration::from_secs(ttl)).await;
+    for (end, ttl) in [
+        (End::RunsOut, 600),
+        (End::Revoked, 600),
+        (End::Revoked, 0),
+        (End::RevokedInSilence, 2),
+    ] {
+        ends_during_the_last_check(end, Duration::from_secs(ttl)).await;
     }
 }
 
-async fn ends_during_the_last_check(revoked: bool, ttl: Duration) {
+async fn ends_during_the_last_check(end: End, ttl: Duration) {
     let proxy = StallProxy::start().await;
     let (fx, repo, grant, cache) = writer_with_grants_cached_for(&proxy, ttl).await;
     let ends = chrono::Utc::now() + Duration::from_secs(3);
-    if !revoked {
+    if end == End::RunsOut {
         change_grant(&fx, &cache, (grant, "expires_at", ends.to_rfc3339())).await;
     }
     proxy.when_sent("SELECT 1\0", Fault::GoSilent);
@@ -777,11 +790,17 @@ async fn ends_during_the_last_check(revoked: bool, ttl: Duration) {
     let fence = json!({ "key": fx.key, "epoch": 1 });
     let write = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
     eventually("the hold is checked", || async { proxy.fault_met() }).await;
-    if revoked {
-        revoke_grant(&fx, &repo, grant, &cache).await;
-    }
-    while !revoked && chrono::Utc::now() <= ends {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    match end {
+        End::RunsOut => {
+            while chrono::Utc::now() <= ends {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        End::Revoked => revoke_grant(&fx, &repo, grant, &cache).await,
+        End::RevokedInSilence => {
+            assert!(repo.revoke_grant(grant).await.unwrap());
+            tokio::time::sleep(ttl).await;
+        }
     }
     proxy.resume();
 

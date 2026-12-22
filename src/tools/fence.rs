@@ -173,13 +173,15 @@ pub(super) async fn confirm(
     };
     let unsent = |refused: Box<Outcome>| Box::new(not_applied(*refused));
     loop {
-        let changes = ctx.permissions_cache.changes();
+        let (changes, asked) = (ctx.permissions_cache.changes(), Instant::now());
         let grants = load_grants(ctx).await.map_err(unsent)?;
         let proven = hold.confirm().await;
         proven.map_err(|err| unsent(Box::new(refused(ctx, &err))))?;
         // That was the last wait before the send. If a grant was changed since
-        // these were read, they are read again, and the hold proven again.
-        if ctx.permissions_cache.changes() == changes {
+        // these were read, or they could by now be out of date unannounced,
+        // they are read again, and the hold, until its `send_by`, proven again.
+        let unchanged = ctx.permissions_cache.changes() == changes;
+        if unchanged && asked.elapsed() < Duration::from_secs(1) {
             return still_granted(ctx, target, Action::QueryRead, &grants).map_err(unsent);
         }
     }
