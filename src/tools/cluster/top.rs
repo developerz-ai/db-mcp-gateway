@@ -10,7 +10,7 @@ use crate::exec::k8s::resource::object_path;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
-use crate::tools::audit_dispatch::reject_arguments;
+use crate::tools::audit_dispatch::{Reply, reject_arguments};
 
 use super::args;
 use super::call::{Answer, Call, audited, fit, header};
@@ -24,6 +24,9 @@ pub(super) const METRICS_API: &str = "metrics.k8s.io/v1beta1";
 const TOO_MANY: &str = "the metrics API answers every object at once, whatever `limit`, and this is \
                         more than the gateway reads; pass one `namespace`, or ask metrics_query \
                         where the server has it";
+const NO_METRICS_API: &str = "this cluster serves no metrics API, which k8s_top reads";
+const HINT_NO_METRICS_API: &str = "k8s_top answers here once the cluster's operator installs one, \
+                                   e.g. metrics-server; do not retry";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,19 +66,17 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
 }
 
 async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
-    let whole = match args.resource {
-        What::Pods => &EVERY_NAMESPACE,
-        What::Nodes => &NO_NAMESPACE,
+    let (namespace, whole) = match args.resource {
+        What::Pods => (args.namespace.as_deref(), &EVERY_NAMESPACE),
+        // A grant on the namespace they are asked with does not reach them.
+        What::Nodes => (None, &NO_NAMESPACE),
     };
-    let cluster = call.read(&args.server, args.namespace.as_deref(), whole)?;
+    let cluster = call.read(&args.server, namespace, whole)?;
     call.check_namespace(args.namespace.as_deref())?;
     let (plural, kind) = match args.resource {
         What::Pods => ("pods", "PodMetrics"),
         What::Nodes if args.namespace.is_some() => {
-            return Err(call.invalid(
-                "nodes belong to no namespace; drop `namespace`, which then needs a cluster_wide \
-                 grant",
-            ));
+            return Err(call.invalid("nodes belong to no namespace; drop `namespace`"));
         }
         What::Nodes => ("nodes", "NodeMetrics"),
     };
@@ -94,13 +95,41 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         .await
         .map_err(|err| match err {
             ClusterError::TooLarge => call.invalid(TOO_MANY),
+            // A list is never missing: the API that serves it is.
+            ClusterError::NotFound => {
+                let mut refused = call.failed(err);
+                refused.error_message = Some(NO_METRICS_API.into());
+                refused.reply = Reply::Hinted(HINT_NO_METRICS_API);
+                refused
+            }
             err => call.failed(err),
         })?;
     let mut usage = listed.items;
-    let truncated = fit(&mut usage) || listed.more;
+    let too_large = fit(&mut usage);
+    let truncated = too_large || listed.more;
     let rows = usage.len();
-    let payload = json!({ "usage": usage, "truncated": truncated });
+    let mut payload = json!({ "usage": usage, "truncated": truncated });
+    if truncated {
+        let most = cluster.constraints.row_limit.unwrap_or(MAX_ITEMS);
+        let room = Some(most.min(MAX_ITEMS)).filter(|most| !too_large && limit < *most);
+        let every = args.resource == What::Pods && args.namespace.is_none();
+        payload["hint"] = the_rest(room, every).into();
+    }
     Ok(call.ok(&payload, Some(rows), Some(truncated)))
+}
+
+/// How to see what was left out. `room`: the `limit` that would show more;
+/// `every`: the pods are those of all namespaces.
+fn the_rest(room: Option<u32>, every: bool) -> String {
+    let raise = room.map(|most| format!("raise `limit`, up to {most}"));
+    match (raise, every) {
+        (Some(raise), true) => format!("{raise}, or call once for each `namespace`"),
+        (Some(raise), false) => raise,
+        (None, true) => "call once for each `namespace`".to_owned(),
+        (None, false) => {
+            "this is the most k8s_top shows; no other call of it shows the rest".into()
+        }
+    }
 }
 
 fn brief(item: &Value) -> Value {

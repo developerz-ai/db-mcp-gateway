@@ -10,8 +10,9 @@
 //! groups) and `assumed` (from the body) are simulations, which a session
 //! holding other claims can contradict.
 //!
-//! A stored grant evaluation cannot read denies every call of its user, so
-//! it is listed under `unusable` and the decision is `deny`.
+//! A stored grant evaluation cannot read denies every call of its user that
+//! reads the store, so it is listed under `unusable` and the decision is `deny`,
+//! except for the cluster actions, which YAML alone grants.
 //! Read-only; audited as `admin.explain`.
 
 use axum::Json;
@@ -87,12 +88,12 @@ pub async fn explain(
         // ones), so a group question sees group grants only.
         Subject::Group(group) => (identity("", vec![group.clone()]), Vec::new(), "group"),
     };
-    let (usable, unusable) = usable_grants(db_rows);
+    let now = Utc::now();
+    let (usable, unusable) = usable_grants(db_rows, now);
     let (db_ids, db_grants): (Vec<_>, Vec<_>) =
         usable.into_iter().map(|(id, _, grant)| (id, grant)).unzip();
 
     let config = state.config.load();
-    let now = Utc::now();
     let target = (server.as_str(), database.as_str());
     let matches: Vec<_> = authz::matching_grants(
         &identity,
@@ -103,7 +104,9 @@ pub async fn explain(
         now,
     )
     .collect();
-    let decision = if unusable.is_empty() {
+    // A call of an action no store holds loads no stored grant, so none that
+    // cannot be read stops it.
+    let decision = if unusable.is_empty() || body.action.is_named_only() {
         authz::decide(matches.iter().copied())
     } else {
         Decision::Deny

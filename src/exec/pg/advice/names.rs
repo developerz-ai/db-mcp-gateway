@@ -1,6 +1,6 @@
 //! Names as an answer gives them: spelled as SQL would, few, each once.
 
-const MAX_NEAR_MISSES: usize = 5;
+pub(super) const MAX_NEAR_MISSES: usize = 5;
 /// Names listed when they are all the answer there is.
 pub(super) const MAX_LISTED: usize = 40;
 
@@ -16,11 +16,22 @@ pub(super) fn nearest<K: Ord>(mut near: Vec<(K, String)>) -> Vec<String> {
     names
 }
 
-pub(super) fn list<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String {
-    let more = names.len().saturating_sub(MAX_LISTED);
-    let mut listed = names.take(MAX_LISTED).collect::<Vec<_>>().join(", ");
-    if more > 0 {
-        listed.push_str(&format!(" and {more} more"));
+/// Bytes all the lists of an answer have together.
+const ROOM: usize = 1_600;
+
+/// `names`, as many as one of `lists` has room for. It says when there are
+/// more: a list that looks complete tells the caller what is not in it is
+/// wrong.
+pub(super) fn list<'a>(names: impl IntoIterator<Item = &'a str>, lists: usize) -> String {
+    let room = ROOM / lists.max(1);
+    let mut listed = String::new();
+    for (at, name) in names.into_iter().enumerate() {
+        if at == MAX_LISTED || listed.len() + name.len() > room {
+            listed.push_str(" and more");
+            break;
+        }
+        listed.push_str(if at == 0 { "" } else { ", " });
+        listed.push_str(name);
     }
     listed
 }
@@ -52,9 +63,18 @@ mod tests {
     }
 
     #[test]
-    fn a_long_list_says_how_much_is_left_out() {
-        let names: Vec<String> = (0..MAX_LISTED + 2).map(|at| at.to_string()).collect();
-        let listed = list(names.iter().map(String::as_str));
-        assert!(listed.starts_with("0, 1, ") && listed.ends_with(" 39 and 2 more"));
+    fn a_long_list_says_that_there_is_more() {
+        let names: Vec<String> = (0..=MAX_LISTED).map(|at| at.to_string()).collect();
+        let names = |many: usize| names.iter().take(many).map(String::as_str);
+        assert!(list(names(MAX_LISTED), 1).ends_with(", 38, 39"));
+        assert!(list(names(MAX_LISTED + 1), 1).ends_with(", 38, 39 and more"));
+        // Never in a name, whatever stands in it.
+        let long = ["'customer, of old'"; MAX_LISTED];
+        let listed = list(long, 4);
+        assert!(listed.len() <= ROOM / 4 + " and more".len(), "{listed}");
+        assert!(
+            listed.ends_with(", 'customer, of old' and more"),
+            "{listed}"
+        );
     }
 }

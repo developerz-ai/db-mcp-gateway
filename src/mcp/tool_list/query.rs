@@ -145,7 +145,7 @@ pub(super) fn run_query() -> Tool {
              describe_schema, never from memory. Returns columns, rows, truncated, row_limit, \
              elapsed_ms and, for a write, rows_affected. Rows: default {}, `limit` \
              up to {}, a grant may lower both; a result stops at {}. When `truncated`, \
-             `truncated_by` says which cap hit and `hint` how to page for the rest. \
+             `truncated_by` says which cap hit and `hint` what to do next. \
              Statement timeout {} (a grant may lower it). \
              Read-only unless a query_write grant allows one INSERT/UPDATE/DELETE \
              on Postgres; `dry_run: true` runs that write and rolls it back (triggers \

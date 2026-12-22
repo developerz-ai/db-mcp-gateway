@@ -55,20 +55,20 @@ impl MongoAdapter {
         // Two steps, so that the empty read of a collection that does exist —
         // by far the common one — costs one lookup by name.
         let named = json!({ "name": &collection });
-        match self.names(named, query, deadline).await {
-            Some(found) if found.is_empty() => {}
+        match self.list(named, query, deadline).await {
+            Some(listed) if found_nothing(&listed) => {}
             Some(_) | None => return result,
         }
         // From here on it is known to be missing; what it may have meant is
         // only a help.
-        let names = self.names(json!({}), query, deadline).await;
+        let listed = self.list(json!({}), query, deadline).await;
+        let names = listed
+            .iter()
+            .flat_map(|listed| &listed.rows)
+            .filter_map(|row| row.first()?.get("name")?.as_str());
         let near = closest(
             &collection,
-            names
-                .iter()
-                .flatten()
-                .map(String::as_str)
-                .filter(|name| !is_system_collection(name)),
+            names.filter(|name| !is_system_collection(name)),
         );
         Err(ExecError::Rejected(match result {
             Err(ExecError::Rejected(refused))
@@ -80,14 +80,14 @@ impl MongoAdapter {
         }))
     }
 
-    /// The names of the collections `filter` matches; `None` when `deadline`
-    /// passes first or the server refuses to say.
-    async fn names(
+    /// The collections `filter` matches; `None` when `deadline` passes first or
+    /// the server refuses to say.
+    async fn list(
         &self,
         filter: Value,
         query: &ExecQuery<'_>,
         deadline: Instant,
-    ) -> Option<Vec<String>> {
+    ) -> Option<ExecResult> {
         let left = deadline.saturating_duration_since(Instant::now());
         let sql = list_command(filter).to_string();
         let listing = ExecQuery {
@@ -96,14 +96,13 @@ impl MongoAdapter {
             row_limit: MAX_NAMES,
             ..*query
         };
-        let Ok(Ok(listed)) = tokio::time::timeout(left, self.run(&listing, raw_to_json)).await
-        else {
-            tracing::debug!(request_id = %query.request_id, "collection lookup gave up");
-            return None;
-        };
-        let names = listed.rows.iter();
-        let names = names.filter_map(|row| row.first()?.get("name")?.as_str());
-        Some(names.map(str::to_owned).collect())
+        match tokio::time::timeout(left, self.run(&listing, raw_to_json)).await {
+            Ok(Ok(listed)) => Some(listed),
+            Ok(Err(_)) | Err(_) => {
+                tracing::debug!(request_id = %query.request_id, "collection lookup gave up");
+                None
+            }
+        }
     }
 }
 

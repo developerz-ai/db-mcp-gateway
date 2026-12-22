@@ -1,6 +1,7 @@
 //! `run_query` unit tests: the indeterminate-write note and the Redis,
 //! Mongo and SQL gates at the tool edge.
 
+use super::result::note_indeterminate_write;
 use super::*;
 use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
 use crate::exec::ExecResult;
@@ -63,7 +64,15 @@ async fn a_dry_run_without_memory_is_not_told_that_it_ran() {
         };
         let id = Value::from(1);
         third
-            .scope(async move { result_outcome(id, result, shaping, dry_run) })
+            .scope(async move {
+                let sent = Sent {
+                    access: Access::ReadWrite,
+                    dry_run,
+                    timeout_ms: None,
+                    started: Instant::now(),
+                };
+                ended(id, Ok(result), shaping, sent)
+            })
             .await
     };
     let rolled_back = answer(true).await;

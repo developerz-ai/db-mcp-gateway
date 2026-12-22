@@ -7,6 +7,7 @@ use reqwest::StatusCode;
 use serde_json::json;
 
 use crate::admin_o10_support::O10;
+use crate::common::env::state_pool;
 
 #[tokio::test]
 #[serial_test::parallel(world)]
@@ -114,6 +115,63 @@ async fn expired_db_grant_is_denied_listed_expired_and_explained() {
     assert!(list[0]["expires_at"].is_string());
     assert_eq!(h.admin_reads("admin.explain").await, 1);
     h.cleanup().await;
+}
+
+/// What a stored grant nobody can read stops is what a real call would be
+/// stopped at: the ones that read the store, until it expires.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_unreadable_grant_denies_what_reads_the_store_until_it_expires() {
+    // The cluster is never called: any file stands in for its token.
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let yaml = format!(
+        "servers:
+  - {{ name: prod, kind: postgres, host: db.invalid, databases: [{{ name: app, role: ro, password: x }}] }}
+  - name: k
+    kind: kubernetes
+    host: k8s.invalid
+    kubernetes: {{ ca_file: {file}, token_file: {file} }}
+permissions:
+  - group: o10-ops
+    grants:
+      - {{ server: prod, database: app, action: query_read }}
+      - {{ server: k, action: cluster_read, scope: {{ namespaces: [web] }} }}
+"
+    );
+    let mut h = O10::spawn_config(state_pool().await, &yaml).await;
+    let (user_id, sub) = h.user("o10-unreadable", &["o10-ops"]).await;
+    let grant = h
+        .wildcard_grant(user_id, json!({ "row_limit": "many" }))
+        .await;
+    let ask = async |server: &str, database: &str, action: &str| {
+        let question =
+            json!({ "user": sub, "server": server, "database": database, "action": action });
+        let (status, answer) = h.post("/admin/v1/explain", &question).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    };
+    let lives = [
+        ask("prod", "app", "query_read").await,
+        ask("k", "web", "cluster_read").await,
+        ask("k", "web", "cluster_act").await,
+    ];
+    sqlx::query("UPDATE permissions_grants SET expires_at = now() WHERE id = $1")
+        .bind(grant.id)
+        .execute(&h.pool)
+        .await
+        .expect("expire");
+    let expired = ask("prod", "app", "query_read").await;
+    let reads = h.admin_reads("admin.explain").await;
+    h.cleanup().await;
+
+    let decisions = lives.each_ref().map(|answer| &answer["decision"]);
+    assert_eq!(decisions, ["deny", "allow", "deny"], "{lives:?}");
+    for answer in &lives {
+        assert_eq!(answer["unusable"][0]["grant_id"], json!(grant.id));
+    }
+    assert_eq!(expired["decision"], "allow", "{expired}");
+    assert_eq!(expired["unusable"], json!([]), "{expired}");
+    assert_eq!(reads, 4);
 }
 
 #[tokio::test]

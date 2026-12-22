@@ -10,7 +10,9 @@ use crate::common::redis_target::{
     unique_key,
 };
 use db_mcp_gateway::config::{Database, Password};
-use db_mcp_gateway::exec::{ExecError, ExecResult, PoolSizing, RedisAdapter, RejectionKind};
+use db_mcp_gateway::exec::{
+    ExecError, ExecResult, MAX_RESULT_BYTES, PoolSizing, RedisAdapter, RejectionKind,
+};
 use redis::aio::MultiplexedConnection;
 use serde_json::json;
 
@@ -761,6 +763,132 @@ async fn a_command_is_authorized_under_its_own_name() {
             if !matches!(&denied, Err(ExecError::Rejected(no)) if no.kind() == RejectionKind::PermissionDenied)
             {
                 wrong.push(format!("{sql} without {name}: {denied:?}"));
+            }
+        }
+        delete_keys(&mut side, &keys.each_ref().map(String::as_str)).await;
+
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", flavor.name());
+    }
+}
+
+/// A value no answer can hold is found out by its length, before the server has
+/// said whether the caller may read it. So the answer is an error whoever
+/// asks, and tells what the length command did; a user that may not run that
+/// one is told nothing.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_value_too_large_for_an_answer_is_refused_whoever_asks() {
+    const SIZE: usize = MAX_RESULT_BYTES + 1;
+    for flavor in Flavor::ALL {
+        let mut side = admin(flavor).await;
+        let (string, hash) = (&unique_key("huge"), &unique_key("hugeh"));
+        let last = MAX_RESULT_BYTES.to_string();
+        admin_cmd(&mut side, &["SETRANGE", string, &last, "x"]).await;
+        admin_cmd(&mut side, &["HSET", hash, "f", &"x".repeat(SIZE)]).await;
+
+        let reads = "get getrange substr mget hget hmget".split(' ');
+        let (mut no_reads, mut no_lengths) = (vec!["+@read".to_owned()], vec!["+@read".to_owned()]);
+        no_reads.extend(reads.map(|command| format!("-{command}")));
+        no_lengths.extend(["-strlen", "-hstrlen"].map(str::to_owned));
+        let mut roles = Vec::new();
+        for rules in [&["+@read".to_owned()][..], &no_reads, &no_lengths] {
+            let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+            roles.push(adapter_allowed(&mut side, flavor, &rules).await);
+        }
+
+        let mut results = Vec::new();
+        for argv in [
+            &["GET", string][..],
+            &["GETRANGE", string, "0", "-1"],
+            &["SUBSTR", string, "0", "-1"],
+            &["HGET", hash, "f"],
+            &["MGET", string],
+            &["HMGET", hash, "f"],
+        ] {
+            let sql = json!(argv).to_string();
+            for (role, (a, _)) in roles.iter().enumerate() {
+                results.push((argv[0], role, run(a, &sql, 10).await));
+            }
+        }
+        delete_keys(&mut side, &[string, hash]).await;
+        for (_, user) in &roles {
+            admin_cmd(&mut side, &["ACL", "DELUSER", user]).await;
+        }
+
+        for (command, role, result) in results {
+            let what = format!("{}: {command} as role {role}", flavor.name());
+            match (role, result) {
+                (0 | 1, Err(ExecError::Forbidden(why))) => {
+                    assert!(why.contains(&SIZE.to_string()), "{what}: {why}");
+                    assert!(why.contains(command), "{what}: {why}");
+                }
+                (2, Err(ExecError::Rejected(no))) => {
+                    assert_eq!(no.kind(), RejectionKind::PermissionDenied, "{what}");
+                    assert!(!format!("{no:?}").contains(&SIZE.to_string()), "{what}");
+                }
+                (_, other) => panic!("{what}: {:?}", other.map(|answer| answer.truncated)),
+            }
+        }
+    }
+}
+
+/// The table of config-reference's `+@read` row: a read whose reply a rewrite
+/// cannot bound needs the command that tells its size as well, and nothing
+/// else. Without it nothing is read.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_read_needs_the_command_that_tells_its_size() {
+    for flavor in Flavor::ALL {
+        let mut side = admin(flavor).await;
+        let keys = ["string", "hash", "list", "set", "zset"].map(unique_key);
+        let [string, hash, list, set, zset] = keys.each_ref().map(String::as_str);
+        for seed in [
+            &["SET", string, "ab"][..],
+            &["HSET", hash, "f", "a"],
+            &["RPUSH", list, "a", "b"],
+            &["SADD", set, "a"],
+            &["ZADD", zset, "1", "a", "2", "b"],
+        ] {
+            admin_cmd(&mut side, seed).await;
+        }
+
+        let mut wrong = Vec::new();
+        for (argv, sizes) in [
+            (&["GET", string][..], &["+strlen"][..]),
+            (&["GETRANGE", string, "0", "-1"], &["+strlen"]),
+            (&["SUBSTR", string, "0", "-1"], &["+strlen"]),
+            (&["MGET", string], &["+strlen"]),
+            (&["HGET", hash, "f"], &["+hstrlen"]),
+            (&["HMGET", hash, "f"], &["+hstrlen"]),
+            (&["LRANGE", list, "0", "-2"], &["+llen"]),
+            (&["ZRANGE", zset, "0", "-2"], &["+zcard"]),
+            (&["ZREVRANGE", zset, "0", "-2"], &["+zcard"]),
+            (&["SUNION", set], &["+scard", "+memory"]),
+            (&["SINTER", set], &["+scard", "+memory"]),
+            (&["SDIFF", set], &["+scard", "+memory"]),
+        ] {
+            let sql = json!(argv).to_string();
+            let own = format!("+{}", argv[0].to_lowercase());
+            for allowed in 0..=sizes.len() {
+                let rules = [&[own.as_str()], &sizes[..allowed]].concat();
+                let (a, user) = adapter_allowed(&mut side, flavor, &rules).await;
+                let answer = run(&a, &sql, 10).await;
+                admin_cmd(&mut side, &["ACL", "DELUSER", &user]).await;
+                let as_expected = match &answer {
+                    Ok(answer) => allowed == sizes.len() && !answer.rows.is_empty(),
+                    // Sizes told and the memory not: an agent is told what to
+                    // read instead.
+                    Err(ExecError::Forbidden(why)) => {
+                        allowed == 1 && sizes.len() == 2 && why.contains("SSCAN")
+                    }
+                    Err(ExecError::Rejected(no)) => {
+                        allowed == 0 && no.kind() == RejectionKind::PermissionDenied
+                    }
+                    Err(_) => false,
+                };
+                if !as_expected {
+                    wrong.push(format!("{sql} with {rules:?}: {answer:?}"));
+                }
             }
         }
         delete_keys(&mut side, &keys.each_ref().map(String::as_str)).await;

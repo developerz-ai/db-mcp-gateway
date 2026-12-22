@@ -100,6 +100,15 @@ async fn a_namespaced_read_grant_cannot_look_outside_its_namespace() {
         ),
         ("k8s_get", json!({ "resource": "pods" })),
         ("k8s_get", json!({ "resource": "nodes" })),
+        // The grant is on the namespace, which nodes are not in.
+        (
+            "k8s_get",
+            json!({ "resource": "nodes", "name": "n1", "namespace": "web" }),
+        ),
+        (
+            "k8s_top",
+            json!({ "resource": "nodes", "namespace": "web" }),
+        ),
         (
             "k8s_get",
             json!({ "resource": "namespaces", "name": "web" }),
@@ -144,7 +153,6 @@ async fn a_namespaced_read_grant_cannot_look_outside_its_namespace() {
             json!({ "resource": "pods", "name": "../../other/pods/a" }),
         ),
         ("k8s_get", json!({ "resource": "pods/../secrets" })),
-        ("k8s_get", json!({ "resource": "nodes", "name": "n1" })),
         ("k8s_get", json!({ "resource": "widgets" })),
         ("k8s_get", json!({ "resource": "roles" })),
         ("k8s_logs", json!({ "pod": "../../other/pods/a" })),
@@ -190,6 +198,17 @@ async fn a_refusal_names_what_the_callers_grant_covers() {
             "one of those",
         ),
         ("k8s_get", json!({ "resource": "nodes" }), "does not help"),
+        // Nor does one the grant covers: that call is refused as well.
+        (
+            "k8s_get",
+            json!({ "resource": "nodes", "namespace": "other" }),
+            "does not help",
+        ),
+        (
+            "k8s_top",
+            json!({ "resource": "nodes", "namespace": "other" }),
+            "does not help",
+        ),
         ("k8s_events", json!({}), "`namespace`"),
         ("logs_query", json!({ "query": "{app=\"a\"}" }), "parts"),
     ] {

@@ -109,7 +109,7 @@ pub(super) async fn insert_consent(
         total: PENDING_CONSENTS_MAX_SIZE as i64,
     };
     let write = async {
-        let mut tx = db::begin(pool).await?;
+        let mut tx = db::begin_for(pool, &consent.identity.sub).await?;
         db::insert_consent(&mut tx, &row, CONSENT_TTL, caps).await?;
         tx.commit().await
     };
@@ -149,8 +149,7 @@ pub(super) async fn spend_consent(
     code_hash: &[u8; 32],
 ) -> Result<bool, StoreError> {
     let spend = async {
-        let mut tx = db::begin(pool).await?;
-        db::lock_subject(&mut *tx, sub).await?;
+        let mut tx = db::begin_for(pool, sub).await?;
         let held = db::take_consent(&mut *tx, consent_hash).await?.is_some();
         if !held {
             db::take_auth_code(&mut *tx, code_hash).await?;

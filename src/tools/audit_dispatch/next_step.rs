@@ -3,7 +3,7 @@
 //! an unbound `$1`, nor does "send a read" fix a typo.
 
 use crate::exec::DbRejection;
-use crate::exec::sql_guard::GuardError;
+use crate::exec::sql_guard::{Call, GuardError};
 
 const ANSWERED: &str = "take the name from `near_misses` or `db_hint` if what you meant is there, \
                         else call describe_schema with `search` set to a part of it";
@@ -68,6 +68,11 @@ pub(super) fn after_guard(refused: &GuardError) -> Option<&'static str> {
             "a write can only be planned: call again without ANALYZE, or without `analyze: true`"
         }
         GuardError::ExplainShow => "send the SHOW by itself with run_query",
+        // `r.http` may be a column that has a denied function's name.
+        GuardError::DeniedFunction(call) if matches!(call.part, Call::AfterADot(_)) => {
+            "if it is a column, write it without its table or alias and call again; if it is the \
+             function, no grant allows it"
+        }
         GuardError::DeniedFunction(_) => {
             "no grant allows this function; get the answer without it, do not retry"
         }
@@ -86,6 +91,8 @@ pub(super) const UNPARSED: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::Access;
+    use crate::exec::sql_guard::check_sql;
 
     fn after(sqlstate: &str) -> Option<&'static str> {
         after_rejection(&DbRejection::new(sqlstate, "m", "app"))
@@ -152,6 +159,13 @@ mod tests {
         // Neither is waiting for a grant.
         let write = after_guard(&GuardError::ExplainAnalyzeWrite);
         assert!(write.is_some_and(|step| step.contains("without ANALYZE")));
+        // The message says how to write a column of that name: so does this.
+        let denied = |sql| {
+            let refused = check_sql(sql, Access::ReadOnly).expect_err(sql);
+            after_guard(&refused).expect(sql)
+        };
+        assert!(denied("SELECT r.http FROM requests r").contains("without its table or alias"));
+        assert!(denied("SELECT http('x')").contains("do not retry"));
         let show = after_guard(&GuardError::ExplainShow);
         assert!(show.is_some_and(|step| step.contains("run_query")));
         assert_eq!(after_guard(&GuardError::NotAllowed("DROP")), None);

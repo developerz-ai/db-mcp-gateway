@@ -1,8 +1,9 @@
 //! Mongo `describe_schema` `full` as a role that may list every collection
 //! but read only some: the unreadable one is still listed, its sample
 //! withheld, and the readable ones keep theirs — one denied `find` never
-//! sinks the listing. And as the narrower role `target-roles.md` describes,
-//! which holds its privileges on one collection only. Against `target-mongo`.
+//! sinks the listing, nor does one that fails. And as the narrower role
+//! `target-roles.md` describes, which holds its privileges on one collection
+//! only. Against `target-mongo`.
 //!
 //! Audit assertion intentionally skipped: this drives the adapter directly,
 //! never the tool-dispatch path that writes audit rows.
@@ -141,6 +142,38 @@ async fn a_collection_the_role_cannot_read_is_listed_with_its_sample_withheld() 
         json!({ "sampled": 0, "fields": [], "truncated": false,
                 "withheld": "not readable by the database role" })
     );
+}
+
+/// The role may read all of it, but one view's pipeline fails on what it reads.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_view_that_fails_when_read_is_listed_with_the_reason() {
+    let everything: &[&str] = &["find", "listCollections", "listIndexes"];
+    let fixture = Fixture::with_privileges(&[("", everything)]).await;
+    let number = doc! { "$toInt": { "$concat": ["n", { "$toString": "$field" }] } };
+    let view = doc! {
+        "create": "broken", "viewOn": "open", "pipeline": [{ "$project": { "number": number } }],
+    };
+    let db = side_client().database(&fixture.database);
+    let created = db.run_command(view).await;
+    let described = describe(&fixture, SchemaDetail::Full).await;
+    fixture.drop().await;
+
+    created.expect("the view is made");
+    let rows = described.expect("the listing answers").rows;
+    let row = |name: &str| rows.iter().find(|row| row[1] == name).expect("listed");
+    assert_eq!(
+        row("broken")[2..],
+        [
+            json!("view"),
+            json!([]),
+            json!({ "sampled": 0, "fields": [], "truncated": false,
+                    "withheld": "value conversion failed (code 241)" })
+        ]
+    );
+    for readable in ["open", "closed"] {
+        assert_eq!(row(readable)[4]["sampled"], 1, "{rows:?}");
+    }
 }
 
 /// A role with its actions on `open` alone cannot run a full

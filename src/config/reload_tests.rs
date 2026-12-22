@@ -5,15 +5,13 @@ use super::*;
 
 const GOOD: &str = "servers:\n  - { name: s, kind: postgres, host: h1 }\n";
 
-fn targets(path: &Path) -> ReloadTargets {
+fn targets(path: &std::path::Path) -> ReloadTargets {
     std::fs::write(path, GOOD).expect("write");
-    let config = ConfigFile::load(path).expect("the first config loads");
+    let config = ConfigFile::from_file(path).expect("the first config loads");
     ReloadTargets {
         path: path.to_path_buf(),
         config: Arc::new(ArcSwap::from_pointee(config)),
-        audit_sinks: Arc::new(ArcSwap::from_pointee(
-            StreamSinks::from_config(&[]).expect("no sinks"),
-        )),
+        audit_sinks: Arc::new(ArcSwap::from_pointee(StreamSinks::default())),
         service_tokens: Arc::new(ArcSwap::from_pointee(ServiceTokenStore::default())),
         permissions_cache: PermissionsCache::yaml_only(),
         adapter_registry: AdapterRegistry::new(),
@@ -46,6 +44,27 @@ async fn a_refused_reload_names_every_reason_and_keeps_the_old_config() {
                 "servers:\n  - {{ name: s, kind: postgres, host: h2, databases: {databases} }}\n"
             ),
             vec!["/nonexistent/a".to_string(), "/nonexistent/b".to_string()],
+        ),
+        // The log line is all there is, so the cause is in it.
+        (
+            GOOD.replace("h1", "h2")
+                + "logging: { stream: [{ kind: syslog, host: siem, port: 6514, transport: tls, \
+                   ca_file: /nonexistent/ca.pem }] }\n",
+            vec![
+                "logging.stream[0]: syslog CA file `/nonexistent/ca.pem`".to_string(),
+                "No such file".to_string(),
+            ],
+        ),
+        (
+            GOOD.replace("h1", "h2")
+                + "permissions: [{ group: ci }]\n\
+                   service_accounts: [{ name: bot, group: ci, token: weak }]\n",
+            vec!["service account `bot`: token must be".to_string()],
+        ),
+        // What only a restart changes is told before a secret it would need.
+        (
+            GOOD.replace("h1", "h2") + "permissions_store: { driver: mysql }\n",
+            vec!["`permissions_store` is fixed at boot".to_string()],
         ),
     ] {
         std::fs::write(file.path(), &yaml).expect("write");

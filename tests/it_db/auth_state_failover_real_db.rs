@@ -20,8 +20,8 @@ use sqlx::{Executor, PgPool};
 
 use crate::audit_state_support::{ScratchDatabase, close_all};
 use crate::auth_commit_outcome_real_db::{
-    CommitProxy, Fault, code_form, gateway_behind, new_pair, post_token, refresh_form, seed_code,
-    subject,
+    CLIENT_PATIENCE, CommitProxy, Fault, code_form, gateway_behind, new_pair, post_token,
+    refresh_form, seed_code, subject,
 };
 use crate::common::gateway::{EMPTY_YAML, GatewayBuilder, no_redirect_client};
 use crate::oauth_revoke_race_real_db::{identity, live_grants, mint_chain};
@@ -214,7 +214,8 @@ async fn what_a_standby_does_not_know_is_not_refused() {
         .expect("consent stored");
     let post = async |path: &str, form: &[(&str, &str)]| {
         let request = no_redirect_client().post(format!("{}{path}", gateway.url));
-        let answer = request.form(form).send().await.expect("answer");
+        let request = request.timeout(CLIENT_PATIENCE).form(form);
+        let answer = request.send().await.expect("answer");
         answer.status()
     };
     let approval = [

@@ -1,291 +1,278 @@
-//! Which relations the query the server pointed into reads from, and under
-//! which names: the tables a mistyped column could belong to, and no other
-//! query's of the statement.
+//! What the query the server pointed into reads from: the tables a mistyped
+//! column could belong to.
 //!
-//! Read from the tokens, so not every scope can be told. What cannot is a
-//! query of its own that reads nothing, and nothing is advised on it. A name
-//! taken for a table that is none is dropped by the catalog.
+//! Only what is read with certainty is told, since a column that cannot be
+//! named there sends the caller into the next refusal: a `SELECT` from tables
+//! joined one after another, an `UPDATE`, a `DELETE`, and the columns an
+//! `INSERT` lists. Anything else (a set operation, a join in parentheses,
+//! renamed columns, a word not expected) is not read at all, and no column is
+//! advised. Nor are those of a query around the one pointed into.
 
-use std::collections::HashSet;
-
-use super::keywords::{ends_from, is_keyword};
-use super::scan::{Kind, Token};
+use super::keywords::{ends_from, starts_query};
+use super::scan::Name;
 use super::statement::{Source, Statement};
 
-/// Relations looked at for one refusal; more would only make the advice
-/// longer.
+/// A query that reads from more is not advised on.
 const MAX_SOURCES: usize = 16;
 
-/// A [`Source`] of the query that starts at the token `query`, by its tokens:
-/// most are of no interest, and a statement has room for sixteen thousand.
-struct Item {
-    query: usize,
-    at: usize,
-    called: usize,
-    is_table: bool,
+/// The query around the token `refused`.
+pub(super) struct Query {
+    /// The CTEs that can be read at `refused`; each hides a table.
+    pub(super) ctes: Vec<Name>,
+    /// The token it starts at, and what can be named at `refused`. `None` when
+    /// it is no plain query.
+    pub(super) plain: Option<(usize, Vec<Source>)>,
 }
 
-/// A query whose sources can be named at one place, as far as the token
-/// `upto`: a join's condition knows no table behind it.
-struct Reach {
-    query: usize,
-    upto: usize,
+/// `None` when there is no telling which that is.
+pub(super) fn read(of: &Statement, refused: usize) -> Option<Query> {
+    let (after, around) = groups(of, refused);
+    let mut bodies = vec![(0, of.tokens.len())];
+    bodies.extend(around.iter().map(|open| (open + 1, after[*open] - 1)));
+    let mut reader = Reader {
+        of,
+        refused,
+        after,
+        ctes: Vec::new(),
+    };
+    let mut query = None;
+    for (mut start, end) in bodies {
+        if of.word(start) == Some("explain") {
+            start = reader.find(start, end, |at| of.word(at).is_some_and(starts_query))?;
+        }
+        if of.word(start).is_some_and(starts_query) {
+            let start = reader.behind_with(start)?;
+            // Its own `WITH` stands in the middle, and is not read.
+            if of.word(start) == Some("insert") && reader.word_from(start, end, "with").is_some() {
+                return None;
+            }
+            query = Some((start, end));
+        } else if start == 0 && !of.is_symbol_at(start, '(') {
+            return None;
+        }
+    }
+    let (start, end) = query.filter(|(start, _)| *start <= refused)?;
+    Some(Query {
+        plain: reader.sources(start, end).map(|sources| (start, sources)),
+        ctes: reader.ctes.into_iter().cloned().collect(),
+    })
 }
 
-/// One level of parentheses.
-#[derive(Debug, Default)]
-struct Level {
-    opened_at: usize,
-    /// The token its query starts at; a parenthesis that opens none is part
-    /// of the query around it.
-    query: usize,
-    /// It holds a query, so a `FROM` in it is that query's — not the one in
-    /// `extract(day FROM x)`.
-    reads: bool,
-    in_from: bool,
-    /// The next name is a relation's.
-    item: bool,
-    /// Opened where a relation could stand: what follows the closing
-    /// parenthesis names the result.
-    was_item: bool,
-    /// No query around it lends it its tables.
-    walled: bool,
-    /// The CTE it is the body of.
-    body_of: Option<String>,
-    /// The CTEs a query in it can read by now.
-    ctes: HashSet<String>,
-    recursive: bool,
-    /// Its queries are combined, so an `ORDER BY` sorts what no table has.
-    combined: bool,
-    /// Its `INSERT`, whose table `ON CONFLICT` and `RETURNING` are about.
-    insert: Option<usize>,
+/// The token behind each one, behind all it holds for a parenthesis, and the
+/// parentheses open at `refused`, the outermost first.
+fn groups(of: &Statement, refused: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut after: Vec<usize> = (1..=of.tokens.len()).collect();
+    let (mut open, mut around) = (Vec::new(), Vec::new());
+    for at in 0..of.tokens.len() {
+        if at == refused {
+            around.clone_from(&open);
+        }
+        if of.is_symbol_at(at, '(') {
+            open.push(at);
+            // Until it is closed it holds all the rest.
+            after[at] = of.tokens.len() + 1;
+        } else if of.is_symbol_at(at, ')')
+            && let Some(opened) = open.pop()
+        {
+            after[opened] = at + 1;
+        }
+    }
+    (after, around)
 }
 
-/// Goes through a statement's tokens once, from the first.
-pub(super) struct Reader<'s> {
+struct Reader<'s> {
     of: &'s Statement,
-    level: Level,
-    outer: Vec<Level>,
-    items: Vec<Item>,
-    /// The CTE whose body the next parenthesis opens.
-    cte: Option<String>,
+    refused: usize,
+    after: Vec<usize>,
+    ctes: Vec<&'s Name>,
 }
 
 impl<'s> Reader<'s> {
-    pub(super) fn new(of: &'s Statement) -> Self {
-        Self {
-            of,
-            level: Level {
-                reads: true,
-                ..Level::default()
-            },
-            outer: Vec::new(),
-            items: Vec::new(),
-            cte: None,
-        }
+    /// The first token from `start` to `end`, but for those in parentheses,
+    /// that `is` the one.
+    fn find(&self, start: usize, end: usize, is: impl Fn(usize) -> bool) -> Option<usize> {
+        std::iter::successors(Some(start), |at| self.after.get(*at).copied())
+            .take_while(|at| *at < end)
+            .find(|at| is(*at))
     }
 
-    /// The token the query around the token `refused` starts at, and what can
-    /// be named there, the nearest query's first.
-    pub(super) fn sources_at(mut self, refused: usize) -> (usize, Vec<Source>) {
-        let mut reach: Vec<Reach> = Vec::new();
-        let mut at = 0;
-        while let Some(token) = self.of.tokens.get(at) {
-            if reach.is_empty() && at >= refused {
-                reach = self.reach(at);
-            }
-            at = self.step(at, token);
-        }
-        let mut sources: Vec<Source> = Vec::new();
-        for (depth, reached) in reach.iter().enumerate() {
-            let named = self
-                .items
-                .iter()
-                .filter(|item| item.query == reached.query && item.at < reached.upto);
-            for item in named {
-                let Some(called) = self.of.tokens.get(item.called).and_then(Token::name) else {
-                    continue;
-                };
-                if sources.len() == MAX_SOURCES {
-                    break;
-                }
-                // A name nearer by hides the same one further out.
-                if sources.iter().all(|other| other.called.text != called.text) {
-                    sources.push(Source {
-                        called: called.clone(),
-                        relation: item.is_table.then(|| self.of.chain(item.at).0),
-                        outer: depth > 0,
-                    });
-                }
-            }
-        }
-        (reach.first().map_or(0, |nearest| nearest.query), sources)
+    fn word_from(&self, start: usize, end: usize, word: &str) -> Option<usize> {
+        self.find(start, end, |at| {
+            // `IS DISTINCT FROM` is an operator.
+            self.of.word(at) == Some(word) && !self.of.follows(at, "distinct")
+        })
     }
 
-    fn reach(&self, at: usize) -> Vec<Reach> {
-        let mut reach: Vec<Reach> = Vec::new();
-        let mut walled = false;
-        for level in std::iter::once(&self.level).chain(self.outer.iter().rev()) {
-            let upto = if level.in_from { at } else { usize::MAX };
-            let last = walled || reach.len() == MAX_SOURCES;
-            match reach.last_mut() {
-                Some(same) if same.query == level.query => same.upto = same.upto.min(upto),
-                Some(_) if last => break,
-                _ => reach.push(Reach {
-                    query: level.query,
-                    upto,
-                }),
-            }
-            walled |= level.walled;
-        }
-        reach
-    }
-
-    /// Take in the token at `at`, or the entry of a `FROM` it starts; the
-    /// token to go on from.
-    fn step(&mut self, at: usize, token: &Token) -> usize {
-        let next = at + 1;
-        if let Some(word) = self.of.word(at).filter(|word| is_keyword(word)) {
-            self.keyword(at, word);
-            return next;
-        }
-        match &token.kind {
-            Kind::Symbol('(') => self.open(at),
-            Kind::Symbol(')') => return self.close(next),
-            Kind::Symbol(',') => self.level.item = self.level.in_from,
-            Kind::Name(name) if self.of.opens_cte(next) => self.cte = Some(name.text.clone()),
-            Kind::Name(name) if self.level.item => return self.item(at, &name.text),
-            _ => self.level.item = false,
-        }
-        next
-    }
-
-    fn open(&mut self, at: usize) {
-        let was_item = std::mem::take(&mut self.level.item);
-        // `USING (a)` lists names both sides have, and takes them bare only:
-        // what a table has is no advice there.
-        let listed = self.of.follows(at, "using");
-        // A join in parentheses, not a call or a column list.
-        let join = was_item && !listed && self.of.name_before(at).is_none();
-        let body_of = self.cte.take();
-        if self.level.recursive {
-            self.level.ctes.extend(body_of.clone());
-        }
-        let inner = Level {
-            opened_at: at,
-            query: if listed { at } else { self.level.query },
-            in_from: join,
-            item: join,
-            was_item,
-            walled: body_of.is_some() || (was_item && !self.of.follows(at, "lateral")),
-            body_of,
-            ..Level::default()
-        };
-        self.outer.push(std::mem::replace(&mut self.level, inner));
-    }
-
-    /// Leave a parenthesis, and the alias behind it.
-    fn close(&mut self, next: usize) -> usize {
-        let around = self.outer.pop().unwrap_or_default();
-        let closed = std::mem::replace(&mut self.level, around);
-        if closed.body_of.is_some() {
-            self.level.ctes.extend(closed.body_of);
-        } else if closed.was_item {
-            let (alias, after) = self.of.alias(next);
-            self.take_in(next, alias, false);
-            return after;
-        } else if self.of.opens_cte(next) {
-            // `name (a, b) AS (`
-            let name = self.of.name_before(closed.opened_at);
-            self.cte = name.map(|name| name.text.clone());
-        }
-        next
-    }
-
-    fn keyword(&mut self, at: usize, word: &str) {
+    /// Where the query at `start` starts behind its `WITH`, whose CTEs are
+    /// taken in.
+    fn behind_with(&mut self, start: usize) -> Option<usize> {
         let of = self.of;
-        let item = std::mem::take(&mut self.level.item);
-        match word {
-            "select" | "values" | "delete" => self.starts(at),
-            "insert" => {
-                self.starts(at);
-                self.level.insert = Some(at);
+        if of.word(start) != Some("with") {
+            return Some(start);
+        }
+        let recursive = of.word(start + 1) == Some("recursive");
+        let mut at = start + 1 + usize::from(recursive);
+        loop {
+            let name = of.tokens.get(at)?.name()?;
+            // `name (a, b) AS (`
+            let named = of.is_symbol_at(at + 1, '(');
+            let body = of.cte_body(if named { self.after[at + 1] } else { at + 1 })?;
+            let next = self.after[body];
+            // To its own body its name is a table's, unless it is recursive.
+            if recursive || next <= self.refused {
+                self.ctes.push(name);
             }
-            // `FOR UPDATE` locks what is already named, and `DO UPDATE` is
-            // about the table inserted into.
-            "update" => {
-                if !["for", "key", "do"].iter().any(|word| of.follows(at, word)) {
-                    self.starts(at);
-                    self.level.item = true;
+            if !of.is_symbol_at(next, ',') {
+                return of.word(next).is_some_and(starts_query).then_some(next);
+            }
+            at = next + 1;
+        }
+    }
+
+    /// What can be named at `refused` in the query from `start` to `end`.
+    fn sources(&self, start: usize, end: usize) -> Option<Vec<Source>> {
+        let of = self.of;
+        let from = |start| self.word_from(start, end, "from");
+        match (of.word(start)?, of.word(start + 1)) {
+            ("select", _) => {
+                let other = ["union", "intersect", "except", "into"];
+                if other
+                    .iter()
+                    .any(|word| self.word_from(start, end, word).is_some())
+                {
+                    return None;
+                }
+                match from(start) {
+                    Some(from) => self.list(from + 1, end, Vec::new()),
+                    None => Some(Vec::new()),
                 }
             }
-            "from" if self.level.reads && !of.follows(at, "distinct") => {
-                // `SET` assigns to columns of the table updated alone, what
-                // stands behind can be of any: the two are told apart.
-                if of.is_keyword_at(self.level.query, "update") {
-                    self.starts(at);
+            ("update", _) => {
+                let (table, next) = self.entry(start + 1)?;
+                match from(next) {
+                    // `SET` takes a bare name of the table updated, and gives
+                    // it a value of any.
+                    Some(from) if self.refused < from => None,
+                    Some(from) => self.list(from + 1, end, vec![table]),
+                    None => (of.word(next) == Some("set")).then(|| vec![table]),
                 }
-                self.level.in_from = true;
-                self.level.item = true;
             }
-            "into" => self.level.item = true,
-            "join" => {
-                self.level.in_from = true;
-                self.level.item = true;
+            ("delete", Some("from")) => {
+                let (table, next) = self.entry(start + 2)?;
+                match of.word(next) {
+                    Some("using") => self.list(next + 1, end, vec![table]),
+                    _ => self.is_over(next, end).then(|| vec![table]),
+                }
             }
-            // `DELETE … USING t`.
-            "using" => self.level.item = self.level.in_from,
-            "only" | "lateral" => self.level.item = item,
-            "with" => self.level.recursive = of.is_keyword_at(at + 1, "recursive"),
-            "order" if self.level.combined => self.starts(at),
-            "conflict" | "returning" => {
-                self.level.query = self.level.insert.unwrap_or(self.level.query);
+            ("insert", Some("into")) => {
+                let (last, next) = of.chain_ends(start + 2);
+                let (alias, columns) = of.alias(next);
+                let listed = of.is_symbol_at(columns, '(')
+                    && (columns..self.after[columns]).contains(&self.refused);
+                let called = of.tokens.get(alias.or(last)?)?.name()?.clone();
+                let relation = Some(of.chain(start + 2).0);
+                listed.then(|| vec![Source { called, relation }])
             }
-            "union" | "intersect" | "except" => self.level.combined = true,
-            _ => {}
+            _ => None,
         }
-        self.level.in_from &= !ends_from(word);
     }
 
-    /// A query starts at `at`.
-    fn starts(&mut self, at: usize) {
-        self.level.query = at;
-        self.level.reads = true;
-        self.level.in_from = false;
-    }
-
-    /// Take in the relation, or function call, whose `name` starts at `at`;
-    /// the token after it.
-    fn item(&mut self, at: usize, name: &str) -> usize {
-        let (last, after) = self.of.chain_ends(at);
-        // `INSERT INTO t (a, b)` lists columns, not arguments.
-        if self.of.is_symbol_at(after, '(') && !self.of.follows(at, "into") {
-            // `item` stays set: what follows the arguments names the result.
-            return after;
+    /// `read` and the entries of the `FROM` list at `at`: all of them, or in
+    /// the condition of a join those it joins.
+    fn list(&self, mut at: usize, end: usize, mut read: Vec<Source>) -> Option<Vec<Source>> {
+        let of = self.of;
+        // Whether the refusal is about the list, and about what stands before
+        // the token `next` in it.
+        let listed = self.refused >= at;
+        let is_before = |next: usize| listed && self.refused < next;
+        let (mut joined, mut conditional) = (read.len(), false);
+        loop {
+            let (source, next) = self.entry(at)?;
+            let twice = read
+                .iter()
+                .any(|other| other.called.text == source.called.text);
+            if twice || is_before(next) || read.len() == MAX_SOURCES {
+                return None;
+            }
+            read.push(source);
+            at = next;
+            if conditional && of.word(at) == Some("on") {
+                let ends = |at| {
+                    self.is_over(at, end) || of.is_symbol_at(at, ',') || self.join(at).is_some()
+                };
+                at = self.find(at + 1, end, ends).unwrap_or(end);
+                if is_before(at) {
+                    return Some(read.split_off(joined));
+                }
+            } else if conditional {
+                // `USING (a)` takes a name both sides have, and that bare.
+                let using = of.word(at) == Some("using") && of.is_symbol_at(at + 1, '(');
+                at = using.then(|| self.after[at + 1])?;
+                if is_before(at) {
+                    return None;
+                }
+            }
+            if self.is_over(at, end) {
+                return Some(read);
+            }
+            if of.is_symbol_at(at, ',') {
+                // A condition behind it knows nothing before it.
+                (joined, conditional, at) = (read.len(), false, at + 1);
+            } else {
+                (conditional, at) = self.join(at)?;
+            }
         }
-        self.level.item = false;
-        let (alias, after) = self.of.alias(after);
-        if last.is_some() {
-            let is_table = last != Some(at) || !self.is_cte(name);
-            self.take_in(at, alias.or(last), is_table);
+    }
+
+    /// Whether the join at `at` takes a condition, and the token behind it.
+    fn join(&self, at: usize) -> Option<(bool, usize)> {
+        let of = self.of;
+        let conditional = !matches!(of.word(at)?, "cross" | "natural");
+        let mut join = at + usize::from(!conditional && of.word(at) == Some("natural"));
+        join += match of.word(join)? {
+            "inner" | "cross" => 1,
+            "left" | "right" | "full" => 1 + usize::from(of.word(join + 1) == Some("outer")),
+            _ => 0,
+        };
+        (of.word(join) == Some("join")).then_some((conditional, join + 1))
+    }
+
+    /// Whether the list of what is read is over at `at`.
+    fn is_over(&self, at: usize, end: usize) -> bool {
+        at >= end || self.of.is_symbol_at(at, ';') || self.of.word(at).is_some_and(ends_from)
+    }
+
+    /// The table, CTE, subquery or function at `at`, and the token behind it.
+    fn entry(&self, at: usize) -> Option<(Source, usize)> {
+        let of = self.of;
+        let at = at + usize::from(matches!(of.word(at), Some("lateral" | "only")));
+        let (last, mut next) = of.chain_ends(at);
+        let holds = of.is_symbol_at(next, '(');
+        let subquery = holds && next == at && of.word(at + 1).is_some_and(starts_query);
+        if last.is_none() && !subquery {
+            return None;
         }
-        after
+        if holds {
+            next = self.after[next];
+        }
+        let is_table = !holds && !self.is_cte(at, last);
+        let (alias, mut next) = of.alias(next);
+        // `AS x (a, b)`: its columns go by other names.
+        if of.is_symbol_at(next, '(') {
+            if is_table {
+                return None;
+            }
+            next = self.after[next];
+        }
+        let called = of.tokens.get(alias.or(last)?)?.name()?.clone();
+        let relation = is_table.then(|| of.chain(at).0);
+        Some((Source { called, relation }, next))
     }
 
-    fn take_in(&mut self, at: usize, called: Option<usize>, is_table: bool) {
-        self.items.extend(called.map(|called| Item {
-            query: self.level.query,
-            at,
-            called,
-            is_table,
-        }));
-    }
-
-    /// Whether `name` is a CTE here rather than a table: one written before,
-    /// for this query or one around it.
-    fn is_cte(&self, name: &str) -> bool {
-        let around = self.outer.iter().chain([&self.level]);
-        around.into_iter().any(|level| level.ctes.contains(name))
+    fn is_cte(&self, at: usize, last: Option<usize>) -> bool {
+        let name = self.of.tokens.get(at).and_then(|token| token.name());
+        last == Some(at)
+            && name.is_some_and(|name| self.ctes.iter().any(|cte| cte.text == name.text))
     }
 }
 

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::common::env::state_db_url;
 use crate::permissions_listener_liveness_real_db::eventually;
+use crate::pg_unnamed_statements_real_db::{Frames, message};
 use sqlx::{Connection, Executor, PgConnection, PgPool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -146,11 +147,7 @@ impl StallProxy {
 
     /// `url` through the proxy, in plaintext so that it can read along.
     pub fn url(&self, url: &str) -> String {
-        let mut url = url::Url::parse(url).expect("state DB URL");
-        url.set_host(Some("127.0.0.1")).expect("host");
-        url.set_port(Some(self.port)).expect("port");
-        url.set_query(Some("sslmode=disable"));
-        url.into()
+        through(self.port, url)
     }
 
     /// The server stops answering: every connection, new ones included.
@@ -204,6 +201,19 @@ impl StallProxy {
 
     pub fn conns(&self) -> Vec<Arc<Conn>> {
         self.conns.lock().unwrap().clone()
+    }
+
+    /// Wait until a fenced call has asked for its turn and rolled back, since
+    /// another one holds the key.
+    pub async fn until_a_fenced_call_is_turned_away(&self) {
+        eventually("the call asks for its turn in vain", || async {
+            let conns = self.conns();
+            let mut asked = conns
+                .iter()
+                .filter(|conn| conn.has_sent("WITH free AS MATERIALIZED"));
+            asked.any(|conn| conn.has_sent("ROLLBACK"))
+        })
+        .await;
     }
 
     pub fn round_trips(&self) -> usize {
@@ -302,6 +312,98 @@ async fn deliver_to_client(
             return;
         }
     }
+}
+
+/// A pooler in session mode that treats a server connection the way pgcat
+/// does when its client goes, politely or not: an open transaction is rolled
+/// back, settings and prepared statements are reset, and the next client gets
+/// the connection. A session's advisory locks stay on it.
+pub struct SessionPooler {
+    port: u16,
+}
+
+/// Server connections whose client has gone; the last one in is the first out.
+type Kept = Arc<Mutex<Vec<TcpStream>>>;
+
+const CHECK_IN: &[u8] = b"ROLLBACK; RESET ALL; DEALLOCATE ALL; SELECT 'checked in'\0";
+
+impl SessionPooler {
+    /// In front of the server `url` names, for that one database and role.
+    pub async fn start(url: &str) -> Self {
+        let url = url::Url::parse(url).expect("state DB URL");
+        let upstream = (
+            url.host_str().expect("host").to_owned(),
+            url.port().unwrap_or(5432),
+        );
+        let socket = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = socket.local_addr().expect("addr").port();
+        let kept = Kept::default();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = socket.accept().await {
+                tokio::spawn(Self::serve(client, upstream.clone(), kept.clone()));
+            }
+        });
+        Self { port }
+    }
+
+    /// `url` through the pooler.
+    pub fn url(&self, url: &str) -> String {
+        through(self.port, url)
+    }
+
+    async fn serve(mut client: TcpStream, upstream: (String, u16), kept: Kept) {
+        let reused = kept.lock().unwrap().pop();
+        // A server that knows its client by now is not greeted again: the
+        // pooler answers the login itself.
+        let mut greet = reused.is_some();
+        let mut server = match reused {
+            Some(server) => server,
+            None => TcpStream::connect(upstream).await.expect("state DB up"),
+        };
+        let mut frames = Frames::from_client();
+        let (mut asked, mut answered) = (vec![0u8; 65536], vec![0u8; 65536]);
+        'client: loop {
+            tokio::select! {
+                read = client.read(&mut asked) => {
+                    let Ok(n @ 1..) = read else { break };
+                    for frame in frames.feed(&asked[..n]) {
+                        if std::mem::take(&mut greet) {
+                            let welcome = [message(b'R', &[0; 4]), message(b'Z', b"I")].concat();
+                            let _ = client.write_all(&welcome).await;
+                        } else if frame.kind == Some(b'X') {
+                            break 'client;
+                        } else {
+                            server.write_all(&frame.raw).await.expect("server listens");
+                        }
+                    }
+                }
+                read = server.read(&mut answered) => {
+                    let Ok(n @ 1..) = read else { return };
+                    let _ = client.write_all(&answered[..n]).await;
+                }
+            }
+        }
+        drop(client);
+        // What the client left running answers first.
+        let mut heard = Vec::new();
+        let sent = server.write_all(&message(b'Q', CHECK_IN)).await;
+        while sent.is_ok() && !(contains(&heard, "checked in") && heard.ends_with(b"\x05I")) {
+            match server.read(&mut answered).await {
+                Ok(n @ 1..) => heard.extend_from_slice(&answered[..n]),
+                _ => return,
+            }
+        }
+        kept.lock().unwrap().push(server);
+    }
+}
+
+/// `url` with a local port in place of its server's, in plaintext.
+fn through(port: u16, url: &str) -> String {
+    let mut url = url::Url::parse(url).expect("state DB URL");
+    url.set_host(Some("127.0.0.1")).expect("host");
+    url.set_port(Some(port)).expect("port");
+    url.set_query(Some("sslmode=disable"));
+    url.into()
 }
 
 /// Close every connection of `pool`, as the failover of its server does.

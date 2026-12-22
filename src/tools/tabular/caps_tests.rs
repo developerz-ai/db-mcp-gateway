@@ -164,6 +164,37 @@ fn max_cell_bytes_leaves_the_cursor_of_a_redis_page_whole() {
     assert!(kept[0][0].get(CELL_MARKER).is_some(), "{kept:?}");
 }
 
+/// Cut, a page has `null` where its cursor was, one byte more than `"0"`: it
+/// is what is sent that keeps to `max_bytes`.
+#[test]
+fn a_cut_redis_page_keeps_to_max_bytes_without_its_cursor() {
+    let columns = ["next_cursor", "key"].map(str::to_owned);
+    for cap in 2..60 {
+        let caps = ByteCaps {
+            max_bytes: max_bytes(cap),
+            ..ByteCaps::default()
+        };
+        let page = vec![vec![json!("0"), json!("a")]; 4];
+        let kind = ServerKind::Redis;
+        let (mut kept, mut sizing) =
+            super::shape(page.clone(), false, ASKED_10, caps, kind, &columns);
+        sizing.withhold_cursor(kind, &columns, &mut kept);
+        let sent = json!(kept).to_string();
+        assert!(sent.len() <= cap as usize, "{cap}: {sent}");
+        // Whole it is 41 bytes, and has its cursor.
+        assert_eq!(kept == page, cap >= 41, "{cap}: {sent}");
+        assert_eq!(sizing.truncated, cap < 41, "{cap}: {sent}");
+    }
+    // So does one the adapter had cut before: 11 bytes, and 12 with `null`.
+    let caps = ByteCaps {
+        max_bytes: max_bytes(11),
+        ..ByteCaps::default()
+    };
+    let page = vec![vec![json!("0"), json!("a")]];
+    let (kept, _) = super::shape(page, true, ASKED_10, caps, ServerKind::Redis, &columns);
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
 /// Rows past the byte cut are dropped before their cells are shaped: only
 /// the returned rows' cells become markers, and only they are counted.
 #[test]
@@ -195,7 +226,7 @@ fn rows_past_the_byte_cap_are_never_shaped() {
 fn fitting_never_visits_rows_after_the_first_rejected_one() {
     let wide = || (0..50).map(|_| json!("x".repeat(64))).collect::<Vec<_>>();
     let mut rows: Vec<_> = (0..1000).map(|_| wide()).collect();
-    let (keep, replaced, json_bytes) = fit_rows(&mut rows, cap(1), 0, 4096);
+    let (keep, replaced, json_bytes) = fit_rows(&mut rows, false, cap(1), 0, 4096);
     assert!(keep > 0 && keep < 999, "{keep} rows kept");
     assert_eq!(replaced, keep * 50);
     // Counted with a comma after the last row, too.

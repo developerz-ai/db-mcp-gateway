@@ -11,6 +11,7 @@
 use sqlx::pool::PoolConnection;
 use sqlx::{PgPool, Postgres, Transaction};
 
+use super::lock_subject;
 use crate::state::ping;
 use crate::state::stall::{close_idle, is_connection_lost};
 
@@ -23,6 +24,18 @@ pub(crate) async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres
         }
         begun => begun,
     }
+}
+
+/// [`begin`] for whatever writes or revokes a row of `user_sub`, which holds
+/// [`lock_subject`] from the start: before a table's own lock, or everybody's
+/// logins would wait behind one subject's revoke.
+pub(crate) async fn begin_for(
+    pool: &PgPool,
+    user_sub: &str,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = begin(pool).await?;
+    lock_subject(&mut *tx, user_sub).await?;
+    Ok(tx)
 }
 
 /// A connection that has just answered, and takes writes: for a step that is

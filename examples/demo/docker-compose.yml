@@ -26,7 +26,6 @@ services:
     image: ${GATEWAY_IMAGE:-ghcr.io/developerz-ai/db-mcp-gateway:2.9.1}
     environment:
       DB_MCP_GATEWAY_CONFIG: /etc/gateway/config.yml
-      RUST_LOG: info
       STATE_DB_URL: postgres://gateway:demo-state-only@state-db:5432/gateway
       DEMO_RO_PASSWORD: demo-ro-only
       # Published on 127.0.0.1 only (ports below), so plain HTTP never leaves the box.

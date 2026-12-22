@@ -3,11 +3,13 @@
 //! into another one. What it becomes is claimed before it is built, for a
 //! null of 9 bytes becomes a value of 72.
 
+use std::fmt::{self, Write as _};
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use mongodb::bson::raw::{RawBinaryRef, RawBsonRef, RawJavaScriptCodeWithScopeRef};
 use mongodb::bson::spec::BinarySubtype;
-use mongodb::bson::{RawArray, RawDocument};
+use mongodb::bson::{Bson, Document, JavaScriptCodeWithScope, RawArray, RawBson, RawDocument};
 use serde_json::{Map, Value};
 
 use super::super::adapter::ExecError;
@@ -53,16 +55,64 @@ pub(super) fn raw_to_json(
     document_to_json(raw, weight)
 }
 
-/// [`raw_to_json`] for one value of a document.
-pub(super) fn raw_value_to_json(
-    raw: RawBsonRef<'_>,
+/// The same for a value the driver has decoded. It is used up: its text and
+/// its keys are moved, and nothing is written out as BSON again.
+pub(super) fn decoded_to_json(
+    value: Bson,
     weight: &mut RowWeight<'_>,
 ) -> Result<Value, Unrendered> {
     claim(weight, NODE, 0)?;
-    value_to_json(raw, weight)
+    owned_to_json(value, weight)
 }
 
 // From here on whoever has the place a value goes to has claimed it.
+
+fn owned_to_json(value: Bson, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
+    let flat = match value {
+        Bson::Document(document) => return owned_document_to_json(document, weight),
+        Bson::Array(items) => return owned_array_to_json(items, weight),
+        Bson::JavaScriptCodeWithScope(code) => return owned_code_to_json(code, weight),
+        Bson::String(text) => {
+            claim(weight, text.len(), 1)?;
+            return Ok(Value::String(text));
+        }
+        // Moved: only what nests others would be written out again.
+        flat => RawBson::try_from(flat).map_err(|_| ExecError::Decode)?,
+    };
+    value_to_json(flat.as_raw_bson_ref(), weight)
+}
+
+fn owned_document_to_json(
+    document: Document,
+    weight: &mut RowWeight<'_>,
+) -> Result<Value, Unrendered> {
+    let fields = document.len();
+    claim(weight, fields * (size_of::<String>() + NODE), 1)?;
+    let mut object = Map::with_capacity(fields);
+    for (key, value) in document {
+        claim(weight, key.len(), 1)?;
+        object.insert(key, owned_to_json(value, weight)?);
+    }
+    Ok(Value::Object(object))
+}
+
+fn owned_array_to_json(items: Vec<Bson>, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
+    claim(weight, items.len() * NODE, 1)?;
+    let mut rendered = Vec::with_capacity(items.len());
+    for item in items {
+        rendered.push(owned_to_json(item, weight)?);
+    }
+    Ok(Value::Array(rendered))
+}
+
+fn owned_code_to_json(
+    code: JavaScriptCodeWithScope,
+    weight: &mut RowWeight<'_>,
+) -> Result<Value, Unrendered> {
+    claim_code(&code.code, weight)?;
+    let scope = owned_document_to_json(code.scope, weight)?;
+    Ok(object([("$code", code.code.into()), ("$scope", scope)]))
+}
 
 fn document_to_json(raw: &RawDocument, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
     let fields = raw.iter_elements().count();
@@ -106,7 +156,7 @@ fn value_to_json(raw: RawBsonRef<'_>, weight: &mut RowWeight<'_>) -> Result<Valu
 fn claimed(value: Value, before: usize, weight: &mut RowWeight<'_>) -> Result<Value, Unrendered> {
     claim(
         weight,
-        value_size(&value) - NODE - before,
+        (value_size(&value) - NODE).saturating_sub(before),
         claims_of(&value),
     )?;
     Ok(value)
@@ -152,11 +202,16 @@ fn code_to_json(
     code: RawJavaScriptCodeWithScopeRef<'_>,
     weight: &mut RowWeight<'_>,
 ) -> Result<Value, Unrendered> {
-    let keys = "$code".len() + "$scope".len();
-    let places = 2 * (size_of::<String>() + NODE);
-    claim(weight, places + keys + code.code.len(), 4)?;
+    claim_code(code.code, weight)?;
     let scope = document_to_json(code.scope, weight)?;
     Ok(object([("$code", code.code.into()), ("$scope", scope)]))
+}
+
+/// All of a code with a scope but the scope.
+fn claim_code(code: &str, weight: &mut RowWeight<'_>) -> Result<(), Unrendered> {
+    let keys = "$code".len() + "$scope".len();
+    let places = 2 * (size_of::<String>() + NODE);
+    claim(weight, places + keys + code.len(), 4)
 }
 
 /// The types with an extended JSON wrapper of their own, which the driver's
@@ -168,12 +223,29 @@ fn scalar_to_json(raw: RawBsonRef<'_>, weight: &mut RowWeight<'_>) -> Result<Val
         RawBsonRef::RegularExpression(regex) => {
             regex.pattern.as_str().len() + regex.options.as_str().len()
         }
+        RawBsonRef::DbPointer(_) => printed_len(&raw),
         _ => 0,
     };
     claim(weight, text, 0)?;
     let mut value = serde_json::to_value(raw).map_err(|_| ExecError::Decode)?;
     all_to_measure(&mut value);
     claimed(value, text, weight)
+}
+
+/// How long `raw` is when printed, which is not shorter than any text in it:
+/// for a type that does not give its own away.
+fn printed_len(raw: &RawBsonRef<'_>) -> usize {
+    struct Length(usize);
+    impl fmt::Write for Length {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 += text.len();
+            Ok(())
+        }
+    }
+    let mut length = Length(0);
+    // Neither fails: nothing is written anywhere.
+    let _ = write!(length, "{raw:?}");
+    length.0
 }
 
 /// An object made to measure.

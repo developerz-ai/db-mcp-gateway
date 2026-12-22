@@ -13,8 +13,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
-use db_mcp_gateway::auth::{AuthConfig, ServiceTokenStore};
-use db_mcp_gateway::config::{Config, ConfigFile};
+use db_mcp_gateway::auth::AuthConfig;
+use db_mcp_gateway::config::{Config, ConfigFile, Ready};
 use db_mcp_gateway::state;
 use db_mcp_gateway::transport::tls;
 
@@ -84,23 +84,19 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     tls::install_crypto_provider();
 
     // Spec 05 §"resolved at config load": parse, validate (every error at
-    // once), and resolve every ${ENV:…} / ${FILE:…} ref, reporting each one
-    // that fails with its server/database/tier. A boot abort is a clearer
-    // operator signal than the user's first query failing on connect.
-    let config_file = ConfigFile::from_file(config_path)?;
-    config_file.resolve_all_secrets()?;
+    // once), and make of it all that is served from. `Ready` has the steps, as
+    // a reload and `--check` take them: every ${ENV:…} / ${FILE:…} ref resolves,
+    // every service token is usable (spec 14), every sink has its CA. A boot
+    // abort is a clearer operator signal than the first call failing.
+    let ready = Ready::of(ConfigFile::from_file(config_path)?)?;
+    let config_file = &ready.config;
     tracing::info!(
         path = %config_path.display(),
         servers = config_file.servers.len(),
         permissions = config_file.permissions.len(),
         "config loaded; all secret refs resolved"
     );
-    warn_unverified_target_tls(&config_file);
-
-    // Service tokens (spec 14): resolve every `service_accounts:` ref now so a
-    // weak/unresolvable token aborts boot instead of silently rejecting that
-    // client's every call. Empty config → empty store → JWT-only auth.
-    let service_tokens = ServiceTokenStore::from_config(&config_file.service_accounts)?;
+    warn_unverified_target_tls(config_file);
     if !config_file.service_accounts.is_empty() {
         tracing::info!(
             service_accounts = config_file.service_accounts.len(),
@@ -139,15 +135,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
             ),
             other => anyhow::Error::new(other),
         })?;
-    let app_state = build_app_state(
-        config_file,
-        &config,
-        auth_config,
-        service_tokens,
-        &shutdown,
-        &state_db,
-    )
-    .await?;
+    let app_state = build_app_state(ready, &config, auth_config, &shutdown, &state_db).await?;
 
     spawn_audit_pruner(
         background_db.clone(),

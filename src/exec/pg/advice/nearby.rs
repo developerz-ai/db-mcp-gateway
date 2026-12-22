@@ -1,15 +1,17 @@
 //! The catalog query for what is named like a name that does not exist: a few
 //! hundred of the nearest, however many there are, for `nearness` to rank.
 //!
-//! The target sorts by an estimate that costs it a few comparisons a name: the
-//! typed one is cut into pieces, and a piece that a name lacks took an edit.
+//! The target sorts by the fewest edits a name can be away, which costs it a
+//! few comparisons: a letter of the typed one that the name lacks took an edit,
+//! and so did every two pieces of it. It sorts names, not what has them:
+//! however many schemas or overloads share one, that takes one place.
 //! Privileges are looked up for the nearest alone, since each takes the target
 //! a look into its catalog where a comparison takes none.
 
 use super::lookup::literal;
 use super::nearness::{TELLING, max_distance, words};
 
-/// Names compared by the gateway: work it can do between two awaits, at the
+/// Rows the gateway compares: work it can do between two awaits, at the
 /// longest a name can be.
 const MAX_NEAR: usize = 200;
 
@@ -20,8 +22,8 @@ const MAX_CHECKED: usize = 1_000;
 /// Pieces a name is cut into at most: each is looked for in every name.
 const MAX_PIECES: usize = 12;
 
-/// What a name in another schema than the one meant is taken to be off by.
-const ELSEWHERE: usize = 2;
+/// Edits a name that holds the typed one, or is part of it, counts for.
+const PART: usize = 2;
 
 /// What there is one kind of in the catalog.
 pub(super) struct Object {
@@ -34,6 +36,8 @@ pub(super) struct Object {
     pub(super) visible: &'static str,
     /// Whether the role may use it.
     pub(super) privilege: &'static str,
+    /// Those of one name that are told at most.
+    pub(super) alike: usize,
 }
 
 impl Object {
@@ -56,15 +60,18 @@ impl Object {
         )
     }
 
-    /// Those named like `typed`, the nearest first, those of `schema` — of the
-    /// search path without one — before others as near. `None` when it is no
+    /// Those named like `typed`, the nearest names first, and of one name those
+    /// in `schema`, or on the search path without one. `None` when it is no
     /// name to ask for.
+    ///
+    /// However many names hold the typed one or are part of it, one that is an
+    /// edit away comes before them.
     pub(super) fn named_like(&self, schema: Option<&str>, typed: &str) -> Option<String> {
         let typed = typed.to_lowercase();
         let quoted = literal(&typed)?;
         let meant = match schema {
-            Some(schema) => format!("schema = {}", literal(schema)?),
-            None => "schema = ANY (current_schemas(true)::text[])".to_owned(),
+            Some(schema) => format!("n.nspname = {}", literal(schema)?),
+            None => "n.nspname = ANY (current_schemas(true))".to_owned(),
         };
         let letters = typed.chars().count();
         let distance = max_distance(letters);
@@ -77,26 +84,31 @@ impl Object {
             .chain((letters >= TELLING).then_some(typed.as_str()))
             .map(|word| format!(" OR strpos(lower({}), '{word}') > 0", self.name))
             .collect();
-        let candidates = format!(
-            "SELECT oid, schema, name FROM ( \
-               SELECT *, 0{lacks} AS lacks, \
+        let (name, from) = (self.name, self.from);
+        let names = format!(
+            "SELECT name FROM ( \
+               SELECT *, (0{lacks}) AS lacks, \
+                 greatest(abs(length(low) - {letters}), length(translate({quoted}, low, ''))) \
+                   AS apart, \
                  strpos({quoted}, low) > 0 OR strpos(low, {quoted}) > 0 AS part \
                FROM ( \
-                 SELECT c.oid, n.nspname::text AS schema, {name}::text AS name, \
-                   lower({name}) AS low, abs(length({name}) - {letters}) AS apart \
+                 SELECT {name} AS name, lower({name}) AS low, bool_or({meant}) AS here \
                  FROM {from} AND (abs(length({name}) - {letters}) <= {distance} \
                    OR strpos({quoted}, lower({name})) > 0{holds_word}) \
-                 OFFSET 0) c \
+                 GROUP BY {name} OFFSET 0) c \
                OFFSET 0) c \
-             ORDER BY low <> {quoted}, \
-               CASE WHEN part THEN 1 ELSE greatest(lacks, apart) END \
-                 + CASE WHEN {meant} THEN 0 ELSE {ELSEWHERE} END, \
-               NOT part, apart, name \
-             LIMIT {MAX_CHECKED}",
-            name = self.name,
-            from = self.from,
+             ORDER BY least(greatest(apart, (lacks + 1) / 2), CASE WHEN part THEN {PART} END), \
+               NOT here, lacks, name \
+             LIMIT {MAX_CHECKED}"
         );
-        Some(self.usable(&candidates, MAX_NEAR))
+        let alike = format!(
+            "SELECT c.oid, n.nspname::text AS schema, {name}::text AS name \
+             FROM {from} AND {name} = near.name ORDER BY NOT ({meant}) OFFSET 0"
+        );
+        let alike = self.usable(&alike, self.alike);
+        Some(format!(
+            "SELECT alike.* FROM ({names}) near, LATERAL ({alike}) alike LIMIT {MAX_NEAR}"
+        ))
     }
 }
 

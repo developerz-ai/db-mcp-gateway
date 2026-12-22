@@ -54,6 +54,17 @@ fn a_refusal_says_what_the_call_waited_for_and_that_nothing_was_sent() {
     }
 }
 
+/// What the request spent before the wait is gone from the wait, or a write
+/// could be sent with too little left.
+#[tokio::test]
+async fn the_wait_is_counted_from_the_start_of_the_request() {
+    let began = tokio::time::Instant::now() - Duration::from_secs(20);
+    let by = request_clock::since(began, async { send_by() }).await;
+    assert_eq!(by, began + PATIENCE);
+    // No more than an advance and a wait that both begin now.
+    assert!(send_by() > by);
+}
+
 #[test]
 fn stale_names_both_epochs_and_the_code() {
     let fence = FenceArg {

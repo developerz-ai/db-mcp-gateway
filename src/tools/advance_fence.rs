@@ -99,7 +99,7 @@ async fn compute_outcome(
     }
     let started = Instant::now();
     if let Err(refused) = fence::advance(ctx, &target, fence).await {
-        return *refused;
+        return fence::timed(*refused, started);
     }
     let payload = SuccessPayload {
         key: fence.key.as_str(),

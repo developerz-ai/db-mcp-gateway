@@ -23,7 +23,7 @@ use super::oauth::delete_logins_in_progress;
 use super::session::{Identity, Session, SessionId, is_service_subject};
 use super::session_cache::{Cached, Inactive, SessionCache, SessionCacheConfig};
 use super::state_deadline::{bounded, bounded_sweep};
-use crate::state::oauth::{begin, connection};
+use crate::state::oauth::{begin_for, connection};
 use crate::state::sessions::{self, NewSession};
 
 /// How long an expired row outlives its `expires_at` before GC deletes it.
@@ -88,8 +88,9 @@ impl SessionStore {
     ) -> Result<Session, AuthError> {
         let session = Self::prepare(user_sub, user_email, groups, ttl, original_issued_at);
         bounded(async {
-            let mut conn = connection(&self.pool).await?;
-            Self::insert_in(&mut conn, &session).await
+            let mut tx = begin_for(&self.pool, user_sub).await?;
+            Self::insert_in(&mut tx, &session).await?;
+            Ok::<_, AuthError>(tx.commit().await?)
         })
         .await?;
         self.committed(Some(&session), &[]).await;
@@ -214,7 +215,7 @@ impl SessionStore {
     /// many were revoked.
     pub async fn revoke_all_for_sub(&self, user_sub: &str) -> Result<usize, AuthError> {
         bounded(async {
-            let mut tx = begin(&self.pool).await?;
+            let mut tx = begin_for(&self.pool, user_sub).await?;
             let ids = Self::revoke_all_for_sub_in(&mut tx, user_sub).await?;
             self.commit_revoke(tx, &ids).await?;
             Ok(ids.len())

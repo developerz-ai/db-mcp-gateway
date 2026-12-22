@@ -1,9 +1,10 @@
-//! What a config needs from outside itself at boot: every `${ENV:…}` and
-//! `${FILE:…}` reference and cluster token file. A CI job without the secrets
-//! can hold the list against what the deployment mounts, and see a missing
-//! one before a pod does.
+//! The secrets a config needs from outside itself at boot: every `${ENV:…}` and
+//! `${FILE:…}` reference, cluster token file, and the DSN of a MySQL
+//! permissions store. A CI job without them can hold the list against what the
+//! deployment mounts, and see a missing one before a pod does. CA files are no
+//! secrets: the check reads those itself.
 
-use db_mcp_gateway::config::{ConfigFile, Password, shown};
+use db_mcp_gateway::config::{ConfigFile, Password, PermissionsStoreDriver, shown};
 use serde::Serialize;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -54,11 +55,19 @@ pub(super) fn collect(config: &ConfigFile) -> Vec<SecretRef> {
             add(format!("service_accounts[{label}].tokens[{index}]"), token);
         }
     }
+    if config.permissions_store_driver() == PermissionsStoreDriver::Mysql {
+        add(
+            "permissions_store.driver".to_owned(),
+            &Password::EnvVar("PERMISSIONS_DB_DSN".to_owned()),
+        );
+    }
     refs
 }
 
 #[cfg(test)]
 mod tests {
+    use db_mcp_gateway::config::{ConfigLoadError, Ready, Secrets};
+
     use super::*;
 
     /// Whatever boot would fail to resolve is on the list: the two walk the
@@ -92,11 +101,11 @@ service_accounts:
         ))
         .unwrap();
         let refs = collect(&config);
-        let unresolved = config.secret_errors();
+        let (_, refused) = Ready::check(config, Secrets::Resolve);
+        let refused: Vec<String> = refused.iter().flat_map(ConfigLoadError::lines).collect();
         assert_eq!(refs.len(), 4, "{refs:?}");
-        assert_eq!(refs.len(), unresolved.len(), "{refs:?} {unresolved:?}");
-        for (listed, failed) in refs.iter().zip(&unresolved) {
-            let failed = failed.to_string();
+        assert_eq!(refs.len(), refused.len(), "{refs:?} {refused:?}");
+        for (listed, failed) in refs.iter().zip(&refused) {
             assert!(failed.starts_with(&listed.used_by), "{listed:?} {failed}");
         }
         assert_eq!(refs[1].source, Source::File("/nonexistent/rw".to_owned()));

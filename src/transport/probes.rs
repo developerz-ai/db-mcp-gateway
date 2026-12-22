@@ -28,10 +28,12 @@ const ANSWER_WITHIN: Duration = Duration::from_millis(500);
 /// take a state-DB connection.
 const RESULT_TTL: Duration = Duration::from_secs(1);
 
-/// How long probes may fail before the pod stops being ready. Every replica
-/// shares that DB, so a stall or failover that unreadies one unreadies them
-/// all, and callers lose the retryable error a ready gateway would have given
-/// them.
+/// How long probes may fail before the pod stops being ready, from the first
+/// one that did: the state DB is asked only when somebody asks here, and a
+/// checker that comes every 30 s must not find its last answer too old. Every
+/// replica shares that DB, so a stall or failover that unreadies one unreadies
+/// them all, and callers lose the retryable error a ready gateway would have
+/// given them.
 const STALL_GRACE: Duration = Duration::from_secs(15);
 
 /// What the state-DB probes have shown so far. One probe runs at a time, on a
@@ -55,8 +57,16 @@ impl Default for ReadinessCache {
 struct Seen {
     /// When the last probe finished, whatever it found.
     probed_at: Option<Instant>,
-    /// When the state DB last answered.
-    up_at: Option<Instant>,
+    state_db: StateDb,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StateDb {
+    #[default]
+    NeverAnswered,
+    Up,
+    /// Since the first probe it did not answer.
+    FailingSince(Instant),
 }
 
 impl Seen {
@@ -65,15 +75,24 @@ impl Seen {
     }
 
     fn ready(&self) -> bool {
-        self.up_at.is_some_and(|at| at.elapsed() < STALL_GRACE)
+        match self.state_db {
+            StateDb::NeverAnswered => false,
+            StateDb::Up => true,
+            StateDb::FailingSince(at) => at.elapsed() < STALL_GRACE,
+        }
     }
 
-    /// What is known once a probe has finished; `up`: the state DB answered it.
-    fn after(self, up: bool) -> Self {
-        let now = Some(Instant::now());
+    /// What is known once the probe begun at `asked` has finished; `up`: the
+    /// state DB answered it.
+    fn after(self, asked: Instant, up: bool) -> Self {
+        let state_db = match self.state_db {
+            _ if up => StateDb::Up,
+            StateDb::Up => StateDb::FailingSince(asked),
+            failing => failing,
+        };
         Self {
-            probed_at: now,
-            up_at: if up { now } else { self.up_at },
+            probed_at: Some(Instant::now()),
+            state_db,
         }
     }
 }
@@ -99,8 +118,9 @@ impl ReadinessCache {
         };
         let (seen, pool) = (self.seen.clone(), pool.clone());
         tokio::spawn(async move {
+            let asked = Instant::now();
             let up = state_db_answers(&pool).await;
-            seen.send_modify(|seen| *seen = seen.after(up));
+            seen.send_modify(|seen| *seen = seen.after(asked, up));
             drop(probing);
         });
     }

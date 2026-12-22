@@ -31,6 +31,7 @@ use super::audit_dispatch::{
     error_outcome, invalid_arguments, note_timeout_limit, outcome_from_exec_error,
     reject_arguments, run_audited,
 };
+use super::tabular::caps::Effect;
 use super::tabular::caps::{ByteCaps, MaxBytes, RowLimit};
 use super::tabular::columns::project;
 use super::tabular::{RowShaping, rows_outcome};
@@ -290,7 +291,7 @@ fn sampled_outcome(
         outcome.elapsed_ms = Some(elapsed_ms_since(started));
         return outcome;
     }
-    rows_outcome(id, result, shaping, false, NoExtraFields {})
+    rows_outcome(id, result, shaping, Effect::Nothing, NoExtraFields {})
 }
 
 #[cfg(test)]

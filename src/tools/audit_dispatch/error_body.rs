@@ -149,11 +149,12 @@ fn retryable(code: OutcomeCode, write: Option<WriteState>) -> bool {
 fn write_hint(write: Option<WriteState>) -> Option<&'static str> {
     match write? {
         WriteState::Applied => {
-            Some("the write committed; do not resend it — check the target state before any retry")
+            Some("the write committed: do not resend it; check the target state for what it did")
         }
-        WriteState::Unknown => {
-            Some("the write may have committed; check the target state before resending it")
-        }
+        WriteState::Unknown => Some(
+            "the write may have committed: do not resend it unless you check the target state \
+                 and find that it is not there",
+        ),
         WriteState::NotApplied => None,
     }
 }

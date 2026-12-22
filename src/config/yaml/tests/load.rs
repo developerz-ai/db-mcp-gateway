@@ -1,11 +1,11 @@
-//! `load_yaml_str`: the fail-fast parse + secret-resolution boot path.
+//! `load_yaml_str`: the boot path from the text to what is served from.
 
+use crate::config::ConfigLoadError;
 use crate::config::secret::SecretError;
-use crate::config::yaml::{ConfigFile, ConfigFileError, ConfigLoadError};
+use crate::config::yaml::{ConfigFile, ConfigFileError};
 
-/// `load_yaml_str` is the canonical boot path: parse failure AND
-/// unresolved-secret failure both bubble out the same `?`, so `main`
-/// (and future `SIGHUP`) can't accidentally start with half-loaded state.
+/// What does not parse and what does not resolve both refuse the config, so
+/// neither boot nor a reload goes on with half of it.
 #[test]
 fn load_yaml_str_aborts_on_unresolved_secret() {
     let yaml = r#"
@@ -27,9 +27,8 @@ servers:
     );
 }
 
-/// `load` is what a reload runs. It used to stop at the first reference and
-/// say neither whose it was nor why, so a secret mount that was not there yet
-/// cost one signal per file.
+/// Every reference at once, whose it is and why it fails: a secret mount that
+/// is not there yet costs one boot or signal, not one per file.
 #[test]
 fn load_names_every_unresolved_reference_its_owner_and_the_cause() {
     let yaml = r#"

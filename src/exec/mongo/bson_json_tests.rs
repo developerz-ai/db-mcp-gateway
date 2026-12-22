@@ -10,13 +10,20 @@ use crate::exec::budget::ResultBudget;
 use crate::exec::counting_allocator::measure;
 use crate::exec::weight::heap_bytes;
 
-/// Renders, and claims what `push` will weigh the row by.
+/// Renders, and claims what `push` will weigh the row by; the same from the
+/// raw bytes and from what the driver decodes them to.
 fn rendered(document: Document) -> Value {
     let raw = RawDocumentBuf::try_from(&document).expect("encodes");
     let budget = ResultBudget::new(1);
     let mut weight = RowWeight::new(&budget);
     let rendered = raw_to_json(&raw, &mut weight).expect("renders");
     assert_eq!(weight.used, value_size(&rendered));
+
+    let mut again = RowWeight::new(&budget);
+    let decoded = decoded_to_json(Bson::Document(document), &mut again).expect("renders");
+    // As text: the order of keys counts.
+    assert_eq!(decoded.to_string(), rendered.to_string());
+    assert_eq!((again.used, again.claims), (weight.used, weight.claims));
     rendered
 }
 
@@ -145,6 +152,34 @@ fn every_type_renders_as_the_driver_spells_it() {
     assert_eq!(rendered.to_string(), spelled.to_string());
     assert_eq!(heap_bytes(&rendered), held, "weighed as it was allocated");
     assert_eq!(weight.used, value_size(&rendered));
+    assert_eq!(self::rendered(every), rendered);
+}
+
+/// The one type the driver gives no way to make, nor to read the text of.
+fn pointer_to(namespace: &str) -> RawDocumentBuf {
+    let text = [namespace.as_bytes(), &[0]].concat();
+    let length = i32::try_from(text.len()).expect("fits");
+    let value = [&length.to_le_bytes()[..], &text, &[7; 12]].concat();
+    let element = [&[0x0c, b'v', 0][..], &value, &[0]].concat();
+    let whole = i32::try_from(element.len() + 4).expect("fits");
+    let document = [&whole.to_le_bytes()[..], &element].concat();
+    RawDocumentBuf::from_bytes(document).expect("a document")
+}
+
+#[test]
+fn a_pointer_is_spelled_as_the_driver_does_and_weighed_by_its_text() {
+    let id = "07".repeat(12);
+    for namespace in ["db.c", "a\"b\n", &"\u{1}".repeat(10_000)] {
+        let raw = pointer_to(namespace);
+        let budget = ResultBudget::new(1);
+        let mut weight = RowWeight::new(&budget);
+        let rendered = raw_to_json(&raw, &mut weight).expect("renders");
+        assert_eq!(
+            rendered,
+            json!({ "v": { "$dbPointer": { "$ref": namespace, "$id": { "$oid": id } } } })
+        );
+        assert!(weight.used >= value_size(&rendered));
+    }
 }
 
 /// One value that is most of its document, of each type that can be: refused
@@ -159,29 +194,45 @@ async fn a_large_value_without_room_is_not_copied() {
     };
     let pattern = text().try_into().expect("pattern");
     let options = "i".try_into().expect("options");
-    let scope = Document::new();
+    let code = |code, scope| Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope { code, scope });
     for value in [
         binary(BinarySubtype::Generic),
         binary(BinarySubtype::Uuid),
         Bson::String(text()),
         Bson::Symbol(text()),
         Bson::JavaScriptCode(text()),
-        Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
-            code: text(),
-            scope,
-        }),
+        code(text(), doc! {}),
+        code("x".into(), doc! { "s": text() }),
         Bson::RegularExpression(Regex { pattern, options }),
     ] {
         let kind = value.element_type();
-        let raw = RawDocumentBuf::try_from(&doc! { "v": value }).expect("encodes");
-        let shared = AnswerBudget::new(4 * MIB);
-        let render = async {
-            let budget = ResultBudget::new(1);
-            let mut weight = RowWeight::new(&budget);
-            let (rendered, _, most) = measure(|| raw_to_json(&raw, &mut weight));
-            assert!(matches!(rendered, Err(Unrendered::TooLarge)), "{kind:?}");
-            assert!(most < 64 * 1024, "{kind:?}: {most} bytes on the way");
-        };
-        shared.call(&shared.share()).scope(render).await;
+        let document = doc! { "v": value };
+        let raw = RawDocumentBuf::try_from(&document).expect("encodes");
+        is_refused_uncopied(&format!("{kind:?}"), |weight| raw_to_json(&raw, weight)).await;
+        // The driver's own, by itself and inside another.
+        for value in [document["v"].clone(), Bson::Array(vec![document.into()])] {
+            let render = |weight: &mut RowWeight<'_>| decoded_to_json(value, weight);
+            is_refused_uncopied(&format!("decoded {kind:?}"), render).await;
+        }
     }
+    let raw = pointer_to(&text());
+    is_refused_uncopied("DbPointer", |weight| raw_to_json(&raw, weight)).await;
+    let nulls = Bson::Array(vec![Bson::Null; 100_000]);
+    is_refused_uncopied("nulls", |weight| decoded_to_json(nulls, weight)).await;
+}
+
+/// `render` where a caller's share is 2 MiB.
+async fn is_refused_uncopied(
+    kind: &str,
+    render: impl FnOnce(&mut RowWeight<'_>) -> Result<Value, Unrendered>,
+) {
+    let shared = AnswerBudget::new(4 * 1024 * 1024);
+    let rendering = async {
+        let budget = ResultBudget::new(1);
+        let mut weight = RowWeight::new(&budget);
+        let (rendered, _, most) = measure(|| render(&mut weight));
+        assert!(matches!(rendered, Err(Unrendered::TooLarge)), "{kind}");
+        assert!(most < 64 * 1024, "{kind}: {most} bytes on the way");
+    };
+    shared.call(&shared.share()).scope(rendering).await;
 }

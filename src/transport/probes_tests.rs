@@ -32,20 +32,24 @@ fn get_request(uri: &str) -> Request<Body> {
     Request::builder().uri(uri).body(Body::empty()).unwrap()
 }
 
-/// State whose DB accepts connections and never says a word, last seen `up`
-/// that long ago. The listener comes along: dropped, it would refuse.
-async fn stalled_state(up: Option<Duration>) -> (AppState, TcpListener) {
+/// State whose DB accepts connections and never says a word, after probes that
+/// showed `state_db`, the last of them a minute ago. The listener comes along:
+/// dropped, it would refuse.
+async fn stalled_state(state_db: StateDb) -> (AppState, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut state = offline_for_tests();
     state.mcp.state_db = PgPoolOptions::new()
         .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(port));
-    let at = up.map(|ago| Instant::now().checked_sub(ago).unwrap());
     state.readiness.seen.send_replace(Seen {
-        probed_at: at,
-        up_at: at,
+        probed_at: Some(ago(Duration::from_secs(60))),
+        state_db,
     });
     (state, listener)
+}
+
+fn ago(passed: Duration) -> Instant {
+    Instant::now().checked_sub(passed).unwrap()
 }
 
 async fn timed_readyz(state: AppState) -> (StatusCode, Duration) {
@@ -91,7 +95,7 @@ async fn readyz_answers_from_a_fresh_cached_probe() {
     state
         .readiness
         .seen
-        .send_modify(|seen| *seen = seen.after(true));
+        .send_modify(|seen| *seen = seen.after(Instant::now(), true));
     let app = router_with_state(state);
     let response = app.oneshot(get_request("/readyz")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -128,22 +132,27 @@ fn an_answer_leaves_the_kubelet_half_its_patience() {
     assert!(ANSWER_WITHIN * 2 <= Duration::from_secs(1));
 }
 
-/// A stall must be answered in time, and not as a failure while the state DB
-/// was up moments ago.
+/// A stall must be answered in time, and not as a failure before probes have
+/// failed for the whole grace. A checker that comes once a minute gets that
+/// grace too: an answer from its last visit is no sign of a stall since.
 #[tokio::test]
 async fn a_stall_is_answered_in_time_and_does_not_unready_the_pod_at_once() {
-    let (state, _db) = stalled_state(Some(Duration::from_secs(5))).await;
-    let (status, took) = timed_readyz(state).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_not_waited_for(took);
+    let failing = StateDb::FailingSince(ago(Duration::from_secs(5)));
+    for state_db in [StateDb::Up, failing] {
+        let (state, _db) = stalled_state(state_db).await;
+        let (status, took) = timed_readyz(state).await;
+        assert_eq!(status, StatusCode::OK, "{state_db:?}");
+        assert_not_waited_for(took);
+    }
 }
 
 #[tokio::test]
 async fn a_stall_past_the_grace_or_from_the_start_is_not_ready() {
-    for up in [Some(STALL_GRACE + Duration::from_secs(1)), None] {
-        let (state, _db) = stalled_state(up).await;
+    let failing = StateDb::FailingSince(ago(STALL_GRACE + Duration::from_secs(1)));
+    for state_db in [failing, StateDb::NeverAnswered] {
+        let (state, _db) = stalled_state(state_db).await;
         let (status, took) = timed_readyz(state).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{up:?}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{state_db:?}");
         assert_not_waited_for(took);
     }
 }
@@ -187,7 +196,7 @@ async fn a_state_db_that_refuses_the_whole_pool_is_not_up() {
 /// later answer rests on an ever older one.
 #[tokio::test]
 async fn a_prober_that_hangs_up_does_not_lose_the_result() {
-    let (state, db) = stalled_state(None).await;
+    let (state, db) = stalled_state(StateDb::NeverAnswered).await;
     let mut results = state.readiness.seen.subscribe();
     let hung_up = tokio::time::timeout(Duration::from_millis(50), timed_readyz(state)).await;
     assert!(hung_up.is_err(), "the probe was still waiting");
@@ -196,18 +205,28 @@ async fn a_prober_that_hangs_up_does_not_lose_the_result() {
         .await
         .expect("the probe outlives its prober")
         .unwrap();
-    assert!(results.borrow().probed_at.is_some());
+    let probed_at = results.borrow().probed_at.expect("probed");
+    assert!(
+        probed_at.elapsed() < Duration::from_secs(60),
+        "{probed_at:?}"
+    );
 }
 
 #[test]
-fn only_an_answer_moves_the_grace() {
-    let up = Seen::default().after(true);
+fn the_grace_runs_from_the_first_failed_probe() {
+    let up = Seen::default().after(Instant::now(), true);
     assert!(up.ready());
-    let stalled = up.after(false);
-    assert!(stalled.ready());
-    assert_eq!(stalled.up_at, up.up_at, "a stall must not extend the grace");
+    let first = ago(STALL_GRACE);
+    let stalled = up.after(first, false).after(Instant::now(), false);
+    assert_eq!(
+        stalled.state_db,
+        StateDb::FailingSince(first),
+        "a later failure must not extend the grace"
+    );
+    assert!(!stalled.ready());
+    assert!(stalled.after(Instant::now(), true).ready(), "it is back");
     assert!(
-        !Seen::default().after(false).ready(),
+        !Seen::default().after(Instant::now(), false).ready(),
         "never answered: down, not merely slow"
     );
 }

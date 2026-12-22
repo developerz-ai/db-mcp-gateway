@@ -34,6 +34,10 @@ const PKCE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const PKCE_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const REDIRECT: &str = "http://127.0.0.1:54601/callback";
 
+/// How long a test's client waits for an answer. The gateway takes 4 s for one
+/// by design when a step of it meets a state DB that is silent.
+pub(crate) const CLIENT_PATIENCE: Duration = Duration::from_secs(30);
+
 /// What happens to the next COMMIT.
 #[derive(Clone, Copy)]
 pub(crate) enum Fault {
@@ -160,6 +164,7 @@ pub(crate) async fn gateway_behind(proxy: &CommitProxy, url: &str) -> String {
 pub(crate) async fn post_token(gateway: &str, form: &[(&str, &str)]) -> (StatusCode, Value) {
     let resp = no_redirect_client()
         .post(format!("{gateway}/token"))
+        .timeout(CLIENT_PATIENCE)
         .form(form)
         .send()
         .await

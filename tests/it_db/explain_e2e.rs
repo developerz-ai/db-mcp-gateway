@@ -197,7 +197,11 @@ async fn explain_analyze_runs_reads_only() {
     )
     .await;
     assert_eq!(resp["result"]["isError"], true, "{resp}");
-    assert_eq!(payload(&resp)["code"], "forbidden_sql");
+    let body = payload(&resp);
+    assert_eq!(body["code"], "forbidden_sql");
+    // The grant covers a DELETE: what is wrong is only that it would run.
+    let hint = body["hint"].as_str().unwrap();
+    assert!(hint.contains("without `analyze: true`"), "{hint}");
     assert_audit_outcome(
         pool,
         sub,

@@ -7,6 +7,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::config::yaml::ConfigFile;
+use crate::config::{ConfigLoadError, Ready, Secrets};
 
 const FULL: &str = include_str!("../../../../tests/data/check/full.yaml");
 
@@ -15,8 +16,8 @@ fn service_token() -> String {
     format!("dbmcp_svc_{}", "0123456789abcdef".repeat(4))
 }
 
-/// What a config with `path` as its name is told: every refusal, what boot
-/// only warns about, and the secrets that do not resolve.
+/// What a config is told: every refusal, what boot only warns about, and what
+/// each step after the parse refuses.
 fn told(yaml: &str) -> Vec<String> {
     match ConfigFile::check_text(yaml, Path::new("c.yml")) {
         Err(refused) => refused
@@ -25,10 +26,10 @@ fn told(yaml: &str) -> Vec<String> {
             .map(ToString::to_string)
             .collect(),
         Ok((config, deprecated)) => {
-            let secrets = config.secret_errors();
             let mut told = config.expired_grants(Utc::now());
             told.extend(deprecated.iter().map(ToString::to_string));
-            told.extend(secrets.iter().map(ToString::to_string));
+            let (_, refused) = Ready::check(config, Secrets::Resolve);
+            told.extend(refused.iter().flat_map(ConfigLoadError::lines));
             told
         }
     }
@@ -116,6 +117,11 @@ const PASTED: &[(&str, &[&str])] = &[
          password: '${FILE:TOKEN}' }] }\n",
         &["servers[pg].databases[app].password", "could not be read"],
     ),
+    (
+        "logging: { stream: [{ kind: stdout }, { kind: syslog, host: h, port: 1, transport: tls, \
+         ca_file: TOKEN }] }\n",
+        &["logging.stream[1]: syslog CA file (not shown", "No such"],
+    ),
 ];
 
 /// The two shapes a credential is told by, in every key an operator can paste
@@ -151,6 +157,20 @@ fn a_misshapen_account_name_is_never_shown() {
         assert!(!message.contains("Hunter2"), "{message}");
     }
     assert!(told[1].contains("service_accounts[0].token is an inline literal"));
+}
+
+/// Half a token has the shape of an account name, so nothing refuses it before
+/// the account's own token is looked at.
+#[test]
+fn an_account_named_by_half_a_token_is_placed_by_its_index() {
+    let half = &service_token()["dbmcp_svc_".len()..][..32];
+    let told = told(&format!(
+        "permissions: [{{ group: ci }}]\nservice_accounts:\n  - {{ name: {half}, group: ci, \
+         token: weak }}\n"
+    ));
+    assert_eq!(told.len(), 1, "{told:#?}");
+    assert!(told[0].contains("service account `0`: token must be"));
+    assert!(!told[0].contains(half), "{}", told[0]);
 }
 
 /// What a cluster's allowlists name has a shape of its own.

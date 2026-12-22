@@ -9,7 +9,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 
 use super::schema::{Grant, LoggingBlock, Permission, Server, ServiceAccount, Subject};
-use super::secret::{SecretError, SiteSecretError};
+use super::secret::SecretError;
 use outline::Outline;
 use raw::RawConfigFile;
 
@@ -101,27 +101,6 @@ pub fn non_leaking_options() -> serde_saphyr::Options {
     }
 }
 
-/// Composite error returned by the canonical `ConfigFile::load*` path. Combines
-/// parse/validate failures with secret-resolution failures so callers (i.e.
-/// `main`) get a single `?` boundary and can't accidentally start with a
-/// half-loaded config.
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigLoadError {
-    #[error(transparent)]
-    File(#[from] ConfigFileError),
-    /// Every unresolved reference, from [`ConfigFile::resolve_all_secrets`].
-    #[error("{} secret reference(s) did not resolve:\n{}", .0.len(), list_secret_errors(.0))]
-    Secrets(Vec<SiteSecretError>),
-}
-
-fn list_secret_errors(errors: &[SiteSecretError]) -> String {
-    errors
-        .iter()
-        .map(|err| format!("  - {err}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 impl ConfigFile {
     /// The permissions store this config selects; an absent block is the
     /// state DB (`Pg`), the default since #59.
@@ -131,31 +110,18 @@ impl ConfigFile {
             .map_or(PermissionsStoreDriver::Pg, |store| store.driver)
     }
 
-    /// Canonical "load and fully validate" entry point — parses, validates,
-    /// and resolves every secret reference, reporting each that fails. A
-    /// `SIGHUP` reload goes through here; boot runs the same two steps itself.
-    ///
-    /// Prefer this over [`Self::from_file`] alone, which is parse-only and
-    /// exists for tests and inspection tooling.
-    pub fn load(path: &Path) -> Result<Self, ConfigLoadError> {
-        let parsed = Self::from_file(path)?;
-        parsed.resolve_all_secrets()?;
-        Ok(parsed)
-    }
-
-    /// String-input twin of `load` for in-src tests. Same fail-fast contract.
+    /// What boot makes of `raw`, for in-src tests.
     #[cfg(test)]
-    pub fn load_yaml_str(raw: &str) -> Result<Self, ConfigLoadError> {
-        let parsed = Self::from_yaml_str(raw)?;
-        parsed.resolve_all_secrets()?;
-        Ok(parsed)
+    pub fn load_yaml_str(raw: &str) -> Result<Self, crate::config::ConfigLoadError> {
+        crate::config::Ready::of(Self::from_yaml_str(raw)?).map(|ready| ready.config)
     }
 
     /// Parse + structural validation only. **Does not resolve secrets** —
     /// the returned `ConfigFile` will silently carry unresolved `${ENV:…}` /
-    /// `${FILE:…}` references. Use `load` for the boot path; this helper is
-    /// for tests and config-inspection tooling that intentionally want to
-    /// look at the parsed structure without touching the host environment.
+    /// `${FILE:…}` references. To serve from it, make it a
+    /// [`Ready`](crate::config::Ready) first; alone it is for tests and
+    /// config-inspection tooling that intentionally want to look at the parsed
+    /// structure without touching the host environment.
     ///
     /// Two things are no failure and only logged, since neither may keep a
     /// gateway from starting: a mistake 2.x has always booted with

@@ -51,7 +51,7 @@ async fn load_effective(state: &ReadState, rid: &str) -> Result<Effective, Admin
     let rows = all_live_grants(&state.state_db)
         .await
         .map_err(|err| internal("export grants", err, rid))?;
-    let (db, unusable) = usable_grants(rows);
+    let (db, unusable) = usable_grants(rows, Utc::now());
     let db = db.into_iter();
     Ok(Effective {
         yaml,

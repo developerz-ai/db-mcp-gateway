@@ -39,6 +39,7 @@ impl GuardError {
             Self::DeniedRelation(name) => format!("relation `{}`", name.part).into(),
             Self::DeniedFunction(call) => match call.part {
                 Call::Named(name) => format!("function `{name}`").into(),
+                Call::OrAlias(name) => format!("`{name}` before a parenthesis").into(),
                 Call::AfterADot(name) => format!("`{name}` after a dot").into(),
             },
         }
@@ -99,6 +100,12 @@ impl GuardError {
             }
             Self::DeniedFunction(call) => match call.part {
                 Call::Named(name) => format!(" is not allowed: {}", why_denied(name)).into(),
+                Call::OrAlias(name) => format!(
+                    " is not allowed: Postgres can read it as a call of that function, and {}; if \
+                     it is an alias, write `AS` before it or rename it",
+                    why_denied(name)
+                )
+                .into(),
                 Call::AfterADot(name) => format!(
                     " is not allowed: Postgres can read `x.name` as a call of that function, and \
                      {}; if it is a column, write it without its table or alias",

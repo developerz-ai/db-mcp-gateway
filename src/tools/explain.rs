@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{Action, Grant, ServerKind};
+use crate::exec::sql_guard::GuardError;
 use crate::exec::{Access, ExplainQuery, GuardedSql, QueryParam};
 use crate::mcp::jsonrpc::Response;
 
@@ -49,9 +50,6 @@ pub struct Arguments {
     #[serde(default)]
     pub params: Vec<Value>,
 }
-
-const ANALYZE_NEEDS_READ: &str =
-    "SQL rejected by gateway: `analyze` executes the statement; only a read may be analyzed";
 
 const PREFIX_DROPPED: &str = "the EXPLAIN in `sql` was dropped, this tool adds its own: send the \
                               bare statement, and `analyze: true` for real timings";
@@ -158,7 +156,7 @@ async fn compute_outcome(
     };
     let access = sql.required_access();
     if analyze && access != Access::ReadOnly {
-        return error_outcome(OutcomeCode::ForbiddenSql, ANALYZE_NEEDS_READ);
+        return guard_rejected(&GuardError::ExplainAnalyzeWrite);
     }
 
     // The intent keeps the params too, so an `abandoned` row has them.
