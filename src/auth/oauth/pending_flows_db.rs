@@ -201,19 +201,20 @@ pub(super) async fn gc_expired(pool: &PgPool) -> u64 {
 
 /// Drop every login of `sub` that is past its IdP leg but holds no session
 /// yet: consents awaiting a decision and authorization codes not redeemed. A
-/// login still at the IdP names no subject; the IdP decides that one.
+/// login still at the IdP names no subject; the IdP decides that one. Returns
+/// how many there were.
 pub(in crate::auth) async fn delete_logins_in_progress(
     conn: &mut PgConnection,
     sub: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "WITH consents AS (DELETE FROM oauth_pending_consents WHERE user_sub = $1) \
-         DELETE FROM oauth_auth_codes WHERE user_sub = $1",
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH consents AS (DELETE FROM oauth_pending_consents WHERE user_sub = $1 RETURNING 1), \
+         codes AS (DELETE FROM oauth_auth_codes WHERE user_sub = $1 RETURNING 1) \
+         SELECT (SELECT count(*) FROM consents) + (SELECT count(*) FROM codes)",
     )
     .bind(sub)
-    .execute(conn)
-    .await?;
-    Ok(())
+    .fetch_one(conn)
+    .await
 }
 
 /// Logs the failed operation and yields [`StoreError::Backend`]. Deliberately

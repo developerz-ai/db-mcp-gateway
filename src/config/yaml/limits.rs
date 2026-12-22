@@ -1,11 +1,13 @@
 //! Zero and blank values that parse cleanly but mean nothing (or something
 //! dangerous) at runtime. Rejected at boot with the field named.
 
+use std::io::Read as _;
+
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 
-use crate::config::schema::{Constraints, Database, Grant, Server, Subject, Tls};
+use crate::config::schema::{CA_MAX_BYTES, Constraints, Database, Grant, Server, Subject, Tls};
 use crate::config::shown::{Name, path_name};
 use crate::exec::PoolSizing;
 
@@ -88,7 +90,8 @@ fn validate_target_tls(server: &Server) -> Result<(), ConfigFileError> {
 }
 
 /// A `tls_ca_file` that is there but vouches for no server: one this user
-/// cannot read, such as a directory, or one without a certificate.
+/// cannot read, such as a directory, or one without a certificate. Of one that
+/// is larger than any bundle, only so much is read.
 pub(super) fn deprecate_unusable_ca(server: &Server, place: Place, faults: &mut Faults) {
     let unusable = server.tls_ca_file.as_deref().and_then(|ca_file| {
         // The kind first: opening a pipe would wait.
@@ -96,10 +99,16 @@ pub(super) fn deprecate_unusable_ca(server: &Server, place: Place, faults: &mut 
         if !found.is_file() {
             return Some((ca_file, "cannot be read (not a regular file)".to_string()));
         }
-        let pem = match std::fs::read(ca_file) {
-            Ok(pem) => pem,
+        let mut pem = Vec::new();
+        let read = std::fs::File::open(ca_file)
+            .and_then(|file| file.take(CA_MAX_BYTES + 1).read_to_end(&mut pem));
+        match read {
             Err(error) => return Some((ca_file, format!("cannot be read ({error})"))),
-        };
+            Ok(bytes) if bytes as u64 > CA_MAX_BYTES => {
+                return Some((ca_file, "is larger than 1 MiB".to_string()));
+            }
+            Ok(_) => {}
+        }
         // One is enough: MongoDB's driver passes over those it cannot use.
         let certificates = CertificateDer::pem_slice_iter(&pem).flatten();
         let (usable, _) = RootCertStore::empty().add_parsable_certificates(certificates);
@@ -110,8 +119,7 @@ pub(super) fn deprecate_unusable_ca(server: &Server, place: Place, faults: &mut 
             place,
             "tls_ca_file",
             format!(
-                "server {} `tls_ca_file` {} {what}, so no server certificate can be verified \
-                 against it",
+                "server {} `tls_ca_file` {} {what}",
                 Name(&server.name),
                 path_name(ca_file)
             ),

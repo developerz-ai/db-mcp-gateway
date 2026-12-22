@@ -216,24 +216,24 @@ impl SessionStore {
     pub async fn revoke_all_for_sub(&self, user_sub: &str) -> Result<usize, AuthError> {
         bounded(async {
             let mut tx = begin_for(&self.pool, user_sub).await?;
-            let ids = Self::revoke_all_for_sub_in(&mut tx, user_sub).await?;
+            let (ids, _) = Self::revoke_all_for_sub_in(&mut tx, user_sub).await?;
             self.commit_revoke(tx, &ids).await?;
             Ok(ids.len())
         })
         .await
     }
 
-    /// Revoke every live session of `user_sub` inside the caller's
-    /// transaction, and drop the logins it has under way: an unredeemed code
-    /// or an unanswered consent already carries a verified identity, and would
-    /// start a new session after the revoke without another IdP login.
+    /// Revoke every live session of `user_sub` inside the caller's transaction,
+    /// and drop the logins it has under way, counted in the second value: an
+    /// unredeemed code or unanswered consent already carries a verified identity,
+    /// and would start a new session after the revoke without another IdP login.
     pub async fn revoke_all_for_sub_in(
         conn: &mut PgConnection,
         user_sub: &str,
-    ) -> Result<Vec<SessionId>, AuthError> {
-        delete_logins_in_progress(&mut *conn, user_sub).await?;
+    ) -> Result<(Vec<SessionId>, i64), AuthError> {
+        let logins = delete_logins_in_progress(&mut *conn, user_sub).await?;
         let ids = sessions::revoke_all_for_sub(conn, user_sub).await?;
-        Ok(ids.into_iter().map(SessionId::from).collect())
+        Ok((ids.into_iter().map(SessionId::from).collect(), logins))
     }
 
     /// Commit `tx`, which revokes `revoked`.

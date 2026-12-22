@@ -228,7 +228,8 @@ async fn a_cached_session_rides_out_a_stall_until_its_window_ends() {
     if cached_at.elapsed() < window {
         served.expect("served from cache");
     }
-    tokio::time::sleep(window.saturating_sub(cached_at.elapsed())).await;
+    // Whole, from here: the entry's own window began a little after `cached_at`.
+    tokio::time::sleep(window).await;
     let stale = store.lookup(session.id).await;
     assert!(
         matches!(stale, Err(AuthError::StateUnavailable)),

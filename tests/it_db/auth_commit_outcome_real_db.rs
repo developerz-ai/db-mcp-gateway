@@ -9,6 +9,7 @@
 //! uniquely-named subject.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,7 @@ pub(crate) enum Fault {
 pub(crate) struct CommitProxy {
     pub(crate) addr: SocketAddr,
     armed: Arc<Mutex<Option<Fault>>>,
+    refusing: Arc<AtomicBool>,
     conns: Arc<Mutex<Vec<AbortHandle>>>,
 }
 
@@ -63,6 +65,8 @@ impl CommitProxy {
         let addr = listener.local_addr().expect("addr");
         let armed: Arc<Mutex<Option<Fault>>> = Arc::default();
         let next = armed.clone();
+        let refusing: Arc<AtomicBool> = Arc::default();
+        let refuses = refusing.clone();
         let conns: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
         let opened = conns.clone();
         tokio::spawn(async move {
@@ -70,11 +74,20 @@ impl CommitProxy {
                 let Ok(server) = TcpStream::connect(upstream.clone()).await else {
                     continue;
                 };
-                let conn = tokio::spawn(forward(client, server, next.clone()));
-                opened.lock().unwrap().push(conn.abort_handle());
+                // Under the lock that a refusal cuts under, so none slips past.
+                let mut opened = opened.lock().unwrap();
+                if !refuses.load(Ordering::SeqCst) {
+                    let conn = tokio::spawn(forward(client, server, next.clone()));
+                    opened.push(conn.abort_handle());
+                }
             }
         });
-        Self { addr, armed, conns }
+        Self {
+            addr,
+            armed,
+            refusing,
+            conns,
+        }
     }
 
     pub(crate) fn arm(&self, fault: Fault) {
@@ -103,6 +116,23 @@ impl CommitProxy {
     /// [`Self::cut`], and see the next connection opened.
     pub(crate) async fn cut_until_reconnected(&self) {
         let broken = self.cut();
+        self.wait_for_more_than(broken).await;
+    }
+
+    /// Break every connection, and each new one until [`Self::serve_again`].
+    pub(crate) fn refuse(&self) {
+        self.refusing.store(true, Ordering::SeqCst);
+        self.cut();
+    }
+
+    /// End [`Self::refuse`], and see the next connection opened.
+    pub(crate) async fn serve_again(&self) {
+        let broken = self.conns.lock().unwrap().len();
+        self.refusing.store(false, Ordering::SeqCst);
+        self.wait_for_more_than(broken).await;
+    }
+
+    async fn wait_for_more_than(&self, broken: usize) {
         wait_for("a new connection", || {
             self.conns.lock().unwrap().len() > broken
         })

@@ -141,7 +141,7 @@ pub(super) async fn live_grants_for_sub(
     pool: &MySqlPool,
     user_sub: &str,
 ) -> Result<Vec<LiveGrant>, RepoError> {
-    let rows = stall::read(pool, || {
+    let rows = stall::read(pool, |mut conn| async move {
         sqlx::query(
             "SELECT g.id, COALESCE(g.server, d.server) AS server, d.db_name, g.action, \
                     g.constraints_json, g.expires_at \
@@ -155,7 +155,8 @@ pub(super) async fn live_grants_for_sub(
         )
         .bind(user_sub)
         .bind(user_sub)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
+        .await
     })
     .await?;
     rows.iter().map(live_grant_from_row).collect()

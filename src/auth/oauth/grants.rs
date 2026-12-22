@@ -156,7 +156,7 @@ impl RefreshTokens {
         };
         bounded(async {
             let mut tx = db::begin_for(pool, sub).await?;
-            let revoked = SessionStore::revoke_all_for_sub_in(&mut tx, sub).await?;
+            let (revoked, _) = SessionStore::revoke_all_for_sub_in(&mut tx, sub).await?;
             db::delete_refresh_tokens_for_sub(&mut *tx, sub).await?;
             sessions.commit_revoke(tx, &revoked).await?;
             Ok(revoked.len())

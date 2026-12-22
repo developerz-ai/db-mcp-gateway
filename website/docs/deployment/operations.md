@@ -134,7 +134,7 @@ The audit rows written between the backup and the failure are gone; if you strea
 5. Give each old replica a full drain: `terminationGracePeriodSeconds` ≥ 120 (80 s request drain + 20 s detached audit writes + pool close).
 6. Watch `/readyz`, `tool_calls{outcome="audit_unavailable"}` and `config_reloads_total{result="error"}` after the rollout.
 
-Login flows in progress during the rollout (a browser between `/authorize` and `/token`) can fail, because that state is per process; users simply retry.
+Login flows in progress (a browser between `/authorize` and `/token`) survive the rollout: their state is in the state DB, which every replica reads. Only a rollout from 2.3.x or earlier can fail them, since those replicas keep it in the process ([spec 09](../initial-idea/09-deployment.md#upgrades)); users then simply retry.
 
 ## Rollback
 

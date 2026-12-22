@@ -137,6 +137,7 @@ fn a_credential_in_the_wrong_key_is_placed_and_not_repeated() {
                 panic!("one message for\n{yaml}\n{told:#?}");
             };
             assert!(!message.contains(secret), "repeated: {message}");
+            assert!(!message.contains("Hunter2"), "repeated: {message}");
             for part in *says {
                 // The hex alone has the shape of an account name.
                 assert!(message.contains(part), "{part:?} not in {message}");

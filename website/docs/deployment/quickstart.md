@@ -61,7 +61,7 @@ YAML
 # 3. run the gateway against the dev stack
 docker run --rm --network host \
   -e GATEWAY_BIND=127.0.0.1:8443 \
-  -e RUST_LOG=info \
+  -e RUST_LOG=info,sqlx_core::pool::inner=off \
   -e DB_MCP_GATEWAY_CONFIG=/etc/gateway/config.yml \
   -e STATE_DB_URL='postgres://gateway:gateway-dev-only@localhost:5433/gateway' \
   -e TARGET_DB_PASSWORD='app-dev-only' \
@@ -531,9 +531,25 @@ Point them at [../usage/first-query.md](../usage/first-query.md) — 5-minute ha
 |---|---|
 | Change permissions / service accounts | PR against the gateway config repo. Operator merges and sends `SIGHUP` to every replica (`docker kill --signal=HUP <container>`; the distroless image has no `kill` inside). The reload is atomic: a bad file is logged, counted in `config_reloads_total{result="error"}`, and the old config keeps serving. Admin API mount/group and `permissions_store` need a restart. |
 | Rotate a DB password | Update in secret manager. `${FILE:…}` refs are re-read whenever a pool opens; to force it, change the ref (or anything else on that database) and send `SIGHUP` — changed databases get a fresh pool, old connections drain. |
-| Revoke a user's sessions | With the admin API on: `POST /admin/v1/users/<id>/revoke-sessions` — every session and refresh chain of that subject, audited ([admin-api.md](admin-api.md#revoke-a-users-sessions)). Without it: `update sessions set revoked_at = now() where user_sub = '<sub>' and revoked_at is null;` and, for each of `oauth_refresh_tokens`, `oauth_pending_consents` and `oauth_auth_codes`, `delete from <table> where user_sub = '<sub>';`, all in one transaction, in the state DB (unaudited — prefer the API). The last two are logins under way, which would sign the user in again. Either way other replicas stop honouring a cached session within `SESSION_CACHE_TTL_SECONDS` (30 s). |
+| Revoke a user's sessions | With the admin API on: `POST /admin/v1/users/<id>/revoke-sessions` — every session, refresh chain and login in progress of that subject, audited ([admin-api.md](admin-api.md#revoke-a-users-sessions)). Without it: [in the state DB](#revoke-sessions-without-the-admin-api) (unaudited — prefer the API). Either way other replicas stop honouring a cached session within `SESSION_CACHE_TTL_SECONDS` (30 s). |
 | Audit a query | `psql` into the state DB → `select occurred_at, user_email, tool, server_name, database_name, outcome, sql from audit_calls where ... order by occurred_at desc;` (see [../initial-idea/07-logging-retention.md](../initial-idea/07-logging-retention.md)) |
 | Back up, restore, upgrade, roll back | [operations.md](operations.md) |
+
+### Revoke sessions without the admin API
+
+In the state DB, with the user's `user_sub` for `<sub>`:
+
+```sql
+begin;
+select pg_advisory_xact_lock(hashtextextended('oauth_subject:' || '<sub>', 0));
+update sessions set revoked_at = now() where user_sub = '<sub>' and revoked_at is null;
+delete from oauth_refresh_tokens where user_sub = '<sub>';
+delete from oauth_pending_consents where user_sub = '<sub>';
+delete from oauth_auth_codes where user_sub = '<sub>';
+commit;
+```
+
+The lock comes first: it waits for a login or refresh of that user that is being stored, whose new session the statements after it would otherwise not see. The last two tables hold logins in progress, which would sign the user in again.
 
 ## Production hardening checklist
 

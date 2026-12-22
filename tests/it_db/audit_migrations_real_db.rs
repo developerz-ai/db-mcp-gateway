@@ -7,7 +7,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use crate::audit_state_support::{ScratchDatabase, SessionPooler};
+use crate::audit_state_support::{Fault, ScratchDatabase, SessionPooler, StallProxy};
 use crate::permissions_listener_liveness_real_db::{capture_logs, eventually};
 use db_mcp_gateway::state;
 use sqlx::{Connection, Executor, PgConnection, PgPool};
@@ -110,7 +110,7 @@ async fn no_boot_leaves_its_lock_in_a_pooler() {
         let mut boot = Box::pin(state::connect(&through, TWO));
         let second_try = async {
             eventually("a try at the lock runs out", || async {
-                logs.contains("could not get its lock yet")
+                logs.contains("could not be migrated yet")
             })
             .await;
             eventually("the next one waits", || waits_for_audit_calls(&pool)).await;
@@ -163,7 +163,7 @@ async fn a_migration_comes_back_for_a_lock_it_did_not_get() {
 
     let release_after_one_try = async {
         eventually("a try at the lock runs out", || async {
-            logs.contains("could not get its lock yet")
+            logs.contains("could not be migrated yet")
         })
         .await;
         held.rollback().await.unwrap();
@@ -180,4 +180,55 @@ async fn a_migration_comes_back_for_a_lock_it_did_not_get() {
     scratch.drop_database().await;
 
     assert!(applied, "the index is there again");
+}
+
+/// A connection that breaks while boot takes its turn, or migrates, costs a
+/// second and another try, not the boot.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_turn_whose_connection_is_lost_is_taken_again() {
+    let (scratch, proxy) = (ScratchDatabase::create().await, StallProxy::start().await);
+    for sent in ["CREATE TABLE sessions", "state_db_migrations"] {
+        proxy.when_sent(sent, Fault::LoseAnswer);
+        let booted = state::connect(&proxy.url(&scratch.url), TWO).await;
+        assert!(proxy.fault_met(), "{sent}");
+        booted.expect("boots").close().await;
+    }
+    scratch.drop_database().await;
+}
+
+/// The name leads to a standby by the time boot takes its turn. The lock of
+/// that server keeps out nobody who migrates the primary: boot waits.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_turn_is_not_taken_on_a_standby() {
+    let mut scratch = ScratchDatabase::create().await;
+    let (logs, _guard) = capture_logs();
+    let mut other = PgConnection::connect(&scratch.url).await.unwrap();
+    let mut turn = other.begin().await.unwrap();
+    turn.execute("SELECT pg_advisory_xact_lock(hashtextextended('state_db_migrations', 0))")
+        .await
+        .unwrap();
+
+    let url = scratch.url.clone();
+    let mut boot = Box::pin(state::connect(&url, TWO));
+    let failover = async {
+        eventually("boot waits for its turn", || async {
+            logs.contains("could not be migrated yet")
+        })
+        .await;
+        scratch.set_read_only(true).await;
+        turn.rollback().await.unwrap();
+        eventually("boot finds a standby", || async {
+            logs.contains("trying again error_class=io/ReadOnlyFilesystem")
+        })
+        .await;
+        scratch.set_read_only(false).await;
+    };
+    tokio::select! {
+        booted = &mut boot => panic!("took its turn on a standby: {booted:?}"),
+        () = failover => {}
+    }
+    boot.await.expect("boots").close().await;
+    scratch.drop_database().await;
 }

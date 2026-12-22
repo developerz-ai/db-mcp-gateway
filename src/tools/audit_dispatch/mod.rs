@@ -41,13 +41,13 @@ use metrics::histogram;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
+use crate::audit::intent::ACCESS_NOT_KNOWN;
 use crate::audit::{self, AuditRow};
 use crate::auth::Identity;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
 
-use cancel_guard::CancelledAuditGuard;
+use cancel_guard::{CancelledAuditGuard, write_note};
 use metric_names::{AUDIT_WRITE_DURATION, CallLabels};
 use report::Dispatched;
 use work::run_work;
@@ -187,7 +187,8 @@ where
             labels: &labels,
         };
         dispatched.record(&outcome, OutcomeCode::AuditUnavailable);
-        let message = audit_failure_message(write);
+        let said = outcome.error_message.as_deref().unwrap_or_default();
+        let message = audit_failure_message(write_note(write, said));
         let body = ToolErrorBody {
             code: OutcomeCode::AuditUnavailable,
             message: &message,
@@ -226,14 +227,17 @@ where
 /// What the client is told when the completion row failed. "Rejected" is
 /// the call's answer, not the target's state: a write that may already be
 /// in the target says so, or the agent's retry writes it twice.
-fn audit_failure_message(write: Option<WriteState>) -> String {
+fn audit_failure_message(note: Option<&str>) -> String {
     const REJECTED: &str = "audit write failed; request rejected";
-    match write {
-        Some(WriteState::Applied | WriteState::Unknown) => format!(
-            "{REJECTED}, but the write may already be in the target: check before retrying \
-             ({WRITE_MAY_HAVE_COMMITTED})"
+    match note {
+        // It may have been a read, so only the note speaks of a write.
+        Some(ACCESS_NOT_KNOWN) => {
+            format!("{REJECTED}; check the target before retrying ({ACCESS_NOT_KNOWN})")
+        }
+        Some(note) => format!(
+            "{REJECTED}, but the write may already be in the target: check before retrying ({note})"
         ),
-        Some(WriteState::NotApplied) | None => REJECTED.to_string(),
+        None => REJECTED.to_string(),
     }
 }
 

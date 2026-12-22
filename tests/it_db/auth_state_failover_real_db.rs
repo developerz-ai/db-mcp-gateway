@@ -168,10 +168,12 @@ async fn a_demoted_primary_does_not_hand_out_a_pair_that_was_lost() {
         tokio::spawn(async move { new_pair(&gateway, &refresh_form(&first)).await })
     };
     db.wait_for_a_rotation().await;
+    // Until it is demoted, it would hand out the pair with good reason.
+    proxy.refuse();
     db.copy_to("demoted").await;
     db.fail_over_to("demoted").await;
     db.go_back_to("before").await;
-    proxy.cut_until_reconnected().await;
+    proxy.serve_again().await;
     tokio::time::sleep(FAILOVER).await;
     db.promote().await;
 

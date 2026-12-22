@@ -5,8 +5,9 @@
 //! And against one that is storing its first row, which the revoke ends unless
 //! that login comes wholly after it.
 //!
-//! `#[serial_test::parallel(world)]`: every test touches only rows of its own
-//! uniquely-named subjects.
+//! The test of a row being written is `#[serial_test::serial(world, state)]`
+//! (it adds a trigger to each of the four tables); the rest touch only rows of
+//! their own uniquely-named subjects.
 
 use std::time::{Duration, Instant};
 
@@ -356,7 +357,7 @@ async fn run(pool: &PgPool, ddl: String) {
 /// A row that is written but not committed is invisible to the revoke, which
 /// has to wait for it.
 #[tokio::test]
-#[serial_test::parallel(world)]
+#[serial_test::serial(world, state)]
 async fn a_revoke_ends_the_login_whose_row_is_being_written() {
     let mut login = Login::start().await;
     let direct = state_pool().await;

@@ -138,6 +138,36 @@ fn audit_failure_after_a_write_flags_it_once() {
     );
 }
 
+/// The tool panicked while the state DB was away, so its intent could not be
+/// read, and then the completion failed: row and client are told that the
+/// access is not known, and not in the same breath that it was a write.
+#[test]
+fn audit_failure_after_an_unknown_access_claims_no_write() {
+    let panicked = format!("internal error ({ACCESS_NOT_KNOWN})");
+    let mut guard = unarmed_guard();
+    guard.record_outcome(&outcome(OutcomeCode::Internal, Some(&panicked)));
+    guard.record_audit_failure(Some(WriteState::Unknown));
+    assert_eq!(
+        guard.row.error_message,
+        Some(format!("tool outcome internal: {panicked}"))
+    );
+
+    let told = |write, said| super::super::audit_failure_message(write_note(write, said));
+    let unknown = told(Some(WriteState::Unknown), &panicked);
+    assert!(
+        unknown.ends_with(&format!("({ACCESS_NOT_KNOWN})")),
+        "{unknown}"
+    );
+    for claim in ["access: write", "the write may already be"] {
+        assert!(!unknown.contains(claim), "{unknown}");
+    }
+    let landed = told(Some(WriteState::Applied), "");
+    assert!(
+        landed.ends_with(&format!("({WRITE_MAY_HAVE_COMMITTED})")),
+        "{landed}"
+    );
+}
+
 /// Armed and dropped mid-work, the row says `cancelled` with the
 /// distinguishing message, so operators can tell it from a `forbidden`.
 #[tokio::test]

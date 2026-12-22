@@ -7,19 +7,18 @@ use super::{skip_blanks, word};
 /// too; here nothing is.
 const SWITCH: &[&str] = &["", "true", "on", "1", "false", "off", "0"];
 
-/// Every option Postgres' `EXPLAIN (…)` takes, and its values.
-const OPTIONS: [(&str, &[&str]); 12] = [
+/// The options every supported Postgres takes in `EXPLAIN (…)`, and their
+/// values. Later ones (GENERIC_PLAN of 16, SERIALIZE and MEMORY of 17) are
+/// unknown here: which version the target has is not.
+const OPTIONS: [(&str, &[&str]); 9] = [
     ("ANALYZE", SWITCH),
     ("VERBOSE", SWITCH),
     ("COSTS", SWITCH),
     ("SETTINGS", SWITCH),
-    ("GENERIC_PLAN", SWITCH),
     ("BUFFERS", SWITCH),
-    ("SERIALIZE", &["", "none", "text", "binary"]),
     ("WAL", SWITCH),
     ("TIMING", SWITCH),
     ("SUMMARY", SWITCH),
-    ("MEMORY", SWITCH),
     ("FORMAT", &["text", "xml", "json", "yaml"]),
 ];
 
@@ -31,7 +30,9 @@ pub(super) fn parenthesised(text: &str) -> Result<Option<(bool, &str)>, String> 
         return Ok(None);
     };
     let mut on = Vec::new();
+    let mut place = 0;
     loop {
+        place += 1;
         let Some((name, after)) = word(skip_blanks(rest)) else {
             return Ok(None);
         };
@@ -41,7 +42,9 @@ pub(super) fn parenthesised(text: &str) -> Result<Option<(bool, &str)>, String> 
         }
         let meant = |option: &str| is(option) || (option == "ANALYZE" && is("ANALYSE"));
         let Some(&(name, values)) = OPTIONS.iter().find(|(option, _)| meant(option)) else {
-            return Err(format!("unknown EXPLAIN option {name:.63}"));
+            // By its place: what was typed there can be anything.
+            let known = OPTIONS.map(|(option, _)| option).join(", ");
+            return Err(format!("EXPLAIN option {place} is none of {known}"));
         };
         let after = skip_blanks(after);
         let (value, after) = word(after).unwrap_or(("", after));
@@ -55,21 +58,15 @@ pub(super) fn parenthesised(text: &str) -> Result<Option<(bool, &str)>, String> 
         }
         // Given twice, the last one counts.
         on.retain(|earlier| *earlier != name);
-        if !matches!(value.as_str(), "false" | "off" | "0" | "none") {
+        if !matches!(value.as_str(), "false" | "off" | "0") {
             on.push(name);
         }
         if let Some(statement) = after.strip_prefix(')') {
             let analyze = on.contains(&"ANALYZE");
-            for name in on {
-                match name {
-                    "GENERIC_PLAN" if analyze => {
-                        return Err("the EXPLAIN option GENERIC_PLAN excludes ANALYZE".into());
-                    }
-                    "WAL" | "TIMING" | "SERIALIZE" if !analyze => {
-                        return Err(format!("the EXPLAIN option {name} needs ANALYZE"));
-                    }
-                    _ => {}
-                }
+            if let Some(name) = on.iter().find(|name| ["WAL", "TIMING"].contains(name))
+                && !analyze
+            {
+                return Err(format!("the EXPLAIN option {name} needs ANALYZE"));
             }
             return Ok(Some((analyze, skip_blanks(statement))));
         }

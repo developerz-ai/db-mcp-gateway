@@ -99,9 +99,10 @@ impl CancelledAuditGuard {
             Some(message) => format!("tool outcome {}: {message}", row.outcome),
             None => format!("tool outcome {}", row.outcome),
         };
-        let may_have_written = matches!(write, Some(WriteState::Applied | WriteState::Unknown));
-        if may_have_written && !tool_outcome.contains(WRITE_MAY_HAVE_COMMITTED) {
-            tool_outcome.push_str(&format!(" ({WRITE_MAY_HAVE_COMMITTED})"));
+        if let Some(note) = write_note(write, &tool_outcome)
+            && !tool_outcome.contains(note)
+        {
+            tool_outcome.push_str(&format!(" ({note})"));
         }
         row.outcome = OutcomeCode::AuditUnavailable;
         row.error_message = Some(tool_outcome);
@@ -145,6 +146,19 @@ impl Drop for CancelledAuditGuard {
                 }
             }
         });
+    }
+}
+
+/// What has to be said of a call that ends in `write`, after `said`, the
+/// tool's own words: nothing, that it may have written, or that not even its
+/// access is known. Only those words tell the last two apart.
+pub(super) fn write_note(write: Option<WriteState>, said: &str) -> Option<&'static str> {
+    match write? {
+        WriteState::NotApplied => None,
+        WriteState::Applied | WriteState::Unknown if said.contains(ACCESS_NOT_KNOWN) => {
+            Some(ACCESS_NOT_KNOWN)
+        }
+        WriteState::Applied | WriteState::Unknown => Some(WRITE_MAY_HAVE_COMMITTED),
     }
 }
 

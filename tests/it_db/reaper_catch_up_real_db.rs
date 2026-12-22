@@ -154,6 +154,7 @@ async fn a_lost_answer_to_a_committed_batch_loses_no_row() {
     proxy.when_sent("COMMIT", Fault::LoseAnswer);
     let mut cursor = ReapCursor::default();
     let reaped = reaper::run_once(&background, Duration::from_secs(60), &mut cursor).await;
+    let answer_lost = proxy.fault_met();
     let next = reaper::run_once(&background, Duration::from_secs(60), &mut cursor).await;
 
     let rows: i64 =
@@ -164,6 +165,7 @@ async fn a_lost_answer_to_a_committed_batch_loses_no_row() {
     background.close().await;
     direct.close().await;
     scratch.drop_database().await;
+    assert!(answer_lost, "the first sweep sent no COMMIT");
     assert_eq!(rows, 1);
     assert_eq!(
         reaped.unwrap(),

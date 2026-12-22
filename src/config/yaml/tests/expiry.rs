@@ -136,6 +136,7 @@ permissions:
         "server: '*', action: cluster_read, scope: cluster_wide",
         "server: '*', action: cluster_act, scope: cluster_wide",
         "server: '*', action: mint, scope: cluster_wide",
+        "server: ' ', action: mint, scope: cluster_wide",
     ] {
         load(grant, expired).expect_err(grant);
     }

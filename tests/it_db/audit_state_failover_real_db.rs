@@ -12,12 +12,12 @@ use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::{state_db_url, state_pool};
 use crate::common::gateway::{EMPTY_YAML, GatewayBuilder};
 use crate::permissions_listener_liveness_real_db::{capture_logs, eventually};
-use db_mcp_gateway::audit::{self, AuditRow, CallIntent, OutcomeCode};
+use db_mcp_gateway::audit::{self, AuditRow, CallIntent, HistoryQuery, OutcomeCode};
 use db_mcp_gateway::auth::{SessionStore, jwt};
 use db_mcp_gateway::exec::Access;
 use db_mcp_gateway::state;
-use db_mcp_gateway::state::permissions::PermissionsRepo;
 use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
+use db_mcp_gateway::state::permissions::{Page, PermissionsRepo};
 use sqlx::PgPool;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -123,14 +123,15 @@ async fn a_read_only_state_db_refuses_intents_only_while_it_lasts() {
 const FAILOVER: Duration = Duration::from_secs(2);
 
 /// The completion of a call that has run waits a failover out: its caller must
-/// not hear `audit_unavailable` about a write that is in the target.
+/// not hear `audit_unavailable` about a write that is in the target. This one
+/// takes longer than the wait for the pool that an intent gives up after.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_completion_outlasts_a_failover() {
     let (mut scratch, pool) = on_a_standby().await;
     let request_id = Uuid::new_v4();
     let failover = async {
-        tokio::time::sleep(FAILOVER).await;
+        tokio::time::sleep(state::ACQUIRE_TIMEOUT + Duration::from_secs(1)).await;
         scratch.set_read_only(false).await;
     };
     let (written, ()) = tokio::join!(write_completion(&pool, request_id, "failover"), failover);
@@ -209,17 +210,18 @@ async fn a_poolers_own_error_costs_no_call_its_answer() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn an_intent_whose_answer_is_lost_is_written_once_and_accepted() {
-    const USER: &str = "failover-intent-answer-lost";
+    let user: &str = format!("failover-{}", Uuid::new_v4().simple()).leak();
     let (proxy, direct) = (StallProxy::start().await, state_pool().await);
     let (pool, request_id) = (just_used(&proxy).await, Uuid::new_v4());
     // Among the bound values, so in the message that runs the statement.
-    proxy.when_sent(USER, Fault::LoseAnswer);
-    assert_eq!(write_intent(&pool, request_id, USER).await, Ok(()));
+    proxy.when_sent(user, Fault::LoseAnswer);
+    assert_eq!(write_intent(&pool, request_id, user).await, Ok(()));
     assert!(proxy.fault_met());
     let met_its_row = proxy.conns().iter().any(|conn| conn.has_heard("23505"));
     assert!(met_its_row, "the first try did not commit");
     let written = find_intent(&direct, &request_id.to_string()).await;
     assert_eq!(written.as_deref(), Some("read"));
+    delete_audit_calls(&direct, user).await;
 }
 
 /// The standby lags: it has not heard of a session opened just before the
@@ -385,6 +387,51 @@ async fn the_first_call_after_a_restart_is_served() {
     let rows = calls_for_request(&direct, &request_id.to_string()).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     delete_audit_calls(&direct, &user).await;
+}
+
+/// The connections break, or carry nothing any more and say so to nobody, and
+/// more calls come at once than there were connections. The reads and the
+/// logout that meet a silent one are not left waiting for it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn calls_that_meet_lost_connections_together_are_served() {
+    let proxy = StallProxy::start().await;
+    let user = format!("failover-{}", Uuid::new_v4().simple());
+    let query = HistoryQuery {
+        user_sub: &user,
+        server: "prod",
+        database: "app",
+        upstream_run_id: None,
+        sql_sha256: None,
+        since: None,
+        before: None,
+        limit: 1,
+    };
+    let page = Page::new(Some(1), None);
+    for lose in [StallProxy::cut, StallProxy::drop_silently] {
+        let pool = just_used(&proxy).await;
+        let repo = PgPermissionsRepo::new(pool.clone());
+        let sessions = SessionStore::new(pool.clone());
+        lose(&proxy);
+        let calls = async {
+            tokio::join!(
+                state::sessions::fetch(&pool, Uuid::new_v4()),
+                state::audit::select_user_history(&pool, &query),
+                repo.live_grants_for_sub(&user),
+                repo.list_users(page),
+                repo.list_databases(page),
+                sessions.revoke_all_for_sub(&user),
+            )
+        };
+        let (session, history, grants, users, databases, logout) =
+            timeout(SOON, calls).await.expect("bounded");
+        assert!(session.expect("session").is_none());
+        assert!(history.expect("history").entries.is_empty());
+        assert!(grants.expect("grants").is_empty());
+        users.expect("users");
+        databases.expect("databases");
+        assert_eq!(logout.expect("logout"), 0);
+    }
 }
 
 /// `whoami` reads the caller's session outside the deadline of the bearer

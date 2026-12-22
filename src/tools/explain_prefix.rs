@@ -150,7 +150,6 @@ mod tests {
             ("EXPLAIN(analyze true,format json)SELECT 1", true),
             ("EXPLAIN (ANALYZE false, COSTS off) SELECT 1", false),
             ("EXPLAIN (ANALYSE 1, WAL, TIMING off) SELECT 1", true),
-            ("EXPLAIN (GENERIC_PLAN, SERIALIZE none) SELECT 1", false),
             ("EXPLAIN (ANALYZE, ANALYZE off) SELECT 1", false),
             ("EXPLAIN (ANALYZE /* on, ) */ 0) SELECT 1", false),
             ("EXPLAIN (-- all\n ANALYZE) -- of it\n SELECT 1", true),
@@ -163,20 +162,21 @@ mod tests {
     /// Dropping one would run a statement that Postgres refuses, or read it in
     /// another way than Postgres does.
     #[test]
-    fn an_option_that_is_not_understood_is_refused_by_name() {
+    fn an_option_that_is_not_understood_is_refused_by_name_or_place() {
         for (options, named) in [
             ("(FORMAT bogus)", "FORMAT"),
             ("(ANALYZE, FORMAT bogus)", "FORMAT"),
             ("(FORMAT bogus, FORMAT json)", "FORMAT"),
             ("(ANALYZE, FORMAT)", "FORMAT"),
             ("(ANALYZE, COSTS maybe)", "COSTS"),
-            ("(ANALYZE, SERIALIZE off)", "SERIALIZE"),
-            ("(ANALYZE, BOGUS)", "BOGUS"),
-            ("(BOGUS)", "BOGUS"),
-            ("(ANALYZE, GENERIC_PLAN)", "GENERIC_PLAN"),
+            ("(ANALYZE, BOGUS)", "option 2"),
+            ("(BOGUS)", "option 1"),
+            // Not in every supported version.
+            ("(GENERIC_PLAN)", "option 1"),
+            ("(ANALYZE, SERIALIZE)", "option 2"),
+            ("(MEMORY off)", "option 1"),
             ("(ANALYZE, WAL, ANALYZE off)", "WAL"),
             ("(TIMING)", "TIMING"),
-            ("(SERIALIZE)", "SERIALIZE"),
             ("(ANALYZE \"off\")", "ANALYZE"),
             ("(ANALYZE $$off$$)", "ANALYZE"),
             ("(ANALYZE 'off')", "ANALYZE"),
@@ -187,6 +187,7 @@ mod tests {
         ] {
             let refused = strip_explain(&format!("EXPLAIN {options} SELECT 1")).expect_err(options);
             assert!(refused.contains(named), "{options}: {refused}");
+            assert!(!refused.to_uppercase().contains("BOGUS"), "{refused}");
         }
     }
 

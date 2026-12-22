@@ -162,7 +162,7 @@ Comprehensive feature breakdown of db-mcp-gateway with technical benefits and im
 
 ### Health and Readiness Endpoints
 - **What it does:** `/readyz` endpoint for load balancer health checks (state-DB reachable + not shutting down); `/healthz` is a plain liveness probe (200 if the binary is up)
-- **How it works:** `/readyz` returns 200 when the gateway's **state DB** answers `SELECT 1` within 2 s, 503 otherwise or while shutting down. It does not probe target databases — a target outage shows as `unavailable` on tool calls, not as an unready pod
+- **How it works:** `/readyz` returns 200 when the gateway's **state DB** has answered, as a server that takes writes, in the last 15 s; 503 once it has not for longer, before it first did, and while shutting down. It does not probe target databases — a target outage shows as `unavailable` on tool calls, not as an unready pod
 - **Operations benefit:** Standard load balancer integration for high availability
 
 ### Tested Release Images

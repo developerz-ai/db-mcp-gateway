@@ -14,6 +14,7 @@ use sqlx::{Database, PgPool, Pool, Postgres};
 use tokio::time::Instant;
 
 use super::connect_error_class;
+use super::pool::{OwnDatabase, connection};
 use crate::pg_error;
 
 /// A read a request waits on: the wait for a pooled connection (5 s) and the
@@ -61,7 +62,7 @@ const STALL_PATIENCE: Duration = Duration::from_secs(300);
 const BATCH_PAUSE_MAX: Duration = Duration::from_secs(1);
 
 /// The class of a call this side gave up on: `io/TimedOut`.
-fn gave_up() -> sqlx::Error {
+pub(crate) fn gave_up() -> sqlx::Error {
     sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())
 }
 
@@ -114,25 +115,25 @@ fn keep_unless_lost<T>(
     answer
 }
 
-/// Run one read a caller waits on, within [`READ_DEADLINE`]. The pool hands
-/// out a connection it used moments ago without a ping, so after a restart of
-/// the state DB the read may be what finds it broken: `statement` then runs
-/// once more, on a new one.
+/// Run one read a caller waits on, within [`READ_DEADLINE`], on a
+/// [`connection`] that has just answered. If that one breaks all the same,
+/// `statement` runs once more, on another.
 pub(crate) async fn read<DB, T, F, Fut>(pool: &Pool<DB>, statement: F) -> Result<T, sqlx::Error>
 where
-    DB: Database,
-    F: Fn() -> Fut,
+    DB: OwnDatabase,
+    F: Fn(PoolConnection<DB>) -> Fut,
     Fut: Future<Output = Result<T, sqlx::Error>>,
 {
+    let once = || async { statement(connection(pool).await?).await };
     let answer = async {
-        match statement().await {
+        match once().await {
             Err(err) if is_connection_lost(&err) => {
                 tracing::info!(
                     class = %connect_error_class(&err),
                     "state DB connection lost under a read; trying a new one"
                 );
                 close_idle(pool);
-                statement().await
+                once().await
             }
             answered => answered,
         }
@@ -274,8 +275,8 @@ fn jittered(mean: Duration) -> Duration {
 }
 
 /// Between two batches of one sweep, stand back for as long as the last one
-/// took: however long the backlog, live requests' audit writes get at least
-/// every other turn.
+/// took, at most [`BATCH_PAUSE_MAX`]: however long the backlog, live requests'
+/// audit writes get their turns.
 pub(crate) async fn make_way(batch_took: Duration) {
     tokio::time::sleep(batch_took.min(BATCH_PAUSE_MAX)).await;
 }

@@ -325,8 +325,8 @@ async fn as_postgres_reads(target: &sqlx::PgPool, sql: &str) -> Option<(bool, bo
 
 /// The audit row holds the text as it came, so what the gateway takes from it
 /// is what Postgres would, or nothing: each text is put to both. The options
-/// and their values were checked with 16.16; SERIALIZE and MEMORY came with
-/// 17 and are from the documentation of 18.
+/// and their values were checked with 16.16. Those a later version brought are
+/// refused whatever the target is.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn an_explain_is_read_as_postgres_reads_it() {
@@ -336,26 +336,17 @@ async fn an_explain_is_read_as_postgres_reads_it() {
         .expect("target-db reachable; run `bin/dev up`");
     let mut wrong = Vec::new();
     let mut cases = Vec::new();
-    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
-        .fetch_one(&target)
-        .await
-        .unwrap();
-    for (option, with, since) in [
-        ("ANALYZE", "", 0),
-        ("ANALYSE", "", 0),
-        ("VERBOSE", "", 0),
-        ("COSTS", "", 0),
-        ("SETTINGS", "", 0),
-        ("BUFFERS", "", 0),
-        ("SUMMARY", "", 0),
-        ("WAL", "ANALYZE, ", 0),
-        ("TIMING", "ANALYZE, ", 0),
-        ("GENERIC_PLAN", "", 160_000),
-        ("MEMORY", "", 170_000),
+    for (option, with) in [
+        ("ANALYZE", ""),
+        ("ANALYSE", ""),
+        ("VERBOSE", ""),
+        ("COSTS", ""),
+        ("SETTINGS", ""),
+        ("BUFFERS", ""),
+        ("SUMMARY", ""),
+        ("WAL", "ANALYZE, "),
+        ("TIMING", "ANALYZE, "),
     ] {
-        if version < since {
-            continue;
-        }
         for value in ["", "TRUE", "on", "1", "false", "OFF", "0"] {
             cases.push((format!("EXPLAIN ({with}{option} {value}) SELECT 1"), true));
         }
@@ -372,7 +363,9 @@ async fn an_explain_is_read_as_postgres_reads_it() {
         ("EXPLAIN (ANALYZE, FORMAT bogus) SELECT 1", false),
         ("EXPLAIN (ANALYZE, FORMAT) SELECT 1", false),
         ("EXPLAIN (ANALYZE, BOGUS) SELECT 1", false),
-        ("EXPLAIN (ANALYZE, GENERIC_PLAN) SELECT 1", false),
+        ("EXPLAIN (GENERIC_PLAN) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, SERIALIZE) SELECT 1", false),
+        ("EXPLAIN (MEMORY) SELECT 1", false),
         ("EXPLAIN (ANALYZE, WAL, ANALYZE off) SELECT 1", false),
         ("EXPLAIN (TIMING) SELECT 1", false),
         ("EXPLAIN (VERBOSE) VERBOSE SELECT 1", false),
@@ -420,7 +413,17 @@ async fn an_explain_is_read_as_postgres_reads_it() {
         });
         let outcome = body["code"].as_str().unwrap_or("success");
         assert_audit_outcome(&booted.state_db, &booted.user_sub, "explain", outcome, sql).await;
-        if ours.is_some() != taken || (taken && ours != theirs) {
+        // That a statement is missing before the `;` is left to Postgres.
+        let code = match sql {
+            "EXPLAIN ANALYZE; SELECT 1" => "syntax_error",
+            _ => "forbidden_sql",
+        };
+        let right = if taken {
+            ours.is_some() && ours == theirs
+        } else {
+            ours.is_none() && outcome == code
+        };
+        if !right {
             wrong.push(format!("{sql:?}: {theirs:?}, taken as {ours:?}: {body}"));
         }
     }

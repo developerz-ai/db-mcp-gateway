@@ -13,8 +13,8 @@ use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::{Connection, Executor, MySqlPool, PgConnection, PgPool};
 use tokio::time::Instant;
 
-use super::ACQUIRE_TIMEOUT;
-use super::stall::{is_lock_not_available, within};
+use super::stall::{is_transient, read, within};
+use super::{ACQUIRE_TIMEOUT, connect_error_class, ping};
 
 const NEWEST_APPLIED_SQL: &str = "SELECT max(version) FROM _sqlx_migrations";
 
@@ -40,8 +40,9 @@ const TAKE_TURN_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended('state_db_migrations', 0))";
 
 /// How long boot keeps coming back for a lock it did not get, the turn itself
-/// (another replica is migrating) included, and the pause that lets the
-/// writers queued behind a try through.
+/// (another replica is migrating) included, or after a connection it did not
+/// get or lost, and the pause that lets the writers queued behind a try
+/// through.
 const LOCK_PATIENCE: Duration = Duration::from_secs(60);
 const LOCK_RETRY_EVERY: Duration = Duration::from_secs(1);
 
@@ -51,17 +52,21 @@ pub(super) async fn state_db(pool: &PgPool) -> Result<(), MigrateError> {
     migrator.set_locking(false);
     let give_up_at = Instant::now() + LOCK_PATIENCE;
     while let Err(err) = migrate_in_turn(pool, &migrator).await {
-        if !could_not_lock(&err) || Instant::now() > give_up_at {
+        let Some(cause) = may_pass(&err).filter(|_| Instant::now() <= give_up_at) else {
             return Err(err);
-        }
-        tracing::warn!("a state DB migration could not get its lock yet; retrying");
+        };
+        tracing::warn!(
+            error_class = %connect_error_class(cause),
+            "the state DB could not be migrated yet; trying again"
+        );
         tokio::time::sleep(LOCK_RETRY_EVERY).await;
     }
-    let newest_applied = sqlx::query_scalar(NEWEST_APPLIED_SQL)
-        .fetch_one(pool)
-        .await
-        .map_err(MigrateError::Execute)?;
-    warn_if_schema_ahead("state DB", &migrator, newest_applied);
+    let newest_applied = read(pool, |mut conn| async move {
+        sqlx::query_scalar(NEWEST_APPLIED_SQL)
+            .fetch_one(&mut *conn)
+            .await
+    });
+    warn_if_schema_ahead("state DB", &migrator, newest_applied.await?);
     Ok(())
 }
 
@@ -69,7 +74,14 @@ pub(super) async fn state_db(pool: &PgPool) -> Result<(), MigrateError> {
 /// have room for only one: each migration commits a transaction of its own.
 async fn migrate_in_turn(pool: &PgPool, migrator: &Migrator) -> Result<(), MigrateError> {
     let options = pool.connect_options();
-    let mut own = within(ACQUIRE_TIMEOUT, PgConnection::connect_with(&options)).await?;
+    let connect = async {
+        let mut conn = PgConnection::connect_with(&options).await?;
+        // As the pool asks each of its own: a standby gives out the lock as
+        // well, and there it keeps nobody waiting who migrates the primary.
+        ping(&mut conn).await?;
+        Ok(conn)
+    };
+    let mut own = within(ACQUIRE_TIMEOUT, connect).await?;
     let mut turn = within(ACQUIRE_TIMEOUT, own.begin_with(TURN_SQL)).await?;
     let take = sqlx::query(TAKE_TURN_SQL).execute(&mut *turn);
     within(ACQUIRE_TIMEOUT, take).await?;
@@ -88,26 +100,58 @@ async fn run_on_own_connection(pool: &PgPool, migrator: &Migrator) -> Result<(),
     migrator.run(&mut *conn).await
 }
 
-/// A migration that ran into its `lock_timeout` rolled back whole.
-fn could_not_lock(err: &MigrateError) -> bool {
+/// Why a try failed, if waiting may cure it. The turn is over then, and a
+/// migration that ran into its `lock_timeout`, or whose connection was lost,
+/// rolled back whole: the next try starts from the turn.
+fn may_pass(err: &MigrateError) -> Option<&sqlx::Error> {
     match err {
-        MigrateError::Execute(source) | MigrateError::ExecuteMigration(source, _) => {
-            is_lock_not_available(source)
+        MigrateError::Execute(source) | MigrateError::ExecuteMigration(source, _)
+            if is_transient(source) =>
+        {
+            Some(source)
         }
-        _ => false,
+        _ => None,
     }
 }
+
+/// Another replica was still migrating the MySQL store when the wait for it
+/// was over. The source of a [`MigrateError::Source`].
+#[derive(Debug, thiserror::Error)]
+#[error("another replica was still migrating after {} s", LOCK_PATIENCE.as_secs())]
+pub struct StillMigrating;
 
 pub(super) async fn permissions_mysql(pool: &MySqlPool) -> Result<(), MigrateError> {
     let mut migrator = sqlx_macros::migrate!("./migrations-mysql");
     migrator.set_ignore_missing(true);
-    migrator.run(pool).await?;
+    // The driver's own lock, taken here: by itself it waits for it without an
+    // end and without a word. It belongs to the session, and goes with it.
+    migrator.set_locking(false);
+    let mut conn = pool.acquire().await?;
+    conn.close_on_drop();
+    mysql_turn(sqlx::migrate::Migrate::lock(&mut *conn), LOCK_PATIENCE).await?;
+    migrator.run(&mut *conn).await?;
+    drop(conn);
     let newest_applied = sqlx::query_scalar(NEWEST_APPLIED_SQL)
         .fetch_one(pool)
         .await
         .map_err(MigrateError::Execute)?;
     warn_if_schema_ahead("permissions store", &migrator, newest_applied);
     Ok(())
+}
+
+/// Wait for `lock`, and say so when it is not there at once.
+async fn mysql_turn(
+    lock: impl Future<Output = Result<(), MigrateError>>,
+    patience: Duration,
+) -> Result<(), MigrateError> {
+    let mut lock = std::pin::pin!(lock);
+    if let Ok(taken) = tokio::time::timeout(LOCK_RETRY_EVERY, &mut lock).await {
+        return taken;
+    }
+    tracing::warn!("another replica is migrating the MySQL permissions store; waiting for it");
+    tokio::time::timeout(patience, lock)
+        .await
+        .unwrap_or_else(|_| Err(MigrateError::Source(Box::new(StillMigrating))))
 }
 
 /// Booting on a schema a newer release migrated is allowed, but loudly: an
@@ -123,5 +167,20 @@ fn warn_if_schema_ahead(store: &'static str, migrator: &Migrator, newest_applied
             known,
             "schema was migrated by a newer gateway release; running on it as a rollback"
         );
+    }
+}
+
+#[cfg(test)]
+mod mysql_turn_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_lock_that_never_comes_free_is_given_up() {
+        let held = std::future::pending();
+        let refused = mysql_turn(held, Duration::ZERO).await.expect_err("held");
+        let MigrateError::Source(why) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(why.is::<StillMigrating>(), "{refused:?}");
     }
 }

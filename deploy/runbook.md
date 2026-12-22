@@ -34,7 +34,7 @@ Every agent-facing error carries a `request_id`; it matches `audit_calls.request
 - Which deployment: on a Prometheus shared by several gateways the alert is one, without labels. While it fires for one it does not re-fire for another.
 
 **First checks.**
-- `/readyz` on each replica (`503` = the state DB does not answer `SELECT 1` in 2 s).
+- `/readyz` on each replica (`503` = the state DB has not answered, or has taken no writes, for 15 s, or never since the pod started). `error_class=io/ReadOnlyFilesystem` in the logs, once per pool, is the second case: the gateway reaches a standby, so check where the state DB's name points after a failover. The calls refused meanwhile log `pool_timed_out`. Ready pods that refuse calls point at a lost grant or a full disk.
 - State DB health: connections (`max_connections`), disk full, a failover in progress, replication lag on a read-only primary.
 - Gateway logs at `ERROR` around the alert: the failing insert's error names the cause (permission, constraint, connection).
 - `state_db_pool_connections_in_use / state_db_pool_size` — a saturated request pool waits, then fails the write.
@@ -88,7 +88,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 **Means.** No reaper sweep completed in 10 minutes (`audit_reaper_last_success_timestamp`, 60 s interval), or none since boot, in one gateway deployment (`job`, `namespace`, `service`; a healthy deployment on the same Prometheus, even another release under the same `job`, never hides it). Crashed calls stay open intents.
 
-**First checks.** Gateway logs for `audit_reaper` errors or `background task panicked; restarting`; the background state-DB pool (fixed size 2) blocked by a long lock on `audit_call_intents`.
+**First checks.** Gateway logs for `audit_reaper` errors or `background task panicked; restarting`; the background state-DB pool (fixed size 2) blocked by a long lock on `audit_call_intents`. If `audit_reaper_last_progress_timestamp` moves, nothing is wrong: the first sweep after a start walks every retained intent, and this one is only long.
 
 **Fixes.** Clear the lock or the state DB fault; the supervisor restarts a panicked reaper after 5 s. A reaper that keeps failing is a bug: file it with the log line.
 
@@ -114,7 +114,7 @@ The gauge holds for 30m after a replica's last such failure and goes with the pr
 
 **First checks.** The node's log pipeline (container runtime, log shipper) backing up; `RUST_LOG` left at `debug`/`trace`.
 
-**Fixes.** Restore the log consumer; lower `RUST_LOG` to the default `info,sqlx::query=warn`; for a SIEM copy that must not drop on a slow stdout, use the syslog sink.
+**Fixes.** Restore the log consumer; unset `RUST_LOG` for the default filter; for a SIEM copy that must not drop on a slow stdout, use the syslog sink.
 
 ### GatewayConfigReloadFailed
 

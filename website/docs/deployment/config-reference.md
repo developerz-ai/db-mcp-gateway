@@ -28,8 +28,8 @@ Boot-time validation (issue #16):
 - A mistake that a released 2.x boots with is a `WARN` at boot and at each
   reload, and an error only in `--check`, until 3.0 refuses it: other keys on a
   `kind: stdout` sink, `session_max_age_secs: 0`, white space around
-  `admin.group`, a `tls_ca_file` that cannot be read as a file or holds no
-  usable certificate, and a `password` that is almost a secret reference.
+  `admin.group`, a `tls_ca_file` that cannot be read as a file, holds no
+  usable certificate or is larger than 1 MiB, and a `password` that is almost a secret reference.
   What each does until then: [spec 08](../initial-idea/08-config.md#refused-from-30).
 - An unknown key or value names the gateway's version. If the config is for a
   newer gateway, roll out that image first, then the config.

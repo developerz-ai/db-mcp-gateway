@@ -14,13 +14,16 @@ pub(super) async fn get_grant(
     pool: &PgPool,
     id: Uuid,
 ) -> Result<Option<PermissionsGrant>, RepoError> {
-    let sql = format!(
+    let sql = &format!(
         "SELECT {GRANT_COLUMNS} FROM permissions_grants WHERE id = $1 AND revoked_at IS NULL"
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+    let row = stall::read(pool, |mut conn| async move {
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+    })
+    .await?;
     row.as_ref().map(grant_from_row).transpose()
 }
 
@@ -31,20 +34,23 @@ pub(super) async fn list_grants(
     page: Page,
 ) -> Result<Vec<PermissionsGrant>, RepoError> {
     // `$n IS NULL OR …` keeps one static statement for every filter combination.
-    let sql = format!(
+    let sql = &format!(
         "SELECT {GRANT_COLUMNS} FROM permissions_grants \
          WHERE revoked_at IS NULL \
            AND ($1::uuid IS NULL OR user_id = $1) \
            AND ($2::uuid IS NULL OR database_id = $2) \
          ORDER BY created_at, id LIMIT $3 OFFSET $4"
     );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(user_id)
-        .bind(database_id)
-        .bind(page.limit())
-        .bind(page.offset())
-        .fetch_all(pool)
-        .await?;
+    let rows = stall::read(pool, |mut conn| async move {
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(user_id)
+            .bind(database_id)
+            .bind(page.limit())
+            .bind(page.offset())
+            .fetch_all(&mut *conn)
+            .await
+    })
+    .await?;
     rows.iter().map(grant_from_row).collect()
 }
 
@@ -55,7 +61,7 @@ pub(super) async fn live_grants_for_sub(
     pool: &PgPool,
     user_sub: &str,
 ) -> Result<Vec<LiveGrant>, RepoError> {
-    let rows = stall::read(pool, || {
+    let rows = stall::read(pool, |mut conn| async move {
         sqlx::query(
             "SELECT g.id, COALESCE(g.server, d.server) AS server, d.db_name, g.action, \
                     g.constraints, g.expires_at \
@@ -67,7 +73,8 @@ pub(super) async fn live_grants_for_sub(
              ORDER BY g.created_at, g.id",
         )
         .bind(user_sub)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
+        .await
     })
     .await?;
     rows.iter().map(live_grant_from_row).collect()
