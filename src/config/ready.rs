@@ -8,6 +8,7 @@
 use std::error::Error;
 
 use secrecy::SecretString;
+use sqlx::mysql::MySqlConnectOptions;
 
 use crate::audit::stream::{StreamSinks, SyslogTlsError};
 use crate::auth::{ServiceTokenError, ServiceTokenStore};
@@ -30,6 +31,8 @@ pub enum ConfigLoadError {
     ServiceToken(#[source] ServiceTokenError),
     #[error("permissions store")]
     PermissionsDsn(#[source] PermissionsDsnMissing),
+    #[error("permissions store: PERMISSIONS_DB_DSN does not parse as a MySQL URL (value withheld)")]
+    PermissionsDsnInvalid,
     #[error("logging.stream[{index}]")]
     StreamSink {
         index: usize,
@@ -103,76 +106,97 @@ impl Ready {
     /// Every step on `config`, or the first refusal. Reads files, so a caller
     /// that is serving already moves it off the runtime.
     pub fn of(config: ConfigFile) -> Result<Self, ConfigLoadError> {
-        let (ready, refused) = Self::attempt(config, Secrets::Resolve);
-        match refused.into_iter().next() {
-            Some(first) => Err(first),
-            None => Ok(ready),
-        }
-    }
-
-    /// The config back, with every refusal of every step.
-    pub fn check(config: ConfigFile, secrets: Secrets) -> (ConfigFile, Vec<ConfigLoadError>) {
-        let (attempted, refused) = Self::attempt(config, secrets);
-        (attempted.config, refused)
-    }
-
-    /// The steps, in the order boot reports them. What a refused or skipped
-    /// one would have made is empty, so only [`Self::of`] hands it out.
-    fn attempt(config: ConfigFile, secrets: Secrets) -> (Self, Vec<ConfigLoadError>) {
-        let mut refused = Vec::new();
-        let (service_tokens, permissions_dsn) = match secrets {
-            Secrets::Resolve => {
-                refused.extend(config.resolve_all_secrets().err());
-                (
-                    service_tokens(&config, &mut refused),
-                    permissions_dsn(&config, &mut refused),
-                )
-            }
-            Secrets::Skip => (ServiceTokenStore::default(), None),
-        };
-        let audit_sinks = StreamSinks::from_config(&config.logging.stream);
-        let audit_sinks = audit_sinks.unwrap_or_else(|errors| {
-            let errors = errors.into_iter();
-            refused.extend(
-                errors.map(|(index, source)| ConfigLoadError::StreamSink { index, source }),
-            );
-            StreamSinks::default()
-        });
-        let ready = Self {
+        let (service_tokens, permissions_dsn, audit_sinks) =
+            steps(&config, Secrets::Resolve, &mut Err)?;
+        Ok(Self {
             config,
             service_tokens,
             permissions_dsn,
             audit_sinks,
-        };
-        (ready, refused)
+        })
+    }
+
+    /// The config back, with every refusal of every step.
+    pub fn check(config: ConfigFile, secrets: Secrets) -> (ConfigFile, Vec<ConfigLoadError>) {
+        let mut refused = Vec::new();
+        let stopped = steps(&config, secrets, &mut |error| {
+            refused.push(error);
+            Ok(())
+        });
+        refused.extend(stopped.err());
+        (config, refused)
     }
 }
 
-fn service_tokens(config: &ConfigFile, refused: &mut Vec<ConfigLoadError>) -> ServiceTokenStore {
-    // Then `refused` has every token that does not resolve, by its place.
-    let unresolved = !refused.is_empty();
-    ServiceTokenStore::from_config(&config.service_accounts).unwrap_or_else(|errors| {
-        let told = |error: &ServiceTokenError| matches!(error, ServiceTokenError::Resolve(..));
-        let errors = errors
-            .into_iter()
-            .filter(|error| !(unresolved && told(error)));
-        refused.extend(errors.map(ConfigLoadError::ServiceToken));
-        ServiceTokenStore::default()
-    })
+/// Told of each refusal. An `Err` stops there: a later step may read a file
+/// that keeps boot waiting, and the first refusal unsaid.
+type Refuse<'a> = &'a mut dyn FnMut(ConfigLoadError) -> Result<(), ConfigLoadError>;
+
+/// The steps, in the order boot reports them. What a refused or skipped one
+/// would have made is empty.
+fn steps(
+    config: &ConfigFile,
+    secrets: Secrets,
+    refuse: Refuse<'_>,
+) -> Result<(ServiceTokenStore, Option<SecretString>, StreamSinks), ConfigLoadError> {
+    let (service_tokens, permissions_dsn) = match secrets {
+        Secrets::Resolve => {
+            let unresolved = config.resolve_all_secrets().err();
+            let told = unresolved.is_some();
+            unresolved.map_or(Ok(()), &mut *refuse)?;
+            (
+                service_tokens(config, told, refuse)?,
+                permissions_dsn(config, refuse)?,
+            )
+        }
+        Secrets::Skip => (ServiceTokenStore::default(), None),
+    };
+    let audit_sinks = match StreamSinks::from_config(&config.logging.stream) {
+        Ok(sinks) => sinks,
+        Err(errors) => {
+            for (index, source) in errors {
+                refuse(ConfigLoadError::StreamSink { index, source })?;
+            }
+            StreamSinks::default()
+        }
+    };
+    Ok((service_tokens, permissions_dsn, audit_sinks))
+}
+
+/// `told`: every token that does not resolve is reported already, by its place.
+fn service_tokens(
+    config: &ConfigFile,
+    told: bool,
+    refuse: Refuse<'_>,
+) -> Result<ServiceTokenStore, ConfigLoadError> {
+    let errors = match ServiceTokenStore::from_config(&config.service_accounts) {
+        Ok(store) => return Ok(store),
+        Err(errors) => errors,
+    };
+    for error in errors {
+        if !(told && matches!(error, ServiceTokenError::Resolve(..))) {
+            refuse(ConfigLoadError::ServiceToken(error))?;
+        }
+    }
+    Ok(ServiceTokenStore::default())
 }
 
 fn permissions_dsn(
     config: &ConfigFile,
-    refused: &mut Vec<ConfigLoadError>,
-) -> Option<SecretString> {
+    refuse: Refuse<'_>,
+) -> Result<Option<SecretString>, ConfigLoadError> {
     if config.permissions_store_driver() != PermissionsStoreDriver::Mysql {
-        return None;
+        return Ok(None);
     }
-    let dsn = std::env::var("PERMISSIONS_DB_DSN").ok();
-    if dsn.is_none() {
-        refused.push(ConfigLoadError::PermissionsDsn(PermissionsDsnMissing));
-    }
-    dsn.map(SecretString::from)
+    refuse(match std::env::var("PERMISSIONS_DB_DSN") {
+        Err(_) => ConfigLoadError::PermissionsDsn(PermissionsDsnMissing),
+        // The parser `connect` goes through. Its error may repeat the value.
+        Ok(dsn) if dsn.parse::<MySqlConnectOptions>().is_err() => {
+            ConfigLoadError::PermissionsDsnInvalid
+        }
+        Ok(dsn) => return Ok(Some(dsn.into())),
+    })?;
+    Ok(None)
 }
 
 #[cfg(test)]

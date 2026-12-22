@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use sqlx::pool::PoolOptions;
+use sqlx::pool::{PoolConnection, PoolOptions};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{Database, Executor, PgConnection, PgPool};
+use sqlx::{
+    Connection, Database, Executor, MySql, MySqlConnection, PgConnection, PgPool, Pool, Postgres,
+};
 
 use super::{StateDbError, connect_error_class, stall};
 
@@ -44,8 +46,9 @@ pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection that answered this recently is handed out without asking
 /// again: the ping is a round trip of its own, and it doubled what each of a
 /// call's audit writes cost. Far below any NAT or firewall idle timeout, so
-/// what it can miss is a server that went away seconds ago — which the
-/// statement itself then finds.
+/// what it can miss is a server that went away seconds ago. An audit write
+/// finds that itself and tries again; what else a request waits on starts on a
+/// [`connection`].
 const TRUSTED_FOR: Duration = Duration::from_secs(5);
 
 /// How long a connection has to answer a ping. The driver's own pings have no
@@ -116,7 +119,7 @@ fn pg_options(
     session_sql: &'static str,
     refusals: Arc<Refusals>,
 ) -> PgPoolOptions {
-    bounded_checks(PgPoolOptions::new(), |conn| Box::pin(ping(conn)))
+    bounded_checks(PgPoolOptions::new())
         .max_connections(max_connections)
         .acquire_timeout(ACQUIRE_TIMEOUT)
         .after_connect(move |conn, _meta| {
@@ -132,9 +135,9 @@ fn pg_options(
 /// connects again until the caller's acquire timeout, so a short failover
 /// costs a wait, and a longer one an answer: unavailable.
 ///
-/// The driver tries up to a hundred times a second and logs each refusal as an
-/// `ERROR`, which the default log filter leaves out; here is the one line for
-/// each pool and failover.
+/// The driver pauses 10 ms, then twice as long each time up to 1 s, and logs
+/// each refusal as an `ERROR`, which the default log filter leaves out; here is
+/// the one line for each pool and failover.
 async fn admit(
     conn: &mut PgConnection,
     session_sql: &'static str,
@@ -183,25 +186,63 @@ pub async fn ping(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-type Check<DB> =
-    for<'c> fn(&'c mut <DB as Database>::Connection) -> BoxFuture<'c, Result<(), sqlx::Error>>;
-
-/// Replace the driver's unbounded ping on every acquire with a `check` that is
-/// skipped while [`TRUSTED_FOR`] holds and gives up after [`PING_DEADLINE`],
-/// and put the same check in front of the driver's ping on release.
-pub(super) fn bounded_checks<DB: Database>(
-    options: PoolOptions<DB>,
-    check: Check<DB>,
-) -> PoolOptions<DB> {
-    options
-        .test_before_acquire(false)
-        .before_acquire(move |conn, meta| {
-            Box::pin(async move { Ok(meta.idle_for < TRUSTED_FOR || passes(check(conn)).await) })
-        })
-        .after_release(move |conn, _meta| Box::pin(async move { Ok(passes(check(conn)).await) }))
+/// A database of the gateway's own, and what shows that a connection to it can
+/// serve.
+pub(crate) trait OwnDatabase: Database {
+    fn check(conn: &mut Self::Connection) -> BoxFuture<'_, Result<(), sqlx::Error>>;
 }
 
-/// `false` makes the pool close the connection and open another in its place.
+impl OwnDatabase for Postgres {
+    fn check(conn: &mut PgConnection) -> BoxFuture<'_, Result<(), sqlx::Error>> {
+        Box::pin(ping(conn))
+    }
+}
+
+/// The permissions store. Nothing is written there, so a read-only server will
+/// do.
+impl OwnDatabase for MySql {
+    fn check(conn: &mut MySqlConnection) -> BoxFuture<'_, Result<(), sqlx::Error>> {
+        Box::pin(conn.ping())
+    }
+}
+
+/// Replace the driver's unbounded ping on every acquire with a check that is
+/// skipped while [`TRUSTED_FOR`] holds and gives up after [`PING_DEADLINE`],
+/// and put the same check in front of the driver's ping on release.
+pub(super) fn bounded_checks<DB: OwnDatabase>(options: PoolOptions<DB>) -> PoolOptions<DB> {
+    options
+        .test_before_acquire(false)
+        .before_acquire(|conn, meta| {
+            Box::pin(
+                async move { Ok(meta.idle_for < TRUSTED_FOR || passes(DB::check(conn)).await) },
+            )
+        })
+        .after_release(|conn, _meta| Box::pin(async move { Ok(passes(DB::check(conn)).await) }))
+}
+
+/// A connection that has just answered: what a read, a login step and an admin
+/// change start on. The pool hands out one it used moments ago without asking
+/// it. When the server restarts, or its host is gone without a word, all of
+/// those are broken at once, and as many calls would fail, or wait for an
+/// answer until their time was up. So an idle one is asked here: found broken,
+/// it is closed, the other idle ones with it, and the caller gets a new one. One
+/// the pool has to open, or gets back while the caller waits, it asks itself.
+pub(crate) async fn connection<DB: OwnDatabase>(
+    pool: &Pool<DB>,
+) -> Result<PoolConnection<DB>, sqlx::Error> {
+    if let Some(mut idle) = pool.try_acquire() {
+        if passes(DB::check(&mut idle)).await {
+            return Ok(idle);
+        }
+        idle.close_on_drop();
+        drop(idle);
+        stall::close_idle(pool);
+    }
+    pool.acquire().await
+}
+
+/// Whether a connection may serve. One that may not is closed, and another
+/// opened in its place.
 async fn passes(check: BoxFuture<'_, Result<(), sqlx::Error>>) -> bool {
     match stall::within(PING_DEADLINE, check).await {
         Ok(()) => true,

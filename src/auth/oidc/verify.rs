@@ -85,15 +85,14 @@ impl OidcClient {
         if let Some(key) = self.probe_jwks(kid).await? {
             return Ok(key);
         }
+        // Before the turn at the JWKS, whose time limit is for that fetch alone.
+        let jwks_uri = self.discover().await?.jwks_uri;
         let mut refetch = Refetch::queue(&self.jwks_refresh).await;
         if let Some(key) = self.probe_jwks(kid).await? {
             return Ok(key);
         }
         let jwks = refetch
-            .run(DEFAULT_IDP_TIMEOUT, async {
-                let discovery = self.discover().await?;
-                get_json(&self.http, &discovery.jwks_uri).await
-            })
+            .run(DEFAULT_IDP_TIMEOUT, get_json(&self.http, &jwks_uri))
             .await?;
         let cache = JwksCache::new(jwks);
         let key = cache.get(kid);
@@ -136,6 +135,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::auth::AuthConfig;
+
+    /// With the turn at the JWKS taken, a caller still asks for the discovery
+    /// document, and hears at once that nobody answers there.
+    #[tokio::test]
+    async fn the_discovery_document_takes_no_time_from_the_jwks_fetch() {
+        let client = OidcClient::new(AuthConfig {
+            issuer: "http://127.0.0.1:1".into(),
+            ..AuthConfig::default()
+        })
+        .expect("client");
+        let _ahead = Refetch::queue(&client.jwks_refresh).await;
+        let answer = tokio::time::timeout(DEFAULT_IDP_TIMEOUT, client.verify_key("kid")).await;
+        assert!(matches!(answer, Ok(Err(AuthError::Discovery))));
+    }
 
     #[test]
     fn a_subject_that_names_nobody_is_refused() {

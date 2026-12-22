@@ -224,27 +224,36 @@ impl PendingFlows {
         }
     }
 
-    /// Spend the consent of `sub` for which `code` is already in `codes`.
-    /// `false`, with the code withdrawn, when the consent is gone.
+    /// Spend `consent`, read earlier, for `code`, which is stored in `codes`.
+    /// `false`, with nothing stored, when the consent is gone.
     pub(super) async fn spend_consent(
         &self,
         consent_id: &str,
-        sub: &str,
+        consent: &PendingConsent,
         codes: &AuthCodes,
         code: &str,
     ) -> Result<bool, StoreError> {
         let consent_hash = hash_secret(consent_id);
         let memory = match &self.backend {
             Backend::Db(pool) => {
-                return db::spend_consent(pool, sub, &consent_hash, &hash_secret(code)).await;
+                return db::spend_consent(pool, &consent_hash, consent, &hash_secret(code)).await;
             }
             Backend::Memory(memory) => memory,
         };
-        let held = memory.take_consent(&consent_hash).await.is_some();
-        if !held {
-            codes.take(code).await?;
+        if memory.take_consent(&consent_hash).await.is_none() {
+            return Ok(false);
         }
-        Ok(held)
+        let bridge = consent.bridge.clone();
+        codes
+            .insert(
+                code,
+                consent.identity.clone(),
+                bridge.code_challenge,
+                bridge.client_redirect_uri,
+                bridge.client_id,
+            )
+            .await?;
+        Ok(true)
     }
 
     /// Remove and return a live consent (single-use).

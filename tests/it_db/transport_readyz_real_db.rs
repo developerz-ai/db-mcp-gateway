@@ -13,6 +13,7 @@ use tower::ServiceExt;
 use db_mcp_gateway::config::Config;
 use db_mcp_gateway::transport;
 
+use crate::audit_state_support::{Fault, StallProxy};
 use crate::common::env::{state_db_url, state_pool};
 use crate::common::offline::authless_state;
 use crate::permissions_listener_liveness_real_db::{capture_logs, eventually};
@@ -74,6 +75,42 @@ async fn a_dead_idle_connection_does_not_unready_the_pod() {
         let answer: Response = app.clone().oneshot(request).await.expect("readyz answers");
         answer.status()
     };
+    eventually("the pod is ready", || async {
+        readyz().await == StatusCode::OK
+    })
+    .await;
+    assert!(!logs.contains("readyz: state db query failed"));
+}
+
+/// The pool is busy, and a pooler has no place for the probe's own connection.
+/// That says nothing about the connections the pool has.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_refused_probe_connection_does_not_unready_a_busy_pod() {
+    let proxy = StallProxy::start().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&proxy.url(&state_db_url()))
+        .await
+        .expect("state DB");
+    let busy = pool.acquire().await.expect("the only connection");
+    let mut state = authless_state();
+    state.mcp.state_db = pool;
+    let app = transport::router(&Config::default(), state).expect("router");
+    let (logs, _guard) = capture_logs();
+    let readyz = || async {
+        let request = Request::get("/readyz").body(Body::empty()).unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    };
+
+    // In the message a connection opens with.
+    proxy.when_sent("user", Fault::PoolerError("FATAL", "58000"));
+    eventually("the probe is refused", || async {
+        readyz().await;
+        proxy.fault_met()
+    })
+    .await;
+    drop(busy);
     eventually("the pod is ready", || async {
         readyz().await == StatusCode::OK
     })

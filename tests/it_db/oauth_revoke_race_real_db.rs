@@ -9,10 +9,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::common::env::state_pool;
+use crate::common::env::{state_db_url, state_pool};
 use db_mcp_gateway::auth::oauth::{GrantIdentity, Minted, RefreshTokens};
 use db_mcp_gateway::auth::{SessionCacheConfig, SessionStore};
 use db_mcp_gateway::state::oauth::{self as db, NewRefreshToken};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -29,6 +30,21 @@ pub(crate) fn identity(sub: &str) -> GrantIdentity {
 
 pub(crate) fn token() -> String {
     format!("tok-{}", Uuid::new_v4().simple())
+}
+
+/// The state DB with its default isolation level raised: a transaction that
+/// does not ask for less sees nothing of what was committed while it waited for
+/// its first lock.
+pub(crate) async fn strict_pool() -> PgPool {
+    // Migrates it first.
+    state_pool().await;
+    let options: PgConnectOptions = state_db_url().parse().expect("state DB URL");
+    let level = [("default_transaction_isolation", "repeatable read")];
+    PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.options(level))
+        .await
+        .expect("state DB")
 }
 
 /// Zero cache TTL: every lookup re-reads the DB, so asserts see committed state.
@@ -188,7 +204,7 @@ impl InFlightRotation {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn logout_during_an_in_flight_rotation_ends_the_new_pair() {
-    let pool = state_pool().await;
+    let pool = strict_pool().await;
     let sub = format!("rt-logout-race-{}", Uuid::new_v4().simple());
     let store = RefreshTokens::with_db(pool.clone(), CHAIN_TTL);
     let sessions = session_store(&pool);

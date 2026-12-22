@@ -22,8 +22,6 @@ use crate::state::oauth as db;
 /// redacts the token.
 pub struct Minted {
     pub session: Session,
-    /// The lifetime `session` was minted with: the bearer's `expires_in`.
-    pub session_ttl: Duration,
     pub refresh_token: String,
 }
 
@@ -31,7 +29,6 @@ impl std::fmt::Debug for Minted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Minted")
             .field("session", &self.session)
-            .field("session_ttl", &self.session_ttl)
             .field("refresh_token", &"<redacted>")
             .finish()
     }
@@ -62,7 +59,6 @@ impl RefreshTokens {
         let tx = bounded(write).await?;
         let minted = Minted {
             session,
-            session_ttl,
             refresh_token,
         };
         commit_pair(pool, sessions, tx, &minted, &[]).await?;
@@ -112,7 +108,6 @@ impl RefreshTokens {
         };
         let minted = Minted {
             session,
-            session_ttl,
             refresh_token,
         };
         commit_pair(pool, sessions, tx, &minted, &[]).await?;
@@ -156,7 +151,7 @@ impl RefreshTokens {
         };
         bounded(async {
             let mut tx = db::begin_for(pool, sub).await?;
-            let revoked = SessionStore::revoke_all_for_sub_in(&mut tx, sub).await?;
+            let (revoked, _) = sessions.revoke_all_for_sub_in(&mut tx, sub).await?;
             db::delete_refresh_tokens_for_sub(&mut *tx, sub).await?;
             sessions.commit_revoke(tx, &revoked).await?;
             Ok(revoked.len())
@@ -193,7 +188,6 @@ impl RefreshTokens {
         .map_err(|_| AuthError::StoreFull)?;
         Ok(Minted {
             session,
-            session_ttl,
             refresh_token,
         })
     }

@@ -154,13 +154,15 @@ impl std::fmt::Debug for ConsentRow {
 }
 
 /// Delete-and-return a live consent in one statement: single-use, whatever
-/// the decision or CSRF check that follows.
+/// the decision or CSRF check that follows. Live by the clock, as for
+/// [`take_auth_code`](super::take_auth_code).
 pub async fn take_consent(
     conn: impl PgExecutor<'_>,
     consent_hash: &[u8],
 ) -> Result<Option<ConsentRow>, sqlx::Error> {
     sqlx::query_as(
-        "DELETE FROM oauth_pending_consents WHERE consent_hash = $1 AND expires_at > now() \
+        "DELETE FROM oauth_pending_consents \
+         WHERE consent_hash = $1 AND expires_at > clock_timestamp() \
          RETURNING csrf_hash, user_sub, email, groups, bridge",
     )
     .bind(consent_hash)

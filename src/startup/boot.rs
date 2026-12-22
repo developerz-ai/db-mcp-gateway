@@ -24,6 +24,7 @@ use db_mcp_gateway::state::permissions::pg::{PgPermissionsRepo, notify};
 use db_mcp_gateway::transport::{AppState, McpState, OAuthState};
 use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::PgPool;
+use sqlx::migrate::MigrateError;
 use sqlx::postgres::PgConnectOptions;
 use tokio_util::sync::CancellationToken;
 
@@ -202,7 +203,9 @@ async fn connect_mysql_repo(
 /// distinct boot failure one indistinguishable GlitchTip issue. The class
 /// travels in the returned message for exactly that reason. `Migrate` failures
 /// name only migration versions, never credentials, so they're surfaced in full
-/// for operator debugging. CLAUDE.md non-negotiable #1.
+/// for operator debugging, except what the server says to a connection of the
+/// migrator's own: a refused login names host and user. CLAUDE.md
+/// non-negotiable #1.
 pub(super) fn boot_db_error(store: &'static str, err: state::StateDbError) -> anyhow::Error {
     match err {
         state::StateDbError::Connect(source) => {
@@ -214,6 +217,10 @@ pub(super) fn boot_db_error(store: &'static str, err: state::StateDbError) -> an
                 "boot database bring-up failed at connect"
             );
             anyhow::anyhow!("{store}: failed to connect ({class}; DSN withheld)")
+        }
+        state::StateDbError::Migrate(MigrateError::Execute(source)) => {
+            let class = state::connect_error_class(&source);
+            anyhow::anyhow!("{store}: migrations failed ({class}; the server's text withheld)")
         }
         state::StateDbError::Migrate(source) => {
             anyhow::Error::new(source).context(format!("{store}: migrations failed"))

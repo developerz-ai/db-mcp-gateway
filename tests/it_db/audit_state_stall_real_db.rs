@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::audit_state_support::{Fault, ScratchDatabase, StallProxy};
+use crate::audit_state_support::{Conn, Fault, ScratchDatabase, StallProxy};
 use crate::common::audit::{calls_for_request, find_intent};
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::{state_db_url, state_pool};
@@ -129,6 +129,30 @@ async fn a_warm_audit_write_costs_one_round_trip() {
 
     assert_eq!((intent_cost, completion_cost), (1, 1));
     delete_audit_calls(&state_pool().await, &user).await;
+}
+
+/// A read asks its connection first, and that is all its caller waits for. Two
+/// more follow the answer, before another call can have the connection: the
+/// pool's check, which has a time limit, and the driver's, which has none.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_warm_read_costs_two_round_trips() {
+    let proxy = StallProxy::start().await;
+    let pool = state::connect(&proxy.url(&state_db_url()), ONE)
+        .await
+        .expect("connects through the proxy");
+    let mut cost = (0, 0);
+    returned(&pool).await;
+    // The first one prepares the statement.
+    for _ in 0..2 {
+        let before = proxy.round_trips();
+        let session = state::sessions::fetch(&pool, Uuid::new_v4()).await;
+        let answered = proxy.round_trips() - before;
+        returned(&pool).await;
+        cost = (answered, proxy.round_trips() - before);
+        assert!(matches!(session, Ok(None)), "{session:?}");
+    }
+    assert_eq!(cost, (2, 4), "until answered, until returned");
 }
 
 /// The work is done when its completion row is written: a stall that outlasts
@@ -580,6 +604,7 @@ async fn the_lookup_of_an_intents_access_replaces_silent_connections() {
         .await
         .expect("one silent connection takes 5 s of the lookup's time");
     assert_eq!(access.expect("answered"), Some(Access::ReadOnly));
+    delete_audit_calls(&direct, &user).await;
 }
 
 async fn forget_fences(pool: &PgPool, server: &str) {
@@ -662,4 +687,64 @@ async fn a_dead_listener_is_cut_off_without_a_goodbye() {
     .await;
     assert!(!listening.has_sent("UNLISTEN"));
     listener.abort();
+}
+
+/// The server goes on with a batch whose connection was lost, and holds the
+/// pruner's lock until it is done. That is no other replica at work: a run that
+/// stopped there would leave the backlog to the next hour.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_pruner_waits_for_the_lock_of_its_own_lost_batch() {
+    let (scratch, proxy) = (ScratchDatabase::create().await, StallProxy::start().await);
+    let direct = state::connect(&scratch.url, TWO).await.expect("migrates");
+    sqlx::raw_sql(
+        "INSERT INTO audit_calls (id, request_id, user_sub, user_email, tool, outcome, occurred_at) \
+         VALUES (gen_random_uuid(), 'expired', 'stall', 'stall@example.com', 'list_servers', \
+                 'success', now() - interval '100 days')",
+    )
+    .execute(&direct)
+    .await
+    .unwrap();
+    let mut held = direct.begin().await.unwrap();
+    sqlx::raw_sql("SELECT id FROM audit_calls FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+
+    let pool = state::connect_background(&proxy.url(&scratch.url)).await;
+    let pool = pool.expect("connects through the proxy");
+    let mut run = Box::pin(audit::pruner::run_once(&pool, 90));
+    let lose_the_batch = async {
+        eventually("the batch waits for the row", || async {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                 WHERE a.datname = current_database() AND NOT l.granted)",
+            )
+            .fetch_one(&direct)
+            .await
+            .unwrap()
+        })
+        .await;
+        proxy.cut();
+        eventually("a later try meets the lock", || async {
+            let turned_away =
+                |conn: &Arc<Conn>| conn.has_sent("pg_try_advisory") && conn.has_sent("ROLLBACK");
+            proxy.conns().iter().any(turned_away)
+        })
+        .await;
+    };
+    tokio::select! {
+        pruned = &mut run => panic!("left the backlog: {pruned:?}"),
+        () = lose_the_batch => {}
+    }
+    held.rollback().await.unwrap();
+    run.await.expect("prunes");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_calls")
+        .fetch_one(&direct)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    pool.close().await;
+    direct.close().await;
+    scratch.drop_database().await;
 }

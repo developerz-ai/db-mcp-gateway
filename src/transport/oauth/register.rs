@@ -47,7 +47,7 @@ pub async fn register(
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_redirect_uri",
-            "redirect_uris must hold 1-8 URIs of at most 2048 bytes; each loopback or https, without a fragment",
+            "redirect_uris must hold 1-8 URIs of at most 2048 bytes; each loopback or https, without a fragment or a code, state, iss or error parameter",
         );
     }
     let client_name = match req.client_name.as_deref().map(ClientName::parse) {
@@ -112,17 +112,26 @@ pub(super) fn redirect_uris_acceptable(uris: &[String]) -> bool {
             .all(|u| u.len() <= MAX_REDIRECT_URI_LEN && is_valid_redirect_uri(u))
 }
 
+/// What the gateway adds to a redirect URI (`helpers::client_redirect`). No
+/// response parameter may come twice (RFC 6749 §3.1), and a client that found
+/// two of one could not tell which is the answer.
+const RESPONSE_PARAMS: [&str; 4] = ["code", "state", "iss", "error"];
+
 /// A redirect URI the gateway will *record* at registration: HTTPS (any host)
 /// or an HTTP loopback address (MCP spec §Communication Security), with no
-/// fragment (RFC 6749 §3.1.2). Anything else is rejected up front so the
-/// `/authorize` allowlist only holds safe targets.
+/// fragment (RFC 6749 §3.1.2) and none of [`RESPONSE_PARAMS`]. Anything else is
+/// rejected up front so the `/authorize` allowlist only holds safe targets.
 /// This is the registration gate; `/authorize` additionally requires an exact
 /// match against a registered URI (see [`redirect_uri_matches`]).
 pub fn is_valid_redirect_uri(raw: &str) -> bool {
-    match Url::parse(raw) {
-        Ok(url) => url.fragment().is_none() && (url.scheme() == "https" || is_http_loopback(&url)),
-        Err(_) => false,
-    }
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    url.fragment().is_none()
+        && (url.scheme() == "https" || is_http_loopback(&url))
+        && !url
+            .query_pairs()
+            .any(|(key, _)| RESPONSE_PARAMS.contains(&&*key))
 }
 
 /// Whether `raw` is an `http://` loopback redirect URI — i.e. one that can only
@@ -151,8 +160,12 @@ fn is_http_loopback(url: &Url) -> bool {
 /// exact string comparison; RFC 8252 §7.3 adds one carve-out — a native client
 /// binds an ephemeral loopback port at request time, so for loopback URIs every
 /// component *except the port* must match. A loopback URI targets the user's own
-/// machine, so port-flexibility there leaks nothing to a third party.
+/// machine, so port-flexibility there leaks nothing to a third party. One that
+/// `/register` would refuse today matches nothing, though it is still on file.
 pub fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
+    if !is_valid_redirect_uri(requested) {
+        return false;
+    }
     if registered == requested {
         return true;
     }
@@ -182,6 +195,16 @@ mod tests {
         assert!(!is_valid_redirect_uri("http://evil.example.com/cb"));
         assert!(!is_valid_redirect_uri("ftp://localhost/cb"));
         assert!(!is_valid_redirect_uri("not a url"));
+    }
+
+    #[test]
+    fn a_redirect_uri_leaves_the_response_parameters_to_the_gateway() {
+        assert!(is_valid_redirect_uri("https://app.example.com/cb?own=1"));
+        for query in ["iss=x", "own=1&i%73s", "state=", "code=1", "error=no"] {
+            let uri = format!("https://app.example.com/cb?{query}");
+            assert!(!is_valid_redirect_uri(&uri), "{uri}");
+            assert!(!redirect_uri_matches(&uri, &uri), "{uri}, on file");
+        }
     }
 
     /// RFC 6749 §3.1.2: a redirection endpoint URI MUST NOT include a

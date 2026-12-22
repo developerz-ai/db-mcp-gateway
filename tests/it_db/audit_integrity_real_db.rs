@@ -185,15 +185,15 @@ async fn reaper_cursor_resumes_without_rescanning_or_skipping() {
     delete_audit_calls(&p, &user).await;
 }
 
-/// Volume past one batch: `REAP_BATCH_ROWS` is 10,000, so 10,003 aged intents
-/// force a second batch inside the SAME `run_once` sweep. The sweep stays
+/// Volume past one batch: `REAP_BATCH_ROWS` is 1,000, so 10,003 aged intents
+/// force more of them inside the SAME `run_once` sweep. The sweep stays
 /// bounded and resumable, yet still records every abandon — and a call that
 /// did complete is never given an `abandoned` row on the way past.
 #[tokio::test]
 #[serial_test::serial(world, state)]
 async fn reaper_records_abandons_across_batch_boundaries() {
     // Production runs the reaper on the background pool, whose 60 s statement
-    // timeout covers a 10,000-row batch. The request pool's 10 s ceiling does
+    // timeout covers a full batch. The request pool's 10 s ceiling does
     // not; use the same pool the reaper runs on in deployment.
     let p = db_mcp_gateway::state::connect_background(&state_db_url())
         .await
@@ -231,7 +231,7 @@ async fn reaper_records_abandons_across_batch_boundaries() {
         .expect("a lone replica holds the reaper lock and sweeps");
     assert!(
         reaped >= u64::try_from(SEED).expect("10,003 fits u64"),
-        "one sweep settled both batches: {reaped}"
+        "one sweep settled every batch: {reaped}"
     );
 
     let abandoned: i64 = sqlx::query_scalar(
@@ -247,9 +247,9 @@ async fn reaper_records_abandons_across_batch_boundaries() {
         "{abandoned} abandoned rows for {user}, want exactly one per intent"
     );
 
-    // The batch boundaries: first row, the 10,000 cap, the one past it —
+    // Rows on both sides of a batch's end, and the last —
     // each seeded intent carries exactly one `abandoned` row, never two.
-    for g in [1, 10_000, SEED] {
+    for g in [1_000, 1_001, SEED] {
         let rows = calls_for_request(&p, &seeded_request_id(g)).await;
         assert_eq!(rows.len(), 1, "seeded intent {g}: {rows:?}");
         assert_eq!(rows[0].0, "abandoned", "seeded intent {g}: {rows:?}");

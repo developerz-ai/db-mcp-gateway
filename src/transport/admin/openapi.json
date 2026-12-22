@@ -1845,7 +1845,10 @@
               "schema_read",
               "query_read",
               "query_write",
-              "history_read"
+              "history_read",
+              "cluster_read",
+              "cluster_act",
+              "mint"
             ]
           },
           "target_declared": {

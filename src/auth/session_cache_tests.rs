@@ -152,6 +152,27 @@ async fn sweep_drops_stale_entries_and_keeps_tombstones() {
     ));
 }
 
+/// What the auth GC calls, whether or not the state DB answers it.
+#[tokio::test]
+async fn the_stores_gc_makes_room_in_its_cache() {
+    let pool = sqlx::PgPool::connect_lazy("postgres://offline.invalid/state").expect("a URL");
+    pool.close().await;
+    let config = SessionCacheConfig {
+        ttl: Duration::ZERO,
+        max_entries: 1,
+    };
+    let store = crate::auth::SessionStore::with_cache_config(pool, config);
+    let (stale, next) = (identity(), identity());
+    let expires_at = expires_in(3600);
+    store.cache.insert(stale, expires_at, Instant::now()).await;
+
+    assert!(store.gc_expired().await.is_err());
+    let (sid, before) = (next.session_id, Instant::now());
+    store.cache.insert(next, expires_at, Instant::now()).await;
+    let found = store.cache.get_since(sid, Utc::now(), before).await;
+    assert!(matches!(found, Cached::Live(_)), "{found:?}");
+}
+
 #[tokio::test]
 async fn zero_capacity_is_clamped_to_one() {
     let cache = cache(3600, 0);

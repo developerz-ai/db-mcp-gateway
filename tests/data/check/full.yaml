@@ -12,7 +12,7 @@ servers:
     host: db.example.internal
     port: 5432
     tls: verify_full
-    tls_ca_file: tests/data/check/full.yaml
+    tls_ca_file: tests/data/test_ca.pem
     pool:
       max_connections: 8
       min_connections: 0

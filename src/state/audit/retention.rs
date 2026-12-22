@@ -31,15 +31,20 @@ impl RetentionTable {
     // indexes), oldest first, so each batch is an index range plus the rows
     // it names, never a full scan. The audit tables are append-only, so a row
     // the subselect found cannot move and is deleted at its `ctid`: a third of
-    // the work of finding it again by key. A parent still referenced by any
-    // grant is skipped rather than deleted: the FK would refuse it, and such a
-    // row is an anomaly `referenced_expired_parents` reports.
+    // the work of finding it again by key. A completion stays for as long as
+    // its intent, which the reaper would else take for an abandoned call; asked
+    // with NOT EXISTS, the planner read all intents for each batch. A
+    // parent still referenced by any grant is skipped rather than deleted: the
+    // FK would refuse it, and such a row is an anomaly
+    // `referenced_expired_parents` reports.
     fn delete_batch_sql(self) -> &'static str {
         match self {
             Self::Calls => {
                 "DELETE FROM audit_calls WHERE ctid = ANY (ARRAY( \
-                   SELECT ctid FROM audit_calls \
+                   SELECT ctid FROM audit_calls c \
                    WHERE occurred_at < $1 \
+                     AND (SELECT i.request_id FROM audit_call_intents i \
+                          WHERE i.request_id = c.request_id) IS NULL \
                    ORDER BY occurred_at LIMIT $2))"
             }
             Self::Intents => {

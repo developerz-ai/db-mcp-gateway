@@ -6,13 +6,14 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 
+use super::auth_codes::{AUTH_CODES_MAX_SIZE, CODE_TTL};
 use super::pending_flows::{
     CONSENT_TTL, FLOW_TTL, PENDING_CONSENTS_MAX_SIZE, PENDING_CONSENTS_PER_SUBJECT,
     PENDING_FLOWS_MAX_SIZE, PendingConsent,
 };
 use super::{ClientName, GrantIdentity, OAuthBridge, StoreError};
 use crate::auth::state_deadline::{bounded, bounded_sweep};
-use crate::state::oauth::{self as db, ConsentCaps, ConsentRow, NewConsent};
+use crate::state::oauth::{self as db, ConsentCaps, ConsentRow, NewAuthCode, NewConsent};
 
 /// The `bridge` column. Its own type so the stored shape is explicit and
 /// `OAuthBridge` carries no serde surface.
@@ -140,26 +141,40 @@ pub(super) async fn find_consent(
     found.map(consent_from_row).transpose()
 }
 
-/// Under the subject lock a revoke of `sub` takes, so it has either deleted
-/// the consent by now, or finds the code of `code_hash` when this has ended.
+/// Spend the consent and store its code, both or neither. Under the subject
+/// lock a revoke takes, so it has either deleted the consent by now, or finds
+/// the code when this has ended.
 pub(super) async fn spend_consent(
     pool: &PgPool,
-    sub: &str,
     consent_hash: &[u8; 32],
+    consent: &PendingConsent,
     code_hash: &[u8; 32],
 ) -> Result<bool, StoreError> {
+    let code = NewAuthCode {
+        code_hash,
+        user_sub: &consent.identity.sub,
+        email: &consent.identity.email,
+        groups: &consent.identity.groups,
+        code_challenge: &consent.bridge.code_challenge,
+        redirect_uri: &consent.bridge.client_redirect_uri,
+        client_id: &consent.bridge.client_id,
+    };
     let spend = async {
-        let mut tx = db::begin_for(pool, sub).await?;
-        let held = db::take_consent(&mut *tx, consent_hash).await?.is_some();
-        if !held {
-            db::take_auth_code(&mut *tx, code_hash).await?;
+        let mut tx = db::begin_for(pool, code.user_sub).await?;
+        if db::take_consent(&mut *tx, consent_hash).await?.is_none() {
+            return Ok(Some(false));
+        }
+        let cap = AUTH_CODES_MAX_SIZE as i64;
+        if !db::insert_auth_code_capped(&mut tx, &code, CODE_TTL, cap).await? {
+            return Ok(None);
         }
         tx.commit().await?;
-        Ok(held)
+        Ok(Some(true))
     };
     bounded(spend)
         .await
-        .map_err(|_: sqlx::Error| backend_error("spend consent"))
+        .map_err(|_: sqlx::Error| backend_error("spend consent"))?
+        .ok_or(StoreError::StoreFull)
 }
 
 pub(super) async fn take_consent(
@@ -201,19 +216,22 @@ pub(super) async fn gc_expired(pool: &PgPool) -> u64 {
 
 /// Drop every login of `sub` that is past its IdP leg but holds no session
 /// yet: consents awaiting a decision and authorization codes not redeemed. A
-/// login still at the IdP names no subject; the IdP decides that one.
+/// login still at the IdP names no subject; the IdP decides that one. Returns
+/// how many could still have been completed.
 pub(in crate::auth) async fn delete_logins_in_progress(
     conn: &mut PgConnection,
     sub: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "WITH consents AS (DELETE FROM oauth_pending_consents WHERE user_sub = $1) \
-         DELETE FROM oauth_auth_codes WHERE user_sub = $1",
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH consents AS ( \
+           DELETE FROM oauth_pending_consents WHERE user_sub = $1 RETURNING expires_at), \
+         codes AS (DELETE FROM oauth_auth_codes WHERE user_sub = $1 RETURNING expires_at) \
+         SELECT count(*) FROM (TABLE consents UNION ALL TABLE codes) AS logins \
+         WHERE expires_at > clock_timestamp()",
     )
     .bind(sub)
-    .execute(conn)
-    .await?;
-    Ok(())
+    .fetch_one(conn)
+    .await
 }
 
 /// Logs the failed operation and yields [`StoreError::Backend`]. Deliberately

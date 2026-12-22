@@ -3,9 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
-use sqlx::{PgExecutor, PgPool};
-
-use super::begin_for;
+use sqlx::{PgConnection, PgExecutor, PgPool};
 
 /// A code row to write. `code_hash` is the SHA-256 of the code — the raw code
 /// never reaches the DB.
@@ -31,15 +29,15 @@ impl std::fmt::Debug for NewAuthCode<'_> {
 /// Insert a code expiring `ttl` from now (DB clock) unless `cap` live codes
 /// already exist. `false` when the cap refused it; lapsed codes do not count
 /// against it. The count and the insert run under one advisory lock, so
-/// replicas racing for the last slot admit one code, not one each.
+/// replicas racing for the last slot admit one code, not one each. `conn` is
+/// in a transaction that holds the subject's lock already.
 pub async fn insert_auth_code_capped(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     code: &NewAuthCode<'_>,
     ttl: chrono::Duration,
     cap: i64,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = begin_for(pool, code.user_sub).await?;
-    lock_auth_codes(&mut *tx).await?;
+    lock_auth_codes(&mut *conn).await?;
     let result = sqlx::query(
         "INSERT INTO oauth_auth_codes \
            (code_hash, user_sub, email, groups, code_challenge, redirect_uri, client_id, \
@@ -56,9 +54,8 @@ pub async fn insert_auth_code_capped(
     .bind(code.client_id)
     .bind(ttl)
     .bind(cap)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -95,13 +92,14 @@ impl std::fmt::Debug for AuthCodeRow {
 }
 
 /// Delete-and-return a live code in one statement, so of two concurrent
-/// redemptions only one gets it. A lapsed row reads as absent, left for GC.
+/// redemptions only one gets it. A lapsed row reads as absent, left for GC: one
+/// that lapsed while the transaction waited for its lock too, so not `now()`.
 pub async fn take_auth_code(
     conn: impl PgExecutor<'_>,
     code_hash: &[u8],
 ) -> Result<Option<AuthCodeRow>, sqlx::Error> {
     sqlx::query_as(
-        "DELETE FROM oauth_auth_codes WHERE code_hash = $1 AND expires_at > now() \
+        "DELETE FROM oauth_auth_codes WHERE code_hash = $1 AND expires_at > clock_timestamp() \
          RETURNING user_sub, email, groups, code_challenge, redirect_uri, client_id, expires_at",
     )
     .bind(code_hash)

@@ -3,6 +3,8 @@
 
 use std::collections::HashSet;
 
+use chrono::Utc;
+
 use crate::config::schema::{
     Grant, Permission, Server, StreamSinkConfig, Subject, SyslogTransportKind,
 };
@@ -96,6 +98,7 @@ fn validate_permissions_store(
 }
 
 fn validate_permissions(permissions: &[Permission], servers: &[Server], faults: &mut Faults) {
+    let now = Utc::now();
     let mut subjects: HashSet<&Subject> = HashSet::new();
     for (index, permission) in permissions.iter().enumerate() {
         let duplicate = !subjects.insert(&permission.subject);
@@ -104,6 +107,8 @@ fn validate_permissions(permissions: &[Permission], servers: &[Server], faults: 
             validate_subject(&permission.subject, duplicate),
         );
         for (at, grant) in permission.grants.iter().enumerate() {
+            // An expired grant decides nothing, so what it points at may be gone.
+            let servers = grant.is_live_at(now).then_some(servers);
             faults.keep(
                 Place::Grant(index, at),
                 validate_grant(&permission.subject, grant, servers),
@@ -131,18 +136,24 @@ fn validate_subject(subject: &Subject, duplicate: bool) -> Result<(), ConfigFile
     Ok(())
 }
 
+/// `servers` is `None` for a grant whose target need not exist: how it is
+/// written is checked, and not what it points at.
 fn validate_grant(
     subject: &Subject,
     grant: &Grant,
-    servers: &[Server],
+    servers: Option<&[Server]>,
 ) -> Result<(), ConfigFileError> {
     if grant.action.is_named_only() {
         validate_named_grant(subject, grant, servers)?;
     } else {
-        validate_database_grant(subject, grant, servers)?;
+        let declared = servers.unwrap_or_default();
+        validate_database_grant(subject, grant, declared)?;
         validate_grant_target(subject, grant, servers)?;
-        validate_except(subject, grant, servers)?;
-        validate_write_grant(subject, grant, servers)?;
+        // On `*`, all that is asked of `except:` is that its databases exist.
+        if servers.is_some() || grant.database != "*" {
+            validate_except(subject, grant, declared)?;
+        }
+        validate_write_grant(subject, grant, declared)?;
     }
     validate_constraint_values(subject, grant)
 }
@@ -153,7 +164,7 @@ fn validate_grant(
 fn validate_grant_target(
     subject: &Subject,
     grant: &Grant,
-    servers: &[Server],
+    servers: Option<&[Server]>,
 ) -> Result<(), ConfigFileError> {
     for (field, value) in [("server", &grant.server), ("database", &grant.database)] {
         if value.trim().is_empty() {
@@ -162,6 +173,9 @@ fn validate_grant_target(
             )));
         }
     }
+    let Some(servers) = servers else {
+        return Ok(());
+    };
     if grant.server != "*" && !servers.iter().any(|s| s.name == grant.server) {
         return Err(ConfigFileError::Invalid(format!(
             "permission {subject} grants on unknown server {}",
@@ -170,15 +184,16 @@ fn validate_grant_target(
     }
     // A wildcard server still needs the database to exist somewhere: a typo
     // would otherwise surface only as calls that are refused.
-    let declared = servers
-        .iter()
-        .filter(|s| grant.server == "*" || grant.server == s.name)
-        .any(|s| s.databases.iter().any(|d| d.name == grant.database));
-    if grant.database != "*" && !declared {
+    let declared = grant.database == "*"
+        || servers
+            .iter()
+            .filter(|s| grant.server == "*" || grant.server == s.name)
+            .any(|s| s.databases.iter().any(|d| d.name == grant.database));
+    if !declared {
         return Err(ConfigFileError::Invalid(format!(
-            "permission {subject} grants on unknown database {} of server `{}`",
+            "permission {subject} grants on unknown database {} of server {}",
             Name(&grant.database),
-            grant.server
+            Name(&grant.server)
         )));
     }
     Ok(())

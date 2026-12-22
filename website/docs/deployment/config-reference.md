@@ -12,7 +12,8 @@ Boot-time validation (issue #16):
   **errors** with a line:column pointer and the list of expected fields. A
   typo like `statemnt_timeout_ms` aborts startup rather than silently
   dropping the constraint, and `auth:` or a misspelled section name aborts
-  it too.
+  it too. The one exception, until 3.0: another key on a `kind: stdout` sink
+  is a `WARN`, and an error in `--check`.
 - Every `${ENV:…}` / `${FILE:…}` ref must resolve cleanly; an unset or empty
   env var, or a missing or empty file, aborts startup (issue #15).
 - Server and database names may not be `*` (reserved for the grant wildcard).
@@ -27,9 +28,9 @@ Boot-time validation (issue #16):
 - A mistake that a released 2.x boots with is a `WARN` at boot and at each
   reload, and an error only in `--check`, until 3.0 refuses it: other keys on a
   `kind: stdout` sink, `session_max_age_secs: 0`, white space around
-  `admin.group`, a `tls_ca_file` that cannot be read as a file, and a
-  `password` that is almost a secret reference. What each does until then:
-  [spec 08](../initial-idea/08-config.md#refused-from-30).
+  `admin.group`, a `tls_ca_file` that cannot be read as a file, holds no
+  usable certificate or is larger than 1 MiB, and a `password` that is almost a secret reference.
+  What each does until then: [spec 08](../initial-idea/08-config.md#refused-from-30).
 - An unknown key or value names the gateway's version. If the config is for a
   newer gateway, roll out that image first, then the config.
 
@@ -71,7 +72,7 @@ a test pins its keys to the parser's.
 | `host` | string | **yes** | — | DNS or IP of the target DB. |
 | `port` | u16 | no | `6379` for `redis`, `443` for `kubernetes`, else `5432` | Set it for Mongo (`27017`) and YugabyteDB YSQL (`5433`) — the default is the Postgres port. |
 | `tls` | `required` \| `verify_full` \| `insecure` | no | `required` | `required` encrypts; on Postgres it does **not** verify the certificate (boot warns), on Mongo and Redis it verifies chain + hostname. `verify_full` verifies chain + hostname. `insecure` is plaintext (boot warns). No client certificates (mTLS) on any target. |
-| `tls_ca_file` | path | no | system roots | CA bundle (PEM) for `verify_full`. Boot error when set without `verify_full` or when the file is missing; one that cannot be read is a boot error from 3.0 and fails `--check` today ([list](../initial-idea/08-config.md#refused-from-30)). Rotated in place, a Redis target picks it up by itself: the call that meets a certificate the old file does not verify fails `unavailable`, the next one reads the file again. A MongoDB target reads it once, when its pool opens: after rotating it, restart the gateway. |
+| `tls_ca_file` | path | no | system roots | CA bundle (PEM) for `verify_full`. Boot error when set without `verify_full` or when the file is missing; one that cannot be read or holds no usable certificate is a boot error from 3.0 and fails `--check` today ([list](../initial-idea/08-config.md#refused-from-30)). Rotated in place, a Redis target picks it up by itself: the call that meets a certificate the old file does not verify fails `unavailable`, the next one reads the file again. A MongoDB target reads it once, when its pool opens: after rotating it, restart the gateway. |
 | `pool` | [Pool](#pool) | no | built-in defaults | Applies to every database on the server; a database's own `pool` wins per field. |
 | `role` | string | no | none | Default read `role` for every database entry that names none. Same checks as a database's `role`, applied to each database it reaches. |
 | `password` | [secret ref](#secret-references) | no | none | Default `password` for those entries. Same forms and production-literal rule. A database that ends up with no `role` or no `password` (neither its own nor the server's) aborts boot, naming the database. |

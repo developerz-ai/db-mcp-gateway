@@ -5,28 +5,13 @@
 //! What is left goes through the SQL guard whole: nothing here decides what
 //! may run, only where the statement starts. That has to be where Postgres
 //! has it start, or the audit row's `sql` is not what ran: comments and blanks
-//! are Postgres' own, and options written in a way this does not read are left
-//! to the guard, which refuses them as no statement.
+//! are Postgres' own, and an option this does not read is refused.
 
 use std::borrow::Cow;
 
-/// Every option Postgres' `EXPLAIN (…)` takes. Anything else in the
-/// parenthesis is the statement itself: `EXPLAIN (SELECT 1)`.
-const OPTIONS: [&str; 13] = [
-    "ANALYZE",
-    "ANALYSE",
-    "VERBOSE",
-    "COSTS",
-    "SETTINGS",
-    "GENERIC_PLAN",
-    "BUFFERS",
-    "SERIALIZE",
-    "WAL",
-    "TIMING",
-    "SUMMARY",
-    "MEMORY",
-    "FORMAT",
-];
+#[path = "explain_prefix_options.rs"]
+mod options;
+use options::parenthesised;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Explained<'a> {
@@ -43,12 +28,13 @@ impl Explained<'_> {
     }
 }
 
-pub(super) fn strip_explain(sql: &str) -> Explained<'_> {
-    let Some((analyze, statement)) = behind_explain(sql) else {
-        return Explained {
+/// `Err` names the option the statement must not run without.
+pub(super) fn strip_explain(sql: &str) -> Result<Explained<'_>, String> {
+    let Some((analyze, statement)) = behind_explain(sql)? else {
+        return Ok(Explained {
             statement: Cow::Borrowed(sql),
             analyze: false,
-        };
+        });
     };
     let prefix = &sql[..sql.len() - statement.len()];
     let mut blanked: String = prefix
@@ -56,67 +42,24 @@ pub(super) fn strip_explain(sql: &str) -> Explained<'_> {
         .map(|c| if c == '\n' { c } else { ' ' })
         .collect();
     blanked.push_str(statement);
-    Explained {
+    Ok(Explained {
         statement: Cow::Owned(blanked),
         analyze,
-    }
+    })
 }
 
 /// Whether the prefix analyzes, and the text after it. `None` without one.
-fn behind_explain(sql: &str) -> Option<(bool, &str)> {
-    let rest = keyword(skip_blanks(sql), "EXPLAIN")?;
-    if let Some((analyze, statement)) = parenthesised(rest) {
-        return Some((analyze, statement));
+fn behind_explain(sql: &str) -> Result<Option<(bool, &str)>, String> {
+    let Some(rest) = keyword(skip_blanks(sql), "EXPLAIN") else {
+        return Ok(None);
+    };
+    if let Some(behind) = parenthesised(rest)? {
+        return Ok(Some(behind));
     }
     let analyzed = keyword(rest, "ANALYZE").or_else(|| keyword(rest, "ANALYSE"));
     let after = analyzed.unwrap_or(rest);
     let statement = keyword(after, "VERBOSE").unwrap_or(after);
-    Some((analyzed.is_some(), statement))
-}
-
-/// `(ANALYZE, FORMAT JSON) …`. `None` when the parenthesis is the statement's
-/// own, and for any other spelling of an option: `"off"`, `$$off$$`, `- 0`.
-fn parenthesised(text: &str) -> Option<(bool, &str)> {
-    let mut rest = text.strip_prefix('(')?;
-    let mut analyze = false;
-    loop {
-        let (name, after) = word(skip_blanks(rest))?;
-        if !OPTIONS.iter().any(|known| known.eq_ignore_ascii_case(name)) {
-            return None;
-        }
-        let (value, after) = option_value(skip_blanks(after))?;
-        if name.eq_ignore_ascii_case("ANALYZE") || name.eq_ignore_ascii_case("ANALYSE") {
-            // Given twice, the last one counts.
-            analyze = is_on(value)?;
-        }
-        let after = skip_blanks(after);
-        if let Some(statement) = after.strip_prefix(')') {
-            return Some((analyze, skip_blanks(statement)));
-        }
-        rest = after.strip_prefix(',')?;
-    }
-}
-
-/// The value at the start of `text`, a word or a number, out of its single
-/// quotes, and what follows it. Empty for an option without one.
-fn option_value(text: &str) -> Option<(&str, &str)> {
-    let Some(quoted) = text.strip_prefix('\'') else {
-        return Some(word(text).unwrap_or(("", text)));
-    };
-    let (value, after) = word(quoted)?;
-    Some((value, after.strip_prefix('\'')?))
-}
-
-/// The switch `value` is, `None` for what Postgres refuses as one.
-fn is_on(value: &str) -> Option<bool> {
-    let is = |spellings: &[&str]| spellings.iter().any(|s| value.eq_ignore_ascii_case(s));
-    if is(&["", "true", "on", "1"]) {
-        Some(true)
-    } else if is(&["false", "off", "0"]) {
-        Some(false)
-    } else {
-        None
-    }
+    Ok(Some((analyzed.is_some(), statement)))
 }
 
 /// The word at the start of `text`, and what follows it.
@@ -176,7 +119,7 @@ mod tests {
 
     /// The statement without its blanked prefix, and `analyze`.
     fn stripped(sql: &str) -> (String, bool) {
-        let explained = strip_explain(sql);
+        let explained = strip_explain(sql).expect(sql);
         assert!(explained.had_prefix(), "{sql}");
         assert_eq!(
             explained.statement.chars().count(),
@@ -206,8 +149,7 @@ mod tests {
             ("EXPLAIN (ANALYZE, BUFFERS) SELECT 1", true),
             ("EXPLAIN(analyze true,format json)SELECT 1", true),
             ("EXPLAIN (ANALYZE false, COSTS off) SELECT 1", false),
-            ("EXPLAIN (ANALYZE 'off') SELECT 1", false),
-            ("EXPLAIN (ANALYZE 'TRUE', FORMAT 'json') SELECT 1", true),
+            ("EXPLAIN (ANALYSE 1, WAL, TIMING off) SELECT 1", true),
             ("EXPLAIN (ANALYZE, ANALYZE off) SELECT 1", false),
             ("EXPLAIN (ANALYZE /* on, ) */ 0) SELECT 1", false),
             ("EXPLAIN (-- all\n ANALYZE) -- of it\n SELECT 1", true),
@@ -217,25 +159,42 @@ mod tests {
         }
     }
 
-    /// Postgres reads each in a way of its own, or not at all. None may be
-    /// taken for a plain statement behind options: what is left starts at the
-    /// parenthesis, which the guard refuses.
+    /// Dropping one would run a statement that Postgres refuses, or read it in
+    /// another way than Postgres does.
     #[test]
-    fn options_in_another_spelling_are_not_guessed_at() {
-        for options in [
-            "(ANALYZE \"off\")",
-            "(ANALYZE $$off$$)",
-            "(ANALYZE 'o'\n'ff')",
-            "(ANALYZE 'off)",
-            "(ANALYZE - 0)",
-            "(ANALYZE perhaps)",
-            "(ANALYZE off on)",
-            "(\"analyze\" off)",
-            "(ANALYZE /*) SELECT 2 -- */ off",
-            "(ANALYZE",
-            "(ANALYZE,)",
-            "()",
+    fn an_option_that_is_not_understood_is_refused_by_name_or_place() {
+        for (options, named) in [
+            ("(FORMAT bogus)", "FORMAT"),
+            ("(ANALYZE, FORMAT bogus)", "FORMAT"),
+            ("(FORMAT bogus, FORMAT json)", "FORMAT"),
+            ("(ANALYZE, FORMAT)", "FORMAT"),
+            ("(ANALYZE, COSTS maybe)", "COSTS"),
+            ("(ANALYZE, BOGUS)", "option 2"),
+            ("(BOGUS)", "option 1"),
+            // Not in every supported version.
+            ("(GENERIC_PLAN)", "option 1"),
+            ("(ANALYZE, SERIALIZE)", "option 2"),
+            ("(MEMORY off)", "option 1"),
+            ("(ANALYZE, WAL, ANALYZE off)", "WAL"),
+            ("(TIMING)", "TIMING"),
+            ("(ANALYZE \"off\")", "ANALYZE"),
+            ("(ANALYZE $$off$$)", "ANALYZE"),
+            ("(ANALYZE 'off')", "ANALYZE"),
+            ("(ANALYZE - 0)", "ANALYZE"),
+            ("(ANALYZE off on)", "ANALYZE"),
+            ("(ANALYZE /*) SELECT 2 -- */ off", "ANALYZE"),
+            ("(ANALYZE", "ANALYZE"),
         ] {
+            let refused = strip_explain(&format!("EXPLAIN {options} SELECT 1")).expect_err(options);
+            assert!(refused.contains(named), "{options}: {refused}");
+            assert!(!refused.to_uppercase().contains("BOGUS"), "{refused}");
+        }
+    }
+
+    /// What is left starts where no option was, which the guard refuses.
+    #[test]
+    fn what_is_no_option_is_left_to_the_guard() {
+        for options in ["(\"analyze\" off)", "(ANALYZE,)", "()"] {
             let (left, analyze) = stripped(&format!("EXPLAIN {options} SELECT 1"));
             assert_eq!(left, format!("{options} SELECT 1"));
             assert!(!analyze, "{options}");
@@ -275,7 +234,7 @@ mod tests {
             // This one ends at the carriage return.
             "-- a\rSELECT 1 --\nEXPLAIN SELECT 2",
         ] {
-            let left = strip_explain(sql);
+            let left = strip_explain(sql).expect(sql);
             assert!(!left.had_prefix(), "{sql}");
             assert_eq!(left.statement, sql);
         }
@@ -287,7 +246,9 @@ mod tests {
         fn what_is_left_is_the_end_of_what_came_in(
             sql in "(EXPLAIN|explain)?[ (]{0,2}(ANALYZE|VERBOSE|FORMAT)?[ ,)]{0,2}\\PC{0,20}"
         ) {
-            let left = strip_explain(&sql);
+            let Ok(left) = strip_explain(&sql) else {
+                return Ok(());
+            };
             let statement = left.statement.trim_start_matches([' ', '\n']);
             proptest::prop_assert!(sql.ends_with(statement));
             proptest::prop_assert_eq!(left.statement.chars().count(), sql.chars().count());

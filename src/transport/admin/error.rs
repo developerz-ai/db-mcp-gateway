@@ -16,6 +16,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as JsonValue, json};
 
+use crate::transport::errors::retry_later;
+
 /// Admin-API failure modes. Variants map 1:1 to stable JSON error codes:
 /// `forbidden`, `unauthorized`, `not_found`, `invalid_request`, `conflict`,
 /// `internal`, `session_too_old`, `audit_unavailable`, `payload_too_large`.
@@ -187,7 +189,11 @@ impl IntoResponse for AdminError {
             err.insert("request_id".to_string(), json!(rid));
         }
         let body = json!({ "error": JsonValue::Object(err) });
-        (self.status(), Json(body)).into_response()
+        let response = (self.status(), Json(body)).into_response();
+        match self.kind {
+            AdminErrorKind::AuditUnavailable => retry_later(response),
+            _ => response,
+        }
     }
 }
 

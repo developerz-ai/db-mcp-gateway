@@ -3,12 +3,13 @@
 use std::path::PathBuf;
 
 use crate::config::schema::ServerKind;
+use crate::config::shown::{Name, path_name, shown_path};
 
 use super::parse_detail::parse_detail;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigFileError {
-    #[error("failed to read config file `{path}`")]
+    #[error("failed to read config file {}", path_name(.path))]
     Read {
         path: PathBuf,
         #[source]
@@ -36,7 +37,7 @@ pub enum ConfigFileError {
     ///
     /// [`Self::Parse::detail`] survives because it holds only our own schema's
     /// names and our own words — see [`parse_detail`].
-    #[error("{path}{location}: invalid configuration{detail}")]
+    #[error("{}{location}: invalid configuration{detail}", shown_path(.path))]
     Parse {
         path: PathBuf,
         /// `:line:column` when the parser knows it, empty otherwise.
@@ -64,11 +65,13 @@ pub enum ConfigFileError {
     /// future admin surfaces) classify this outcome by variant rather than
     /// substring-matching a message that's free to evolve.
     #[error(
-        "database `{db_name}` in server `{server_name}` connects as `{role}`, \
+        "database {} in server {} connects as `{role}`, \
          the stock superuser for `{kind:?}`. The gateway must never hold a \
          superuser credential — create a per-database read-only role and use \
          that instead (see \
-         https://developerz-ai.github.io/db-mcp-gateway/docs/initial-idea/credentials)"
+         https://developerz-ai.github.io/db-mcp-gateway/docs/initial-idea/credentials)",
+        Name(.db_name),
+        Name(.server_name)
     )]
     StockSuperuserRole {
         role: String,
