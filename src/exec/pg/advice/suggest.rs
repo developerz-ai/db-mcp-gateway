@@ -24,10 +24,12 @@ pub(super) struct Advice {
 pub(super) fn advise(trouble: &Trouble, statement: &Statement, found: &[Entry]) -> Advice {
     let catalog = Catalog { statement, found };
     // `USING` and `NATURAL` merge columns: a bare name can mean the merged one.
-    let merges = |token: &Token| token.is("using") || token.is("natural");
+    // That of a `DELETE` has no parenthesis behind it, and merges nothing.
+    let merges =
+        |pair: &[Token]| pair[0].is("natural") || pair[0].is("using") && pair[1].is_symbol('(');
     match trouble {
         Trouble::Ambiguous { .. } | Trouble::NoColumn { of: None, .. }
-            if statement.tokens.iter().any(merges) =>
+            if statement.tokens.windows(2).any(merges) =>
         {
             Advice::default()
         }

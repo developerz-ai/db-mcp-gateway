@@ -176,10 +176,14 @@ fn a_cut_redis_page_keeps_to_max_bytes_without_its_cursor() {
         };
         let page = vec![vec![json!("0"), json!("a")]; 4];
         let kind = ServerKind::Redis;
-        let (mut kept, mut sizing) = super::shape(page, false, ASKED_10, caps, kind, &columns);
+        let (mut kept, mut sizing) =
+            super::shape(page.clone(), false, ASKED_10, caps, kind, &columns);
         sizing.withhold_cursor(kind, &columns, &mut kept);
         let sent = json!(kept).to_string();
         assert!(sent.len() <= cap as usize, "{cap}: {sent}");
+        // Whole it is 41 bytes, and has its cursor.
+        assert_eq!(kept == page, cap >= 41, "{cap}: {sent}");
+        assert_eq!(sizing.truncated, cap < 41, "{cap}: {sent}");
     }
 }
 
@@ -214,7 +218,7 @@ fn rows_past_the_byte_cap_are_never_shaped() {
 fn fitting_never_visits_rows_after_the_first_rejected_one() {
     let wide = || (0..50).map(|_| json!("x".repeat(64))).collect::<Vec<_>>();
     let mut rows: Vec<_> = (0..1000).map(|_| wide()).collect();
-    let (keep, replaced) = fit_rows(&mut rows, cap(1), 0, 4096);
+    let (keep, replaced) = fit_rows(&mut rows, false, cap(1), 0, 4096);
     assert!(keep > 0 && keep < 999, "{keep} rows kept");
     assert_eq!(replaced, keep * 50);
     assert!(

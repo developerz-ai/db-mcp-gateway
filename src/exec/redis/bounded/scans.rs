@@ -85,6 +85,21 @@ pub(super) fn identity(item: &Reply) -> Vec<u8> {
     }
 }
 
+/// Members weighed for one call: the server walks each one (`SAMPLES 0`).
+const WEIGHED_MEMBERS: i64 = 100_000;
+
+/// The smallest of `sets`, as many as hold no more than `most` members
+/// together. All of a union do; of an intersection each one is a bound.
+fn to_weigh(mut sets: Vec<(&String, i64)>, most: i64) -> Vec<&String> {
+    sets.sort_by_key(|(_, size)| *size);
+    let mut members = 0_i64;
+    let sets = sets.into_iter().take_while(|(_, size)| {
+        members = members.saturating_add(*size);
+        members <= most
+    });
+    sets.map(|(key, _)| key).collect()
+}
+
 /// Refuse `SUNION`/`SINTER`/`SDIFF` whose result could exceed `row_limit` or
 /// the byte budget: Redis cannot cut these replies short. Every set (union),
 /// the smallest (intersection) or the first (difference) bounds the result,
@@ -122,11 +137,12 @@ pub(super) async fn ensure_set_algebra_fits(
              {row_limit}; read the sets with SSCAN, or count with SINTERCARD"
         )));
     }
-    // Only sets within the row limit: the server walks every member it weighs
-    // (`SAMPLES 0`).
+    if members == 0 {
+        return Ok(());
+    }
     let mut pipe = redis::pipe();
-    let small = |size: i64| size <= i64::from(row_limit);
-    for (key, _) in keys.iter().zip(sizes).filter(|(_, size)| small(*size)) {
+    let sets = keys.into_iter().zip(sizes).collect();
+    for key in to_weigh(sets, WEIGHED_MEMBERS.max(i64::from(row_limit))) {
         pipe.cmd("MEMORY")
             .arg("USAGE")
             .arg(key)
@@ -154,4 +170,17 @@ pub(super) async fn ensure_set_algebra_fits(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_weigh;
+
+    #[test]
+    fn the_smallest_sets_are_weighed_up_to_so_many_members() {
+        let keys = ["a", "b", "c", "d"].map(str::to_owned);
+        let sets = |sizes: [i64; 4]| keys.iter().zip(sizes).collect();
+        assert_eq!(to_weigh(sets([60, 0, 50, 50]), 100), ["b", "c", "d"]);
+        assert_eq!(to_weigh(sets([100, 100, 100, 100]), 100), ["a"]);
+    }
 }

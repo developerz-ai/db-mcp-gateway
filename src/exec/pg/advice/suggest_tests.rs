@@ -231,6 +231,10 @@ fn an_ambiguous_column_is_offered_from_each_table() {
     let sql = "SELECT @id FROM a FULL JOIN b USING (id), c";
     assert_eq!(told(&ambiguous, sql, &ids), nothing);
     assert_eq!(told(&no_column(None, "idd"), sql, &ids), nothing);
+    // That of a DELETE is a list of tables.
+    let sql = "DELETE FROM a USING b WHERE @emial = 'x'";
+    let found = [column(0, "id", "int"), column(1, "email", "text")];
+    assert_eq!(told(&no_column(None, "emial"), sql, &found).0, ["b.email"]);
 }
 
 #[test]

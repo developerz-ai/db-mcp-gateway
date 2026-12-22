@@ -97,12 +97,16 @@ impl Scrubber {
             }
             Value::Object(map) => {
                 let is_value = |key: &str| key.eq_ignore_ascii_case("value");
-                let named = map.iter().any(|(key, name)| {
-                    (key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("key"))
-                        && name
-                            .as_str()
-                            .is_some_and(|name| self.is_sensitive_key(name))
-                });
+                // Whatever the label's own field is called; the `type` of an
+                // exception is none.
+                let is_label = |key: &str| !is_value(key) && !key.eq_ignore_ascii_case("type");
+                let named = map.keys().any(|key| is_value(key))
+                    && map.iter().any(|(key, name)| {
+                        is_label(key)
+                            && name
+                                .as_str()
+                                .is_some_and(|name| self.is_sensitive_key(name))
+                    });
                 let scrubbed: Map<String, Value> = std::mem::take(map)
                     .into_iter()
                     .map(|(key, mut v)| {

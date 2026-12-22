@@ -413,6 +413,7 @@ async fn a_commit_still_at_work_is_cancelled() {
              RAISE EXCEPTION 'cancelled' USING ERRCODE = 'query_canceled'; END $$"
         ))
         .await;
+    let give_up_at = Instant::now() + Duration::from_secs(30);
     let between = loop {
         let brief = ExecQuery {
             statement_timeout_ms: Some(300),
@@ -420,7 +421,7 @@ async fn a_commit_still_at_work_is_cancelled() {
         };
         match a.execute(brief).await {
             // The answer came too late to be read: no measure.
-            Err(ExecError::CommitIndeterminate) => {}
+            Err(ExecError::CommitIndeterminate) if Instant::now() < give_up_at => {}
             answer => break answer,
         }
     };
