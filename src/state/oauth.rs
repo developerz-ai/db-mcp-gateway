@@ -61,7 +61,7 @@ impl std::fmt::Debug for NewRefreshToken<'_> {
 
 /// A redeemed refresh-token row. `groups` decodes through `Json`, so a
 /// malformed column is a `sqlx::Error`, never a silently empty group list.
-#[derive(sqlx::FromRow)]
+#[derive(sqlx_macros::FromRow)]
 pub struct RefreshTokenRow {
     pub user_sub: String,
     pub email: String,

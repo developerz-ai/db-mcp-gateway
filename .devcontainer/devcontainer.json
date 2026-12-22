@@ -17,7 +17,8 @@
   "postCreateCommand": "rustup show active-toolchain && cargo fetch --locked",
   "customizations": {
     "vscode": {
-      "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"]
+      "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"],
+      "settings": { "rust-analyzer.cargo.features": "all" }
     }
   }
 }

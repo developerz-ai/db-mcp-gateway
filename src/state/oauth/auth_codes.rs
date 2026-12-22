@@ -112,7 +112,7 @@ async fn lock_auth_codes(conn: impl PgExecutor<'_>) -> Result<(), sqlx::Error> {
 
 /// A taken code. `groups` decodes through `Json`, so a malformed column is a
 /// `sqlx::Error`, never a silently empty group list.
-#[derive(sqlx::FromRow)]
+#[derive(sqlx_macros::FromRow)]
 pub struct AuthCodeRow {
     pub user_sub: String,
     pub email: String,

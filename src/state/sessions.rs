@@ -35,7 +35,7 @@ impl std::fmt::Debug for NewSession<'_> {
 
 /// A stored session row. `groups` decodes through `Json`, so a malformed
 /// column is a `sqlx::Error`, never a silently empty group list.
-#[derive(sqlx::FromRow)]
+#[derive(sqlx_macros::FromRow)]
 pub struct SessionRow {
     pub id: Uuid,
     pub user_sub: String,

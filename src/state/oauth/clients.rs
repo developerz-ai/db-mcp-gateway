@@ -8,7 +8,7 @@ use sqlx::types::Json;
 use sqlx::{PgExecutor, PgPool};
 
 /// A live registration as read back by [`find_client`].
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, sqlx_macros::FromRow)]
 pub struct ClientRow {
     pub redirect_uris: Json<Vec<String>>,
     /// Self-asserted at `/register`; `NULL` for adopted clients and rows
