@@ -15,8 +15,10 @@ use super::MAX_CATALOG_ROWS;
 pub(super) struct Catalog {
     pub result: ExecResult,
     /// The schemas the read role may use; `None` when they were not wanted,
-    /// or could not be read.
+    /// or could not be read whole.
     pub schemas: Option<Vec<String>>,
+    /// Whether schema names were read, whole or not.
+    pub schemas_read: bool,
     /// Milliseconds all of it took.
     pub elapsed_ms: u64,
 }
@@ -58,6 +60,7 @@ pub(super) async fn read(
         return Ok(Catalog {
             result,
             schemas: None,
+            schemas_read: false,
             elapsed_ms,
         });
     }
@@ -75,6 +78,7 @@ pub(super) async fn read(
     let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(Catalog {
         result,
+        schemas_read: listed.is_ok(),
         schemas: names_in(listed, request_id)?,
         elapsed_ms: elapsed_ms.saturating_add(took_ms),
     })

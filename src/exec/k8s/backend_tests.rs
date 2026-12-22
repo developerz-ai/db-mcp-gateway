@@ -55,7 +55,7 @@ const REFUSALS: [(&str, QueryFault); 18] = [
         QueryFault::EmptySelector,
     ),
     (
-        r#"{"error":"exceeded maximum resolution of 11,000 points per timeseries. Try decreasing the query resolution (?step=XX)"}"#,
+        r#"{"error" : "exceeded maximum resolution of 11,000 points per timeseries. Try decreasing the query resolution (?step=XX)"}"#,
         QueryFault::TooMuch,
     ),
     (
@@ -64,7 +64,7 @@ const REFUSALS: [(&str, QueryFault); 18] = [
     ),
     // Cut off after what was read of it.
     (
-        r#"{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\": 1:4: parse error: unexpected s3cr3"#,
+        r#"{"status": "error", "errorType": "bad_data", "error": "invalid parameter \"query\": 1:4: parse error: unexpected s3cr3"#,
         QueryFault::Syntax(Some((1, 4))),
     ),
     // What a label says is no reason, nor is a place in it one in the query.

@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
 use serde::Deserialize;
 
 use crate::config::{Action, Grant};
@@ -28,9 +29,8 @@ use super::target::{Target, resolve_target};
 /// around the statement and the audit row. A state DB that takes longer than
 /// that for the row costs the answer: the row then says what may have happened.
 const LONGEST_SEND: Duration = Duration::from_millis(DEFAULT_STATEMENT_TIMEOUT_MS as u64 + 15_000);
-/// How far into its request a fenced call may wait before its write has to be
-/// on its way. One sent later could be cut off with the request, its outcome
-/// unknown.
+/// How far into its request a fenced call may wait before its write is sent.
+/// One sent later could be cut off with the request, its outcome unknown.
 const PATIENCE: Duration = MCP_TIMEOUT.saturating_sub(LONGEST_SEND);
 
 const GRANT_ENDED: &str = "your query_write grant on this database ended while the call waited \
@@ -163,8 +163,7 @@ async fn take_turn(
 }
 
 /// Prove, immediately before the target send, that the caller may still write
-/// and that the hold still holds. `Err` is the refusal to answer, and the
-/// write MUST NOT be sent.
+/// and that the hold still holds. On `Err` the write MUST NOT be sent.
 pub(super) async fn confirm(
     ctx: ToolCtx<'_>,
     target: &Target<'_>,
@@ -173,21 +172,21 @@ pub(super) async fn confirm(
     let Some(hold) = hold else {
         return Ok(());
     };
-    let proof = async {
-        loop {
-            let proven = hold.confirm().await;
-            proven.map_err(|err| Box::new(refused(ctx, &err)))?;
-            let at = Instant::now();
-            // Last: it can end in that wait. Read slowly, it ages the proof.
-            still_granted(ctx, target, Action::QueryRead, &load_grants(ctx).await?)?;
-            if at.elapsed() < Duration::from_secs(1) {
-                return Ok(());
-            }
-        }
-    };
-    proof
-        .await
-        .map_err(|refused: Box<Outcome>| Box::new(not_applied(*refused)))
+    let unsent = |refused: Box<Outcome>| Box::new(not_applied(*refused));
+    loop {
+        let before = load_grants(ctx).await.map_err(unsent)?;
+        let cached = load_grants(ctx).now_or_never().is_some();
+        let proven = hold.confirm().await;
+        proven.map_err(|err| unsent(Box::new(refused(ctx, &err))))?;
+        // That was the last wait. Grants that left the cache during it were
+        // changed: once more. Where nothing is cached, those from before do.
+        let grants = match load_grants(ctx).now_or_never() {
+            Some(now) => now.map_err(unsent)?,
+            None if cached => continue,
+            None => before,
+        };
+        return still_granted(ctx, target, Action::QueryRead, &grants).map_err(unsent);
+    }
 }
 
 /// A call can wait for its turn on the key for [`PATIENCE`], and the grant

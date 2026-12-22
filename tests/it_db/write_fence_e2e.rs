@@ -531,6 +531,14 @@ async fn advance_needs_query_write() {
 async fn writer_by_store_grant(
     proxy: &StallProxy,
 ) -> (Fixture, PgPermissionsRepo, uuid::Uuid, PermissionsCache) {
+    // Longer than the test: only the revocation ends the cached grant.
+    writer_with_grants_cached_for(proxy, Duration::from_secs(600)).await
+}
+
+async fn writer_with_grants_cached_for(
+    proxy: &StallProxy,
+    ttl: Duration,
+) -> (Fixture, PgPermissionsRepo, uuid::Uuid, PermissionsCache) {
     ensure_read_role().await;
     let pool = state_pool_behind(proxy).await;
     let user = MockUser {
@@ -549,8 +557,7 @@ async fn writer_by_store_grant(
         .await
         .unwrap();
     let store = std::sync::Arc::new(PgPermissionsRepo::new(pool.clone()));
-    // Longer than the test: only the revocation ends the cached grant.
-    let cache = PermissionsCache::new(store, Duration::from_secs(600));
+    let cache = PermissionsCache::new(store, ttl);
     let idp = spawn_mock_idp("test-client", "test-secret", user).await;
     let gw = GatewayBuilder::new(&crate::common::pg_target::config_yaml(FENCE_YAML))
         .idp(&idp)
@@ -783,6 +790,50 @@ async fn ends_during_the_last_check(revoked: bool) {
     assert!(!fx.sequence_touched().await, "the write reached the target");
     let row = fx.latest("run_query", "grant ran out").await;
     assert_eq!(row.outcome, "forbidden");
+    let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+    forget_store_user(&fx, user.unwrap().id).await;
+    fx.finish().await;
+}
+
+/// The caller's grants leave the cache while the hold is asked. Reading them
+/// again takes time, in which the hold can be lost: it is asked once more.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_hold_lost_while_the_grants_are_read_again_stops_the_write() {
+    let proxy = StallProxy::start().await;
+    let (fx, repo, _grant, cache) = writer_by_store_grant(&proxy).await;
+    proxy.when_sent("SELECT 1\0", Fault::GoSilent);
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let fence = json!({ "key": fx.key, "epoch": 1 });
+    let write = fx.spawn_call("run_query", json!({ "sql": sql, "fence": fence }));
+    eventually("the hold is checked", || async { proxy.fault_met() }).await;
+    let change = PermissionsChange::User(fx.gw.user_sub.clone());
+    cache.apply(&change).await;
+    proxy.stall();
+    proxy.single_out("SELECT 1\0", false);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!write.is_finished(), "the grants cannot be read yet");
+    proxy.single_out("SELECT 1\0", true);
+    proxy.resume();
+
+    let resp = write.await.unwrap();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    assert_eq!(payload(&resp)["code"], "unavailable", "{resp}");
+    assert_eq!(payload(&resp)["write"], "not_applied", "{resp}");
+    assert!(!fx.sequence_touched().await, "the write reached the target");
+    let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+    forget_store_user(&fx, user.unwrap().id).await;
+    fx.finish().await;
+}
+
+/// `PERMISSIONS_CACHE_TTL_SECONDS=0`: no grant is ever in the cache.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_fenced_write_is_sent_where_no_grants_are_cached() {
+    let proxy = StallProxy::start().await;
+    let (fx, repo, ..) = writer_with_grants_cached_for(&proxy, Duration::ZERO).await;
+    assert_success(&fx.write(1).await);
+    assert_eq!(fx.landed().await, vec![1]);
     let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
     forget_store_user(&fx, user.unwrap().id).await;
     fx.finish().await;

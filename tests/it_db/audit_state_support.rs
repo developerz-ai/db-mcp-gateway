@@ -172,6 +172,15 @@ impl StallProxy {
         }
     }
 
+    /// While the others are held back, deliver what the connection has that
+    /// sent `needle`; or, if `cut`, break it.
+    pub fn single_out(&self, needle: &str, cut: bool) {
+        for conn in self.conns().iter().filter(|conn| conn.has_sent(needle)) {
+            let of = if cut { &conn.cut } else { &conn.flowing };
+            of.send_replace(true);
+        }
+    }
+
     /// Every open connection breaks, as in a restart of the server; new
     /// connections work.
     pub fn cut(&self) {

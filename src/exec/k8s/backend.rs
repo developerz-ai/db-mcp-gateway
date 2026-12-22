@@ -176,11 +176,13 @@ fn endpoint(base: &Url, path: &str) -> Url {
 /// any of these phrases. Prometheus' JSON is searched as text, since a long one
 /// comes without its end.
 fn fault_of(refusal: &str) -> QueryFault {
-    let refusal = match refusal.split_once(r#""error":""#) {
-        Some((before, said)) if before.starts_with('{') => said,
-        _ => refusal,
-    };
-    let refusal = refusal.split('{').next().unwrap_or_default();
+    let json = refusal.trim_start().starts_with('{');
+    let said = json.then(|| error_field(refusal)).flatten();
+    let refusal = said
+        .unwrap_or(refusal)
+        .split('{')
+        .next()
+        .unwrap_or_default();
     let says = |phrases: &[&str]| phrases.iter().any(|phrase| refusal.contains(phrase));
     if says(&["error parsing regexp"]) {
         QueryFault::Regex
@@ -203,6 +205,14 @@ fn fault_of(refusal: &str) -> QueryFault {
     } else {
         QueryFault::Unknown
     }
+}
+
+/// The text of the `error` field, up to wherever `json` ends.
+fn error_field(json: &str) -> Option<&str> {
+    json.match_indices(r#""error""#).find_map(|(at, key)| {
+        let value = json[at + key.len()..].trim_start().strip_prefix(':')?;
+        value.trim_start().strip_prefix('"')
+    })
 }
 
 /// `parse error at line 1, col 17: …` or `…: 1:17: parse error: …`.
