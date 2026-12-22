@@ -1599,6 +1599,8 @@
             "type": "string"
           }
         },
+        "minProperties": 1,
+        "maxProperties": 1,
         "description": "exactly one of group / user"
       },
       "User": {

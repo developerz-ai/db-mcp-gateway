@@ -1,7 +1,5 @@
 use super::super::grant_view::{Origin, grant_json};
-use super::super::permissions_doc::DiffRequest;
 use super::*;
-use crate::exec::answer_memory::AnswerBudget;
 use crate::exec::counting_allocator::measure;
 
 fn diff(current: Vec<Entry>, desired: Vec<Entry>) -> JsonValue {
@@ -13,10 +11,7 @@ fn e(subject: Subject, db: &str, row_limit: Option<u32>) -> Entry {
         row_limit,
         ..Constraints::default()
     };
-    entry(
-        &subject,
-        &Grant::new("s", db, Action::QueryRead, constraints),
-    )
+    entry(subject, Grant::new("s", db, Action::QueryRead, constraints))
 }
 
 #[test]
@@ -64,7 +59,7 @@ fn a_cluster_grant_round_trips_and_compares_its_scope() {
         let exported = grant_json(Origin::Yaml, &subject, desired, Utc::now());
         let doc: DocGrant = serde_json::from_value(exported).unwrap();
         diff(
-            vec![entry(&subject, current)],
+            vec![entry(subject.clone(), current.clone())],
             vec![desired_entry(doc).unwrap()],
         )
     };
@@ -108,7 +103,7 @@ fn a_comparison_is_charged_what_it_takes() {
                 true => grant.scope = Some(GrantScope::Namespaces(named(listed))),
                 false => grant.except = named(listed),
             }
-            entry(&Subject::User("u".into()), &grant)
+            entry(Subject::User("u".into()), grant)
         };
         // One past a power of two: the list has just doubled.
         let mut charged = 0;
@@ -121,18 +116,4 @@ fn a_comparison_is_charged_what_it_takes() {
         let (_diff, _, most) = measure(compare);
         assert!(most <= charged, "{listed}: {most} held, {charged} charged");
     }
-}
-
-/// The body alone may be 16 MiB, and takes several times that once read.
-#[tokio::test]
-async fn a_document_is_not_read_past_what_there_is_memory_for() {
-    let grant = json!({ "subject": { "user": "u" }, "server": "s", "database": "d",
-                        "action": "query_read" });
-    let body = json!({ "grants": vec![grant; 10_000] }).to_string();
-    let budget = AnswerBudget::new(4 << 20);
-    let memory = budget.uncapped(&budget.share());
-    let read = async { serde_json::from_str::<DiffRequest>(&body).map(|_| ()) };
-    let read = memory.clone().scope(read).await;
-    assert!(read.is_err(), "{read:?}");
-    assert_eq!(memory.refused(), Some(Full::Caller));
 }

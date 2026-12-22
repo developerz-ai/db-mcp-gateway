@@ -171,7 +171,7 @@ fn extra_env_replaces_what_the_chart_sets() {
     let own = serde_json::json!({"path": "/healthz", "port": "gateway", "scheme": "HTTPS"});
     for (bind, asked) in [
         ("0.0.0.0:9090", &metrics),
-        ("[::]:9090", &metrics),
+        ("[::]:9090", &own),
         ("0.0.0.0:9191", &own),
         ("127.0.0.1:9090", &own),
     ] {

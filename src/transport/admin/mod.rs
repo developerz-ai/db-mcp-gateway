@@ -25,6 +25,7 @@ pub mod explain;
 mod grant_view;
 pub mod grants;
 pub mod middleware;
+mod name;
 pub mod openapi;
 pub mod page_query;
 mod payload;

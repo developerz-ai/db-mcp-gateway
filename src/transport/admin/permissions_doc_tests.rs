@@ -1,10 +1,17 @@
+use futures::FutureExt;
+use serde_json::json;
 use uuid::Uuid;
 
 use super::*;
-use crate::exec::answer_memory::{DEFAULT_ANSWER_MEMORY_BYTES, SENT_AHEAD_BYTES};
+use crate::exec::answer_memory::{AnswerBudget, DEFAULT_ANSWER_MEMORY_BYTES};
 use crate::exec::counting_allocator::measure;
 use crate::state::permissions::GrantAction;
-use crate::state::permissions::pg::export::owned_grant_bytes;
+
+const MIB: usize = 1024 * 1024;
+
+fn config() -> Arc<ConfigFile> {
+    Arc::new(ConfigFile::from_yaml_str("servers: []").expect("config"))
+}
 
 /// As the store answers it, with every constraint and an expiry.
 fn owned_grant(db_name: Option<&str>) -> (String, LiveGrant) {
@@ -25,28 +32,127 @@ fn owned_grant(db_name: Option<&str>) -> (String, LiveGrant) {
 /// a grant one that evaluation cannot use.
 #[test]
 fn a_document_is_charged_what_its_grants_take() {
-    let config = Arc::new(ConfigFile::from_yaml_str("servers: []").expect("config"));
     for db_name in [None, Some("app"), Some("*")] {
+        let config = config();
         let mut charged = 0;
         let read = || {
             // One past a power of two: the list has just doubled.
             let mut rows = Vec::new();
             (0..1025).for_each(|_| rows.push(owned_grant(db_name)));
             charged = rows.iter().map(owned_grant_bytes).sum();
-            Effective::new(config.clone(), rows)
+            Effective::new(config, rows, &Checkpoint::here())
         };
-        let (effective, _, most) = measure(read);
+        let (effective, held, most) = measure(read);
         assert!(
             most <= charged,
             "{db_name:?}: {most} held, {charged} charged"
         );
 
-        // What spec 03 says an export may have at the default, its text, which
-        // grows by eighths, included.
-        let now = Utc::now();
-        let text = serde_json::to_vec(&Export { effective, now }).expect("json");
-        let grant = (charged + text.len() * 9 / 8) / 1025;
-        let half = DEFAULT_ANSWER_MEMORY_BYTES / 2 - SENT_AHEAD_BYTES;
-        assert!(24_000 * grant < half, "{db_name:?}: {grant}");
+        let charged = effective.stored_bytes();
+        let compare = || {
+            let (current, unusable) = effective.into_entries().expect("not in a call");
+            Diff::new(current, Vec::new(), unusable)
+        };
+        let (_diff, _, more) = measure(compare);
+        assert!(
+            held + more <= charged,
+            "{db_name:?}: {held} and {more} held, {charged} charged"
+        );
     }
+}
+
+/// What a call whose caller has `half` makes of `work`, and the most it held.
+fn in_a_call<T>(half: usize, work: impl FnOnce() -> T) -> (T, Option<Full>, usize) {
+    let budget = AnswerBudget::new(2 * half);
+    let memory = budget.uncapped(&budget.share());
+    let call = memory.clone().scope(async { work() });
+    let (made, _, most) = measure(|| call.now_or_never().expect("waits for nothing"));
+    (made, memory.refused(), most)
+}
+
+/// What spec 03 says an export and a diff may have at the default, and that it
+/// is not much less than they could. Tried with a quarter of both.
+#[test]
+fn the_grants_a_document_may_have_are_those_of_the_spec() {
+    let answer = |grants: usize, posted: &str| {
+        let work = || {
+            let desired = (!posted.is_empty()).then(|| {
+                let body: DiffRequest = serde_json::from_str(posted)?;
+                Ok::<_, serde_json::Error>(body.grants.0.expect("right"))
+            });
+            let desired = desired.transpose().ok()?;
+            let before = Checkpoint::here();
+            let rows: Vec<_> = (0..grants)
+                .map(|_| owned_grant(Some("app")))
+                .map(|row| AnswerMemory::charge(owned_grant_bytes(&row)).map(|()| row))
+                .collect::<Result<_, _>>()
+                .ok()?;
+            let effective = Effective::new(config(), rows, &before);
+            let now = Utc::now();
+            let Some(desired) = desired else {
+                return charged(Export { effective, now }, "r").ok();
+            };
+            let (current, unusable) = effective.into_entries().ok()?;
+            charged(Diff::new(current, desired, unusable), "r").ok()
+        };
+        in_a_call(DEFAULT_ANSWER_MEMORY_BYTES / 2 / 4, work)
+            .0
+            .is_some()
+    };
+    let posted = |grants: usize| {
+        let grant = |_| {
+            let user = Uuid::new_v4().to_string();
+            json!({ "subject": { "user": user }, "server": "production", "database": "app",
+                    "action": "query_read" })
+        };
+        json!({ "grants": (0..grants).map(grant).collect::<Vec<_>>() }).to_string()
+    };
+    assert!(answer(29_000 / 4, ""));
+    assert!(!answer(32_000 / 4, ""));
+    assert!(answer(19_000 / 4, &posted(19_000 / 4)));
+    assert!(!answer(21_000 / 4, &posted(21_000 / 4)));
+}
+
+/// A body of 16 MiB has room for four million names, and takes many times that
+/// once read, in whichever list of a grant they are.
+#[test]
+fn a_posted_document_is_not_read_past_what_there_is_memory_for() {
+    let grant = |field: &str, value: JsonValue| {
+        let mut grant = json!({ "subject": { "user": "u" }, "server": "s", "database": "d",
+                                "action": "query_read" });
+        grant[field] = value;
+        grant
+    };
+    let names: Vec<_> = (0..100_000).map(|n| n.to_string()).collect();
+    for grants in [
+        vec![grant("database", json!("d")); 10_000],
+        vec![grant("except", json!(names))],
+        vec![grant("scope", json!({ "namespaces": names }))],
+    ] {
+        let body = json!({ "grants": grants }).to_string();
+        let parse = || serde_json::from_str::<DiffRequest>(&body);
+        let (read, refused, most) = in_a_call(2 * MIB, || parse().is_ok());
+        assert_eq!((read, refused), (false, Some(Full::Caller)));
+        assert!(most <= 2 * MIB, "{most} of {}", body.len());
+
+        // Where there is room it is charged what it takes: nothing is cloned.
+        let (read, _, most) = in_a_call(64 * MIB, || parse().expect("room"));
+        let entries = read.grants.0.expect("right");
+        let charged: usize = entries.iter().map(entry_bytes).sum();
+        assert!(most <= charged, "{most} held, {charged} charged");
+    }
+}
+
+/// The first wrong grant is told, also when those after it would not fit.
+#[test]
+fn a_wrong_subject_is_told_whatever_follows() {
+    let grant = |subject: JsonValue| json!({ "subject": subject, "server": "s", "database": "d", "action": "query_read" });
+    let mut grants = vec![grant(json!({ "user": "u" })); 10_000];
+    grants[1] = grant(json!({ "user": "u", "group": "g" }));
+    let body = json!({ "grants": grants }).to_string();
+    let read = || serde_json::from_str::<DiffRequest>(&body).expect("read to its end");
+    let (read, refused, _) = in_a_call(2 * MIB, read);
+    assert_eq!(refused, None);
+    let wrong = read.grants.0.expect_err("two subjects");
+    assert!(wrong.starts_with("grants[1]: subject must name"), "{wrong}");
 }

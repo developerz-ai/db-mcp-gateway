@@ -40,6 +40,10 @@ fn objects(schema: &Value) -> Vec<Value> {
     let properties: Vec<(&String, Vec<Value>)> = properties
         .map(|(name, schema)| (name, samples(schema)))
         .collect();
+    if schema["maxProperties"] == 1 {
+        let alone = |(name, samples): &(&String, Vec<Value>)| json!({ *name: samples[0] });
+        return properties.iter().map(alone).collect();
+    }
     let most = properties.iter().map(|(_, samples)| samples.len()).max();
     let one = |nth: usize| {
         let property = |(name, samples): &(&String, Vec<Value>)| {

@@ -79,7 +79,7 @@ pub async fn list(
         .repo
         .list_grants(query.user_id, query.database_id, query.to_page())
         .await
-        .map_err(|err| internal("list_grants", err, &actor.request_id))?;
+        .map_err(|err| store_error("list_grants", err, &actor.request_id))?;
     let grants: Vec<_> = grants.into_iter().map(GrantResponse::from).collect();
     charged(grants, &actor.request_id)
 }

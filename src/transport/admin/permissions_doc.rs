@@ -3,6 +3,7 @@
 //! document compared against it. Both read-only; each audited before its
 //! response (`admin.permissions_export` / `admin.permissions_diff`).
 
+use std::fmt;
 use std::sync::Arc;
 
 use axum::Json;
@@ -10,21 +11,22 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, State};
 use axum::response::Response;
 use chrono::{DateTime, Utc};
-use serde::de::IgnoredAny;
+use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value as JsonValue;
 
 use crate::config::schema::Subject;
 use crate::config::{ConfigFile, Grant};
-use crate::exec::answer_memory::Full;
+use crate::exec::answer_memory::{AnswerMemory, Checkpoint, Full};
 use crate::state::permissions::LiveGrant;
-use crate::state::permissions::pg::export::all_live_grants;
+use crate::state::permissions::pg::export::{all_live_grants, owned_grant_bytes};
 
 use super::error::AdminError;
 use super::grant_view::{Each, Origin, Unusable, grant_json, usable_grants};
 use super::middleware::AdminActor;
-use super::permissions_diff::{Desired, Diff, Entry, charged_entry, entry};
+use super::permissions_diff::{Diff, Entry, bare_bytes, bare_entry_bytes};
+use super::permissions_diff::{desired_entry, entry, entry_bytes};
 use super::read_audit::{AdminRead, ReadScope, audit_read};
 use super::validation::{invalid_body, store_error};
 use super::{ReadState, charged};
@@ -48,21 +50,37 @@ struct Effective {
 
 async fn load_effective(state: &ReadState, rid: &str) -> Result<Effective, AdminError> {
     let config = state.config.load_full();
+    let before = Checkpoint::here();
     let rows = all_live_grants(&state.state_db)
         .await
         .map_err(|err| store_error("export grants", err, rid))?;
-    Ok(Effective::new(config, rows))
+    Ok(Effective::new(config, rows, &before))
 }
 
 impl Effective {
-    fn new(config: Arc<ConfigFile>, rows: Vec<(String, LiveGrant)>) -> Self {
+    /// Of `rows`, charged since `before`, only what is left stays charged.
+    fn new(config: Arc<ConfigFile>, rows: Vec<(String, LiveGrant)>, before: &Checkpoint) -> Self {
         let (db, unusable) = usable_grants(rows, Utc::now());
         let db = db.into_iter();
-        Self {
+        let effective = Self {
             config,
             db: db.map(|(id, sub, g)| (id, Subject::User(sub), g)).collect(),
             unusable,
-        }
+        };
+        // Never refused: the rows were charged more.
+        let _ = before.keep(effective.stored_bytes());
+        effective
+    }
+
+    /// What is left of the rows, also once they are entries.
+    fn stored_bytes(&self) -> usize {
+        let db = self.db.iter();
+        let db = db.map(|(_, subject, g)| bare_bytes(subject, &g.server, &g.database));
+        let unusable = self
+            .unusable
+            .iter()
+            .map(|grant| owned_grant_bytes(&grant.0));
+        db.sum::<usize>() + unusable.sum::<usize>()
     }
 
     fn yaml(&self) -> impl Iterator<Item = (&Subject, &Grant)> + Clone {
@@ -87,12 +105,13 @@ impl Effective {
 
     /// What a comparison takes, and what it leaves out.
     fn into_entries(self) -> Result<(Vec<Entry>, Vec<Unusable>), Full> {
-        let yaml = self.yaml().map(|(s, g)| entry(s, g));
-        let db = self.db.iter().map(|(_, s, g)| entry(s, g));
-        let entries = yaml
-            .chain(db)
-            .map(charged_entry)
-            .collect::<Result<_, _>>()?;
+        let yaml = self.yaml().map(|(subject, grant)| {
+            let entry = entry(subject.clone(), grant.clone());
+            AnswerMemory::charge(entry_bytes(&entry)).map(|()| entry)
+        });
+        let mut entries = yaml.collect::<Result<Vec<_>, _>>()?;
+        entries.reserve_exact(self.db.len());
+        entries.extend(self.db.into_iter().map(|(_, s, g)| entry(s, g)));
         Ok((entries, self.unusable))
     }
 }
@@ -131,12 +150,52 @@ pub async fn export(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffRequest {
-    pub grants: Vec<Desired>,
+    pub grants: Desired,
     /// Ignored; present so an export posts back unchanged.
     #[serde(default, rename = "generated_at")]
     pub _generated_at: Option<DateTime<Utc>>,
     #[serde(default, rename = "unusable")]
     pub _unusable: IgnoredAny,
+}
+
+/// The grants of a posted document as entries, each charged as it is read, or
+/// what is wrong with the first that is: nothing after it is kept or charged,
+/// so that it is told whatever follows.
+#[derive(Debug)]
+pub struct Desired(Result<Vec<Entry>, String>);
+
+impl<'de> Deserialize<'de> for Desired {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Grants;
+
+        impl<'de> Visitor<'de> for Grants {
+            type Value = Desired;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of grants")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut grants: A) -> Result<Desired, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(doc) = grants.next_element()? {
+                    let entry = match desired_entry(doc) {
+                        Ok(entry) => entry,
+                        Err(wrong) => {
+                            while grants.next_element::<IgnoredAny>()?.is_some() {}
+                            let wrong = format!("grants[{}]: {wrong}", entries.len());
+                            return Ok(Desired(Err(wrong)));
+                        }
+                    };
+                    AnswerMemory::charge(bare_entry_bytes(&entry))
+                        .map_err(|_| de::Error::custom("no memory for the grants"))?;
+                    entries.push(entry);
+                }
+                Ok(Desired(Ok(entries)))
+            }
+        }
+
+        deserializer.deserialize_seq(Grants)
+    }
 }
 
 pub async fn diff_document(
@@ -146,16 +205,8 @@ pub async fn diff_document(
 ) -> Result<Response, AdminError> {
     let rid = actor.request_id.as_str();
     let Json(body) = body.map_err(|rejection| invalid_body(&rejection, rid))?;
-    let desired = body
-        .grants
-        .into_iter()
-        .enumerate()
-        .map(|(i, Desired(entry))| {
-            entry.map_err(|msg| {
-                AdminError::invalid(format!("grants[{i}]: {msg}")).with_request_id(rid)
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let Desired(desired) = body.grants;
+    let desired = desired.map_err(|msg| AdminError::invalid(msg).with_request_id(rid))?;
     let effective = load_effective(&state, rid).await?;
     let scope = ReadScope {
         row_count: i64::try_from(effective.len()).ok(),

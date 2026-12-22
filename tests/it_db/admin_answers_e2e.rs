@@ -9,8 +9,8 @@ use db_mcp_gateway::auth::jwt;
 use db_mcp_gateway::exec::answer_memory::{AnswerBudget, Full};
 use db_mcp_gateway::state::permissions::pg::export::all_live_grants;
 use db_mcp_gateway::state::permissions::{
-    LiveGrant, Page, PermissionsDatabase, PermissionsGrant, PermissionsRepo, PermissionsUser,
-    RepoError,
+    DbType, LiveGrant, Page, PermissionsDatabase, PermissionsGrant, PermissionsRepo,
+    PermissionsSeed, PermissionsUser, RepoError,
 };
 use reqwest::StatusCode;
 use serde_json::json;
@@ -89,6 +89,31 @@ async fn a_large_answer_is_charged_and_refused_before_it_is_audited() {
     h.cleanup().await;
 }
 
+/// Text there is no room for once all it is made of has found some: \u0001 is
+/// six times as long in JSON as in memory. Nothing was told of the comparison
+/// that was made, so no row says that it was. In plain letters the same document
+/// is answered.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_answer_refused_while_it_is_written_is_not_audited() {
+    let builder = GatewayBuilder::new(YAML).answer_memory(28 * 1024 * 1024);
+    let h = O10::spawn_builder(state_pool().await, builder).await;
+    for (letter, expected, audited) in [
+        ("\u{1}", StatusCode::TOO_MANY_REQUESTS, 0),
+        ("x", StatusCode::OK, 1),
+    ] {
+        let subject = json!({ "group": letter.repeat(5 * 1024 * 1024 / 2) });
+        let grant = json!({ "subject": subject, "server": "prod", "database": "app",
+                            "action": "query_read" });
+        let desired = json!({ "grants": [grant] });
+        let (status, _) = h.post("/admin/v1/permissions/diff", &desired).await;
+        assert_eq!(status, expected, "{letter:?}");
+        let rows = h.admin_reads("admin.permissions_diff").await;
+        assert_eq!(rows, audited, "{letter:?}");
+    }
+    h.cleanup().await;
+}
+
 /// Where a page of 1000 begins that has the newest user in it, however many
 /// others have left in the store, or take out of it meanwhile.
 async fn offset_of_the_newest_user(pool: &PgPool) -> u32 {
@@ -106,14 +131,39 @@ async fn rows_there_is_no_memory_for_are_refused_by_the_store() {
     let (user_id, _) = h.user("o10-rows", &["g".repeat(LARGE).as_str()]).await;
     let long = json!({ "note": "x".repeat(LARGE) });
     h.wildcard_grant(user_id, long).await;
+    let server = unique("o10-rows").repeat(LARGE / 32);
+    let database = h.repo.create_database(&server, "app", DbType::Postgres);
+    let database = database.await.expect("seed database").id;
+    let sql = "SELECT count(*) FROM permissions_databases WHERE deleted_at IS NULL AND server < $1";
+    let first: i64 = sqlx::query_scalar(sql)
+        .bind(&server)
+        .fetch_one(&h.pool)
+        .await
+        .expect(sql);
+    let first = u32::try_from(first).expect("a count");
 
     let budget = AnswerBudget::new(0);
     let call = || budget.uncapped(&budget.share());
-    let page = Page::new(Some(1000), Some(offset_of_the_newest_user(&h.pool).await));
-    let users = call().scope(h.repo.list_users(page)).await;
-    let grants = call().scope(all_live_grants(&h.pool)).await;
+    let page = |offset| Page::new(Some(1000), Some(offset));
+    let users = page(offset_of_the_newest_user(&h.pool).await);
+    let users = call().scope(h.repo.list_users(users)).await;
+    let databases = page(first.saturating_sub(500));
+    let databases = call().scope(h.repo.list_databases(databases)).await;
+    let grants = h.repo.list_grants(Some(user_id), None, page(0));
+    let grants = call().scope(grants).await;
+    let all = call().scope(all_live_grants(&h.pool)).await;
     h.cleanup().await;
-    for read in [users.map(|rows| rows.len()), grants.map(|rows| rows.len())] {
+    sqlx::query("DELETE FROM permissions_databases WHERE id = $1")
+        .bind(database)
+        .execute(&h.pool)
+        .await
+        .expect("remove the row");
+    for read in [
+        users.map(|rows| rows.len()),
+        databases.map(|rows| rows.len()),
+        grants.map(|rows| rows.len()),
+        all.map(|rows| rows.len()),
+    ] {
         assert!(
             matches!(read, Err(RepoError::NoMemory(Full::Caller))),
             "{read:?}"

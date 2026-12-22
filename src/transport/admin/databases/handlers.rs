@@ -62,7 +62,7 @@ pub async fn list(
         .repo
         .list_databases(page)
         .await
-        .map_err(|err| internal("list_databases", err, &actor.request_id))?;
+        .map_err(|err| store_error("list_databases", err, &actor.request_id))?;
     let databases: Vec<_> = databases.into_iter().map(DatabaseResponse::from).collect();
     charged(databases, &actor.request_id)
 }

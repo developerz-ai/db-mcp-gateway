@@ -13,10 +13,10 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::config::schema::{GrantScope, Subject};
 use crate::config::{Action, Constraints, Grant};
-use crate::exec::answer_memory::{AnswerMemory, Full};
 use crate::exec::weight::buffer;
 
 use super::grant_view::{Each, Unusable, constraints_json, subject_json};
+use super::name::Name;
 
 /// `{"group": …}` or `{"user": …}`.
 #[derive(Debug, Clone, Deserialize)]
@@ -42,10 +42,10 @@ pub struct DocGrant {
     #[serde(default)]
     pub constraints: Constraints,
     #[serde(default)]
-    pub except: Vec<String>,
+    pub except: Vec<Name>,
     /// How far a cluster grant reaches; its `database` is empty.
     #[serde(default)]
-    pub scope: Option<GrantScope>,
+    pub scope: Option<Scope>,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, rename = "source")]
@@ -71,104 +71,98 @@ pub(super) struct Body {
     require_reason: bool,
     row_limit: Option<u32>,
     statement_timeout_ms: Option<u32>,
-    except: Vec<String>,
+    except: Vec<Name>,
     scope: Option<Scope>,
     expires_at: Option<DateTime<Utc>>,
 }
 
 /// A [`GrantScope`], written the same, whose namespaces have no order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Scope {
+pub enum Scope {
     ClusterWide,
-    Namespaces(BTreeSet<String>),
-}
-
-impl From<&GrantScope> for Scope {
-    fn from(scope: &GrantScope) -> Self {
-        match scope {
-            GrantScope::ClusterWide => Self::ClusterWide,
-            GrantScope::Namespaces(names) => Self::Namespaces(names.iter().cloned().collect()),
-        }
-    }
+    Namespaces(BTreeSet<Name>),
 }
 
 pub(super) type Entry = (Key, Body);
 
-pub(super) fn entry(subject: &Subject, grant: &Grant) -> Entry {
-    let mut except = grant.except.clone();
-    except.sort();
-    let c = &grant.constraints;
+/// A grant evaluation uses as an entry, moved into it like a desired one.
+pub(super) fn entry(subject: Subject, grant: Grant) -> Entry {
+    let scope = grant.scope.map(|scope| match scope {
+        GrantScope::ClusterWide => Scope::ClusterWide,
+        GrantScope::Namespaces(names) => Scope::Namespaces(names.into_iter().map(Name).collect()),
+    });
+    let key = Key {
+        subject,
+        server: grant.server,
+        database: grant.database,
+        action: grant.action.as_str(),
+    };
+    let except = grant.except.into_iter().map(Name).collect();
     (
-        Key {
-            subject: subject.clone(),
-            server: grant.server.clone(),
-            database: grant.database.clone(),
-            action: grant.action.as_str(),
-        },
-        Body {
-            require_reason: c.require_reason,
-            row_limit: c.row_limit,
-            statement_timeout_ms: c.statement_timeout_ms,
-            except,
-            scope: grant.scope.as_ref().map(Scope::from),
-            expires_at: grant.expires_at,
-        },
+        key,
+        body(&grant.constraints, except, scope, grant.expires_at),
     )
 }
 
 /// A desired grant as an entry; `Err` names what is wrong with it.
-pub(super) fn desired_entry(doc: DocGrant) -> Result<Entry, String> {
+pub(super) fn desired_entry(doc: DocGrant) -> Result<Entry, &'static str> {
     let subject = match (doc.subject.group, doc.subject.user) {
         (Some(group), None) => Subject::Group(group),
         (None, Some(user)) => Subject::User(user),
-        _ => return Err("subject must name exactly one of `group` or `user`".into()),
+        _ => return Err("subject must name exactly one of `group` or `user`"),
     };
-    let mut grant = Grant::new(&doc.server, &doc.database, doc.action, doc.constraints);
-    grant.except = doc.except;
-    grant.scope = doc.scope;
-    grant.expires_at = doc.expires_at;
-    Ok(entry(&subject, &grant))
+    let key = Key {
+        subject,
+        server: doc.server,
+        database: doc.database,
+        action: doc.action.as_str(),
+    };
+    Ok((
+        key,
+        body(&doc.constraints, doc.except, doc.scope, doc.expires_at),
+    ))
 }
 
-/// One grant of a desired document as it is read: an entry, or what is wrong
-/// with it. There is no reading on where there is no memory for more.
-#[derive(Debug, Deserialize)]
-#[serde(try_from = "DocGrant")]
-pub struct Desired(pub(super) Result<Entry, String>);
-
-impl TryFrom<DocGrant> for Desired {
-    type Error = &'static str;
-
-    fn try_from(doc: DocGrant) -> Result<Self, Self::Error> {
-        let entry = desired_entry(doc);
-        let bytes = entry.as_ref().map_or(ENTRY_BYTES, entry_bytes);
-        AnswerMemory::charge(bytes).map_err(|_| "no memory for the document")?;
-        Ok(Self(entry))
+fn body(
+    constraints: &Constraints,
+    mut except: Vec<Name>,
+    scope: Option<Scope>,
+    expires_at: Option<DateTime<Utc>>,
+) -> Body {
+    // A stable sort would take half the list again.
+    except.sort_unstable();
+    Body {
+        require_reason: constraints.require_reason,
+        row_limit: constraints.row_limit,
+        statement_timeout_ms: constraints.statement_timeout_ms,
+        except,
+        scope,
+        expires_at,
     }
 }
 
-/// What an entry takes beside its texts, in a list and then among the
-/// [`Grouped`], by the allocator.
-const ENTRY_BYTES: usize = 720;
-/// And each name it lists: in a tree a little more than its place.
-const LISTED_BYTES: usize = 32;
-
-fn entry_bytes((key, body): &Entry) -> usize {
-    let (Subject::Group(subject) | Subject::User(subject)) = &key.subject;
-    let texts = [subject, &key.server, &key.database].map(|text| buffer(text.capacity()));
-    let listed = |name: &String| LISTED_BYTES + buffer(name.capacity());
-    let namespaces = match &body.scope {
-        Some(Scope::Namespaces(names)) => names.iter().map(listed).sum(),
-        _ => 0,
-    };
-    let except: usize = body.except.iter().map(listed).sum();
-    ENTRY_BYTES + texts.iter().sum::<usize>() + except + namespaces
+/// What the entry of a grant that lists no names takes, in a list and then
+/// among the [`Grouped`]: its texts, and the rest by the allocator.
+pub(super) fn bare_bytes(subject: &Subject, server: &str, database: &str) -> usize {
+    let (Subject::Group(name) | Subject::User(name)) = subject;
+    720 + buffer(name.len()) + buffer(server.len()) + buffer(database.len())
 }
 
-pub(super) fn charged_entry(entry: Entry) -> Result<Entry, Full> {
-    AnswerMemory::charge(entry_bytes(&entry))?;
-    Ok(entry)
+/// And what the names of `entry` do.
+pub(super) fn entry_bytes(entry: &Entry) -> usize {
+    let (_, body) = entry;
+    let namespaces = match &body.scope {
+        Some(Scope::Namespaces(names)) => names.iter().map(Name::bytes).sum(),
+        _ => 0,
+    };
+    let except = body.except.iter().map(Name::bytes).sum::<usize>();
+    bare_entry_bytes(entry) + except + namespaces
+}
+
+/// Posted names are charged as they are read ([`Name`]), before their entry.
+pub(super) fn bare_entry_bytes((key, _): &Entry) -> usize {
+    bare_bytes(&key.subject, &key.server, &key.database)
 }
 
 type Grouped = BTreeMap<Key, Vec<Body>>;

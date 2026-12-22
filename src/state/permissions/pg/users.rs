@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::super::super::stall;
 use super::super::{Page, PermissionsUser, RepoError};
-use super::rows::{USER_COLUMNS, charged, user_from_row};
+use super::rows::{USER_COLUMNS, charged, row_bytes, user_from_row};
 use crate::exec::weight::buffer;
 
 pub(super) async fn get_user(
@@ -46,14 +46,10 @@ pub(super) async fn list_users(
     .await?
 }
 
-/// What a user takes in a list, which is up to half empty: the one kind of row
-/// here that can be large, 256 groups of 255 bytes.
-fn user_bytes(user: &PermissionsUser) -> usize {
+pub(super) fn user_bytes(user: &PermissionsUser) -> usize {
     let texts = [&user.user_sub, &user.user_email];
-    let texts = texts.into_iter().chain(&user.groups);
-    2 * size_of::<PermissionsUser>()
+    row_bytes::<PermissionsUser>(texts.into_iter().chain(&user.groups))
         + buffer(user.groups.capacity() * size_of::<String>())
-        + texts.map(|text| buffer(text.capacity())).sum::<usize>()
 }
 
 /// Lock the acting admin's live row, inserting it from the session snapshot
@@ -225,7 +221,3 @@ pub(super) async fn get_user_by_sub(
         .await?;
     row.as_ref().map(user_from_row).transpose()
 }
-
-#[cfg(test)]
-#[path = "users_tests.rs"]
-mod tests;

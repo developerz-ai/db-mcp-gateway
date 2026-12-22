@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use super::super::super::stall;
 use super::super::{GrantAction, GrantTarget, LiveGrant, Page, PermissionsGrant, RepoError};
-use super::rows::{GRANT_COLUMNS, grant_from_row, live_grant_from_row};
+use super::rows::{GRANT_COLUMNS, charged, grant_from_row, live_grant_from_row, row_bytes};
+use crate::exec::weight::heap_bytes;
 
 pub(super) async fn get_grant(
     pool: &PgPool,
@@ -41,17 +42,24 @@ pub(super) async fn list_grants(
            AND ($2::uuid IS NULL OR database_id = $2) \
          ORDER BY created_at, id LIMIT $3 OFFSET $4"
     );
-    let rows = stall::read(pool, |mut conn| async move {
-        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+    stall::read(pool, |mut conn| async move {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(user_id)
             .bind(database_id)
             .bind(page.limit())
             .bind(page.offset())
-            .fetch_all(&mut *conn)
-            .await
+            .fetch(&mut *conn);
+        charged(rows, grant_from_row, grant_bytes).await
     })
-    .await?;
-    rows.iter().map(grant_from_row).collect()
+    .await?
+}
+
+pub(super) fn grant_bytes(grant: &PermissionsGrant) -> usize {
+    let server = match &grant.target {
+        GrantTarget::Wildcard { server } => Some(server),
+        GrantTarget::Specific { .. } => None,
+    };
+    row_bytes::<PermissionsGrant>(server) + heap_bytes(&grant.constraints)
 }
 
 /// One round trip: live user ⋈ live grants ⟕ live databases. A specific grant

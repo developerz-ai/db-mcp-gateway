@@ -44,12 +44,12 @@ pub(super) enum Origin {
     Db(Uuid),
 }
 
-/// A stored grant evaluation cannot use, whose it is, and why.
-pub(super) struct Unusable(String, LiveGrant, LoadError);
+/// A stored grant evaluation cannot use, with its owner, and why.
+pub(super) struct Unusable(pub (String, LiveGrant), LoadError);
 
 impl Serialize for Unusable {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self(user_sub, row, err) = self;
+        let Self((user_sub, row), err) = self;
         json!({
             "grant_id": row.id,
             "subject": { "user": user_sub },
@@ -77,7 +77,7 @@ pub(super) fn usable_grants(
         match authz::to_config_grant(row.clone()) {
             Ok(grant) => usable.push((id, user_sub, grant)),
             Err(_) if has_expired(&row, now) => {}
-            Err(err) => unusable.push(Unusable(user_sub, row, err)),
+            Err(err) => unusable.push(Unusable((user_sub, row), err)),
         }
     }
     (usable, unusable)

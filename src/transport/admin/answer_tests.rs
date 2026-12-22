@@ -43,5 +43,10 @@ async fn an_answer_is_charged_as_its_text_once_it_is_written() {
         charged("x".repeat(400 * KIB), "r")
     });
     let _answer = made.await.expect("room for the text");
-    assert_eq!(budget.uncapped(&share).hold(200 * KIB), Ok(()));
+    let hold = |bytes| budget.uncapped(&share).hold(bytes);
+    assert_eq!(hold(200 * KIB), Ok(()));
+    assert_eq!(hold(700 * KIB), Err(Full::Caller), "beside the text");
+    // Which goes with the last frame of the answer.
+    drop(memory);
+    assert_eq!(hold(700 * KIB), Ok(()));
 }

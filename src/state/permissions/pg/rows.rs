@@ -8,6 +8,7 @@ use sqlx::Row;
 use sqlx::postgres::PgRow;
 
 use crate::exec::answer_memory::{AnswerMemory, Checkpoint};
+use crate::exec::weight::buffer;
 
 use super::super::{
     DbType, GrantAction, GrantTarget, LiveGrant, PermissionsDatabase, PermissionsGrant,
@@ -45,6 +46,14 @@ pub(super) async fn charged<T>(
         }
     }
     Ok(Ok(all))
+}
+
+/// What a row `T` with these texts takes in a list that grows by doubling, and
+/// then in the one it is answered from, where its kind is a text as well.
+pub(super) fn row_bytes<'a, T>(texts: impl IntoIterator<Item = &'a String>) -> usize {
+    let kind = size_of::<String>() + buffer(1);
+    let texts = texts.into_iter().map(|text| buffer(text.capacity()));
+    3 * size_of::<T>() + kind + texts.sum::<usize>()
 }
 
 pub(super) fn user_from_row(row: &PgRow) -> Result<PermissionsUser, RepoError> {
@@ -106,3 +115,7 @@ pub(super) fn live_grant_from_row(row: &PgRow) -> Result<LiveGrant, RepoError> {
         expires_at: row.try_get("expires_at")?,
     })
 }
+
+#[cfg(test)]
+#[path = "rows_tests.rs"]
+mod tests;

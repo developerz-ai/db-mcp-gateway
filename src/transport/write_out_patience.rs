@@ -19,7 +19,9 @@ pub struct Deadlines {
     /// HTTP/2: for the connection to end once one of its streams has stalled.
     /// A proxy may carry other callers' streams on it. They are left the time
     /// the slowest call may take and the largest tool answer to be read, while
-    /// new ones go to a new connection. The stalled one cannot be ended alone:
+    /// new ones go to a new connection. An admin's export is larger than that,
+    /// 80 MiB, only with an `ANSWER_MEMORY_MIB` above 160, and may then be cut
+    /// off here if it is read this slowly. The stalled one cannot be ended alone:
     /// hyper asks its body for nothing, not even for an error to reset it
     /// with, until the client grants it window again.
     pub wind_down: Duration,

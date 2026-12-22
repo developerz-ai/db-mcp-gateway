@@ -86,7 +86,7 @@ A request refused before it reaches the admin API — by the bearer check or a [
 | 503 | `unavailable` | The state DB could not say whether the session is valid. `Retry-After: 5`; signing in again does not help |
 | 500 | `internal` | The state DB answered the session check with an error of its own. Look it up in the logs by the request id |
 
-Where there was no memory for the answer, `message` says what helps. Retry; if it stays so, ask a list for less with `limit`, or raise `ANSWER_MEMORY_MIB` for an export or a diff. One caller gets half of it: at the default 96, about 24,000 grants in an export, or 14,000 on each side of a diff.
+Where there was no memory for the answer, `message` says what helps. Retry; if it stays so, ask a list for less with `limit`, or raise `ANSWER_MEMORY_MIB` for an export or a diff. One caller gets half of it: at the default 96, about 29,000 grants in an export, or 19,000 on each side of a diff.
 
 ## Pagination
 
