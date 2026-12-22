@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use crate::config::schema::{Database, Server, ServerKind};
+use crate::config::shown::Name;
 use crate::exec::RedisDbIndex;
 
 use super::ConfigFileError;
@@ -37,8 +38,8 @@ fn validate_server(server: &Server, duplicate: bool) -> Result<(), ConfigFileErr
     reject_wildcard_name("server", &server.name)?;
     if duplicate {
         return Err(ConfigFileError::Invalid(format!(
-            "duplicate server name `{}`",
-            server.name
+            "duplicate server name {}",
+            Name(&server.name)
         )));
     }
     if server.kind == ServerKind::Kubernetes {
@@ -51,9 +52,10 @@ fn validate_server(server: &Server, duplicate: bool) -> Result<(), ConfigFileErr
     // is the shared source of truth with the registry's dispatch match.
     if !server.kind.has_adapter() {
         return Err(ConfigFileError::Invalid(format!(
-            "server `{}` has kind `{:?}`, which has no query adapter yet \
+            "server {} has kind `{:?}`, which has no query adapter yet \
              (supported kinds: postgres, mongo, redis)",
-            server.name, server.kind
+            Name(&server.name),
+            server.kind
         )));
     }
     Ok(())
@@ -68,16 +70,18 @@ fn validate_database(
     reject_wildcard_name("database", &db.name)?;
     if duplicate {
         return Err(ConfigFileError::Invalid(format!(
-            "duplicate database `{}` in server `{}`",
-            db.name, server.name
+            "duplicate database {} in server {}",
+            Name(&db.name),
+            Name(&server.name)
         )));
     }
     // The value is not echoed: a password pasted into `role:` must not reach
     // the boot log.
     if validate_role(&db.role).is_err() {
         return Err(ConfigFileError::Invalid(format!(
-            "database `{}` in server `{}`: `role` must match ^[a-zA-Z_][a-zA-Z0-9_]*$",
-            db.name, server.name
+            "database {} in server {}: `role` must match ^[a-zA-Z_][a-zA-Z0-9_]*$",
+            Name(&db.name),
+            Name(&server.name)
         )));
     }
     reject_superuser_role(&db.role, server.kind, &db.name, &server.name)?;
@@ -93,9 +97,10 @@ fn validate_database(
         && auth_db.trim().is_empty()
     {
         return Err(ConfigFileError::Invalid(format!(
-            "database `{}` in server `{}` has empty `auth_database`; \
+            "database {} in server {} has empty `auth_database`; \
              omit the field to fall back to `name`, or set a non-blank value",
-            db.name, server.name
+            Name(&db.name),
+            Name(&server.name)
         )));
     }
     validate_connect_name(server, db)
@@ -107,16 +112,18 @@ fn validate_database(
 fn validate_redis_database(db: &Database, server_name: &str) -> Result<(), ConfigFileError> {
     if RedisDbIndex::parse(&db.name).is_none() {
         return Err(ConfigFileError::Invalid(format!(
-            "database `{}` in redis server `{server_name}` must be a logical database \
+            "database {} in redis server {} must be a logical database \
              index written as a plain decimal number (e.g. `0`)",
-            db.name
+            Name(&db.name),
+            Name(server_name)
         )));
     }
     if db.auth_database.is_some() {
         return Err(ConfigFileError::Invalid(format!(
-            "database `{}` in redis server `{server_name}` sets `auth_database`, which \
+            "database {} in redis server {} sets `auth_database`, which \
              redis targets do not use; remove it",
-            db.name
+            Name(&db.name),
+            Name(server_name)
         )));
     }
     Ok(())

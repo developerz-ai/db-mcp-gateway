@@ -285,6 +285,11 @@ impl PermissionsCache {
 fn invalidate(slot: &mut Slot) {
     slot.revision += 1;
     slot.entry = None;
+    // The last turn holds the same grants. If the lock is taken, a call is
+    // about to use that turn's outcome or to write its own over it.
+    if let Ok(mut last) = slot.flight.try_lock() {
+        *last = None;
+    }
 }
 
 #[cfg(test)]

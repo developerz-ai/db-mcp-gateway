@@ -8,6 +8,7 @@ use std::time::Duration;
 use db_mcp_gateway::auth::jwt;
 use db_mcp_gateway::exec::sql_guard::hold::hold;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::common::audit::calls_for_request;
@@ -34,6 +35,10 @@ permissions:
 "#;
 
 const CAP: usize = 64 * 1024;
+
+/// Held by a test while it holds parser threads: they are the process's, which
+/// under `cargo test` is every test's.
+static PARSER_THREADS: Mutex<()> = Mutex::const_new(());
 
 async fn boot() -> LoggedInGateway {
     let user = MockUser {
@@ -198,6 +203,7 @@ async fn a_statement_past_the_parser_work_budget_is_refused_and_audited_and_othe
 
     // As many held in their guarded parse as there are workers: the other
     // caller is answered meanwhile.
+    let _alone = PARSER_THREADS.lock().await;
     let third = signed_in(&gateway).await;
     let (holds, held): (Vec<_>, Vec<_>) = [&caller, &third]
         .map(|caller| {
@@ -243,6 +249,7 @@ fn long(sql: &str) -> String {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_callers_long_statements_leave_room_for_another_callers() {
+    let _alone = PARSER_THREADS.lock().await;
     let gateway = GatewayBuilder::new(&config_yaml(YAML))
         .spawn(state_pool().await)
         .await;
@@ -298,6 +305,7 @@ async fn show_is_answered_by_run_query_and_refused_by_explain() {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_panic_in_the_guard_fails_its_own_call_and_is_audited_and_the_next_call_runs() {
+    let _alone = PARSER_THREADS.lock().await;
     let gateway = boot().await;
     for _ in 0..4 {
         let marker = format!("m{}", Uuid::new_v4().simple());
@@ -314,6 +322,7 @@ async fn a_panic_in_the_guard_fails_its_own_call_and_is_audited_and_the_next_cal
     }
     let called = call(&gateway, "run_query", &long("SELECT 41 + 1 AS n")).await;
     assert_eq!(called.body["rows"], json!([[42]]), "{}", called.body);
+    assert_audited(&gateway, &called, "success").await;
 }
 
 /// What the target makes of a chain the guard admitted.

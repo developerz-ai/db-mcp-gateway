@@ -17,13 +17,13 @@ const ENV: [(&str, &str); 8] = [
 ];
 const SERVER: &str = "servers:\n  - name: pg\n    kind: postgres\n    host: db\n";
 
-/// The gateway's stdout with `yaml` as its config, and the file's path.
+/// The gateway's output with `yaml` as its config, and the file's path.
 fn run(yaml: &str, args: &[&str]) -> (Option<i32>, String, String) {
     let config = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(config.path(), yaml).unwrap();
     let path = config.path().display().to_string();
     let output = gateway(&[&["--config", path.as_str()], args].concat(), &ENV);
-    let out = String::from_utf8(output.stdout).unwrap();
+    let out = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
     (output.status.code(), out, path)
 }
 
@@ -63,6 +63,11 @@ fn what_2_x_boots_with_warns_at_boot_and_fails_check() {
             "6:5",
             "`tls_ca_file` `/` cannot be read (not a regular file)",
         ),
+        (
+            format!("{SERVER}    tls: verify_full\n    tls_ca_file: tests/data/test_idp_pub.pem\n"),
+            "6:5",
+            "`tls_ca_file` `tests/data/test_idp_pub.pem` holds no usable PEM certificate",
+        ),
         (password("${ENV:HUNTER2} "), "8:9", literal),
         (password("hunter2-${ENV:PW}"), "8:9", literal),
         (password("${FILE:/run/hunter2"), "8:9", literal),
@@ -96,7 +101,9 @@ fn warns_then_fails_check(yaml: &str, at: &str, says: &str) {
     for needle in [format!("{path}:{at}: "), says.to_string()] {
         assert!(warning.contains(&needle), "{needle}: {warning}");
     }
-    assert!(log.contains("config loaded"), "did not boot: {yaml}\n{log}");
+    // Nothing answers at the state DB's address, and nothing before it failed.
+    let reached = log.contains("state DB: failed to connect");
+    assert!(reached, "did not boot: {yaml}\n{log}");
 
     let (code, report, path) = run(yaml, &["--check"]);
     let error = report

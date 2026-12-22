@@ -36,7 +36,9 @@ impl Counting {
         let (held, most) = OWN.get();
         OWN.set((held - as_taken(bytes), most));
         if COUNTED.get() {
-            HELD.fetch_sub(bytes.cast_signed(), Relaxed);
+            // A statement's text comes from a thread that is not counted, and
+            // is given back here: it must not hide what the next ones take.
+            HELD.update(Relaxed, Relaxed, |held| (held - bytes.cast_signed()).max(0));
         }
     }
 }

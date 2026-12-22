@@ -100,6 +100,47 @@ permissions:
     }
 }
 
+/// Whoever removes a server need not look for old grants on it. How a grant is
+/// written is still checked: its end can be moved.
+#[test]
+fn an_expired_grant_needs_no_target_and_keeps_its_shape() {
+    let load = |grant: &str, ends: &str| {
+        ConfigFile::from_yaml_str(&format!(
+            "servers:
+  - {{ name: pg, kind: postgres, host: h, role: ro, password: x, databases: [app] }}
+permissions:
+  - group: ops
+    grants:
+      - {{ {grant}{ends} }}
+"
+        ))
+    };
+    let expired = ", expires_at: 2020-01-31T18:00:00Z";
+    for grant in [
+        "server: gone, database: app, action: query_read",
+        "server: pg, database: gone, action: query_read",
+        "server: pg, database: '*', except: [gone], action: query_read",
+        "server: pg, database: app, action: query_write",
+        "server: gone, action: cluster_act, scope: cluster_wide",
+        "server: pg, action: mint, scope: cluster_wide",
+    ] {
+        load(grant, "").expect_err(grant);
+        load(grant, expired).unwrap_or_else(|err| panic!("{err}\n{grant}"));
+    }
+    for grant in [
+        "server: gone, database: '', action: query_read",
+        "server: gone, database: app, except: [app], action: query_read",
+        "server: gone, database: app, action: query_read, constraints: { row_limit: 0 }",
+        "server: gone, database: app, action: query_read, scope: cluster_wide",
+        "server: gone, action: mint",
+        "server: '*', action: cluster_read, scope: cluster_wide",
+        "server: '*', action: cluster_act, scope: cluster_wide",
+        "server: '*', action: mint, scope: cluster_wide",
+    ] {
+        load(grant, expired).expect_err(grant);
+    }
+}
+
 /// Time the file by the clock, not by who last deployed it: a config whose
 /// grant has run out still boots, and says so.
 #[test]

@@ -324,7 +324,9 @@ async fn as_postgres_reads(target: &sqlx::PgPool, sql: &str) -> Option<(bool, bo
 }
 
 /// The audit row holds the text as it came, so what the gateway takes from it
-/// is what Postgres would, or nothing: each text is put to both.
+/// is what Postgres would, or nothing: each text is put to both. The options
+/// and their values were checked with 16.16; SERIALIZE and MEMORY came with
+/// 17 and are from the documentation of 18.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn an_explain_is_read_as_postgres_reads_it() {
@@ -333,9 +335,58 @@ async fn an_explain_is_read_as_postgres_reads_it() {
         .await
         .expect("target-db reachable; run `bin/dev up`");
     let mut wrong = Vec::new();
+    let mut cases = Vec::new();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(&target)
+        .await
+        .unwrap();
+    for (option, with, since) in [
+        ("ANALYZE", "", 0),
+        ("ANALYSE", "", 0),
+        ("VERBOSE", "", 0),
+        ("COSTS", "", 0),
+        ("SETTINGS", "", 0),
+        ("BUFFERS", "", 0),
+        ("SUMMARY", "", 0),
+        ("WAL", "ANALYZE, ", 0),
+        ("TIMING", "ANALYZE, ", 0),
+        ("GENERIC_PLAN", "", 160_000),
+        ("MEMORY", "", 170_000),
+    ] {
+        if version < since {
+            continue;
+        }
+        for value in ["", "TRUE", "on", "1", "false", "OFF", "0"] {
+            cases.push((format!("EXPLAIN ({with}{option} {value}) SELECT 1"), true));
+        }
+        for value in ["2", "yes", "'1'", "''"] {
+            cases.push((format!("EXPLAIN ({with}{option} {value}) SELECT 1"), false));
+        }
+    }
     for (sql, taken) in [
-        ("EXPLAIN (ANALYZE 'off') SELECT 1", true),
-        ("EXPLAIN (ANALYZE 'on', FORMAT 'json') SELECT 1", true),
+        (
+            "EXPLAIN (FORMAT TEXT, FORMAT xml, FORMAT json, FORMAT yaml) SELECT 1",
+            true,
+        ),
+        ("EXPLAIN (FORMAT bogus) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, FORMAT bogus) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, FORMAT) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, BOGUS) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, GENERIC_PLAN) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, WAL, ANALYZE off) SELECT 1", false),
+        ("EXPLAIN (TIMING) SELECT 1", false),
+        ("EXPLAIN (VERBOSE) VERBOSE SELECT 1", false),
+        ("EXPLAIN ANALYSE VERBOSE SELECT 1", true),
+        ("EXPLAIN VERBOSE ANALYZE SELECT 1", false),
+        ("EXPLAIN ANALYZE ANALYZE SELECT 1", false),
+        ("EXPLAIN ANALYZE off SELECT 1", false),
+        ("EXPLAIN ANALYZE VERBOSE BUFFERS SELECT 1", false),
+        ("EXPLAIN ANALYZE FORMAT json SELECT 1", false),
+        ("EXPLAIN ANALYZE, VERBOSE SELECT 1", false),
+        ("EXPLAIN ANALYZE (VERBOSE) SELECT 1", false),
+        ("EXPLAIN VERBOSE (ANALYZE) SELECT 1", false),
+        ("EXPLAIN ANALYZE; SELECT 1", false),
+        ("EXPLAIN (ANALYZE 'off') SELECT 1", false),
         ("EXPLAIN (ANALYZE, ANALYZE off) SELECT 1", true),
         ("EXPLAIN (ANALYZE /* on, ) */ off) SELECT 1", true),
         ("/* a /* b */ c */ EXPLAIN ANALYZE SELECT 1", true),
@@ -356,6 +407,10 @@ async fn an_explain_is_read_as_postgres_reads_it() {
             false,
         ),
     ] {
+        cases.push((sql.to_owned(), taken));
+    }
+    for (sql, taken) in cases {
+        let sql = sql.as_str();
         let theirs = as_postgres_reads(&target, sql).await;
         let resp = call_explain(&booted.url, &booted.bearer, sql).await;
         let body = payload(&resp);
