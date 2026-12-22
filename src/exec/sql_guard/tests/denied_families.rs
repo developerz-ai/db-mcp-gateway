@@ -107,11 +107,50 @@ const FAMILIES: &[(&str, &str)] = &[
     ),
     ("alter_job(1, '* * * * *')", "alter_job"),
     ("unschedule(1)", "unschedule"),
+    ("set_limit(0.9)", "set_limit"),
+    ("autoprewarm_dump_now()", "autoprewarm_*"),
+    ("autoprewarm_start_worker()", "autoprewarm_*"),
+    ("pg_read_file_old('PG_VERSION', 0, 10)", "pg_read_file_old"),
+    ("pg_reload_conf()", "pg_reload_conf"),
+    ("pg_rotate_logfile()", "pg_rotate_logfile*"),
+    ("pg_rotate_logfile_old()", "pg_rotate_logfile*"),
+    ("pg_promote()", "pg_promote"),
+    ("pg_switch_wal()", "pg_switch_wal"),
+    ("pg_wal_replay_pause()", "pg_wal_replay_pause"),
+    ("pg_backup_start('b')", "pg_backup_start"),
+    (
+        "pg_log_backend_memory_contexts(1)",
+        "pg_log_backend_memory_contexts",
+    ),
+    ("pg_log_standby_snapshot()", "pg_log_standby_snapshot"),
+    (
+        "pg_import_system_collations('public')",
+        "pg_import_system_collations",
+    ),
+    (
+        "heap_force_kill('t', ARRAY['(0,1)']::tid[])",
+        "heap_force_*",
+    ),
+    (
+        "pg_truncate_visibility_map('t')",
+        "pg_truncate_visibility_map",
+    ),
+    ("run_command_on_workers('select 1')", "run_command_on_*"),
+    ("run_command_on_shards('t', 'select 1')", "run_command_on_*"),
+    (
+        "master_run_on_worker(ARRAY['h'], ARRAY[1], ARRAY['select 1'], true)",
+        "master_run_on_worker",
+    ),
+    ("yb_cancel_transaction('t')", "yb_cancel_transaction"),
+    (
+        "yb_query_diagnostics(query_id => 1)",
+        "yb_query_diagnostics",
+    ),
 ];
 
 fn denied_as(sql: &str, want: &str) {
     match is_read_only(sql) {
-        Err(GuardError::DeniedFunction(got)) => assert_eq!(got, want, "for `{sql}`"),
+        Err(Refusal::DeniedFunction(got)) => assert_eq!(got, want, "for `{sql}`"),
         other => panic!("expected DeniedFunction({want}) for `{sql}`, got {other:?}"),
     }
 }
@@ -145,7 +184,7 @@ fn families_rejected_in_write_mode_too() {
     for (call, want) in FAMILIES {
         let sql = format!("UPDATE t SET a = 1 WHERE b = {call}");
         match check_sql(&sql, Access::ReadWrite) {
-            Err(GuardError::DeniedFunction(got)) => assert_eq!(got, *want, "for `{sql}`"),
+            Err(Refusal::DeniedFunction(got)) => assert_eq!(got, *want, "for `{sql}`"),
             other => panic!("expected DeniedFunction({want}) for `{sql}`, got {other:?}"),
         }
     }
@@ -176,8 +215,8 @@ fn prefixes_do_not_match_relations_or_near_misses() {
     ok("SELECT * FROM schedule JOIN pg_file_settings f ON true");
 }
 
-/// `DESCRIBE t` parses as `ExplainTable`; it is not Postgres and is denied.
+/// `DESCRIBE t` parses as an `EXPLAIN` of a table; it is not Postgres and is denied.
 #[test]
 fn explain_table_rejected() {
-    rejected_not_allowed("DESCRIBE t", "EXPLAIN TABLE");
+    rejected_not_allowed("DESCRIBE t", "DESCRIBE");
 }

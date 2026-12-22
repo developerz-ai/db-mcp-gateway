@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 
 use super::check::env_names::{GATEWAY_ENV_PREFIXES, KNOWN_ENV};
-use super::{Action, Cli, Command, Tool};
+use super::{Action, CheckArgs, Cli, Command, Tool};
 
 fn action(args: &[&str]) -> Action {
     Cli::try_parse_from(args).unwrap().into_action().unwrap()
@@ -38,12 +38,15 @@ fn check_flags_parse_and_no_secrets_needs_check() {
             "--check",
             "--no-secrets"
         ]),
-        Action::Tool(Tool::Check {
+        Action::Tool(Tool::Check(CheckArgs {
             no_secrets: true,
+            json: false,
             ..
-        })
+        }))
     ));
-    assert!(Cli::try_parse_from(["db-mcp-gateway", "--config", "c.yaml", "--no-secrets"]).is_err());
+    for flag in ["--no-secrets", "--json"] {
+        assert!(Cli::try_parse_from(["db-mcp-gateway", "--config", "c.yaml", flag]).is_err());
+    }
     assert!(
         Cli::try_parse_from([
             "db-mcp-gateway",

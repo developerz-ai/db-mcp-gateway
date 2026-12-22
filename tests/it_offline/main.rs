@@ -18,6 +18,7 @@ mod cli_config_schema;
 mod cli_mint;
 mod cli_roles;
 mod compose_port;
+mod config_deprecations;
 mod isolation_guard;
 mod json_schema;
 mod mcp_surface;

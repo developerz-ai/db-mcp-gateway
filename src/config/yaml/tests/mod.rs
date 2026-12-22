@@ -3,9 +3,14 @@
 mod admin_store;
 mod boot_rules;
 mod clusters;
+mod example;
+mod expiry;
 mod load;
 mod logging;
+mod parse_detail;
 mod parse_errors;
+mod pasted_credentials;
+mod positions;
 mod redis_target;
 mod reload_diff;
 mod service_accounts;

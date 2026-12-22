@@ -12,7 +12,7 @@ servers:
     host: db.example.internal
     port: 5432
     tls: verify_full
-    tls_ca_file: tests/data/check/full.yaml
+    tls_ca_file: tests/data/test_ca.pem
     pool:
       max_connections: 8
       min_connections: 0
@@ -40,7 +40,9 @@ servers:
       ca_file: tests/data/test_ca.pem
       token_file: /var/run/secrets/db-mcp-gateway/token
       loki_url: http://loki.example.internal:3100
+      loki_selector: { label: cluster, value: prod }
       prometheus_url: http://prometheus.example.internal:9090
+      prometheus_selector: { label: cluster, value: prod }
       job_run:
         - namespace: web
           cronjob: nightly-report
@@ -73,6 +75,7 @@ permissions:
       - server: cluster
         action: cluster_act
         scope: { namespaces: [web] }
+        expires_at: 2030-01-31T18:00:00Z
       - server: cluster
         action: mint
         scope: { namespaces: [web] }
@@ -103,4 +106,4 @@ logging:
       host: syslog.example.internal
       port: 6514
       transport: tls
-      ca_file: tests/data/check/full.yaml
+      ca_file: tests/data/test_ca.pem

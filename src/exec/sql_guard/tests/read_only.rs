@@ -25,10 +25,10 @@ fn explain_wrapping_select_allowed() {
 fn explain_analyze_rejected() {
     // ANALYZE *executes* the target, so it must not reach the DB — even when
     // the target is a plain SELECT, and especially for a writable CTE.
-    rejected("EXPLAIN ANALYZE SELECT 1", GuardError::ExplainAnalyze);
+    rejected("EXPLAIN ANALYZE SELECT 1", Refusal::ExplainAnalyze);
     rejected(
         "EXPLAIN ANALYZE WITH x AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM x",
-        GuardError::ExplainAnalyze,
+        Refusal::ExplainAnalyze,
     );
 }
 
@@ -38,26 +38,23 @@ fn explain_analyze_rejected() {
 /// runs the query in full, row cap and all bypassed.
 #[test]
 fn explain_with_analyze_utility_option_rejected() {
-    rejected("EXPLAIN (ANALYZE) SELECT 1", GuardError::ExplainAnalyze);
+    rejected("EXPLAIN (ANALYZE) SELECT 1", Refusal::ExplainAnalyze);
     rejected(
         "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1",
-        GuardError::ExplainAnalyze,
+        Refusal::ExplainAnalyze,
     );
     rejected(
         "EXPLAIN (VERBOSE, ANALYZE) SELECT * FROM users",
-        GuardError::ExplainAnalyze,
+        Refusal::ExplainAnalyze,
     );
     // Option names are identifiers — match them case-insensitively.
-    rejected("EXPLAIN (analyze) SELECT 1", GuardError::ExplainAnalyze);
-    rejected("EXPLAIN (AnAlYzE) SELECT 1", GuardError::ExplainAnalyze);
+    rejected("EXPLAIN (analyze) SELECT 1", Refusal::ExplainAnalyze);
+    rejected("EXPLAIN (AnAlYzE) SELECT 1", Refusal::ExplainAnalyze);
     // Argument form: still executes when true, and we don't interpret args.
-    rejected(
-        "EXPLAIN (ANALYZE true) SELECT 1",
-        GuardError::ExplainAnalyze,
-    );
+    rejected("EXPLAIN (ANALYZE true) SELECT 1", Refusal::ExplainAnalyze);
     rejected(
         "EXPLAIN (ANALYZE) WITH x AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM x",
-        GuardError::ExplainAnalyze,
+        Refusal::ExplainAnalyze,
     );
 }
 
@@ -81,15 +78,15 @@ fn explain_without_analyze_still_allowed() {
 fn nested_explain_rejected_at_parse_time() {
     assert!(matches!(
         is_read_only("EXPLAIN EXPLAIN ANALYZE SELECT 1"),
-        Err(GuardError::Parse(_))
+        Err(Refusal::Parse(_))
     ));
     assert!(matches!(
         is_read_only("EXPLAIN EXPLAIN (ANALYZE) SELECT 1"),
-        Err(GuardError::Parse(_))
+        Err(Refusal::Parse(_))
     ));
     assert!(matches!(
         is_read_only("EXPLAIN EXPLAIN DELETE FROM users"),
-        Err(GuardError::Parse(_))
+        Err(Refusal::Parse(_))
     ));
 }
 
@@ -97,17 +94,17 @@ fn nested_explain_rejected_at_parse_time() {
 fn writable_cte_rejected() {
     rejected(
         "WITH x AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM x",
-        GuardError::WriteInReadPath("INSERT"),
+        Refusal::WriteInReadPath("INSERT"),
     );
     rejected(
         "WITH x AS (UPDATE t SET a = 1 RETURNING id) SELECT * FROM x",
-        GuardError::WriteInReadPath("UPDATE"),
+        Refusal::WriteInReadPath("UPDATE"),
     );
 }
 
 #[test]
 fn select_into_rejected() {
-    rejected("SELECT * INTO new_table FROM t", GuardError::SelectInto);
+    rejected("SELECT * INTO new_table FROM t", Refusal::SelectInto);
 }
 
 /// An empty target list is Postgres syntax (`SELECT INTO t FROM x` creates
@@ -124,10 +121,10 @@ fn select_into_with_empty_target_list_rejected() {
         "SELECT 1 UNION SELECT INTO t FROM x",
         "SELECT * FROM (SELECT INTO t FROM x) s",
     ] {
-        rejected(sql, GuardError::SelectInto);
+        rejected(sql, Refusal::SelectInto);
         assert_eq!(
             check_sql(sql, Access::ReadWrite),
-            Err(GuardError::SelectInto),
+            Err(Refusal::SelectInto),
             "write mode: `{sql}`"
         );
     }
@@ -141,11 +138,11 @@ fn write_nested_in_body_rejected() {
     // and a write in a CTE nested inside another CTE — both must recurse.
     rejected(
         "(WITH x AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM x)",
-        GuardError::WriteInReadPath("INSERT"),
+        Refusal::WriteInReadPath("INSERT"),
     );
     rejected(
         "WITH a AS (WITH b AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM b) SELECT * FROM a",
-        GuardError::WriteInReadPath("INSERT"),
+        Refusal::WriteInReadPath("INSERT"),
     );
 }
 
@@ -158,13 +155,10 @@ fn writes_rejected() {
 }
 
 /// sqlparser 0.55+ folds every `SET` form into `Statement::Set(Set)`; the
-/// guard must still name the family rather than fall to "unsupported".
+/// guard names them all by the word they open with.
 #[test]
 fn set_statements_rejected_by_family() {
-    rejected_not_allowed(
-        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-        "SET TRANSACTION",
-    );
+    rejected_not_allowed("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SET");
     rejected_not_allowed("SET search_path = public", "SET");
     rejected_not_allowed("SET ROLE postgres", "SET");
     rejected_not_allowed("SET SESSION AUTHORIZATION postgres", "SET");
@@ -172,9 +166,9 @@ fn set_statements_rejected_by_family() {
 
 #[test]
 fn ddl_rejected() {
-    rejected_not_allowed("CREATE TABLE t (id int)", "CREATE TABLE");
+    rejected_not_allowed("CREATE TABLE t (id int)", "CREATE");
     rejected_not_allowed("DROP TABLE users", "DROP");
-    rejected_not_allowed("ALTER TABLE users ADD COLUMN x int", "ALTER TABLE");
+    rejected_not_allowed("ALTER TABLE users ADD COLUMN x int", "ALTER");
 }
 
 #[test]
@@ -185,15 +179,15 @@ fn grants_rejected() {
 
 #[test]
 fn transaction_control_rejected() {
-    rejected_not_allowed("BEGIN", "BEGIN/START");
+    rejected_not_allowed("BEGIN", "BEGIN");
     rejected_not_allowed("COMMIT", "COMMIT");
     rejected_not_allowed("ROLLBACK", "ROLLBACK");
 }
 
 #[test]
 fn locking_select_rejected() {
-    rejected("SELECT * FROM users FOR UPDATE", GuardError::Locking);
-    rejected("SELECT * FROM users FOR SHARE", GuardError::Locking);
+    rejected("SELECT * FROM users FOR UPDATE", Refusal::Locking);
+    rejected("SELECT * FROM users FOR SHARE", Refusal::Locking);
 }
 
 /// The classic injection trick: comment hides the real statement, then a
@@ -204,7 +198,7 @@ fn multi_statement_rejected_even_if_first_is_select() {
     let sql = "SELECT 1; DELETE FROM users";
     let got = is_read_only(sql);
     assert!(
-        matches!(got, Err(GuardError::MultiStatement(2))),
+        matches!(got, Err(Refusal::MultiStatement(2))),
         "got {got:?}"
     );
 }
@@ -230,28 +224,26 @@ fn copy_rejected() {
 /// parser's message (which quotes the statement).
 #[test]
 fn a_parse_error_carries_its_line_and_column() {
-    let err = is_read_only("SELECT 1\nFROM t WHERE 'secret' = = 1").expect_err("unparseable");
+    let err = refused("SELECT 1\nFROM t WHERE 'secret' = = 1");
     let at = err.location().expect("sqlparser located it");
     assert_eq!((at.line, at.column), (2, 25));
-    assert_eq!(err.to_string(), "could not parse SQL at line 2, column 25");
-    assert!(!err.to_string().contains("secret"));
-    assert_eq!(is_read_only("").expect_err("empty").location(), None);
-    assert_eq!(
-        is_read_only("SELECT 1; SELECT 2")
-            .expect_err("two")
-            .location(),
-        None
+    let message = err.to_string();
+    assert!(
+        message.starts_with("could not parse SQL at line 2, column 25, near `=`;"),
+        "{message}"
     );
+    assert!(!message.contains("secret"), "{message}");
+    // The body's `location` is for a statement that does not parse.
+    assert_eq!(refused("").location(), None);
+    assert_eq!(refused("SELECT 1; SELECT 2").location(), None);
 }
 
 #[test]
 fn unparseable_rejected_as_parse_error() {
-    assert!(matches!(
-        is_read_only("SELEKT 1"),
-        Err(GuardError::Parse(_))
-    ));
-    assert!(matches!(is_read_only(""), Err(GuardError::Parse(_))));
-    assert!(matches!(is_read_only("   "), Err(GuardError::Parse(_))));
+    assert!(matches!(is_read_only("SELEKT 1"), Err(Refusal::Parse(_))));
+    for nothing in ["", "   ", ";", " ; ; ", "-- SELECT 1", "/* SELECT 1 */ ;"] {
+        rejected(nothing, Refusal::Empty);
+    }
 }
 
 #[test]
@@ -260,9 +252,10 @@ fn guarded_sql_mirrors_the_guard_and_names_the_access_needed() {
     let read = GuardedSql::parse(sql, Access::ReadOnly).expect("read");
     assert_eq!(read.as_str(), sql);
     assert_eq!(read.required_access(), Access::ReadOnly);
+    let refused = GuardedSql::parse("DELETE FROM users", Access::ReadOnly);
     assert_eq!(
-        GuardedSql::parse("DELETE FROM users", Access::ReadOnly),
-        Err(GuardError::NotAllowed("DELETE"))
+        Refusal::from(refused.expect_err("a write")),
+        Refusal::NotAllowed("DELETE")
     );
     // A write grant does not make a read need the write role.
     let read = GuardedSql::parse(sql, Access::ReadWrite).expect("read");

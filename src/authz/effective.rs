@@ -18,21 +18,35 @@ use super::{Decision, grant_applies, merge, subject_matches};
 
 /// `can_see_server` extended with a per-identity DB-grant slice (#49).
 /// Symmetric merge: a server is visible if YAML *or* DB grants make it so.
-/// An expired DB grant reveals nothing.
+/// An expired grant reveals nothing.
 pub fn can_see_server_effective(
     identity: &Identity,
     server: &Server,
     yaml_permissions: &[Permission],
     db_grants_for_identity: &[Grant],
 ) -> bool {
-    let now = Utc::now();
-    super::can_see_server(identity, server, yaml_permissions)
-        || db_grants_for_identity
-            .iter()
-            .any(|grant| grant.is_live_at(now) && super::grant_can_see(grant, server))
+    can_see_server_at(
+        identity,
+        server,
+        yaml_permissions,
+        db_grants_for_identity,
+        Utc::now(),
+    )
 }
 
-/// Where a matched grant came from.
+/// [`can_see_server_effective`] at a fixed instant — what expiry tests pin.
+pub fn can_see_server_at(
+    identity: &Identity,
+    server: &Server,
+    yaml_permissions: &[Permission],
+    db_grants_for_identity: &[Grant],
+    now: DateTime<Utc>,
+) -> bool {
+    live_grants(identity, yaml_permissions, db_grants_for_identity, now)
+        .any(|held| super::grant_can_see(held.grant, server))
+}
+
+/// Where a caller's grant came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantSource<'a> {
     /// A `permissions:` block, by its subject.
@@ -41,27 +55,26 @@ pub enum GrantSource<'a> {
     Db(usize),
 }
 
-/// One grant that applies to a request.
+/// One grant of the caller's.
 #[derive(Debug, Clone, Copy)]
 pub struct MatchedGrant<'a> {
     pub source: GrantSource<'a>,
     pub grant: &'a Grant,
 }
 
-/// Every grant that applies to `(action, server, database)` for `identity`
-/// at `now`: YAML blocks whose subject matches the identity, then the DB
-/// grants (pre-resolved to this identity by the loader, so they skip the
-/// subject filter). Expired grants never match.
-pub fn matching_grants<'a>(
+/// Every grant `identity` holds at `now`, whatever it is for: YAML blocks
+/// whose subject matches the identity, then the DB grants (pre-resolved to
+/// this identity by the loader, so they skip the subject filter).
+///
+/// The one place a grant's subject and expiry are judged. Whatever shows a
+/// caller its grants reads them through here too, or it offers what a call is
+/// then refused.
+pub fn live_grants<'a>(
     identity: &'a Identity,
-    action: Action,
-    target: (&'a str, &'a str),
     yaml_permissions: &'a [Permission],
     db_grants_for_identity: &'a [Grant],
     now: DateTime<Utc>,
 ) -> impl Iterator<Item = MatchedGrant<'a>> + 'a {
-    let (server, database) = target;
-    let applies = move |g: &Grant| g.is_live_at(now) && grant_applies(g, action, server, database);
     let yaml = yaml_permissions
         .iter()
         .filter(|p| subject_matches(&p.subject, identity))
@@ -78,7 +91,22 @@ pub fn matching_grants<'a>(
             source: GrantSource::Db(index),
             grant,
         });
-    yaml.chain(db).filter(move |m| applies(m.grant))
+    yaml.chain(db)
+        .filter(move |held| held.grant.is_live_at(now))
+}
+
+/// The [`live_grants`] that apply to `(action, server, database)`.
+pub fn matching_grants<'a>(
+    identity: &'a Identity,
+    action: Action,
+    target: (&'a str, &'a str),
+    yaml_permissions: &'a [Permission],
+    db_grants_for_identity: &'a [Grant],
+    now: DateTime<Utc>,
+) -> impl Iterator<Item = MatchedGrant<'a>> + 'a {
+    let (server, database) = target;
+    live_grants(identity, yaml_permissions, db_grants_for_identity, now)
+        .filter(move |held| grant_applies(held.grant, action, server, database))
 }
 
 /// Fold matched grants into a decision: allowed iff at least one matched,

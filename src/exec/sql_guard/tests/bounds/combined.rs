@@ -65,31 +65,35 @@ impl Statement {
         }
     }
 
-    fn links(&self, bytes: usize) -> String {
+    fn links(&self, bytes: usize) -> usize {
         let room = bytes - self.before_chain.len() - self.after_chain.len();
-        self.link.repeat(room / self.link.len())
+        room / self.link.len()
     }
 
-    /// The complete statement, the chain filling it to exactly `bytes`.
-    fn complete(&self, bytes: usize) -> String {
+    /// The complete statement of exactly `bytes`, its chain as long as fits
+    /// and at most `links`.
+    fn complete(&self, bytes: usize, links: usize) -> String {
         let Self {
             before_chain,
             after_chain,
             ..
         } = self;
-        let mut sql = format!("{before_chain}{}{after_chain}", self.links(bytes));
+        let chain = self.link.repeat(self.links(bytes).min(links));
+        let mut sql = format!("{before_chain}{chain}{after_chain}");
         sql.push_str(&" ".repeat(bytes - sql.len()));
         sql
     }
 
     /// The complete statement with only one link.
     fn shortest(&self) -> String {
-        self.complete(self.before_chain.len() + self.after_chain.len() + self.link.len())
+        let bytes = self.before_chain.len() + self.after_chain.len() + self.link.len();
+        self.complete(bytes, 1)
     }
 
     /// Nothing closed, and two names in a row where the chain ends.
     fn cut_after_the_chain(&self, bytes: usize) -> String {
-        format!("{}{} b c", self.before_chain, self.links(bytes))
+        let chain = self.link.repeat(self.links(bytes));
+        format!("{}{chain} b c", self.before_chain)
     }
 }
 
@@ -114,8 +118,8 @@ fn deepest(nest: (&str, &str), core: Core) -> usize {
         .find(
             |depth| match is_read_only(&Statement::new(nest, depth + 1, "+a", core).shortest()) {
                 Ok(()) => false,
-                Err(GuardError::Parse(_)) => true,
-                Err(other) => panic!("{nest:?} x {}: {other}", depth + 1),
+                Err(Refusal::TooDeep | Refusal::Parse(_)) => true,
+                Err(other) => panic!("{nest:?} x {}: {other:?}", depth + 1),
             },
         )
         .expect("the parser has a limit")
@@ -125,7 +129,7 @@ fn assert_answers(nest: (&str, &str), depth: usize, link: &'static str, core: Co
     let case = format!("{nest:?} x {depth}, {link:?}, {core:?}");
     let statement = Statement::new(nest, depth, link, core);
 
-    let complete = statement.complete(MAX_SQL_BYTES);
+    let complete = statement.complete(MAX_SQL_BYTES, WALKED_LINKS);
     assert_eq!(complete.len(), MAX_SQL_BYTES, "{case}");
     assert_eq!(complete.matches(" JOIN ").count(), MAX_JOINS, "{case}");
     if core == Core::Everything {
@@ -136,21 +140,18 @@ fn assert_answers(nest: (&str, &str), depth: usize, link: &'static str, core: Co
     assert_eq!(got, Ok(()), "{case}");
 
     // Refused only at the last byte: the whole tree stands by then.
-    let appended = format!("{})", statement.complete(MAX_SQL_BYTES - 1));
-    let got = on_worker_stack(move || is_read_only(&appended));
+    let appended = format!("{})", statement.complete(MAX_SQL_BYTES - 1, MAX_SQL_BYTES));
+    let got = on_worker_stack(move || refused(&appended));
     let at_the_end = SqlLocation {
         line: 1,
         column: MAX_SQL_BYTES as u64,
     };
-    assert_eq!(got, Err(GuardError::Parse(Some(at_the_end))), "{case}");
+    assert_eq!(got.location(), Some(at_the_end), "{case}: {got}");
 
     let cut = statement.cut_after_the_chain(MAX_SQL_BYTES - 4);
     let got = on_worker_stack(move || is_read_only(&cut));
     // Each level of some nests reads the whole chain again.
-    let refused = matches!(
-        got,
-        Err(GuardError::Parse(_) | GuardError::TooMuchWork { .. })
-    );
+    let refused = matches!(got, Err(Refusal::Parse(_) | Refusal::TooMuchWork { .. }));
     assert!(refused, "{case}: {got:?}");
 }
 

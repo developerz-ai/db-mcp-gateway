@@ -1,11 +1,11 @@
-//! `load_yaml_str`: the fail-fast parse + secret-resolution boot path.
+//! `load_yaml_str`: the boot path from the text to what is served from.
 
+use crate::config::ConfigLoadError;
 use crate::config::secret::SecretError;
-use crate::config::yaml::{ConfigFile, ConfigFileError, ConfigLoadError};
+use crate::config::yaml::{ConfigFile, ConfigFileError};
 
-/// `load_yaml_str` is the canonical boot path: parse failure AND
-/// unresolved-secret failure both bubble out the same `?`, so `main`
-/// (and future `SIGHUP`) can't accidentally start with half-loaded state.
+/// What does not parse and what does not resolve both refuse the config, so
+/// neither boot nor a reload goes on with half of it.
 #[test]
 fn load_yaml_str_aborts_on_unresolved_secret() {
     let yaml = r#"
@@ -18,13 +18,43 @@ servers:
 "#;
     // Vault backend isn't implemented → resolve fails → load fails.
     let err = ConfigFile::load_yaml_str(yaml).expect_err("vault ref must abort load");
+    let ConfigLoadError::Secrets(errors) = &err else {
+        panic!("expected ConfigLoadError::Secrets, got {err:?}");
+    };
     assert!(
-        matches!(
-            err,
-            ConfigLoadError::Secret(SecretError::BackendNotImplemented(_))
-        ),
-        "expected ConfigLoadError::Secret(BackendNotImplemented), got {err:?}"
+        matches!(errors[0].error, SecretError::BackendNotImplemented(_)),
+        "{err}"
     );
+}
+
+/// Every reference at once, whose it is and why it fails: a secret mount that
+/// is not there yet costs one boot or signal, not one per file.
+#[test]
+fn load_names_every_unresolved_reference_its_owner_and_the_cause() {
+    let yaml = r#"
+servers:
+  - name: s
+    kind: postgres
+    host: h
+    databases:
+      - { name: d, role: ro, password: "${FILE:/nonexistent/db-ro}" }
+permissions:
+  - { group: svc, grants: [] }
+service_accounts:
+  - { name: bot, group: svc, token: "${FILE:/nonexistent/svc-token}" }
+"#;
+    let err = ConfigFile::load_yaml_str(yaml).expect_err("nothing is mounted");
+    let text = err.to_string();
+    for needle in [
+        "2 secret reference(s)",
+        "servers[s].databases[d].password",
+        "/nonexistent/db-ro",
+        "service_accounts[bot].tokens[0]",
+        "/nonexistent/svc-token",
+        "No such file",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
 }
 
 /// Parse errors from `load_yaml_str` come through the same composite

@@ -34,7 +34,7 @@ fn soon<T: Send + 'static>(
         .unwrap_or_else(|err| panic!("{what}: {err}"))
 }
 
-fn guarded(deadline: Duration, sql: String) -> Result<(), GuardError> {
+fn guarded(deadline: Duration, sql: String) -> Result<(), Refusal> {
     let what = sql.chars().take(60).collect::<String>();
     soon(deadline, &what, move || is_read_only(&sql))
 }
@@ -58,11 +58,11 @@ fn retried_nesting_is_refused_soon_naming_the_budget() {
             let sql = nested(opening, "x", closing, levels);
             let got = guarded(SOON, sql.clone());
             let limit = match got {
-                Err(GuardError::TooMuchWork { limit }) => limit,
+                Err(Refusal::TooMuchWork { limit }) => limit,
                 other => panic!("{opening} x {levels}: {other:?}"),
             };
             assert_eq!(
-                got.expect_err("refused").to_string(),
+                refused(&sql).to_string(),
                 format!(
                     "the statement exceeds the parser work budget ({limit} steps at its \
                      length); nest it less deeply or split it into smaller statements"
@@ -75,7 +75,7 @@ fn retried_nesting_is_refused_soon_naming_the_budget() {
         assert!(
             matches!(
                 got,
-                Err(GuardError::TooMuchWork { .. } | GuardError::Parse(_))
+                Err(Refusal::TooMuchWork { .. } | Refusal::TooDeep | Refusal::Parse(_))
             ),
             "{opening} x 64: {got:?}"
         );
@@ -106,7 +106,10 @@ fn a_parse_past_its_allowance_keeps_nothing() {
             let parser = Parser::new(dialect).try_with_sql("SELECT a + 1 FROM t");
             Ok(parser.and_then(|mut parser| parser.parse_statements()))
         });
-        assert_eq!(parsed, Err(GuardError::TooMuchWork { limit: steps }));
+        assert_eq!(
+            parsed.map_err(Refusal::from),
+            Err(Refusal::TooMuchWork { limit: steps })
+        );
         assert_eq!(work.allowance, steps);
         assert!(work.steps > steps);
     }

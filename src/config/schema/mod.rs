@@ -25,13 +25,14 @@ mod scope;
 mod service_account;
 mod target;
 
+pub(super) use kubernetes::CA_MAX_BYTES;
 pub use kubernetes::{ClusterSelector, CronJobRef, KubernetesTarget, ServiceAccountRef};
 pub use scope::{CLUSTER_WIDE_TARGET, GrantScope};
-pub(crate) use service_account::ServiceAccountSpec;
+pub(crate) use service_account::{ServiceAccountSpec, is_service_name};
 
-pub(crate) use permission::PermissionSpec;
+pub(crate) use permission::{EXPIRY_FORMAT, PermissionSpec};
 pub use permission::{Grant, Permission, Subject};
-pub use profiles::{ConstraintProfiles, apply_constraint_profiles};
+pub use profiles::{ConstraintProfiles, apply_constraint_profile};
 pub(crate) use target::ServerSpec;
 pub use target::{Database, Server, ServerKind, Tls};
 

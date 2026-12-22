@@ -3,13 +3,14 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 
+use super::super::shown::Name;
 use super::{Action, Constraints, GrantScope};
 
 /// Who a `permissions:` block applies to. YAML names exactly one of `group:`
 /// (an IdP group claim) or `user:` (one SSO subject).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Subject {
     Group(String),
     /// Matches an SSO session whose `sub` equals this value — never a
@@ -32,11 +33,12 @@ impl Subject {
 }
 
 /// `group `ops`` / `user `sub-1`` — the noun boot errors name a block by.
+/// One that looks like a credential is held back ([`Name`]).
 impl fmt::Display for Subject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Group(name) => write!(f, "group `{name}`"),
-            Self::User(name) => write!(f, "user `{name}`"),
+            Self::Group(name) => write!(f, "group {}", Name(name)),
+            Self::User(name) => write!(f, "user {}", Name(name)),
         }
     }
 }
@@ -118,13 +120,43 @@ pub struct Grant {
     /// Required there, refused on every other action (boot-checked).
     #[serde(default)]
     pub scope: Option<GrantScope>,
-    /// DB grants only (`permissions_grants.expires_at`); YAML grants never
-    /// expire. Evaluation ignores a grant at or past this instant.
-    #[serde(skip)]
+    /// From this instant on evaluation ignores the grant; absent, it never
+    /// expires. Judged at every call, so it ends without a reload. DB grants
+    /// carry it in `permissions_grants.expires_at`.
+    #[serde(default, deserialize_with = "expiry")]
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// What a wrong `expires_at` is told. A constant, so a parse error may print
+/// it (`yaml::parse_detail`).
+pub(crate) const EXPIRY_FORMAT: &str =
+    "`expires_at` must be an RFC 3339 time with an offset, such as 2030-01-31T18:00:00Z";
+
+/// A time without an offset is refused, not guessed at: read as UTC it could
+/// leave a grant live for hours past what was meant. So is a key with nothing
+/// after it, which as "absent" would leave it live for good.
+fn expiry<'de, D: Deserializer<'de>>(de: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+    let at = Option::<String>::deserialize(de)?.unwrap_or_default();
+    DateTime::parse_from_rfc3339(&at)
+        .map(|at| Some(at.with_timezone(&Utc)))
+        .map_err(|_| de::Error::custom(EXPIRY_FORMAT))
+}
+
 impl Grant {
+    /// What the grant is on, for an operator: "`prod`/`app`", or "`prod`
+    /// (namespaces `web`, `api`)" for a cluster grant.
+    pub fn target(&self) -> String {
+        let server = Name(&self.server);
+        match &self.scope {
+            None => format!("{server}/{}", Name(&self.database)),
+            Some(GrantScope::ClusterWide) => format!("{server} (cluster wide)"),
+            Some(GrantScope::Namespaces(names)) => {
+                let names: Vec<String> = names.iter().map(|ns| Name(ns).to_string()).collect();
+                format!("{server} (namespaces {})", names.join(", "))
+            }
+        }
+    }
+
     /// A non-expiring grant with no `except:` and no profile.
     pub fn new(server: &str, database: &str, action: Action, constraints: Constraints) -> Self {
         Self {
@@ -184,6 +216,36 @@ mod tests {
         assert!(!grant.covers_database("secrets"));
         let named = Grant::new("s", "app", Action::QueryRead, Constraints::default());
         assert!(named.covers_database("app") && !named.covers_database("other"));
+    }
+
+    #[test]
+    fn expires_at_needs_a_time_with_an_offset() {
+        let grant = |at: &str| {
+            let block = format!(
+                "group: g\ngrants:\n  - {{ server: s, database: d, action: query_read{at} }}\n"
+            );
+            parse(&block).map(|block| block.grants[0].expires_at)
+        };
+        assert_eq!(grant("").unwrap(), None);
+        let utc = grant(", expires_at: 2030-01-31T18:00:00Z").unwrap();
+        assert!(utc.is_some());
+        assert_eq!(
+            grant(", expires_at: \"2030-01-31T20:00:00+02:00\"").unwrap(),
+            utc
+        );
+        for bad in [
+            "2030-01-31T18:00:00",
+            "2030-01-31 18:00:00",
+            "2030-01-31",
+            "2030-02-30T18:00:00Z",
+            "1895853600",
+            "never",
+            "\"\"",
+            "~",
+            "",
+        ] {
+            assert!(grant(&format!(", expires_at: {bad}")).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

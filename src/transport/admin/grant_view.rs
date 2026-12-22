@@ -5,8 +5,11 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value as JsonValue, json};
 use uuid::Uuid;
 
+use crate::authz::loader::has_expired;
+use crate::authz::{self, LoadError};
 use crate::config::schema::Subject;
 use crate::config::{Constraints, Grant};
+use crate::state::permissions::LiveGrant;
 
 pub(super) fn subject_json(subject: &Subject) -> JsonValue {
     match subject {
@@ -28,6 +31,38 @@ pub(super) fn constraints_json(c: &Constraints) -> JsonValue {
 pub(super) enum Origin {
     Yaml,
     Db(Uuid),
+}
+
+/// The stored grants of `user_sub`, with their ids: those evaluation can use,
+/// and [`unusable_json`] of the others. One of the latter denies every call of
+/// that user, so it is what an operator has to see, not an error in its place.
+/// Once expired at `now` it denies nothing, and is in neither.
+pub(super) fn usable_grants(
+    rows: impl IntoIterator<Item = (String, LiveGrant)>,
+    now: DateTime<Utc>,
+) -> (Vec<(Uuid, String, Grant)>, Vec<JsonValue>) {
+    let mut usable = Vec::new();
+    let mut unusable = Vec::new();
+    for (user_sub, row) in rows {
+        let id = row.id;
+        match authz::to_config_grant(row.clone()) {
+            Ok(grant) => usable.push((id, user_sub, grant)),
+            Err(_) if has_expired(&row, now) => {}
+            Err(err) => unusable.push(unusable_json(&user_sub, &row, &err)),
+        }
+    }
+    (usable, unusable)
+}
+
+fn unusable_json(user_sub: &str, row: &LiveGrant, err: &LoadError) -> JsonValue {
+    json!({
+        "grant_id": row.id,
+        "subject": { "user": user_sub },
+        "server": row.server,
+        "database": row.db_name.as_deref().unwrap_or("*"),
+        "action": row.action.as_db_str(),
+        "problem": err.to_string(),
+    })
 }
 
 /// `{source, subject, server, database, action, constraints, …}`; optional

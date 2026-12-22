@@ -5,8 +5,8 @@ use super::*;
 
 fn denied_as(sql: &str, want: &str) {
     match is_read_only(sql) {
-        Err(GuardError::DeniedFunction(got)) => assert_eq!(got, want, "for `{sql}`"),
-        other => panic!("expected DeniedFunction({want}) for `{sql}`, got {other:?}"),
+        Err(Refusal::DeniedAttribute(got)) => assert_eq!(got, want, "for `{sql}`"),
+        other => panic!("expected DeniedAttribute({want}) for `{sql}`, got {other:?}"),
     }
 }
 
@@ -36,7 +36,6 @@ fn denied_function_in_attribute_notation_rejected() {
         ),
         ("SELECT ('http://x'::text).http_get", "http_get"),
         ("SELECT ((1).lo_creat)", "lo_*"),
-        ("SELECT (r).invoke FROM r", "invoke"),
         ("SELECT (t.v).pg_notify FROM t", "pg_notify"),
     ] {
         denied_as(sql, want);
@@ -63,31 +62,73 @@ fn denied_function_as_qualified_column_rejected() {
     }
 }
 
-/// The alias of a function in FROM stands for the bare value it returns, so
-/// every exact name is refused after a dot too.
+/// The "row" of a function in FROM is the bare value it returns, so its alias
+/// passes a number or a text to any one-argument function.
 #[test]
-fn denied_function_after_the_alias_of_a_function_rejected() {
-    for name in [
-        "pg_read_file",
-        "pg_cancel_backend",
-        "pg_terminate_backend",
-        "pg_stat_get_activity",
-        "ts_stat",
-        "setseed",
-        "http_get",
-        "http_post",
-        "alter_job",
-        "unschedule",
-        "pg_notify",
+fn denied_function_of_a_from_functions_alias_rejected() {
+    for (sql, want) in [
+        (
+            "SELECT pid.pg_terminate_backend FROM generate_series(1, 9) AS pid",
+            "pg_terminate_backend",
+        ),
+        (
+            "SELECT count(*) FROM unnest(ARRAY[1]) p WHERE p.pg_cancel_backend",
+            "pg_cancel_backend",
+        ),
+        (
+            "SELECT p.\"pg_cancel_backend\" FROM abs(1) p(x)",
+            "pg_cancel_backend",
+        ),
+        (
+            "SELECT f.pg_read_file FROM unnest(ARRAY['PG_VERSION']) f",
+            "pg_read_file",
+        ),
+        (
+            "SELECT q.ts_stat FROM unnest(ARRAY['SELECT pg_notify(1, 2)']) q",
+            "ts_stat",
+        ),
+        (
+            "SELECT s.setseed FROM unnest(ARRAY[0.5::float8]) s",
+            "setseed",
+        ),
+        (
+            "SELECT u.http_get FROM unnest(ARRAY['http://x']) u",
+            "http_get",
+        ),
+        (
+            "SELECT j.unschedule FROM generate_series(1, 9) j",
+            "unschedule",
+        ),
+        (
+            "SELECT j.alter_job FROM generate_series(1, 9) j",
+            "alter_job",
+        ),
+        (
+            "SELECT q.run_command_on_workers FROM unnest(ARRAY['x']) q",
+            "run_command_on_*",
+        ),
     ] {
-        denied_as(
-            &format!("SELECT f.{name} FROM generate_series(1, 2) f"),
-            name,
-        );
-        denied_as(
-            &format!("SELECT 1 FROM abs(1) f WHERE f.\"{name}\" IS NULL"),
-            name,
-        );
+        denied_as(sql, want);
+    }
+}
+
+/// The parser tries a keyword as many things before it takes it as a name.
+/// Whatever it settles on, the name after the dot is seen.
+#[test]
+fn a_keyword_before_the_dot_hides_nothing() {
+    for word in sqlparser::keywords::ALL_KEYWORDS {
+        for sql in [
+            format!("SELECT {word}.pg_cancel_backend FROM abs(1) AS {word}"),
+            format!("SELECT 1, {word}.pg_cancel_backend::text a FROM abs(1) {word}"),
+            format!("SELECT NOT {word}.pg_cancel_backend FROM abs(1) {word}"),
+            format!("SELECT f({word}.lo_unlink) FROM abs(1) {word}"),
+            format!("SELECT 1 FROM abs(1) {word} WHERE {word}.pg_cancel_backend"),
+            format!("SELECT 1 FROM abs(1) {word} ORDER BY {word}.lo_unlink, 1"),
+            format!("SELECT CASE {word}.lo_unlink WHEN 1 THEN 2 END FROM abs(1) {word}"),
+            format!("INSERT INTO t SELECT {word}.lo_unlink FROM abs(1) {word}"),
+        ] {
+            assert!(check_sql(&sql, Access::ReadWrite).is_err(), "`{sql}`");
+        }
     }
 }
 
@@ -99,18 +140,20 @@ fn denied_function_after_a_column_rejected() {
         ("SELECT s.t.set_config FROM s.t", "set_config"),
         ("SELECT t.x.pg_ls_dir FROM t", "pg_ls_dir"),
         ("SELECT t.url.http_get FROM t", "http_get"),
-        ("SELECT t.fn.invoke FROM t", "invoke"),
     ] {
         denied_as(sql, want);
     }
 }
 
-/// `alias.name` passes one argument, so an ordinary word whose function takes
-/// more can only be a column there.
+/// `x.name` passes one argument. An ordinary word whose function takes more
+/// can only be a column there, however it is qualified.
 #[test]
 fn qualified_column_named_like_a_multi_argument_function_allowed() {
-    ok("SELECT r.invoke, t.treat FROM r JOIN t ON true");
+    ok("SELECT r.invoke, t.schedule, t.treat FROM r JOIN t ON true");
+    ok("SELECT app.tasks.schedule, (t).invoke FROM app.tasks JOIN t ON true");
     ok("SELECT 1 FROM t WHERE t.schedule > 0 ORDER BY t.schedule");
+    let call = is_read_only("SELECT schedule('* * * * *', 'DELETE FROM t')");
+    assert_eq!(call, Err(Refusal::DeniedFunction("schedule")));
 }
 
 #[test]
@@ -123,7 +166,7 @@ fn attribute_notation_checked_in_write_mode() {
         assert!(
             matches!(
                 check_sql(sql, Access::ReadWrite),
-                Err(GuardError::DeniedFunction(_))
+                Err(Refusal::DeniedAttribute(_))
             ),
             "for `{sql}`"
         );
@@ -144,5 +187,7 @@ fn ordinary_field_access_still_allowed() {
 #[test]
 fn qualified_column_named_like_a_denied_family_is_refused() {
     denied_as("SELECT l.lo_revenue FROM lineorder l", "lo_*");
+    let message = refused("SELECT l.lo_revenue FROM lineorder l").to_string();
+    assert!(message.contains("write it without its table"), "{message}");
     ok("SELECT lo_revenue FROM lineorder");
 }

@@ -10,6 +10,7 @@ use serde::de::{self, MapAccess, Visitor};
 
 use super::super::pool::PoolConfig;
 use super::super::secret::Password;
+use super::super::shown::Name;
 
 #[derive(Debug, Clone)]
 pub struct Database {
@@ -111,9 +112,10 @@ impl DatabaseEntry {
         };
         let missing = |field: &str| {
             format!(
-                "database `{}` in server `{}` has no `{field}`; set it on the database \
+                "database {} in server {} has no `{field}`; set it on the database \
                  or as the server's default `{field}:`",
-                spec.name, defaults.server
+                Name(&spec.name),
+                Name(defaults.server)
             )
         };
         let role = match spec.role.as_deref().or(defaults.role) {

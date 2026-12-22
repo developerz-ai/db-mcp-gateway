@@ -8,16 +8,16 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, State};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value as JsonValue, json};
 
-use crate::authz;
 use crate::config::schema::Subject;
 use crate::config::{ConfigFile, Grant};
 use crate::state::permissions::pg::export::all_live_grants;
 
 use super::ReadState;
 use super::error::AdminError;
-use super::grant_view::{Origin, grant_json};
+use super::grant_view::{Origin, grant_json, usable_grants};
 use super::middleware::AdminActor;
 use super::permissions_diff::{DocGrant, Entry, desired_entry, diff, entry};
 use super::read_audit::{AdminRead, ReadScope, audit_read};
@@ -33,9 +33,12 @@ pub(super) const DIFF_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Every grant evaluation can use: YAML blocks, then every live DB grant
 /// (expired ones included, flagged — they are rows an operator still owns).
+/// `unusable` are the rows it cannot use, listed apart: no document can ask
+/// for one, so they take no part in a comparison.
 struct Effective {
     yaml: Vec<(Subject, Grant)>,
     db: Vec<(uuid::Uuid, Subject, Grant)>,
+    unusable: Vec<JsonValue>,
 }
 
 async fn load_effective(state: &ReadState, rid: &str) -> Result<Effective, AdminError> {
@@ -48,20 +51,18 @@ async fn load_effective(state: &ReadState, rid: &str) -> Result<Effective, Admin
     let rows = all_live_grants(&state.state_db)
         .await
         .map_err(|err| internal("export grants", err, rid))?;
-    let db = rows
-        .into_iter()
-        .map(|(sub, row)| {
-            let id = row.id;
-            authz::to_config_grant(row).map(|grant| (id, Subject::User(sub), grant))
-        })
-        .collect::<Result<_, _>>()
-        .map_err(|err| internal("export decode", err, rid))?;
-    Ok(Effective { yaml, db })
+    let (db, unusable) = usable_grants(rows, Utc::now());
+    let db = db.into_iter();
+    Ok(Effective {
+        yaml,
+        db: db.map(|(id, sub, g)| (id, Subject::User(sub), g)).collect(),
+        unusable,
+    })
 }
 
 impl Effective {
     fn len(&self) -> usize {
-        self.yaml.len() + self.db.len()
+        self.yaml.len() + self.db.len() + self.unusable.len()
     }
 
     fn document(&self, now: DateTime<Utc>) -> Vec<JsonValue> {
@@ -98,6 +99,7 @@ pub async fn export(
     Ok(Json(json!({
         "generated_at": now,
         "grants": effective.document(now),
+        "unusable": effective.unusable,
     })))
 }
 
@@ -108,6 +110,8 @@ pub struct DiffRequest {
     /// Ignored; present so an export posts back unchanged.
     #[serde(default, rename = "generated_at")]
     pub _generated_at: Option<DateTime<Utc>>,
+    #[serde(default, rename = "unusable")]
+    pub _unusable: IgnoredAny,
 }
 
 pub async fn diff_document(
@@ -133,5 +137,7 @@ pub async fn diff_document(
         ..ReadScope::default()
     };
     audit_read(&state.state_db, &actor, AdminRead::Diff, scope).await?;
-    Ok(Json(diff(effective.entries(), desired)))
+    let mut answer = diff(effective.entries(), desired);
+    answer["unusable"] = effective.unusable.into();
+    Ok(Json(answer))
 }

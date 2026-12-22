@@ -13,11 +13,20 @@ use crate::state::permissions::{
     GrantAction, LiveGrant, Page, PermissionsDatabase, PermissionsGrant, PermissionsUser, RepoError,
 };
 
+#[path = "cache_burst_tests.rs"]
+mod burst;
+
 #[derive(Debug, Default)]
 struct CountingRepo {
     loads: AtomicUsize,
     /// When set, every load parks until notified — lets a test interleave.
     gate: Option<Arc<Notify>>,
+    /// How long every load takes, once past the gate.
+    takes: Duration,
+    fails: bool,
+    /// The wildcard grant's server; `prod` when unset.
+    server: Option<&'static str>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[async_trait]
@@ -46,17 +55,22 @@ impl PermissionsRepo for CountingRepo {
         Ok(Vec::new())
     }
     async fn live_grants_for_sub(&self, _: &str) -> Result<Vec<LiveGrant>, RepoError> {
-        self.loads.fetch_add(1, Ordering::SeqCst);
+        let load = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
+        tokio::time::sleep(self.takes).await;
+        if self.fails {
+            return Err(RepoError::Sqlx(sqlx::Error::PoolTimedOut));
+        }
         Ok(vec![LiveGrant {
             id: Uuid::nil(),
-            server: "prod".into(),
+            server: self.server.unwrap_or("prod").into(),
             db_name: None,
             action: GrantAction::QueryRead,
-            constraints: serde_json::json!({}),
-            expires_at: None,
+            // Which load a caller was answered from.
+            constraints: serde_json::json!({ "row_limit": load }),
+            expires_at: self.expires_at,
         }])
     }
 }
@@ -101,6 +115,18 @@ async fn hit_skips_the_store_and_invalidation_reloads() {
     cache.apply(&PermissionsChange::All).await;
     cache.get_for(&alice).await.unwrap();
     assert_eq!(repo.loads.load(Ordering::SeqCst), 3);
+}
+
+/// Every subject's at once after a change for all: they are not kept until
+/// each of them calls again.
+#[tokio::test]
+async fn an_invalidation_frees_the_grants() {
+    let repo = Arc::new(CountingRepo::default());
+    let cache = cache_over(&repo, Duration::from_secs(60));
+    let held = Arc::downgrade(&cache.get_for(&identity("alice")).await.unwrap());
+    assert!(held.upgrade().is_some(), "cached");
+    cache.apply(&PermissionsChange::All).await;
+    assert!(held.upgrade().is_none());
 }
 
 #[tokio::test]
@@ -192,4 +218,82 @@ async fn insert_sweeps_expired_idle_slots() {
     }
     cache.get_for(&identity("c")).await.unwrap();
     assert!(cache.slot_count().await <= 2, "expired slots swept");
+}
+
+/// The TTL counts from when the load began. A store that takes seconds to
+/// answer (a stalled state DB) must not stretch how long a revoke nobody
+/// announced can go unnoticed.
+#[tokio::test]
+async fn a_slow_load_does_not_stretch_the_ttl() {
+    const TTL: Duration = Duration::from_millis(50);
+    let gate = Arc::new(Notify::new());
+    let repo = Arc::new(CountingRepo {
+        gate: Some(gate.clone()),
+        ..CountingRepo::default()
+    });
+    let cache = cache_over(&repo, TTL);
+    let loader = {
+        let cache = cache.clone();
+        tokio::spawn(async move { cache.get_for(&identity("alice")).await })
+    };
+    while repo.loads.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(TTL).await;
+    gate.notify_one();
+    let grants = loader.await.unwrap().unwrap();
+    assert_eq!(grants.len(), 1, "the caller that waited is still served");
+    assert!(
+        cache.fresh("alice").await.is_none(),
+        "an answer already a TTL old was cached for another"
+    );
+}
+
+/// The cache holds grants, never decisions: a cached set is judged again at
+/// every call, so an expiry inside the TTL ends the grant without a reload.
+#[tokio::test]
+async fn a_cached_grant_ends_at_its_expiry() {
+    use crate::authz::{Decision, evaluate_effective_at};
+    let ends = chrono::Utc::now() + chrono::Duration::hours(1);
+    let repo = Arc::new(CountingRepo {
+        expires_at: Some(ends),
+        ..CountingRepo::default()
+    });
+    let cache = cache_over(&repo, Duration::from_secs(300));
+    let alice = identity("alice");
+    let asked = ("prod", "app");
+    let action = crate::config::Action::QueryRead;
+    for (now, allowed) in [(ends - chrono::Duration::seconds(1), true), (ends, false)] {
+        let grants = cache.get_for(&alice).await.unwrap();
+        let decision = evaluate_effective_at(&alice, action, asked, &[], &grants, now);
+        assert_eq!(decision != Decision::Deny, allowed, "{now}");
+    }
+    assert_eq!(repo.loads.load(Ordering::SeqCst), 1, "both from one load");
+}
+
+/// The admin API wrote a wildcard on server `*` before 2.0. It still covers
+/// every server, and every load says which grant to replace.
+#[tokio::test]
+async fn a_wildcard_on_every_server_stands_and_is_logged() {
+    use crate::authz::{Decision, evaluate_effective};
+    let log = crate::log_capture::BufWriter::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(log.clone());
+    let _logging = tracing::subscriber::set_default(subscriber.finish());
+    for (server, warned) in [("prod", false), ("*", true)] {
+        let repo = Arc::new(CountingRepo {
+            server: Some(server),
+            ..CountingRepo::default()
+        });
+        let (alice, cache) = (identity("alice"), cache_over(&repo, Duration::ZERO));
+        let grants = cache.get_for(&alice).await.expect("loads");
+        let action = crate::config::Action::QueryRead;
+        let elsewhere = evaluate_effective(&alice, action, "staging", "app", &[], &grants);
+        assert_eq!(elsewhere != Decision::Deny, warned, "{server}");
+        let logged = log.contents();
+        assert_eq!(
+            logged.contains(&Uuid::nil().to_string()),
+            warned,
+            "{logged}"
+        );
+    }
 }

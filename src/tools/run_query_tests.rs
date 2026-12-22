@@ -94,7 +94,7 @@ fn a_well_formed_mongo_command_passes_the_edge() {
 
 #[tokio::test]
 async fn an_unparseable_statement_carries_its_location() {
-    let outcome = *statement_access("SELECT 1\nFROM t WHERE = = 1", false)
+    let outcome = *statement_access("alice", "SELECT 1\nFROM t WHERE = = 1", false)
         .await
         .expect_err("parse");
     assert_eq!(outcome.code, OutcomeCode::ForbiddenSql);
@@ -102,7 +102,7 @@ async fn an_unparseable_statement_carries_its_location() {
         panic!("no location: {:?}", outcome.reply);
     };
     assert_eq!(location.line, 2);
-    let refused = *statement_access("DROP TABLE t", false)
+    let refused = *statement_access("alice", "DROP TABLE t", false)
         .await
         .expect_err("DROP");
     assert!(

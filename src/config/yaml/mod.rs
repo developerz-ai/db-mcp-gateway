@@ -3,16 +3,16 @@
 //! boot instead of being silently ignored. OIDC and listener settings are
 //! env-driven (`AuthConfig`, `Config`), not YAML.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 
-use super::schema::{
-    ConstraintProfiles, LoggingBlock, Permission, PermissionSpec, Server, ServerSpec,
-    ServiceAccount, ServiceAccountSpec, apply_constraint_profiles,
-};
-use super::secret::{Password, SecretError, SiteSecretError};
-use admin::AdminBlock;
+use super::schema::{Grant, LoggingBlock, Permission, Server, ServiceAccount, Subject};
+use super::secret::SecretError;
+use super::shown_path;
+use outline::Outline;
+use raw::RawConfigFile;
 
 pub use admin::{AdminConfig, AdminGroup};
 pub use error::ConfigFileError;
@@ -21,8 +21,12 @@ pub use gateway::{Environment, GatewayBlock};
 mod admin;
 mod cluster;
 mod error;
+mod faults;
 mod gateway;
 mod limits;
+mod outline;
+mod parse_detail;
+mod raw;
 mod reload_diff;
 mod roles;
 mod secret_refs;
@@ -52,66 +56,6 @@ pub struct ConfigFile {
     pub service_accounts: Vec<ServiceAccount>,
     /// Spec 07 §Storage. Absent → no stream sinks, the pre-#218 behavior.
     pub logging: LoggingBlock,
-}
-
-/// The YAML as written. Converted into [`ConfigFile`] once, at the parse edge,
-/// so sections with cross-field rules (`admin:`) reach callers already typed.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawConfigFile {
-    #[serde(default)]
-    gateway: GatewayBlock,
-    #[serde(default)]
-    servers: Vec<ServerSpec>,
-    #[serde(default)]
-    permissions: Vec<PermissionSpec>,
-    /// Named constraint sets grants reference by `profile:`; folded into the
-    /// grants here, so `ConfigFile` carries only resolved constraints.
-    #[serde(default)]
-    constraint_profiles: ConstraintProfiles,
-    #[serde(default)]
-    admin: Option<AdminBlock>,
-    #[serde(default)]
-    permissions_store: Option<PermissionsStoreBlock>,
-    #[serde(default)]
-    service_accounts: Vec<ServiceAccountSpec>,
-    #[serde(default)]
-    logging: LoggingBlock,
-}
-
-impl RawConfigFile {
-    /// `servers:` and `permissions:` convert here rather than in serde: a
-    /// parse error drops its message (it could quote the file), these keep it.
-    fn into_config(self) -> Result<ConfigFile, ConfigFileError> {
-        let servers = self
-            .servers
-            .into_iter()
-            .map(Server::try_from)
-            .collect::<Result<_, _>>()
-            .map_err(ConfigFileError::Invalid)?;
-        let mut permissions = self
-            .permissions
-            .into_iter()
-            .map(Permission::try_from)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(ConfigFileError::Invalid)?;
-        apply_constraint_profiles(&self.constraint_profiles, &mut permissions)
-            .map_err(ConfigFileError::Invalid)?;
-        Ok(ConfigFile {
-            gateway: self.gateway,
-            servers,
-            permissions,
-            admin: AdminConfig::from_block(self.admin)?,
-            permissions_store: self.permissions_store,
-            service_accounts: self
-                .service_accounts
-                .into_iter()
-                .map(ServiceAccountSpec::into_account)
-                .collect::<Result<_, _>>()
-                .map_err(ConfigFileError::Invalid)?,
-            logging: self.logging,
-        })
-    }
 }
 
 /// Permissions storage backend selection. The DSN is **not** in YAML — it
@@ -158,29 +102,6 @@ pub fn non_leaking_options() -> serde_saphyr::Options {
     }
 }
 
-/// Composite error returned by the canonical `ConfigFile::load*` path. Combines
-/// parse/validate failures with secret-resolution failures so callers (i.e.
-/// `main`) get a single `?` boundary and can't accidentally start with a
-/// half-loaded config.
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigLoadError {
-    #[error(transparent)]
-    File(#[from] ConfigFileError),
-    #[error(transparent)]
-    Secret(#[from] SecretError),
-    /// Every unresolved reference, from [`ConfigFile::resolve_all_secrets`].
-    #[error("{} secret reference(s) did not resolve:\n{}", .0.len(), list_secret_errors(.0))]
-    Secrets(Vec<SiteSecretError>),
-}
-
-fn list_secret_errors(errors: &[SiteSecretError]) -> String {
-    errors
-        .iter()
-        .map(|err| format!("  - {err}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 impl ConfigFile {
     /// The permissions store this config selects; an absent block is the
     /// state DB (`Pg`), the default since #59.
@@ -190,106 +111,118 @@ impl ConfigFile {
             .map_or(PermissionsStoreDriver::Pg, |store| store.driver)
     }
 
-    /// Canonical "load and fully validate" entry point — parses, validates,
-    /// and resolves every secret reference. The boot path (`main`) and any
-    /// future `SIGHUP` reload MUST use this so it's impossible to start with
-    /// unresolved `${ENV:…}` / `${FILE:…}` refs lingering.
-    ///
-    /// Prefer this over `from_file` + `resolve_secrets`: the two-step path
-    /// is parse-only and exists for tests and inspection tooling.
-    pub fn load(path: &Path) -> Result<Self, ConfigLoadError> {
-        let parsed = Self::from_file(path)?;
-        parsed.resolve_secrets()?;
-        Ok(parsed)
-    }
-
-    /// String-input twin of `load` for in-src tests. Same fail-fast contract.
+    /// What boot makes of `raw`, for in-src tests.
     #[cfg(test)]
-    pub fn load_yaml_str(raw: &str) -> Result<Self, ConfigLoadError> {
-        let parsed = Self::from_yaml_str(raw)?;
-        parsed.resolve_secrets()?;
-        Ok(parsed)
+    pub fn load_yaml_str(raw: &str) -> Result<Self, crate::config::ConfigLoadError> {
+        crate::config::Ready::of(Self::from_yaml_str(raw)?).map(|ready| ready.config)
     }
 
     /// Parse + structural validation only. **Does not resolve secrets** —
     /// the returned `ConfigFile` will silently carry unresolved `${ENV:…}` /
-    /// `${FILE:…}` references. Use `load` for the boot path; this helper is
-    /// for tests and config-inspection tooling that intentionally want to
-    /// look at the parsed structure without touching the host environment.
+    /// `${FILE:…}` references. To serve from it, make it a
+    /// [`Ready`](crate::config::Ready) first; alone it is for tests and
+    /// config-inspection tooling that intentionally want to look at the parsed
+    /// structure without touching the host environment.
+    ///
+    /// Two things are no failure and only logged, since neither may keep a
+    /// gateway from starting: a mistake 2.x has always booted with
+    /// ([`ConfigFileError::Deprecated`]), and a grant that has expired.
     pub fn from_file(path: &Path) -> Result<Self, ConfigFileError> {
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigFileError::Read {
+        let (config, deprecated) = Self::check_file(path)?;
+        for warning in deprecated {
+            tracing::warn!("{warning}");
+        }
+        for warning in config.expired_grants(Utc::now()) {
+            tracing::warn!(path = shown_path(path), "{warning}");
+        }
+        Ok(config)
+    }
+
+    /// [`Self::from_file`] for `--check`: logs nothing, and returns what 3.0
+    /// will refuse next to the config.
+    pub fn check_file(path: &Path) -> Result<(Self, Vec<ConfigFileError>), ConfigFileError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigFileError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::from_yaml_str(&raw).map_err(|err| match err {
-            // Re-stamp the placeholder path from `from_yaml_str` with the real one.
-            ConfigFileError::Parse {
-                location, expected, ..
-            } => ConfigFileError::Parse {
-                path: path.to_path_buf(),
-                location,
-                expected,
-            },
-            other => other,
+        Self::check_text(&text, path)
+    }
+
+    /// [`Self::check_file`] for a file already read. Every failure names
+    /// `path` and the line and column of what it is about.
+    pub fn check_text(
+        text: &str,
+        path: &Path,
+    ) -> Result<(Self, Vec<ConfigFileError>), ConfigFileError> {
+        Self::parse(text, Some(path))
+    }
+
+    /// Every YAML grant with where it stands, `permissions[0].grants[2]`, and
+    /// whose it is.
+    pub fn yaml_grants(&self) -> impl Iterator<Item = (String, &Subject, &Grant)> {
+        let blocks = self.permissions.iter().enumerate();
+        blocks.flat_map(|(at, block)| {
+            let grants = block.grants.iter().enumerate();
+            grants.map(move |(index, grant)| {
+                let entry = format!("permissions[{at}].grants[{index}]");
+                (entry, &block.subject, grant)
+            })
         })
     }
 
-    /// Parse + structural validation only. See `from_file` for the contract;
-    /// use `load` for the fail-fast variant.
-    ///
+    /// One line per YAML grant that gives nothing any more at `now`.
+    pub fn expired_grants(&self, now: DateTime<Utc>) -> Vec<String> {
+        self.yaml_grants()
+            .filter(|(_, _, grant)| !grant.is_live_at(now))
+            .filter_map(|(entry, subject, grant)| {
+                Some(format!(
+                    "{entry}: permission {subject} `{}` grant on {} expired at {} and gives \
+                     nothing; remove it or renew its `expires_at`",
+                    grant.action.as_str(),
+                    grant.target(),
+                    grant.expires_at?.to_rfc3339_opts(SecondsFormat::Secs, true),
+                ))
+            })
+            .collect()
+    }
+
+    /// [`Self::from_file`] for YAML that is in no file: its failures carry no
+    /// position, and nothing is logged.
+    pub fn from_yaml_str(raw: &str) -> Result<Self, ConfigFileError> {
+        Self::parse(raw, None).map(|(config, _)| config)
+    }
+
     /// The single place config YAML is parsed. Any new parse site must go
     /// through [`non_leaking_options`] too — `serde_saphyr::from_str` defaults
     /// to attaching source snippets, which on this file means credentials.
-    pub fn from_yaml_str(raw: &str) -> Result<Self, ConfigFileError> {
-        let raw: RawConfigFile = serde_saphyr::from_str_with_options(raw, non_leaking_options())
-            .map_err(|source| ConfigFileError::parse_from(PathBuf::from("<inline>"), source))?;
-        let mut parsed = raw.into_config()?;
-        // Group names and user subjects are compared to IdP claims verbatim;
-        // stray YAML whitespace would make a block silently match nobody.
-        for permission in &mut parsed.permissions {
-            permission.subject.trim();
-        }
-        parsed.validate()?;
-        Ok(parsed)
+    fn parse(
+        text: &str,
+        file: Option<&Path>,
+    ) -> Result<(Self, Vec<ConfigFileError>), ConfigFileError> {
+        let raw: RawConfigFile = serde_saphyr::from_str_with_options(text, non_leaking_options())
+            .map_err(|source| {
+            let path = file.unwrap_or(Path::new("<inline>")).to_path_buf();
+            ConfigFileError::parse_from(path, source)
+        })?;
+        let outline = Outline::read(text);
+        let config = raw
+            .into_config()
+            .map_err(|faults| faults.into_error(file, &outline))?;
+        let deprecated = config.faults(&outline).finish(file, &outline)?;
+        Ok((config, deprecated))
     }
 
-    /// Resolve every secret reference declared under `servers:`, fail fast
-    /// on the first unresolved one. Per spec 05/08: the gateway must refuse
-    /// to start rather than fail noisily on the user's first query. Returns
-    /// the typed `SecretError` directly so callers (tests, the `SIGHUP`
-    /// reload path) see exactly which env var or file went wrong.
-    ///
-    /// `load` calls this for you; reach for `resolve_secrets`
-    /// directly only when re-resolving an already-parsed config (e.g. a
-    /// hot-reload watcher that wants to check rotated `${FILE:…}` mounts
-    /// without re-parsing the YAML).
+    /// The first secret reference that does not resolve, as its typed error;
+    /// [`Self::resolve_all_secrets`] is what boot and a reload report from.
     ///
     /// Idempotent and side-effect-free against the config — the resolved
     /// plaintext is dropped immediately. Pool open re-resolves so file
     /// rotation still works without a restart.
     pub fn resolve_secrets(&self) -> Result<(), SecretError> {
-        for server in &self.servers {
-            for db in &server.databases {
-                // Resolved value is dropped right here — never stored,
-                // never logged.
-                let _ = db.password.resolve()?;
-                if let Some(write_password) = &db.write_password {
-                    let _ = write_password.resolve()?;
-                }
-            }
-            if let Some(cluster) = &server.kubernetes {
-                let _ = Password::File(cluster.token_file.clone()).resolve()?;
-            }
+        match self.secret_errors().into_iter().next() {
+            Some(first) => Err(first.error),
+            None => Ok(()),
         }
-        for account in &self.service_accounts {
-            // Same fail-fast contract as DB passwords: an unresolvable
-            // service-token ref aborts boot here. The request path reads the
-            // value back out of `ServiceTokenStore`, built at startup.
-            for token in &account.tokens {
-                let _ = token.resolve()?;
-            }
-        }
-        Ok(())
     }
 }
 

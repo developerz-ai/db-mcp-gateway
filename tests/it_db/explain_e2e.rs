@@ -263,3 +263,169 @@ async fn explain_plans_dml_under_a_write_grant() {
         .await
         .expect("drop scratch table");
 }
+
+/// Agents hand over the `EXPLAIN` they would have typed themselves. It is
+/// planned like the bare statement, keeps the position of an error, and never
+/// becomes a way to run a write.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn the_callers_own_explain_is_taken_off() {
+    common::pg_target::ensure_read_role().await;
+    let booted = boot_gateway_with(WRITE_YAML, "writers").await;
+    let (url, bearer, pool, sub) = (
+        booted.url.as_str(),
+        booted.bearer.as_str(),
+        &booted.state_db,
+        booted.user_sub.as_str(),
+    );
+
+    for (sql, analyzed) in [
+        ("EXPLAIN SELECT 1", false),
+        ("EXPLAIN (FORMAT JSON, COSTS) SELECT 1", false),
+        ("explain analyze SELECT 1", true),
+        ("EXPLAIN (ANALYZE, BUFFERS) SELECT 1", true),
+    ] {
+        let resp = call_explain(url, bearer, sql).await;
+        assert_eq!(resp["result"]["isError"], false, "{sql}: {resp}");
+        let body = payload(&resp);
+        let timed = body["plan"][0]["Plan"]["Actual Total Time"].is_number();
+        assert_eq!(timed, analyzed, "{sql}: {body}");
+        assert!(body["note"].as_str().is_some_and(|n| n.contains("EXPLAIN")));
+        assert_audit_outcome(pool, sub, "explain", "success", sql).await;
+    }
+
+    let resp = call_explain(url, bearer, "EXPLAIN ANALYZE DELETE FROM users").await;
+    assert_eq!(payload(&resp)["code"], "forbidden_sql", "{resp}");
+    assert_audit_outcome(pool, sub, "explain", "forbidden_sql", "ANALYZE DELETE").await;
+
+    let sql = "EXPLAIN SELECT no_such_column FROM pg_class";
+    let body = payload(&call_explain(url, bearer, sql).await);
+    assert_eq!(body["code"], "undefined_object", "{body}");
+    let at = sql.find("no_such_column").unwrap() + 1;
+    assert_eq!(body["position"], at, "{body}");
+    assert_audit_outcome(pool, sub, "explain", "undefined_object", sql).await;
+}
+
+/// Whether `sql`, sent to Postgres as it stands, is an `EXPLAIN`, and one that
+/// ran its statement. `None` for what Postgres refuses.
+async fn as_postgres_reads(target: &sqlx::PgPool, sql: &str) -> Option<(bool, bool)> {
+    use sqlx::{Column, Row};
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_all(target)
+        .await
+        .ok()?;
+    let explained = rows.first()?.columns()[0].name() == "QUERY PLAN";
+    let mut plan = String::new();
+    for row in rows.iter().filter(|_| explained) {
+        plan += row.try_get_unchecked::<&str, _>(0).expect("plan text");
+    }
+    let ran = plan.to_lowercase().contains("actual");
+    Some((explained, ran))
+}
+
+/// The audit row holds the text as it came, so what the gateway takes from it
+/// is what Postgres would, or nothing: each text is put to both. The options
+/// and their values were checked with 16.16. Those a later version brought are
+/// refused whatever the target is.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_explain_is_read_as_postgres_reads_it() {
+    let booted = boot_gateway().await;
+    let target = sqlx::PgPool::connect(&crate::common::env::target_db_url())
+        .await
+        .expect("target-db reachable; run `bin/dev up`");
+    let mut wrong = Vec::new();
+    let mut cases = Vec::new();
+    for (option, with) in [
+        ("ANALYZE", ""),
+        ("ANALYSE", ""),
+        ("VERBOSE", ""),
+        ("COSTS", ""),
+        ("SETTINGS", ""),
+        ("BUFFERS", ""),
+        ("SUMMARY", ""),
+        ("WAL", "ANALYZE, "),
+        ("TIMING", "ANALYZE, "),
+    ] {
+        for value in ["", "TRUE", "on", "1", "false", "OFF", "0"] {
+            cases.push((format!("EXPLAIN ({with}{option} {value}) SELECT 1"), true));
+        }
+        for value in ["2", "yes", "'1'", "''"] {
+            cases.push((format!("EXPLAIN ({with}{option} {value}) SELECT 1"), false));
+        }
+    }
+    for (sql, taken) in [
+        (
+            "EXPLAIN (FORMAT TEXT, FORMAT xml, FORMAT json, FORMAT yaml) SELECT 1",
+            true,
+        ),
+        ("EXPLAIN (FORMAT bogus) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, FORMAT bogus) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, FORMAT) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, BOGUS) SELECT 1", false),
+        ("EXPLAIN (GENERIC_PLAN) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, SERIALIZE) SELECT 1", false),
+        ("EXPLAIN (MEMORY) SELECT 1", false),
+        ("EXPLAIN (ANALYZE, WAL, ANALYZE off) SELECT 1", false),
+        ("EXPLAIN (TIMING) SELECT 1", false),
+        ("EXPLAIN (VERBOSE) VERBOSE SELECT 1", false),
+        ("EXPLAIN ANALYSE VERBOSE SELECT 1", true),
+        ("EXPLAIN VERBOSE ANALYZE SELECT 1", false),
+        ("EXPLAIN ANALYZE ANALYZE SELECT 1", false),
+        ("EXPLAIN ANALYZE off SELECT 1", false),
+        ("EXPLAIN ANALYZE VERBOSE BUFFERS SELECT 1", false),
+        ("EXPLAIN ANALYZE FORMAT json SELECT 1", false),
+        ("EXPLAIN ANALYZE, VERBOSE SELECT 1", false),
+        ("EXPLAIN ANALYZE (VERBOSE) SELECT 1", false),
+        ("EXPLAIN VERBOSE (ANALYZE) SELECT 1", false),
+        ("EXPLAIN ANALYZE; SELECT 1", false),
+        ("EXPLAIN (ANALYZE 'off') SELECT 1", false),
+        ("EXPLAIN (ANALYZE, ANALYZE off) SELECT 1", true),
+        ("EXPLAIN (ANALYZE /* on, ) */ off) SELECT 1", true),
+        ("/* a /* b */ c */ EXPLAIN ANALYZE SELECT 1", true),
+        (
+            "/* /* */ EXPLAIN ANALYZE SELECT relname FROM pg_class -- */ SELECT 1",
+            true,
+        ),
+        ("-- a\rEXPLAIN SELECT 1", true),
+        ("EXPLAIN (ANALYZE \"off\") SELECT 1", false),
+        ("EXPLAIN (ANALYZE $$off$$) SELECT 1", false),
+        ("EXPLAIN (ANALYZE 'o'\n'ff') SELECT 1", false),
+        ("EXPLAIN (ANALYZE 00) SELECT 1", false),
+        ("EXPLAIN (ANALYZE perhaps) SELECT 1", false),
+        ("EXPLAIN (\"analyze\") SELECT 1", false),
+        ("EXPLAIN (ANALYZE /*) SELECT 1 -- */ off) SELECT 2", true),
+        (
+            "-- a\r SELECT 1 --\nEXPLAIN ANALYZE SELECT relname FROM pg_class",
+            false,
+        ),
+    ] {
+        cases.push((sql.to_owned(), taken));
+    }
+    for (sql, taken) in cases {
+        let sql = sql.as_str();
+        let theirs = as_postgres_reads(&target, sql).await;
+        let resp = call_explain(&booted.url, &booted.bearer, sql).await;
+        let body = payload(&resp);
+        let ours = (resp["result"]["isError"] == false).then(|| {
+            let ran = body["plan"][0]["Plan"]["Actual Total Time"].is_number();
+            (body["note"].is_string(), ran)
+        });
+        let outcome = body["code"].as_str().unwrap_or("success");
+        assert_audit_outcome(&booted.state_db, &booted.user_sub, "explain", outcome, sql).await;
+        // That a statement is missing before the `;` is left to Postgres.
+        let code = match sql {
+            "EXPLAIN ANALYZE; SELECT 1" => "syntax_error",
+            _ => "forbidden_sql",
+        };
+        let right = if taken {
+            ours.is_some() && ours == theirs
+        } else {
+            outcome == code
+        };
+        if !right {
+            wrong.push(format!("{sql:?}: {theirs:?}, taken as {ours:?}: {body}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

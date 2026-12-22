@@ -3,11 +3,16 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+static HELD: AtomicIsize = AtomicIsize::new(0);
+static MOST_HELD: AtomicIsize = AtomicIsize::new(0);
+
 thread_local! {
+    static COUNTED: Cell<bool> = const { Cell::new(false) };
     /// What this thread holds, and the most it has.
     static OWN: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
 }
@@ -21,11 +26,21 @@ impl Counting {
         let (held, most) = OWN.get();
         let now = held + as_taken(bytes);
         OWN.set((now, most.max(now)));
+        if COUNTED.get() {
+            let bytes = bytes.cast_signed();
+            MOST_HELD.fetch_max(HELD.fetch_add(bytes, Relaxed) + bytes, Relaxed);
+        }
     }
 
     fn gave_back(bytes: usize) {
         let (held, most) = OWN.get();
         OWN.set((held - as_taken(bytes), most));
+        if COUNTED.get() {
+            // A statement's text comes from a thread that is not counted, and
+            // is given back here: it must not hide what the next ones take. Of
+            // a tree of 100 MiB that is still held it hides 64 KiB.
+            HELD.update(Relaxed, Relaxed, |held| (held - bytes.cast_signed()).max(0));
+        }
     }
 }
 
@@ -58,6 +73,16 @@ unsafe impl GlobalAlloc for Counting {
         }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
+}
+
+/// Count what this thread asks for from now on, together with the others.
+pub(super) fn count_this_thread() {
+    COUNTED.set(true);
+}
+
+/// The most the counted threads have asked for and not given back.
+pub(super) fn most_held() -> isize {
+    MOST_HELD.load(Relaxed)
 }
 
 /// What `work` made, the bytes this thread holds more for it, and the most it

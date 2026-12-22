@@ -4,19 +4,99 @@
 
 use super::GuardError;
 use super::denylist::denied_function;
+use super::error::{Call, Placed};
 use super::pg_scan::{Kind, Lexeme};
 
 /// Words that put a name before a parenthesis without calling it: a table and
-/// its columns, an alias and its columns, a CTE and its columns.
+/// its columns, an alias and its columns, the first CTE and its columns
+/// ([`opens_a_cte`] has the others).
 const NAMING: &[&str] = &["INTO", "AS", "WITH", "RECURSIVE"];
 
+/// The settings `SHOW` names with more than one word.
+const SETTINGS_OF_WORDS: &[&[&str]] = &[
+    &["TIME", "ZONE"],
+    &["TRANSACTION", "ISOLATION", "LEVEL"],
+    &["SESSION", "AUTHORIZATION"],
+];
+
 pub(super) fn check_tokens(sql: &str, lexemes: &[Lexeme]) -> Result<(), GuardError> {
-    let tokens: Vec<Token<'_>> = lexemes.iter().map(|l| Token::of(sql, l)).collect();
-    for at in 0..tokens.len() {
-        check_call(&tokens, at)?;
+    let tokens = tokens(sql, lexemes);
+    for (at, lexeme) in lexemes.iter().enumerate() {
+        if let Some(name) = denied_call(&tokens, at) {
+            // The visitor has refused every call the parser reads as one.
+            let call = Placed::at_byte(Call::OrAlias(name), sql, lexeme.start);
+            return Err(GuardError::DeniedFunction(call));
+        }
         check_clause(&tokens, at)?;
     }
     Ok(())
+}
+
+fn tokens<'a>(sql: &'a str, lexemes: &[Lexeme]) -> Vec<Token<'a>> {
+    lexemes.iter().map(|l| Token::of(sql, l)).collect()
+}
+
+/// One statement: whatever follows a `;` is another. Postgres has a `;`
+/// inside a statement only in a function's or a rule's definition, which the
+/// guard refuses anyway.
+pub(super) fn check_single(sql: &str, lexemes: &[Lexeme]) -> Result<(), GuardError> {
+    let mut starts = Vec::new();
+    let mut within = false;
+    for lexeme in lexemes {
+        if lexeme.kind != Kind::Symbols {
+            if !within {
+                starts.push(lexeme.start);
+            }
+            within = true;
+            continue;
+        }
+        for (at, symbol) in sql[lexeme.start..lexeme.end].bytes().enumerate() {
+            if symbol != b';' && !within {
+                starts.push(lexeme.start + at);
+            }
+            within = symbol != b';';
+        }
+    }
+    match starts[..] {
+        [] => Err(GuardError::Empty),
+        [_] => Ok(()),
+        [_, second, ..] => {
+            let count = Placed::at_byte(starts.len(), sql, second);
+            Err(GuardError::MultiStatement(count))
+        }
+    }
+}
+
+/// The whole statement is `SHOW` and one setting; `ALL` has the shape of one.
+/// The parser keeps the words after `SHOW` and drops any other token.
+pub(super) fn check_show(sql: &str, lexemes: &[Lexeme]) -> Result<(), GuardError> {
+    let mut statement = tokens(sql, lexemes);
+    statement
+        .retain(|token| !matches!(token, Token::Symbols(run) if run.trim_matches(';').is_empty()));
+    let setting = match statement.as_slice() {
+        [show, setting @ ..] if show.is("SHOW") => setting,
+        _ => return Err(GuardError::NotAllowed("SHOW")),
+    };
+    let of_words = SETTINGS_OF_WORDS.iter().any(|words| {
+        words.len() == setting.len()
+            && words
+                .iter()
+                .zip(setting)
+                .all(|(word, token)| token.is(word))
+    });
+    if of_words || are_names(setting, ".") {
+        return Ok(());
+    }
+    Err(GuardError::NotAllowed("SHOW"))
+}
+
+/// One name or more, with `between` between them and nothing else.
+fn are_names(tokens: &[Token<'_>], between: &str) -> bool {
+    tokens.len() % 2 == 1
+        && tokens.iter().enumerate().all(|(at, token)| match at % 2 {
+            0 => token.name().is_some(),
+            _ => *token == Token::Symbols(between),
+        })
 }
 
 /// A lexeme with what the rules compare: its text, unquoted.
@@ -65,17 +145,45 @@ fn is_any(tokens: &[Token<'_>], at: Option<usize>, keywords: &[&str]) -> bool {
         .is_some_and(|token| keywords.iter().any(|keyword| token.is(keyword)))
 }
 
-/// A denied name before an opening parenthesis is a call, unless the word
-/// before the (qualified) name says it names something else.
-fn check_call(tokens: &[Token<'_>], at: usize) -> Result<(), GuardError> {
-    let Some(denied) = tokens[at].name().and_then(denied_function) else {
-        return Ok(());
+/// The denylist entry the call at `at` falls under: a denied name before an
+/// opening parenthesis is a call, unless the word before the (qualified) name
+/// or what follows says it names something else.
+fn denied_call(tokens: &[Token<'_>], at: usize) -> Option<&'static str> {
+    let denied = tokens[at].name().and_then(denied_function)?;
+    let after = &tokens[at + 1..];
+    let called = matches!(after.first(), Some(Token::Symbols(s)) if s.starts_with('('));
+    let naming = is_any(tokens, before_qualified(tokens, at), NAMING) || opens_a_cte(after);
+    (called && !naming).then_some(denied)
+}
+
+/// What follows a name is a CTE's columns and its query: `(a, b) AS (SELECT …`,
+/// with or without `[NOT] MATERIALIZED`.
+///
+/// No call is followed by that. `f(a) AS (…)` and `f(a) AS alias (…)` are calls
+/// in a `FROM`, but with a list of column definitions there: it starts with a
+/// name, which SELECT and WITH, both reserved, never are, and then a type, which
+/// never starts with a parenthesis, as what follows VALUES does.
+fn opens_a_cte(after_name: &[Token<'_>]) -> bool {
+    let [Token::Symbols("("), rest @ ..] = after_name else {
+        return false;
     };
-    let called = matches!(tokens.get(at + 1), Some(Token::Symbols(s)) if s.starts_with('('));
-    if !called || is_any(tokens, before_qualified(tokens, at), NAMING) {
-        return Ok(());
-    }
-    Err(GuardError::DeniedFunction(denied))
+    let close = rest.iter().position(|token| *token == Token::Symbols(")"));
+    let Some((columns, [_, rest @ ..])) = close.map(|close| rest.split_at(close)) else {
+        return false;
+    };
+    let query = match rest {
+        [a, n, m, query @ ..] if a.is("AS") && n.is("NOT") && m.is("MATERIALIZED") => query,
+        [a, m, query @ ..] if a.is("AS") && m.is("MATERIALIZED") => query,
+        [a, query @ ..] if a.is("AS") => query,
+        _ => return false,
+    };
+    let [Token::Symbols(open), first, rest @ ..] = query else {
+        return false;
+    };
+    let a_row = matches!(rest.first(), Some(Token::Symbols(row)) if row.starts_with('('));
+    open.bytes().all(|symbol| symbol == b'(')
+        && (first.is("SELECT") || first.is("WITH") || (first.is("VALUES") && a_row))
+        && are_names(columns, ",")
 }
 
 /// The token before `a.b.name`, for the `name` at `at`.

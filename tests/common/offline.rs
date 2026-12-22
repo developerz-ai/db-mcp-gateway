@@ -3,9 +3,9 @@
 
 use std::time::Duration;
 
+use db_mcp_gateway::auth::AuthConfig;
 use db_mcp_gateway::auth::oauth::RefreshTokens;
-use db_mcp_gateway::auth::{AuthConfig, ServiceTokenStore};
-use db_mcp_gateway::config::Config;
+use db_mcp_gateway::config::{Config, Ready};
 use db_mcp_gateway::transport::{self, AppState};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -47,8 +47,12 @@ pub fn offline_state(base_url: &str, yaml: &str) -> AppState {
         ..AuthConfig::default()
     };
     let config = config_file(yaml);
-    let service_tokens = ServiceTokenStore::from_config(&config.service_accounts)
-        .expect("fixture tokens satisfy the boot rules");
+    // No server is reached here, so the files with their secrets need not exist.
+    let mut serverless = config.clone();
+    serverless.servers.clear();
+    let service_tokens = Ready::of(serverless)
+        .expect("fixture tokens satisfy the boot rules")
+        .service_tokens;
     let pool = offline_pool();
     let auth = auth_facade(
         &pool,

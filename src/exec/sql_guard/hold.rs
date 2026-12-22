@@ -19,7 +19,14 @@ pub struct Hold {
     /// Receives once the statement is held: its parse has started.
     pub entered: Receiver<()>,
     marker: String,
-    _release: SyncSender<()>,
+    release: SyncSender<()>,
+}
+
+impl Hold {
+    /// Let the statement go by a panic in its guard.
+    pub fn panics(self) {
+        let _ = self.release.send(());
+    }
 }
 
 impl Drop for Hold {
@@ -37,7 +44,7 @@ pub fn hold(marker: &str) -> Hold {
     Hold {
         entered: held,
         marker: marker.to_owned(),
-        _release: release,
+        release,
     }
 }
 
@@ -51,6 +58,8 @@ pub(super) fn wait_if_held(sql: &str) {
     };
     if let Some((_, entered, released)) = found {
         let _ = entered.send(());
-        let _ = released.recv_timeout(AT_MOST);
+        if released.recv_timeout(AT_MOST).is_ok() {
+            std::panic::resume_unwind(Box::new("a test's panic"));
+        }
     }
 }

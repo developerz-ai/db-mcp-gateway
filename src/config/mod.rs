@@ -7,9 +7,11 @@
 
 mod env;
 mod pool;
+mod ready;
 pub mod reload;
 pub mod schema;
 pub mod secret;
+mod shown;
 pub mod yaml;
 
 pub use env::{
@@ -17,13 +19,16 @@ pub use env::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, StateDbConfig, TlsConfig, bool_flag_from_env,
 };
 pub use pool::PoolConfig;
+pub use ready::{ConfigLoadError, PermissionsDsnMissing, Ready, Secrets};
 pub use schema::ServiceAccount;
 pub use schema::{
     Action, ClusterSelector, Constraints, Database, Grant, GrantScope, KubernetesTarget,
     LoggingBlock, Permission, Server, ServerKind, StreamSinkConfig, SyslogTransportKind, Tls,
 };
 pub use secret::{Password, SecretError};
+pub(crate) use shown::path_name;
+pub use shown::{shown, shown_path};
 pub use yaml::{
-    AdminConfig, AdminGroup, ConfigFile, ConfigFileError, ConfigLoadError, Environment,
-    GatewayBlock, PermissionsStoreBlock, PermissionsStoreDriver,
+    AdminConfig, AdminGroup, ConfigFile, ConfigFileError, Environment, GatewayBlock,
+    PermissionsStoreBlock, PermissionsStoreDriver,
 };

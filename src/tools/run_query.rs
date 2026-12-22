@@ -164,10 +164,13 @@ async fn compute_outcome(
     // the command is checked here too, so a malformed one is
     // `invalid_arguments`.
     let access = match server.kind {
-        ServerKind::Postgres => match statement_access(&args.sql, writes_allowed).await {
-            Ok(access) => access,
-            Err(rejected) => return *rejected,
-        },
+        ServerKind::Postgres => {
+            let caller = &ctx.identity.user_sub;
+            match statement_access(caller, &args.sql, writes_allowed).await {
+                Ok(access) => access,
+                Err(rejected) => return *rejected,
+            }
+        }
         ServerKind::Redis => match redis_access(id.clone(), &args.sql) {
             Ok(access) => access,
             Err(rejected) => return *rejected,

@@ -24,15 +24,13 @@ fn yaml(host: &str) -> String {
 async fn sighup_with_tls_off_reloads_and_keeps_running() {
     let file = tempfile::NamedTempFile::new().expect("temp config");
     std::fs::write(file.path(), yaml("h1")).expect("write");
-    let config = ConfigFile::load(file.path()).expect("loads");
+    let config = ConfigFile::from_file(file.path()).expect("loads");
     // Never connected: the reload only invalidates the cache's slots.
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy_with(sqlx::postgres::PgConnectOptions::new().host("offline.invalid"));
     let targets = ReloadTargets {
         path: file.path().to_path_buf(),
-        audit_sinks: Arc::new(ArcSwap::from_pointee(
-            StreamSinks::from_config(&[]).expect("no sinks"),
-        )),
+        audit_sinks: Arc::new(ArcSwap::from_pointee(StreamSinks::default())),
         config: Arc::new(ArcSwap::from_pointee(config)),
         service_tokens: Arc::new(ArcSwap::from_pointee(ServiceTokenStore::default())),
         permissions_cache: PermissionsCache::new(
