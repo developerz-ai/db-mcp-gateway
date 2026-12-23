@@ -13,6 +13,11 @@ on:
   schedule:
     - cron: "0 6 * * 0"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish this commit's image even if nothing in it changed (main only)
+        type: boolean
+        default: false
 
 concurrency:
   # PRs: one group per ref, superseded runs cancelled. Pushes to main: one
@@ -71,8 +76,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      actions: read # the cache lookup in `week`
+      actions: read # the cache lookup in `week`, the run lookup in `publish`
     outputs:
+      publish: ${{ steps.publish.outputs.publish }}
       week: ${{ steps.week.outputs.week }}
       code: ${{ steps.diff.outputs.code }}
       deps: ${{ steps.diff.outputs.deps }}
@@ -92,6 +98,7 @@ jobs:
       - id: diff
         env:
           BEFORE: ${{ github.event.before }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           # Raw NUL-delimited paths (`-z`, `grep -z`): Git's display output
           # quotes a non-ASCII or newline-bearing name ("website/\303…"),
@@ -106,6 +113,8 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             pull_request|push) ;;
             *)
+              # A publish by hand is held to every job, as a push is.
+              if [ "$PUBLISH" = true ]; then everything; fi
               # Scheduled warm run / manual dispatch: the Rust jobs and audit.
               printf '%s\n' code=true deps=true image=false msrv=false website=false deploy=false >> "$GITHUB_OUTPUT"
               exit 0 ;;
@@ -168,6 +177,39 @@ jobs:
           fi
           printf '%s\n' "code=$code" "deps=$deps" "image=$image" "msrv=$msrv" "website=$website" "deploy=$deploy" \
             | tee -a "$GITHUB_OUTPUT"
+      # Compared with the last green `main` run, never the previous commit: a
+      # green run either published its commit's image or found nothing to
+      # publish since the green run before it, so what it left deployed equals
+      # its own tree. A failed, cancelled or still running one is passed over,
+      # and its changes stay in the diff until an image carries them.
+      #
+      # The list is what can NOT reach the image: directories .dockerignore
+      # keeps out of the build context, and top-level prose. Everything else, an
+      # unknown path included, publishes, and so does any lookup, fetch or diff
+      # that fails (test_ci_workflow.py holds the list to .dockerignore).
+      - id: publish
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          publish=true
+          changed=$RUNNER_TEMP/since-green
+          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=10" \
+            --jq "[.workflow_runs[].head_sha | select(. != \"$GITHUB_SHA\")][0] // empty") || base=
+          if [ -n "$base" ] \
+              && git fetch --quiet --no-tags --depth=1 origin "$base" \
+              && git diff --name-only -z --no-renames "$base" HEAD > "$changed"; then
+            rc=0
+            { grep -qzE '^\.github/workflows/ci\.yml$' "$changed" \
+                || grep -qvzE '^(website|docs|tests|benchmarks|examples|deploy|bin|\.github|\.claude|\.dz|\.githooks|\.devcontainer|\.config)/|^[^/]+\.md$|^docker-compose\.dev\.yml$' "$changed"; } || rc=$?
+            if [ "$rc" = 1 ]; then
+              publish=false
+              echo "::notice::nothing in the image changed since $base: no image is published for this commit"
+            fi
+          else
+            echo "::warning::no last green main run to compare with; publishing"
+          fi
+          echo "publish=$publish" | tee -a "$GITHUB_OUTPUT"
       # The current week, but for two cases. The Sunday warm run writes the
       # coming week's entries. Off `main`, until this week's entry exists, last
       # week's is restored instead of compiling cold (an exact-key hit, so
@@ -830,8 +872,8 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
 
-  # Publish a multi-arch image on push to main, tagged with the short commit
-  # SHA (what Argo Image Updater pins to, #17) + a moving `main` tag.
+  # Publish a multi-arch image on push to main when `changes` says `publish`,
+  # tagged with the short SHA (Argo Image Updater pins it, #17) + a moving `main`.
   # Release tags (semver + :latest + GitHub release) live in release.yml.
   #
   # The gate sits on `merge`, not here: `build` starts with the quality jobs
@@ -863,7 +905,11 @@ jobs:
   # registries round-trip deterministically — same fix release.yml already
   # carries.
   build:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [changes]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main'
+      && ((github.event_name == 'push' && needs.changes.outputs.publish != 'false')
+      || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -932,7 +978,8 @@ jobs:
           provenance: mode=max
 
   # Stitch the per-arch digests into one multi-arch manifest under the real
-  # tags: the publish gate. Runs only when both arches built and `gate` passed.
+  # tags: the publish gate. Runs only when both arches built and `gate` passed;
+  # skipped with `build` when `changes` found nothing to publish.
   # `needs` lists every quality job besides `gate` so the graph shows what
   # publishing waits on; the `if:` is explicit because a filtered job
   # (`audit`, `msrv`) may skip, and a skipped need would skip `merge` with it.

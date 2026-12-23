@@ -3,6 +3,7 @@ cover every test, the Rust cache week, the image layers a new commit keeps, and
 the steps that run work side by side still fail when any of it fails. Step
 scripts run verbatim, on stubbed tools."""
 
+import json
 import os
 import re
 import subprocess
@@ -186,6 +187,92 @@ class Week(Fixture):
 
     def test_the_warm_run_is_on_sunday(self):
         self.assertIn('    - cron: "0 6 * * 0"\n', workflow())
+
+
+class Publish(Fixture):
+    """A `main` push publishes unless nothing since the last green run can
+    reach the image. Run on a real repository, with `gh` stubbed."""
+
+    def git(self, *args):
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        return subprocess.run(
+            ["git", *identity, *args], cwd=self.dir, env=env, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def commit(self, *paths):
+        for path in paths:
+            self.write(path, f"{self.git('rev-list', '--all', '--count')}\n")
+            self.git("add", "-f", path)
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        return self.git("rev-parse", "HEAD")
+
+    def setUp(self):
+        super().setUp()
+        self.git("init", "-q", "-b", "main")
+        self.git("remote", "add", "origin", self.dir)
+        self.green = self.commit("src/main.rs")
+
+    def publish(self, green):
+        """`green`: head commits of the green runs, newest first; None: the API fails."""
+        body = "exit 1" if green is None else (
+            """while (( $# )); do [[ $1 == --jq ]] && filter=$2; shift; done\n"""
+            f"""printf '%s' '{json.dumps({"workflow_runs": [{"head_sha": sha} for sha in green]})}' | jq -r "$filter" """
+        )
+        self.write("tools/gh", f"#!/usr/bin/env bash\n{body}\n")
+        head = self.git("rev-parse", "HEAD")
+        result = self.run_step(step("changes", "publish"), GITHUB_SHA=head, RUNNER_TEMP=self.dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.outputs()["publish"]
+
+    def test_docs_and_tests_publish_nothing(self):
+        self.commit("website/docs/a.md", "tests/it_db/main.rs", "README.md", ".github/workflows/weekly.yml")
+        self.assertEqual(self.publish([self.green]), "false")
+
+    def test_the_image_and_unknown_paths_publish(self):
+        for path in ("src/lib.rs", "src/CLAUDE.md", "Cargo.lock", "migrations/1.sql", "new-thing/x", "docs2",
+                     "Dockerfile", ".dockerignore", "build.rs", ".cargo/config.toml", ".github/workflows/ci.yml"):
+            base = self.git("rev-parse", "HEAD")
+            self.commit(path, "docs/a.md")
+            self.assertEqual(self.publish([base]), "true", path)
+
+    def test_a_source_moved_to_docs_publishes(self):
+        self.git("rm", "-q", "--cached", "src/main.rs")
+        self.commit("docs/main.rs")
+        self.assertEqual(self.publish([self.green]), "true")
+
+    def test_a_change_whose_run_was_not_green_is_not_lost(self):
+        self.commit("src/lib.rs")  # its run failed, or is still going
+        self.commit("docs/a.md")
+        self.assertEqual(self.publish([self.green]), "true")
+
+    def test_a_re_run_is_not_compared_with_itself(self):
+        head = self.commit("src/lib.rs")
+        self.assertEqual(self.publish([head, self.green]), "true")
+
+    def test_no_answer_publishes(self):
+        self.commit("docs/a.md")
+        for green in (None, [], ["0" * 40]):
+            self.assertEqual(self.publish(green), "true", green)
+
+    def test_a_publish_by_hand_runs_every_job(self):
+        for publish, image in (("true", "true"), ("false", "false")):
+            result = self.run_step(
+                step("changes", "diff"), GITHUB_EVENT_NAME="workflow_dispatch", PUBLISH=publish, RUNNER_TEMP=self.dir
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            said = self.outputs()
+            self.assertEqual({said[job] for job in ("image", "msrv", "website", "deploy")}, {image}, publish)
+            self.assertEqual({said[job] for job in ("code", "deps")}, {"true"}, publish)
+
+    def test_no_path_of_the_build_context_is_on_the_list(self):
+        with open(os.path.join(ROOT, ".dockerignore"), encoding="utf-8") as f:
+            context = [line[1:].strip() for line in f if line.startswith("!")]
+        self.assertIn("src/", context)
+        for path in context:
+            base = self.git("rev-parse", "HEAD")
+            self.commit(f"{path}x" if path.endswith("/") else path)
+            self.assertEqual(self.publish([base]), "true", path)
 
 
 class ShellTests(Fixture):

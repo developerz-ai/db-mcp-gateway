@@ -77,7 +77,7 @@ review:
   depth: inline
   profile: chill
   request_changes: true       # a finding that must be fixed is a change request, as a maintainer's would be
-  approval: false             # the review never APPROVES; CI green and the ruleset gate the merge
+  approval: true              # a clean review files an APPROVE; CI green and the ruleset still gate the merge
   high_level_summary: true
   learnings: false            # no KB write-back on a public repo yet
   chat_auto_reply: true
