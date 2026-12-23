@@ -31,7 +31,9 @@ use crate::common::env::state_pool;
 use crate::common::gateway::GatewayBuilder;
 use db_mcp_gateway::auth::{AuthConfig, SessionStore, jwt};
 use db_mcp_gateway::authz::PermissionsCache;
-use db_mcp_gateway::state::permissions::{DbType, PermissionsSeed, pg::PgPermissionsRepo};
+use db_mcp_gateway::state::permissions::{
+    DbType, GrantAction, GrantTarget, PermissionsSeed, pg::PgPermissionsRepo,
+};
 use reqwest::StatusCode;
 use secrecy::SecretSlice;
 use serde_json::{Value, json};
@@ -119,10 +121,14 @@ impl Harness {
 }
 
 async fn spawn_gateway() -> (Harness, AuthConfig, SessionStore) {
+    spawn_gateway_with(GRANTS_YAML).await
+}
+
+async fn spawn_gateway_with(yaml: &str) -> (Harness, AuthConfig, SessionStore) {
     let pool = state_pool().await;
     let repo = Arc::new(PgPermissionsRepo::new(pool.clone()));
     let cache = PermissionsCache::new(repo.clone(), Duration::from_secs(60));
-    let gw = GatewayBuilder::new(GRANTS_YAML)
+    let gw = GatewayBuilder::new(yaml)
         .admin(ADMIN_GROUP, true)
         .repo(repo.clone())
         .cache(cache.clone())
@@ -196,6 +202,21 @@ async fn seed_target_user_and_db(h: &mut Harness) -> (Uuid, Uuid, String) {
     h.track_database(db.id);
 
     (user.id, db.id, user_sub)
+}
+
+/// A `query_read` grant of a new user on a new database, past the admin API.
+async fn seed_grant(h: &mut Harness) -> Uuid {
+    let (user_id, database_id, _) = seed_target_user_and_db(h).await;
+    let target = GrantTarget::Specific { database_id };
+    let constraints = json!({ "row_limit": 10 });
+    let action = GrantAction::QueryRead;
+    let grant = h
+        .repo
+        .create_grant(user_id, target, action, constraints)
+        .await;
+    let id = grant.expect("seed grant").id;
+    h.track_grant(id);
+    id
 }
 
 async fn admin_jwt(sessions: &SessionStore, auth_cfg: &AuthConfig, h: &mut Harness) -> String {
@@ -345,6 +366,128 @@ async fn xor_target_violations_are_rejected() {
     h.cleanup().await;
 }
 
+/// What `GET` answers of an expired grant can be edited and sent back: its
+/// expiry is not new, and stays. A new one must be in the future.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_expired_grant_can_be_edited_and_stays_expired() {
+    let (mut h, auth_cfg, sessions) = spawn_gateway().await;
+    let jwt = admin_jwt(&sessions, &auth_cfg, &mut h).await;
+    let id = seed_grant(&mut h).await;
+    sqlx::query(
+        "UPDATE permissions_grants SET expires_at = now() - interval '1 day' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&h.pool)
+    .await
+    .expect("age the grant");
+    let grant = format!("{}/admin/v1/grants/{id}", h.base_url);
+    let send = async |body: &Value| {
+        let request = client().patch(&grant).bearer_auth(&jwt).json(body);
+        let response = request.send().await.unwrap();
+        (response.status(), response.json::<Value>().await.unwrap())
+    };
+
+    let request = client().get(&grant).bearer_auth(&jwt);
+    let mut body: Value = request.send().await.unwrap().json().await.unwrap();
+    assert_eq!(body["expired"], true, "{body}");
+    body["constraints"]["row_limit"] = json!(7);
+    let (status, answer) = send(&body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["constraints"]["row_limit"], 7);
+    assert_eq!(answer["expires_at"], body["expires_at"]);
+    assert_eq!(answer["expired"], true, "{answer}");
+    let audit = latest_audit_for_target(&h.pool, id).await.expect("audit");
+    assert_eq!(audit.0, "update");
+
+    let past = chrono::Utc::now() - chrono::Duration::hours(1);
+    let (status, answer) = send(&json!({ "expires_at": past })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    h.cleanup().await;
+}
+
+/// "It worked yesterday" for a group whose YAML grant ran out: `explain` lists
+/// it, for a user of the group and for the group itself, and still denies.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn explain_lists_a_yaml_grant_that_has_expired() {
+    let yaml = GRANTS_YAML.replace(
+        "permissions: []",
+        "permissions:
+  - group: ended
+    grants:
+      - { server: prod, database: app, action: query_read, expires_at: 2020-01-31T18:00:00Z }
+      - { server: prod, database: app, action: history_read, expires_at: 2020-01-31T18:00:00Z }
+  - group: other
+    grants:
+      - { server: prod, database: app, action: query_read, expires_at: 2020-01-31T18:00:00Z }",
+    );
+    let (mut h, auth_cfg, sessions) = spawn_gateway_with(&yaml).await;
+    let jwt = admin_jwt(&sessions, &auth_cfg, &mut h).await;
+    for who in [
+        json!({ "group": "ended" }),
+        json!({ "user": "alice", "groups": ["ended"] }),
+    ] {
+        let mut question = who;
+        question["server"] = json!("prod");
+        question["database"] = json!("app");
+        question["action"] = json!("query_read");
+        let request = client()
+            .post(format!("{}/admin/v1/explain", h.base_url))
+            .bearer_auth(&jwt)
+            .json(&question);
+        let answer: Value = request.send().await.unwrap().json().await.unwrap();
+        assert_eq!(answer["decision"], "deny", "{answer}");
+        assert_eq!(answer["matched"], json!([]), "{answer}");
+        let expired = answer["expired"].as_array().expect("expired");
+        let [grant] = expired.as_slice() else {
+            panic!("the one grant for this action and group: {answer}");
+        };
+        assert_eq!(grant["source"], "yaml", "{answer}");
+        assert_eq!(grant["subject"], json!({ "group": "ended" }));
+        assert_eq!(grant["action"], "query_read");
+        assert_eq!(grant["expired"], true);
+    }
+    h.cleanup().await;
+}
+
+/// Constraints other tooling wrote and the gateway cannot read: a PATCH has
+/// nothing to merge into, which the caller can mend and is told how.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_with_unreadable_constraints_is_deleted_not_patched() {
+    let (mut h, auth_cfg, sessions) = spawn_gateway().await;
+    let jwt = admin_jwt(&sessions, &auth_cfg, &mut h).await;
+    let id = seed_grant(&mut h).await;
+    sqlx::query(
+        "UPDATE permissions_grants SET constraints = '{\"row_limit\": \"ten\"}' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&h.pool)
+    .await
+    .expect("break the constraints");
+    let grant = format!("{}/admin/v1/grants/{id}", h.base_url);
+
+    let body = json!({ "constraints": { "row_limit": 5 } });
+    let request = client().patch(&grant).bearer_auth(&jwt).json(&body);
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let answer: Value = response.json().await.unwrap();
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    let message = answer["error"]["message"].as_str().expect("message");
+    assert!(message.contains("delete the grant and create it again"));
+    assert!(!message.contains("ten"), "{message}");
+    assert!(latest_audit_for_target(&h.pool, id).await.is_none());
+
+    let request = client().delete(&grant).bearer_auth(&jwt);
+    let deleted = request.send().await.unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let audit = latest_audit_for_target(&h.pool, id).await.expect("audit");
+    assert_eq!(audit.0, "delete");
+    h.cleanup().await;
+}
+
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn unknown_action_is_rejected() {
@@ -455,15 +598,48 @@ async fn patch_attempting_to_change_target_is_rejected() {
     let grant_id: Uuid = create["id"].as_str().unwrap().parse().unwrap();
     h.track_grant(grant_id);
 
-    // Target fields aren't in UpdateGrantRequest — deny_unknown_fields → 400.
-    let resp = client()
-        .patch(format!("{}/admin/v1/grants/{}", h.base_url, grant_id))
-        .bearer_auth(&jwt)
-        .json(&json!({ "database_id": Uuid::new_v4() }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // Refused beside a change that is allowed, which is then not made either:
+    // `200` would read as the grant having moved.
+    let grant = format!("{}/admin/v1/grants/{}", h.base_url, grant_id);
+    let send = async |body: Value| {
+        let request = client().patch(&grant).bearer_auth(&jwt).json(&body);
+        let response = request.send().await.unwrap();
+        (response.status(), response.json::<Value>().await.unwrap())
+    };
+    for moved in [
+        json!({ "database_id": Uuid::new_v4() }),
+        json!({ "user_id": Uuid::new_v4() }),
+        json!({ "server": "prod" }),
+        json!({ "db_name_wildcard": true }),
+        // Another grant of this user on this database.
+        json!({ "id": Uuid::new_v4() }),
+        json!({ "id": null }),
+        json!({ "database_id": null }),
+        json!({ "user_id": null }),
+        json!({ "db_name_wildcard": null }),
+    ] {
+        let mut body = moved;
+        body["action"] = json!("schema_read");
+        let (status, answer) = send(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    }
+    let audit = latest_audit_for_target(&h.pool, grant_id).await.unwrap();
+    assert_eq!(audit.0, "create", "a refused PATCH writes no audit row");
+
+    // What GET answers, edited and sent back whole.
+    let request = client().get(&grant).bearer_auth(&jwt);
+    let mut body: Value = request.send().await.unwrap().json().await.unwrap();
+    assert_eq!(body["action"], "query_read");
+    body["server"] = json!(null); // As it is: a wildcard has one.
+    body["constraints"]["row_limit"] = json!(7);
+    let (status, answer) = send(body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["constraints"]["row_limit"], 7);
+    assert_eq!(answer["database_id"], body["database_id"]);
+    body["row_limit"] = json!(7);
+    let (status, answer) = send(body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "still closed: {answer}");
 
     h.cleanup().await;
 }

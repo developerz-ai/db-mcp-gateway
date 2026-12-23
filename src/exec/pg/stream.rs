@@ -1,12 +1,14 @@
 //! Row collection for one statement: stream it, weigh each row before and
 //! after decoding, and stop collecting when the result budget runs out.
 
-use futures::StreamExt;
+use std::time::Duration;
+
+use futures::{Stream, StreamExt};
 use serde_json::Value;
 use sqlx::encode::IsNull;
 use sqlx::error::BoxDynError;
 use sqlx::postgres::types::Oid;
-use sqlx::postgres::{PgArgumentBuffer, PgArguments, PgRow, PgTypeInfo};
+use sqlx::postgres::{PgArgumentBuffer, PgArguments, PgQueryResult, PgRow, PgTypeInfo};
 use sqlx::query::Query;
 use sqlx::{
     Column, Either, Encode, Executor, Postgres, Row, SqlSafeStr, Transaction, Type, TypeInfo,
@@ -28,6 +30,16 @@ const LARGE_ROW_BYTES: usize = 1024 * 1024;
 /// How many large rows one adapter decodes at a time.
 pub(super) const LARGE_ROW_DECODES: usize = 2;
 
+/// How long a read past its cap is read on for, and how much of it, before it
+/// is cancelled. Its rows are already on their way, so what is left of a read
+/// that is all but done arrives sooner than a cancel would get anywhere; one
+/// that is not has then cost this much more.
+const FINISH_WITHIN: Duration = Duration::from_millis(20);
+const FINISH_BYTES: usize = 256 * 1024;
+
+/// What a row weighs on the wire besides its cells, about.
+const ROW_OVERHEAD: usize = 32;
+
 /// Rows collected so far plus what the stream said about the statement.
 pub(super) struct Collected {
     pub(super) columns: Vec<String>,
@@ -35,6 +47,9 @@ pub(super) struct Collected {
     pub(super) column_types: Vec<String>,
     pub(super) rows: Vec<Vec<Value>>,
     pub(super) truncated: bool,
+    /// The statement ran to its end: there is nothing left to cancel. Only a
+    /// truncated read can be cut off before it.
+    pub(super) finished: bool,
     pub(super) rows_affected: u64,
 }
 
@@ -57,6 +72,7 @@ pub(super) async fn stream_rows(
         column_types: Vec::new(),
         rows: Vec::new(),
         truncated: false,
+        finished: true,
         rows_affected: 0,
     };
     let mut decoders_for_rows = Vec::new();
@@ -92,9 +108,11 @@ pub(super) async fn stream_rows(
         }
         // Cheapest check first, and nothing is decoded that cannot be kept:
         // not the row past the row cap, not a row whose wire form alone is
-        // past the byte cap. Only then is the decoded row weighed.
+        // past the byte cap or finds no memory. Only then is the decoded row
+        // weighed.
         let wire_len = wire_len(&row);
-        let admitted = budget.has_row_left() && budget.fits_wire(wire_len) && {
+        let roomy = budget.has_row_left() && budget.fits_wire(wire_len);
+        let admitted = roomy && budget.reserve(wire_len) && {
             let _gate = if wire_len >= LARGE_ROW_BYTES {
                 // The gate is never closed; were it, refuse rather than
                 // decode ungated.
@@ -109,22 +127,48 @@ pub(super) async fn stream_rows(
             };
             // A JSON cell is weighed while it is parsed; every other type is
             // bounded by its wire size and weighed once decoded.
-            match decode_row(&row, &decoders_for_rows, RowWeight::new(&budget)) {
-                Ok(decoded) if budget.admit(&decoded) => {
-                    collected.rows.push(decoded);
-                    true
-                }
-                _ => false,
-            }
+            let decoded = decode_row(&row, &decoders_for_rows, RowWeight::new(&budget));
+            decoded.is_ok_and(|decoded| budget.push(decoded))
         };
+        // Before anything is waited for: a row can be 32 MiB.
+        drop(row);
         if !admitted {
+            budget.stop();
             collected.truncated = true;
             if query.access == Access::ReadOnly {
+                collected.finished = finishes(&mut stream).await;
                 break;
             }
         }
     }
+    collected.rows = budget.into_rows();
     Ok(collected)
+}
+
+/// Read `rest` on, keeping none of it, to see whether the statement ends
+/// within [`FINISH_WITHIN`] and [`FINISH_BYTES`]. One that ends in an error
+/// did not finish: its transaction has to be rolled back.
+async fn finishes(
+    rest: &mut (impl Stream<Item = Result<Either<PgQueryResult, PgRow>, sqlx::Error>> + Unpin),
+) -> bool {
+    let to_the_end = async {
+        let mut left = FINISH_BYTES;
+        while let Some(item) = rest.next().await {
+            let taken = match item {
+                Ok(Either::Left(_)) => 0,
+                Ok(Either::Right(row)) => ROW_OVERHEAD + wire_len(&row),
+                Err(_) => return false,
+            };
+            let Some(after) = left.checked_sub(taken) else {
+                return false;
+            };
+            left = after;
+        }
+        true
+    };
+    tokio::time::timeout(FINISH_WITHIN, to_the_end)
+        .await
+        .unwrap_or(false)
 }
 
 /// `sql` with `binds`, then `params`, bound to its `$n` in that order.

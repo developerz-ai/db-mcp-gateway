@@ -2,6 +2,8 @@
 //! a driver wrote: an API status message can quote the object it refused, and
 //! that object may be a Secret.
 
+use crate::exec::answer_memory::Full;
+
 /// Every variant names the gateway's own reading of the failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ClusterError {
@@ -44,6 +46,12 @@ pub enum ClusterError {
     TooLarge,
     #[error("the cluster API answered something the gateway cannot read")]
     Malformed,
+    /// No memory for what a read brings ([`AnswerMemory`]). Never of a change:
+    /// its reply is read whatever there is.
+    ///
+    /// [`AnswerMemory`]: crate::exec::answer_memory::AnswerMemory
+    #[error("the gateway has no memory for the cluster's answer")]
+    NoMemory(Full),
 }
 
 impl ClusterError {
@@ -64,7 +72,11 @@ impl ClusterError {
     /// A transport failure. The `reqwest` error itself is dropped: it can
     /// quote the URL.
     pub(super) fn from_transport(err: &reqwest::Error) -> Self {
-        if err.is_connect() {
+        if err.is_builder() {
+            // Never sent. Of what goes into a request only the token's file
+            // is not checked before: a line break in it makes no header.
+            Self::Config("token_file")
+        } else if err.is_connect() {
             Self::Unreachable
         } else if err.is_timeout() {
             Self::Timeout
@@ -104,5 +116,15 @@ mod tests {
         }
         assert!(!ClusterError::Unreachable.may_have_applied());
         assert!(ClusterError::Interrupted.may_have_applied());
+    }
+
+    /// A change that never left must not answer "it may have been made".
+    #[tokio::test]
+    async fn a_token_that_makes_no_header_is_a_request_never_sent() {
+        let request = reqwest::Client::new().post("http://127.0.0.1:9/");
+        let err = request.bearer_auth("two\nlines").send().await.unwrap_err();
+        let err = ClusterError::from_transport(&err);
+        assert_eq!(err, ClusterError::Config("token_file"));
+        assert!(!err.may_have_applied());
     }
 }

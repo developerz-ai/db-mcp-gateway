@@ -66,8 +66,8 @@ pub enum GrantsCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum SessionsCommand {
-    /// `POST /admin/v1/users/{id}/revoke-sessions` — every session and refresh
-    /// chain of one user.
+    /// `POST /admin/v1/users/{id}/revoke-sessions` — every session, refresh
+    /// chain and login in progress of one user.
     Revoke {
         #[command(flatten)]
         target: Target,

@@ -1,7 +1,7 @@
 //! `mint-service-token`: the token it prints satisfies the boot validator,
 //! and the YAML stanza carries a reference, never the value.
 
-use db_mcp_gateway::auth::ServiceTokenStore;
+use db_mcp_gateway::config::Ready;
 
 use crate::cli_check::gateway;
 use crate::common::gateway::config_file;
@@ -22,8 +22,7 @@ fn minted_token_passes_the_boot_validator() {
         "service_accounts:\n  - {{ name: ci-bot, group: svc-ci-bot, token: \"{token}\" }}\n\
          permissions:\n  - {{ group: svc-ci-bot, grants: [] }}\n"
     );
-    let config = config_file(&yaml);
-    ServiceTokenStore::from_config(&config.service_accounts).expect("boot accepts the token");
+    Ready::of(config_file(&yaml)).expect("boot accepts the token");
     let stanza = &out[out.find("service_accounts:").unwrap()..];
     assert!(
         stanza.contains("token: ${ENV:SERVICE_TOKEN_CI_BOT}"),

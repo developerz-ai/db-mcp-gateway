@@ -4,30 +4,21 @@
 use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
 use crate::exec::k8s::ClusterError;
 use crate::tools::audit_dispatch::{
-    OutcomeCode, Reply, WriteEffect, WriteState, elapsed_ms_since, error_outcome,
+    OutcomeCode, Reply, WriteEffect, WriteState, elapsed_ms_since, error_outcome, no_memory,
 };
 
 use super::call::{Call, Refused};
 
-const HINT_NOT_FOUND: &str = "check the name with k8s_get on the same namespace";
+/// Names no tool: not every caller may use k8s_get, and it lists no Secret.
+const HINT_NOT_FOUND: &str = "check the name; nothing by it exists there";
 const HINT_CONFLICT: &str = "read the object again, then decide whether the change is still wanted";
 const HINT_DENIED: &str = "the gateway's service account lacks this RBAC verb; tell the operator";
-const HINT_TIMEOUT: &str = "narrow the request: one object, a selector, a shorter range";
-const HINT_OPERATOR: &str = "a gateway or cluster fault: report the request_id to the operator";
-const HINT_TRANSIENT: &str = "transient: call again after a short backoff";
+const HINT_TIMEOUT: &str =
+    "the cluster is slow to answer: ask for less of it, where the call can, or try later";
+pub(super) const HINT_OPERATOR: &str =
+    "a gateway or cluster fault: report the request_id to the operator";
+pub(super) const HINT_TRANSIENT: &str = "transient: call again after a short backoff";
 const HINT_UNSAFE: &str = "the gateway never does this; make the change through its own review";
-const HINT_NO_GRANT: &str =
-    "see `capabilities` in list_servers for the clusters, namespaces and tools you can use";
-
-/// The one answer for an unknown server, a server that is no cluster and a
-/// namespace the caller holds nothing on.
-pub(super) fn no_grant() -> Refused {
-    refused(
-        OutcomeCode::Forbidden,
-        "no grant for this action on this server and namespace",
-        HINT_NO_GRANT,
-    )
-}
 
 pub(super) fn refused(code: OutcomeCode, message: &str, hint: &'static str) -> Refused {
     let mut outcome = error_outcome(code, message);
@@ -55,6 +46,9 @@ impl Call<'_> {
                     OutcomeCode::Internal,
                     "server-side configuration error",
                 ));
+            }
+            ClusterError::NoMemory(full) => {
+                return Box::new(no_memory(full, Some(elapsed_ms_since(self.started))));
             }
             ClusterError::NotFound => (OutcomeCode::NotFound, HINT_NOT_FOUND),
             ClusterError::Conflict => (OutcomeCode::Conflict, HINT_CONFLICT),

@@ -1,8 +1,8 @@
 # Multi-DB targets: Postgres, YugabyteDB, MongoDB, Redis
 
-The gateway dispatches queries to Postgres, MongoDB or Redis targets, picked by `server.kind` in YAML. YugabyteDB (YSQL) speaks the Postgres wire protocol and is declared `kind: postgres`; Dragonfly, Valkey and KeyDB speak RESP and are declared `kind: redis`. Same MCP surface, same authz path, same audit row shape — the agent only has to know which payload shape to send. Spec at [`../initial-idea/12-dynamic-permissions.md`](../initial-idea/12-dynamic-permissions.md) §"`DbAdapter` trait".
+One gateway fronts Postgres, YugabyteDB, MongoDB and Redis-protocol databases; the `kind` of a server decides what a query looks like. YugabyteDB (YSQL) speaks the Postgres wire protocol and is declared `kind: postgres`; Dragonfly, Valkey and KeyDB speak RESP and are declared `kind: redis`. Tools, permissions and audit rows are the same for all; the agent only has to know which payload shape to send. A Kubernetes cluster is a `kind` too, but holds no database and has tools of its own ([spec 15](../initial-idea/15-clusters-and-minting.md)).
 
-Pair with [`first-query.md`](first-query.md) for the Postgres-only quickstart; this page is what *changes* when you add a second target kind.
+Pair with [`first-query.md`](first-query.md) for the Postgres-only walkthrough; this page is what *changes* when you add a second target kind.
 
 ## Status: what works today
 
@@ -78,7 +78,7 @@ Differences from stock Postgres:
 - **No large objects.** `lo_from_bytea` and the other `lo_*` functions don't work on YugabyteDB. The guard denies them on every target; one read-only test sub-case that needs them is skipped there.
 - **Cancellation behind a load balancer.** The cancel pool connects to the same `host` as the query pool, and YugabyteDB backend pids and `pg_stat_activity` are local to each tserver. If `host` is a load balancer spreading connections across tservers, a cancel (from `cancel_query` or a client disconnect) can land on a different node: the lookup matches nothing, the statement keeps running until its `statement_timeout_ms`, and the audit row still records `cancelled`. **Point `host` at a single tserver for a YugabyteDB target**, and rely on the statement timeout as the hard bound.
 
-**What CI proves.** The `yugabyte` CI job runs the Postgres query-path integration suite against YugabyteDB 2.25.2.0-b359 and gates image publishing: 92 tests pass, 2 are excluded (the `NOTIFY` pair above). Verified there: statement timeout → `timeout`; row cap, truncation and the byte budget; the read-only transaction rejecting writes (SQLSTATE `25006`); the write tier; `pg_cancel_backend` cancelling a running statement (outcome `cancelled`, the backend leaves `active`); and the connection reset keeping the connection through the advisory-lock fallback. Run it locally with `bin/test-yugabyte`; the default `bin/test` does not include YugabyteDB.
+**What CI proves.** The `yugabyte` CI job runs the Postgres query-path integration suite against YugabyteDB 2.25.2.0-b359 and gates image publishing. Only the `NOTIFY` pair above is excluded. Verified there: statement timeout → `timeout`; row cap, truncation and the byte budget; the read-only transaction rejecting writes (SQLSTATE `25006`); the write tier; `pg_cancel_backend` cancelling a running statement (outcome `cancelled`, the backend leaves `active`); and the connection reset keeping the connection through the advisory-lock fallback. Run it locally with `bin/test-yugabyte`; the default `bin/test` does not include YugabyteDB.
 
 ## Declaring a mongo target
 
@@ -122,7 +122,7 @@ Each command also has its own allowlist of top-level fields (shape and read opti
 
 ## Blocked mongo operators
 
-Even within an allowed command, five operators are rejected anywhere in the document tree (rejected at any depth — pipeline stage, projection, filter, `$facet` branch, `$lookup` sub-pipeline):
+Even within an allowed command, these are rejected at any depth (pipeline stage, projection, filter, `$facet` branch, `$lookup` sub-pipeline):
 
 | Operator | Why it's blocked |
 |---|---|
@@ -131,8 +131,15 @@ Even within an allowed command, five operators are rejected anywhere in the docu
 | `$function` | Server-side JS evaluation — arbitrary side effects |
 | `$accumulator` | Server-side JS inside `$group` — same risk class as `$function` |
 | `$where` | JS predicate evaluation — can have side effects; static analysis of arbitrary JS for purity is impossible, so the conservative choice is reject all |
+| `$_…` | Operators the server keeps for itself |
+| `$currentOp`, `$planCacheStats`, `$queryStats`, `$listSessions`, … | Answer with other sessions' operations, not documents; `$listCatalog` and its like, with other databases |
+| `$changeStream` | Never ends, and the gateway has no equivalent. Where documents are only added and `_id` grows, `find` with a `sort` and a `filter` on `_id` reads what is new; updates and deletes do not show that way |
 
-Pinned by the table-driven tests in `src/exec/mongo/rejector/tests.rs`. A blocked operator returns `forbidden_sql` with the operator name; the *values* in the command are not surfaced in the error message (so a `$where` clause that referenced PII doesn't leak it).
+A blocked operator returns `forbidden_sql` with the operator name; the *values* in the command are not in the error message (so a `$where` clause that referenced PII doesn't leak it).
+
+Also `forbidden_sql`: reading a `system.*` collection (`system.profile` holds other sessions' queries), whether the command names it or a `$lookup`, `$graphLookup` or `$unionWith` does, and a stage that names a collection in another database.
+
+When a read finds nothing, the gateway looks its collection up by name, for at most a second. If the collection is not there the read is an error, not an empty result: `undefined_object`, with the closest names in `near_misses`. (Mongo itself answers "no documents", which reads like "no data".) If that lookup fails or takes too long, you get Mongo's empty result as it is. If only listing the other names does, the error comes without `near_misses`.
 
 ## Mongo result shape
 
@@ -143,15 +150,24 @@ Mongo documents are schemaless; the gateway flattens them into the `(columns, ro
 | `find` / `aggregate` | `["document"]` | One row per result document; the cell is the document as JSON |
 | `count` | `["count"]` | One row, one cell: the integer count |
 | `distinct` | `["value"]` | One row per unique value |
+| `listCollections` / `listIndexes` | `["document"]` | One row per collection or index |
 
-Mongo-specific types render via the **relaxed extended JSON** form — matches what `mongosh` prints:
+Types JSON lacks render as extended JSON:
 
 | BSON | JSON |
 |---|---|
 | `ObjectId(…)` | `{"$oid":"507f…"}` |
-| `Date(…)` | `{"$date":"2026-06-18T12:00:00Z"}` |
+| `Date(…)` | `{"$date":{"$numberLong":"1781784000000"}}`, milliseconds since 1970 as text. For a readable one, `$project` it through `{"$dateToString":{"date":"$at"}}` |
 | `Decimal128(…)` | `{"$numberDecimal":"123.45"}` |
 | `Double` NaN, ±Infinity | `{"$numberDouble":"NaN"}`, `{"$numberDouble":"Infinity"}`, `{"$numberDouble":"-Infinity"}` — JSON has no number for them; never `null` |
+| `BinData(0, …)`, the generic kind | `[222,173]`, a plain array of its bytes. The one form a filter does not take: there an array is an array, so send `{"$binary":{"base64":"3q0=","subType":"00"}}` |
+| `BinData` of any other kind | `{"$binary":{"base64":"…","subType":"04"}}`, with the value's own subtype; `04` is a UUID |
+
+A filter takes the same forms but for that one, and for a date also ISO text. A plain string never matches a date or an id:
+
+```json
+{"find": "users", "filter": {"at": {"$gte": {"$date": "2026-01-01T00:00:00Z"}}, "owner": {"$oid": "507f1f77bcf86cd799439011"}}}
+```
 
 ## Declaring a redis target
 
@@ -205,13 +221,13 @@ Everything else is rejected at the gateway with `forbidden_sql`, before any netw
 
 A `sql` that is not a non-empty JSON array of strings (numbers are accepted and sent as their decimal string), or a `SCAN`-family call missing its cursor or an option's value or with a bad `COUNT`, is `invalid_arguments` (``"`sql`: <reason>"``) — refused at the argument edge, before any network call; the audit row records `invalid_arguments`. Error messages name the command or option, never your argument values.
 
-**`SCAN` is clamped.** `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` accept `MATCH` and `COUNT`; `TYPE` works on `SCAN` only; any other option (e.g. `HSCAN … NOVALUES`) is `forbidden_sql`. `COUNT 1000` is appended when absent, and a larger `COUNT` is lowered to 1,000:
+**`SCAN` is clamped.** `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` accept `MATCH` and `COUNT`; `TYPE` works on `SCAN` only; any other option (e.g. `HSCAN … NOVALUES`) is `forbidden_sql`. `COUNT 1000` is appended when absent, a larger `COUNT` is lowered to 1,000, and a page is fitted to your row limit:
 
 ```json
 ["SCAN", "0", "MATCH", "app:session:*", "TYPE", "hash", "COUNT", "500"]
 ```
 
-Pass the returned `next_cursor` back as the cursor; `"0"` means the scan is done.
+Pass the returned `next_cursor` back as the cursor, exactly as it came: it is usually the server's number, and `<number>-<hash>-<number>` where one step of the scan held more rows than your limit. `"0"` means the scan is done. An empty page with another cursor means about a second of searching matched nothing: go on.
 
 ## Redis result shape
 
@@ -227,15 +243,26 @@ Pass the returned `next_cursor` back as the cursor; `"0"` means the scan is done
 | `ZSCAN` | `["next_cursor","member","score"]` | one row per member |
 | `XRANGE` / `XREVRANGE` | `["id","fields"]` | one row per entry; `fields` is a JSON object |
 
-A `score` is the server's decimal text — `"2.5"`, not `2.5` — so no precision is lost. An empty `SCAN`-family page is one row with `next_cursor` set and the item columns `null`, so the cursor is never lost; when the row cap cuts a page, the keys past the cap are dropped (`truncated: true`) and the next cursor will not return them — lower `COUNT` or narrow `MATCH`. Elsewhere `null` is Redis' nil reply (missing key or field). A value that is not valid UTF-8 comes back as `{"base64": "…"}`; a non-UTF-8 stream field name becomes the key `base64:<encoded>`.
+A `score` is the server's decimal text — `"2.5"`, not `2.5` — so no precision is lost. An empty `SCAN`-family page is one row with `next_cursor` set and the item columns `null`, so the cursor is never lost. Following it to `"0"` finds everything that was there all along, whatever your limit; a row may come twice if the collection is resized meanwhile. Elsewhere `null` is Redis' nil reply (missing key or field). A value that is not valid UTF-8 comes back as `{"base64": "…"}`; a non-UTF-8 stream field name becomes the key `base64:<encoded>`.
 
 **Big replies are bounded before they are sent.** The gateway never asks Redis for more than `row_limit + 1` items (the extra one detects truncation) or 32 MiB:
 
-- `LRANGE`, `ZRANGE` (index, `BYSCORE`, `BYLEX`, `REV`), `ZREVRANGE*`, `ZRANGEBY*`, `XRANGE` / `XREVRANGE`, `LPOS`: the stop index, `LIMIT` or `COUNT` is clamped to the cap (or appended). `LPOS` `MAXLEN` is held to 100,000.
-- `HRANDFIELD`, `SRANDMEMBER`, `ZRANDMEMBER`: the count is clamped to the cap, sign kept; a non-integer count is `invalid_arguments`.
-- `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`: run as an internal `HSCAN` / `SSCAN` loop that stops at the cap or 32 MiB. Same output shape; `HGETALL` order is scan order. A custom ACL must allow `HSCAN` / `SSCAN` (both are in `+@read`).
-- `SUNION`, `SINTER`, `SDIFF`: refused `forbidden_sql` when `SCARD` says the result could exceed `row_limit` — read the sets with `SSCAN`, or count with `SINTERCARD`.
-- `GET`, `HGET`, `GETRANGE`, `SUBSTR`: a value over 32 MiB is never fetched — zero rows, `truncated: true`. `MGET`, `HMGET`: at most the cap's worth of keys, and only as many as fit 32 MiB.
+- `LRANGE`, `ZRANGE` (index, `BYSCORE`, `BYLEX`, `REV`), `ZREVRANGE*`, `ZRANGEBY*`, `XRANGE` / `XREVRANGE`, `LPOS`: the stop index, `LIMIT` or `COUNT` is clamped to the cap (or appended); past 100 elements, only as many as fit 32 MiB by the weight of the first 100. `LPOS` looks at 100,000 elements at most. When it finds fewer matches than you asked for and the list is longer, it is `forbidden_sql` and names the `LRANGE` that reads on; with a `MAXLEN` of your own (up to 100,000) you get what was found within it. Telling a longer list takes `LLEN`, so an ACL user with `+lpos` and not `+llen` gets that refusal whenever a match is missing: grant `+llen`, or set `MAXLEN`.
+- `HRANDFIELD`, `SRANDMEMBER`, `ZRANDMEMBER`: the count is clamped to the cap, sign kept. An index, `LIMIT` or count that is not a plain integer is `invalid_arguments`.
+- `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`: run as an internal `HSCAN` / `SSCAN` loop that stops at the cap or 32 MiB. Same output shape; `HGETALL` order is scan order. Redis authorizes each of them as the `HSCAN` or `SSCAN` it becomes: a custom ACL must allow those (both are in `+@read`), and one that should keep a hash or set from being read whole must deny those, not `HGETALL`. Every other command is authorized under its own name, and some need the command that tells their size as well (next table).
+- `SUNION`, `SINTER`, `SDIFF`: refused `forbidden_sql` when `SCARD` says the result could exceed `row_limit`, or `MEMORY USAGE` that the sets behind it (all, the smallest, the first) take more than 32 MiB — read the sets with `SSCAN`, or count with `SINTERCARD`.
+- `GET`, `HGET`, `GETRANGE`, `SUBSTR`: a value over 32 MiB is never fetched. The call is `forbidden_sql` and tells the size; read a long string in parts with `GETRANGE`. `MGET`, `HMGET`: at most the cap's worth of keys, and only as many as fit 32 MiB; when the first value alone does not, the call is refused the same way.
+
+These reads ask for a size first. `+@read` allows all of it; an ACL user whose commands are listed one by one needs the second column too, or the call is `permission_denied` and names a command you did not send:
+
+| You send | Also needed |
+|---|---|
+| `GET`, `GETRANGE`, `SUBSTR`, `MGET` | `STRLEN` |
+| `HGET`, `HMGET` | `HSTRLEN` |
+| `LRANGE` with an index from the end, other than `0 -1` | `LLEN` |
+| `ZRANGE`, `ZREVRANGE` by such an index | `ZCARD` |
+| `SUNION`, `SINTER`, `SDIFF` | `SCARD` and `MEMORY USAGE`; without the latter the call is `forbidden_sql` |
+| `LPOS` without a `MAXLEN` | `LLEN`, when it finds fewer matches than asked for |
 
 A key that grows between the size check and the read is caught by the timeout. A saturated pool (no connection within 5 s) or a refused TLS handshake is `unavailable`.
 
@@ -260,7 +287,7 @@ permissions:
 | Constraint | Postgres / YugabyteDB | MongoDB | Redis |
 |---|---|---|---|
 | `statement_timeout_ms` (clamped to 30 s) | `SET LOCAL statement_timeout` + Tokio deadline | `maxTimeMS` on the command (code 50 `MaxTimeMSExpired` → `timeout`) + Tokio deadline | Tokio deadline only, at exactly the effective timeout — Redis has no per-command server timeout. The connection of a command cut off is closed, never reused |
-| `row_limit` | Stop collecting at the limit, `truncated: true` | Server-side limit of `row_limit + 1` on `find` / `aggregate`, then stop collecting; `truncated: true` | Each command is bounded before it is sent (see below); `truncated: true` when the cap cut anything; `SCAN` `COUNT` ≤ 1,000 |
+| `row_limit` | Stop collecting at the limit, `truncated: true` | Server-side limit of `row_limit + 1` on `find` / `aggregate`, then stop collecting; `truncated: true` | Each command is bounded before it is sent ([above](#redis-result-shape)); `truncated: true` when the cap cut anything; `SCAN` `COUNT` ≤ 1,000 |
 | 32 MiB result budget | yes | yes | yes |
 
 The Tokio deadline is belt-and-suspenders on Postgres and Mongo — if the server ignores its own cap, the future still completes. On Redis it is the only bound, which is why the allowlist excludes everything that blocks or runs unbounded.
@@ -272,7 +299,7 @@ Agent disconnect → axum drops the dispatch future. What happens to the running
 | Target | On disconnect |
 |---|---|
 | Postgres / YugabyteDB | `pg_cancel_backend` on the backend running the statement. YugabyteDB: only reliable when `host` is a single tserver — see [YugabyteDB](#yugabytedb) |
-| MongoDB | Best-effort `currentOp` + `killOp`, only when the role holds the `inprog` + `killop` privileges — see [config-reference §Mongo](../deployment/config-reference.md#mongo). Otherwise the operation runs until it finishes or hits `maxTimeMS` |
+| MongoDB | The connection is closed, and `currentOp` + `killOp` stop the operation. The read-only role is enough on a standalone or replica set; through a `mongos` it needs `inprog` + `killop` ([config-reference §Mongo](../deployment/config-reference.md#mongo)). `maxTimeMS` ends it in any case |
 | Redis | No cancel exists in the protocol. The connection is closed; the server finishes the command, which the allowlist keeps short |
 
 On every target the audit row still lands: the drop-guard in `audit_dispatch` spawns a detached task that writes `outcome = "cancelled"` with `error_message = "client disconnected before completion"` even though the parent future died. Pinned by `tests/it_db/audit_dispatch_cancellation_real_db.rs` (and `mongo_cancel_killop_real_db.rs` for Mongo).
@@ -315,7 +342,7 @@ on the affected database. Boot rejects `auth_database: ""` or whitespace — set
 
 ### My write command is rejected even though my role can write
 
-The Mongo and Redis rejectors run **before** any wire call, so a role or ACL user with write privileges still can't issue `insert` / `update` / `SET` / `DEL` through the gateway, and a `query_write` grant does not change that. This is intentional: gateway-side enforcement on top of the least-privilege role is the spec 12 defense-in-depth posture. Writes on these targets are out of scope ([spec 10](../initial-idea/10-non-goals.md)).
+The Mongo and Redis rejectors run **before** any wire call, so a role or ACL user with write privileges still can't issue `insert` / `update` / `SET` / `DEL` through the gateway, and a `query_write` grant does not change that. This is intentional: the gateway enforces read-only on top of the least-privilege role, not instead of it. Writes on these targets are out of scope ([spec 10](../initial-idea/10-non-goals.md)).
 
 ### `$where` with no side effects is still blocked
 

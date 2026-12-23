@@ -36,8 +36,7 @@ fn is_well_formed_token(token: &str) -> bool {
 
 use super::pkce::ct_eq;
 use super::session::{Identity, IdentityKind, SERVICE_SUBJECT_PREFIX, SessionId};
-use crate::config::ServiceAccount;
-use crate::config::secret::SecretError;
+use crate::config::{Password, SecretError, ServiceAccount};
 
 /// Required token prefix. Self-identifying tokens are scannable (leak
 /// detection can key on the prefix) and make a mis-pasted credential —
@@ -86,8 +85,9 @@ impl std::fmt::Debug for ResolvedServiceToken {
 }
 
 /// What can go wrong turning `service_accounts:` config into a store. Every
-/// variant names the account and the rule violated; none carries a byte of
-/// token material (same discipline as `config::secret::SecretError`).
+/// variant has the account's [`ServiceAccount::label`] and the rule violated;
+/// none carries a byte of token material (same discipline as
+/// `config::secret::SecretError`), also not of a token pasted under `name:`.
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceTokenError {
     #[error("service account `{0}`: token reference does not resolve")]
@@ -96,7 +96,7 @@ pub enum ServiceTokenError {
     #[error(
         "service account `{0}`: token must be `{TOKEN_PREFIX}` followed by exactly \
          {TOKEN_BODY_CHARS} lowercase hexadecimal characters — generate one with \
-         `bin/mint-service-token {0}`"
+         `bin/mint-service-token <name>`"
     )]
     WeakToken(String),
 
@@ -119,15 +119,18 @@ pub struct ServiceTokenStore {
 }
 
 impl ServiceTokenStore {
-    /// Resolve + validate every configured account. Runs at boot (via `main`)
-    /// after `ConfigFile::load`; any failure aborts startup — a gateway that
-    /// can't honour its configured auth surface must not serve.
-    pub fn from_config(accounts: &[ServiceAccount]) -> Result<Self, ServiceTokenError> {
+    /// Resolve + validate every configured account, a step of
+    /// [`crate::config::Ready`]; any failure aborts startup — a gateway that
+    /// can't honour its configured auth surface must not serve. All of them
+    /// are returned, in file order.
+    pub(crate) fn from_config(accounts: &[ServiceAccount]) -> Result<Self, Vec<ServiceTokenError>> {
         let mut tokens: Vec<ResolvedServiceToken> = Vec::with_capacity(accounts.len());
+        let mut refused = Vec::new();
         // Digest → owning account, for the duplicate check: keyed by digest
         // so no map holds token material, and linear in the token count.
-        let mut seen: HashMap<[u8; 32], &str> = HashMap::new();
-        for account in accounts {
+        let mut seen: HashMap<[u8; 32], String> = HashMap::new();
+        for (index, account) in accounts.iter().enumerate() {
+            let label = account.label(index);
             let policy = ServicePolicy {
                 require_upstream: account.require_upstream,
                 max_concurrent_requests: account
@@ -137,17 +140,19 @@ impl ServiceTokenStore {
             // Every token of one account maps to the same name, group and
             // policy, so rotating under one name keeps the audit identity.
             for reference in &account.tokens {
-                let token = reference
-                    .resolve()
-                    .map_err(|source| ServiceTokenError::Resolve(account.name.clone(), source))?;
-                reject_unusable(&mut seen, &account.name, token.expose_secret())?;
-                tokens.push(ResolvedServiceToken {
-                    name: account.name.clone(),
-                    group: account.group.clone(),
-                    policy,
-                    token,
-                });
+                match usable_token(&mut seen, &label, reference) {
+                    Ok(token) => tokens.push(ResolvedServiceToken {
+                        name: account.name.clone(),
+                        group: account.group.clone(),
+                        policy,
+                        token,
+                    }),
+                    Err(error) => refused.push(error),
+                }
             }
+        }
+        if !refused.is_empty() {
+            return Err(refused);
         }
         Ok(Self {
             tokens: tokens.into(),
@@ -172,23 +177,27 @@ impl ServiceTokenStore {
     }
 }
 
-/// Refuse a malformed token, or one already resolved — for another account or
-/// this one — so `authenticate` never has to pick between two entries.
-fn reject_unusable<'a>(
-    seen: &mut HashMap<[u8; 32], &'a str>,
-    name: &'a str,
-    token: &str,
-) -> Result<(), ServiceTokenError> {
-    if !is_well_formed_token(token) {
-        return Err(ServiceTokenError::WeakToken(name.to_string()));
+/// The token behind `reference`. Refuses a malformed one, and one already
+/// resolved — for another account or this one — so `authenticate` never has to
+/// pick between two entries.
+fn usable_token(
+    seen: &mut HashMap<[u8; 32], String>,
+    label: &str,
+    reference: &Password,
+) -> Result<SecretString, ServiceTokenError> {
+    let token = reference
+        .resolve()
+        .map_err(|source| ServiceTokenError::Resolve(label.to_string(), source))?;
+    if !is_well_formed_token(token.expose_secret()) {
+        return Err(ServiceTokenError::WeakToken(label.to_string()));
     }
-    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    match seen.insert(digest, name) {
+    let digest: [u8; 32] = Sha256::digest(token.expose_secret().as_bytes()).into();
+    match seen.insert(digest, label.to_string()) {
         Some(existing) => Err(ServiceTokenError::DuplicateToken(
-            existing.to_string(),
-            name.to_string(),
+            existing,
+            label.to_string(),
         )),
-        None => Ok(()),
+        None => Ok(token),
     }
 }
 

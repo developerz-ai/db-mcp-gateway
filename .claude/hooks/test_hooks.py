@@ -50,6 +50,9 @@ REFUSED = [
     "git push --force-with-lease origin HEAD",
     "git -C ../other push -f origin",
     "timeout -k 5 60 git push -f origin main",
+    "echo a#b && git push -f origin main",
+    "echo '# x' && git push -f origin main",
+    "cargo test --lib # first\ngit push -f origin main",
 ]
 
 # What covers the whole tree, wherever it runs and whatever is in it.
@@ -149,6 +152,9 @@ ALLOWED = [
     "cargo test --test it_db --no-run",
     "cargo clippy --test it_db -- -D warnings",
     "cargo test --lib",
+    "cargo test --lib x::  # no --all-targets",
+    "git push --force-with-lease origin feat/x # not main",
+    "# git push -f origin main",
     "cargo test --lib --bins --test it_offline --all-features -- --skip it_db",
     "cargo test --all-targets --no-run",
     "cargo test --all-features \\\n  --lib sql_guard::",

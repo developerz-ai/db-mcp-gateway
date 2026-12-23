@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 
 use super::super::adapter::ExecError;
 use super::super::budget::ResultBudget;
+use super::bounded::Fetched;
 use super::value_json::{key_text, to_json};
 
 /// The tabular form of one command's reply.
@@ -72,9 +73,24 @@ pub(super) struct Shaped {
     pub truncated: bool,
 }
 
+/// The rows of what a bounded read produced, flagged when it left any out.
+pub(super) fn shape_fetched(
+    shape: Shape,
+    fetched: Fetched,
+    row_limit: u32,
+) -> Result<Shaped, ExecError> {
+    match fetched {
+        Fetched::Reply(reply) => shape_reply(shape, reply, row_limit),
+        Fetched::Partial(reply) => Ok(Shaped {
+            truncated: true,
+            ..shape_reply(shape, reply, row_limit)?
+        }),
+    }
+}
+
 /// Lay `reply` out as `shape`. A reply that does not fit the shape the
 /// command documents is a [`ExecError::Decode`], never padded with `null`.
-pub(super) fn shape_reply(shape: Shape, reply: Reply, row_limit: u32) -> Result<Shaped, ExecError> {
+fn shape_reply(shape: Shape, reply: Reply, row_limit: u32) -> Result<Shaped, ExecError> {
     match (shape, reply) {
         // RESP3 servers answer field/value replies as maps whatever the shape.
         (Shape::Value | Shape::FieldValue, Reply::Map(pairs)) => collect(
@@ -215,8 +231,9 @@ fn stream_entries(reply: Reply, row_limit: u32) -> Result<Shaped, ExecError> {
             return Err(ExecError::Decode);
         };
         let (id, fields) = two(entry)?;
-        let mut object = Map::new();
-        for (field, value) in into_pairs(fields)? {
+        let fields = into_pairs(fields)?;
+        let mut object = Map::with_capacity(fields.len());
+        for (field, value) in fields {
             object.insert(key_text(field)?, to_json(value)?);
         }
         Ok(vec![to_json(id)?, Value::Object(object)])
@@ -233,23 +250,16 @@ fn collect(
     row_limit: u32,
 ) -> Result<Shaped, ExecError> {
     let mut budget = ResultBudget::new(row_limit);
-    let mut admitted = Vec::new();
     let mut truncated = false;
     for row in rows {
-        if !budget.has_row_left() {
-            truncated = true;
+        truncated = !budget.has_row_left() || !budget.push(row?);
+        if truncated {
             break;
         }
-        let row = row?;
-        if !budget.admit(&row) {
-            truncated = true;
-            break;
-        }
-        admitted.push(row);
     }
     Ok(Shaped {
         columns: columns.iter().map(|c| (*c).to_string()).collect(),
-        rows: admitted,
+        rows: budget.into_rows(),
         truncated,
     })
 }

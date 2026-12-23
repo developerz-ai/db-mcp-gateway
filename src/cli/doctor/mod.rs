@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use clap::Args;
 use db_mcp_gateway::config::secret::{SecretSite, SiteSecretError};
-use db_mcp_gateway::config::{ConfigFile, Database, Password, Server, ServerKind, Tls};
+use db_mcp_gateway::config::{ConfigFile, Database, Password, Server, ServerKind, Tls, shown};
 use secrecy::ExposeSecret;
 use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
@@ -69,7 +69,8 @@ pub async fn run(args: DoctorArgs) -> Result<u8, CliError> {
         if server.kind != ServerKind::Postgres {
             println!(
                 "{}/{}: skipped — doctor checks postgres targets only",
-                server.name, db.name
+                shown(&server.name),
+                shown(&db.name)
             );
             continue;
         }
@@ -79,10 +80,11 @@ pub async fn run(args: DoctorArgs) -> Result<u8, CliError> {
         );
         for (tier, role, password) in tiers {
             println!(
-                "{}/{} {} role `{role}`:",
-                server.name,
-                db.name,
-                tier_name(tier)
+                "{}/{} {} role `{}`:",
+                shown(&server.name),
+                shown(&db.name),
+                tier_name(tier),
+                shown(role)
             );
             match inspect(server, db, role, password, tier, &args.schemas).await {
                 Ok(privileges) => {

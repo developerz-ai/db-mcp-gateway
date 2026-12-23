@@ -3,14 +3,15 @@
 
 use std::borrow::Cow;
 
+use crate::config::ConfigLoadError;
 use crate::config::secret::{Password, SecretSite, SiteSecretError};
 
-use super::{ConfigFile, ConfigLoadError};
+use super::ConfigFile;
 
 impl ConfigFile {
-    /// Boot's twin of [`Self::resolve_secrets`]: tries every reference and
+    /// The first step of [`crate::config::Ready`]: tries every reference and
     /// reports all failures, each naming its server/database/tier.
-    pub fn resolve_all_secrets(&self) -> Result<(), ConfigLoadError> {
+    pub(crate) fn resolve_all_secrets(&self) -> Result<(), ConfigLoadError> {
         let errors = self.secret_errors();
         if errors.is_empty() {
             Ok(())
@@ -56,14 +57,20 @@ impl ConfigFile {
             let token = server.kubernetes.as_ref()?.token_file.clone();
             Some((site, Cow::Owned(Password::File(token))))
         });
-        let tokens = self.service_accounts.iter().flat_map(|account| {
-            account.tokens.iter().enumerate().map(|(index, token)| {
-                let site = SecretSite::ServiceToken {
-                    account: account.name.clone(),
-                    index,
-                };
-                (site, Cow::Borrowed(token))
-            })
+        let accounts = self.service_accounts.iter().enumerate();
+        let tokens = accounts.flat_map(|(at, account)| {
+            let label = account.label(at);
+            account
+                .tokens
+                .iter()
+                .enumerate()
+                .map(move |(index, token)| {
+                    let site = SecretSite::ServiceToken {
+                        account: label.clone(),
+                        index,
+                    };
+                    (site, Cow::Borrowed(token))
+                })
         });
         databases.chain(clusters).chain(tokens)
     }

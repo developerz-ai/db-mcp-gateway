@@ -3,13 +3,14 @@
 
 use std::collections::BTreeSet;
 
-use db_mcp_gateway::config::{Action, ConfigFile, Password, ServerKind, Tls};
+use db_mcp_gateway::config::{Action, ConfigFile, Password, ServerKind, Tls, shown};
 
 use super::env_names::{GATEWAY_ENV_PREFIXES, KNOWN_ENV};
 
 pub fn collect(config: &ConfigFile, env: &[String]) -> Vec<String> {
     let mut warnings = tls_warnings(config);
     warnings.extend(inert_constraints(config));
+    warnings.extend(config.expired_grants(chrono::Utc::now()));
     warnings.extend(unknown_env(config, env));
     warnings
 }
@@ -25,12 +26,12 @@ pub fn tls_warnings(config: &ConfigFile) -> Vec<String> {
             (ServerKind::Postgres, Tls::Required) => Some(format!(
                 "server `{}`: target TLS is encrypted but the server certificate is NOT verified \
                  (set `tls: verify_full`)",
-                server.name
+                shown(&server.name)
             )),
             (_, Tls::Insecure) => Some(format!(
                 "server `{}`: target TLS is disabled; credentials and results cross the network \
                  in plaintext",
-                server.name
+                shown(&server.name)
             )),
             _ => None,
         })
@@ -42,34 +43,28 @@ pub fn tls_warnings(config: &ConfigFile) -> Vec<String> {
 /// own audit log, so neither bound reaches a target.
 fn inert_constraints(config: &ConfigFile) -> Vec<String> {
     let mut warnings = Vec::new();
-    for permission in &config.permissions {
-        for grant in &permission.grants {
-            let constraints = &grant.constraints;
-            let inert: &[(&str, bool)] = match grant.action {
-                Action::SchemaRead => &[("row_limit", constraints.row_limit.is_some())],
-                Action::HistoryRead => &[
-                    ("row_limit", constraints.row_limit.is_some()),
-                    (
-                        "statement_timeout_ms",
-                        constraints.statement_timeout_ms.is_some(),
-                    ),
-                ],
-                // A change returns no rows to cap.
-                Action::ClusterAct | Action::Mint => {
-                    &[("row_limit", constraints.row_limit.is_some())]
-                }
-                Action::QueryRead | Action::QueryWrite | Action::ClusterRead => &[],
-            };
-            for (field, _) in inert.iter().filter(|(_, set)| *set) {
-                warnings.push(format!(
-                    "permission {} grant on `{}`/`{}`: `{field}` has no effect on a \
-                     `{}` grant",
-                    permission.subject,
-                    grant.server,
-                    grant.database,
-                    grant.action.as_str()
-                ));
-            }
+    for (entry, subject, grant) in config.yaml_grants() {
+        let constraints = &grant.constraints;
+        let inert: &[(&str, bool)] = match grant.action {
+            Action::SchemaRead => &[("row_limit", constraints.row_limit.is_some())],
+            Action::HistoryRead => &[
+                ("row_limit", constraints.row_limit.is_some()),
+                (
+                    "statement_timeout_ms",
+                    constraints.statement_timeout_ms.is_some(),
+                ),
+            ],
+            // A change returns no rows to cap.
+            Action::ClusterAct | Action::Mint => &[("row_limit", constraints.row_limit.is_some())],
+            Action::QueryRead | Action::QueryWrite | Action::ClusterRead => &[],
+        };
+        for (field, _) in inert.iter().filter(|(_, set)| *set) {
+            warnings.push(format!(
+                "{entry}: permission {subject} grant on {}: `{field}` has no effect on a `{}` \
+                 grant",
+                grant.target(),
+                grant.action.as_str()
+            ));
         }
     }
     warnings

@@ -49,8 +49,10 @@ pub struct BatchRequest {
     pub changes: Vec<BatchChange>,
 }
 
+/// Closed as well: a delete with a precondition it does not know would be made
+/// without it.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BatchChange {
     Upsert(CreateGrantRequest),
     Delete { id: Uuid },

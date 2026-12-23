@@ -39,6 +39,8 @@ mod patch_proptests;
 #[cfg(test)]
 mod proptest_support;
 #[cfg(test)]
+mod reference_proptests;
+#[cfg(test)]
 mod resolver_proptests;
 #[cfg(test)]
 mod subject_proptests;
@@ -47,15 +49,15 @@ mod wildcard_proptests;
 
 pub use cache::PermissionsCache;
 pub use effective::{
-    GrantSource, MatchedGrant, can_see_server_effective, decide, evaluate_effective,
-    evaluate_effective_at, matching_grants,
+    GrantSource, MatchedGrant, can_see_server_at, can_see_server_effective, decide,
+    evaluate_effective, evaluate_effective_at, live_grants, matching_grants,
 };
 pub use loader::{LoadError, load_db_grants_for, to_config_grant};
 pub use patch::ConstraintsPatch;
 
 use crate::auth::{Identity, IdentityKind};
 use crate::config::schema::Subject;
-use crate::config::{Action, Constraints, Grant, Permission, Server, ServerKind};
+use crate::config::{Action, Constraints, Grant, GrantScope, Permission, Server, ServerKind};
 
 pub use crate::config::schema::CLUSTER_WIDE_TARGET;
 
@@ -77,11 +79,7 @@ pub enum Decision {
 /// reveal the server in `list_servers`, even though no real action against it
 /// could ever succeed.
 pub fn can_see_server(identity: &Identity, server: &Server, permissions: &[Permission]) -> bool {
-    permissions
-        .iter()
-        .filter(|perm| subject_matches(&perm.subject, identity))
-        .flat_map(|perm| perm.grants.iter())
-        .any(|grant| grant_can_see(grant, server))
+    can_see_server_effective(identity, server, permissions, &[])
 }
 
 /// Per-call authz check. The action passed is what the *tool* needs; matching
@@ -99,13 +97,16 @@ pub fn evaluate(
 
 /// Helper: check if a grant allows viewing a server (used by both
 /// can_see_server variants). Verifies server name matches and database
-/// exists on that server.
+/// exists on that server; whether the grant is the caller's and still live is
+/// [`live_grants`]' to say.
 ///
 /// A cluster is visible only through a grant that names it: a wildcard meant
 /// for databases reveals nothing about it.
 pub fn grant_can_see(grant: &Grant, server: &Server) -> bool {
-    if grant.action.is_named_only() || server.kind == ServerKind::Kubernetes {
-        return grant.action.is_named_only() && grant.server == server.name;
+    let is_cluster = server.kind == ServerKind::Kubernetes;
+    if grant.action.is_named_only() || is_cluster {
+        let scope = named_scope(grant, grant.action, &server.name);
+        return is_cluster && scope.is_some_and(GrantScope::reaches_something);
     }
     let server_match = grant.server == "*" || grant.server == server.name;
     if !server_match {
@@ -121,7 +122,8 @@ pub fn grant_can_see(grant: &Grant, server: &Server) -> bool {
 }
 
 /// Helper: check if a grant applies to an action on a server/database pair.
-/// Used by both evaluate variants.
+/// Used by both evaluate variants. Expiry is not judged here, but by
+/// [`live_grants`].
 ///
 /// For the cluster actions `database` is the namespace asked about, or
 /// [`CLUSTER_WIDE_TARGET`]; see [`named_grant_applies`].
@@ -135,17 +137,19 @@ pub fn grant_applies(grant: &Grant, action: Action, server: &str, database: &str
 }
 
 /// `cluster_read`, `cluster_act`, `mint`: the grant must name this very action
-/// and server, and its scope must reach the target. No `*` on either side of
-/// the comparison is a wildcard here: a grant on server `*` covers nothing,
-/// even should a config get past boot with one.
+/// and server, and its scope must reach the target.
 fn named_grant_applies(grant: &Grant, action: Action, server: &str, target: &str) -> bool {
-    let Some(scope) = &grant.scope else {
-        return false;
-    };
-    grant.action == action
-        && grant.server == server
-        && server != "*"
-        && scope.covers_namespace(target)
+    named_scope(grant, action, server).is_some_and(|scope| scope.covers_namespace(target))
+}
+
+/// How far `grant` reaches for `action` on `server`, when it is a grant of
+/// that named-only action there. No `*` on either side of the comparison is a
+/// wildcard here: a grant on server `*` covers nothing, even should a config
+/// get past boot with one.
+fn named_scope<'a>(grant: &'a Grant, action: Action, server: &str) -> Option<&'a GrantScope> {
+    let names_it =
+        action.is_named_only() && grant.action == action && grant.server == server && server != "*";
+    grant.scope.as_ref().filter(|_| names_it)
 }
 
 /// Does a `permissions:` block's subject cover `identity`? A group block

@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use super::{ConfigError, TlsConfig, bool_flag_from_env};
+use crate::exec::answer_memory::MIN_ANSWER_MEMORY_BYTES;
 
 const MAX_PERMISSIONS_CACHE_TTL_SECONDS: u64 = 300;
 
@@ -59,6 +60,22 @@ pub(super) fn parse_cap(name: &'static str, value: String) -> Result<usize, Conf
         Ok(0) | Err(_) => Err(ConfigError::ConcurrencyCap { name, value }),
         Ok(cap) => Ok(cap),
     }
+}
+
+/// `ANSWER_MEMORY_MIB`, in bytes. Refused below what one caller's largest
+/// answer needs: it could never be given, however often it is asked for.
+pub(super) fn parse_answer_memory(value: String) -> Result<usize, ConfigError> {
+    const MIB: usize = 1024 * 1024;
+    let bytes = value
+        .trim()
+        .parse()
+        .ok()
+        .and_then(|mib: usize| mib.checked_mul(MIB))
+        .filter(|bytes| *bytes >= MIN_ANSWER_MEMORY_BYTES);
+    bytes.ok_or(ConfigError::AnswerMemory {
+        value,
+        least: MIN_ANSWER_MEMORY_BYTES / MIB,
+    })
 }
 
 /// `STATE_DB_POOL_SIZE`: non-zero, and no larger than the request ceiling —

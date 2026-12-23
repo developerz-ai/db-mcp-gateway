@@ -20,7 +20,7 @@ use super::audit_dispatch::{
     AuditHeader, Outcome, ToolErrorMessages, outcome_from_exec_error, reject_arguments, run_audited,
 };
 use super::tabular::tabular_outcome;
-use super::target::{ensure_reason, forbidden, record_intent, resolve_target};
+use super::target::{ensure_reason, record_intent, refuse_target, resolve_target};
 
 const TOOL_NAME: &str = super::TABLE_STATS;
 const ERROR_MESSAGES: ToolErrorMessages = ToolErrorMessages {
@@ -87,7 +87,7 @@ async fn compute_outcome(
         &args.server,
         &args.database,
     ) else {
-        return forbidden();
+        return refuse_target(ctx, db_grants, TOOL_NAME, &args.server, &args.database);
     };
     if let Err(rejected) = ensure_reason(&target.constraints, args.reason.as_deref()) {
         return *rejected;

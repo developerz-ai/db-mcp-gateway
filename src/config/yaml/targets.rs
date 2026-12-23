@@ -4,30 +4,33 @@
 use std::collections::HashSet;
 
 use crate::config::schema::{Database, Server, ServerKind};
+use crate::config::shown::Name;
 use crate::exec::RedisDbIndex;
 
 use super::ConfigFileError;
 use super::cluster::{validate_kubernetes, validate_shared_backends};
-use super::limits::validate_server_values;
+use super::faults::{Faults, Place};
+use super::limits::{deprecate_unusable_ca, validate_database_values, validate_server_values};
 use super::roles::{reject_superuser_role, validate_role};
+use super::validate_profiles::validate_connect_name;
 use super::write_tier::validate_write_role;
 
-/// Returns the declared server names for the grant cross-checks; each
-/// server's failures land in `errors`.
-pub(super) fn validate_servers<'a>(
-    servers: &'a [Server],
-    errors: &mut Vec<ConfigFileError>,
-) -> HashSet<&'a str> {
+pub(super) fn validate_servers(servers: &[Server], faults: &mut Faults) {
     let mut server_names: HashSet<&str> = HashSet::new();
-    for server in servers {
+    for (index, server) in servers.iter().enumerate() {
         let duplicate = !server_names.insert(&server.name);
-        if let Err(err) = validate_server(server, duplicate) {
-            errors.push(err);
+        faults.keep(Place::Server(index), validate_server(server, duplicate));
+        deprecate_unusable_ca(server, Place::Server(index), faults);
+        let mut db_names: HashSet<&str> = HashSet::new();
+        for (at, db) in server.databases.iter().enumerate() {
+            let duplicate = !db_names.insert(&db.name);
+            faults.keep(
+                Place::Database(index, at),
+                validate_database(server, db, duplicate),
+            );
         }
-        validate_databases(server, errors);
     }
-    errors.extend(validate_shared_backends(servers));
-    server_names
+    validate_shared_backends(servers, faults);
 }
 
 fn validate_server(server: &Server, duplicate: bool) -> Result<(), ConfigFileError> {
@@ -35,8 +38,8 @@ fn validate_server(server: &Server, duplicate: bool) -> Result<(), ConfigFileErr
     reject_wildcard_name("server", &server.name)?;
     if duplicate {
         return Err(ConfigFileError::Invalid(format!(
-            "duplicate server name `{}`",
-            server.name
+            "duplicate server name {}",
+            Name(&server.name)
         )));
     }
     if server.kind == ServerKind::Kubernetes {
@@ -49,22 +52,13 @@ fn validate_server(server: &Server, duplicate: bool) -> Result<(), ConfigFileErr
     // is the shared source of truth with the registry's dispatch match.
     if !server.kind.has_adapter() {
         return Err(ConfigFileError::Invalid(format!(
-            "server `{}` has kind `{:?}`, which has no query adapter yet \
+            "server {} has kind `{:?}`, which has no query adapter yet \
              (supported kinds: postgres, mongo, redis)",
-            server.name, server.kind
+            Name(&server.name),
+            server.kind
         )));
     }
     Ok(())
-}
-
-fn validate_databases(server: &Server, errors: &mut Vec<ConfigFileError>) {
-    let mut db_names: HashSet<&str> = HashSet::new();
-    for db in &server.databases {
-        let duplicate = !db_names.insert(&db.name);
-        if let Err(err) = validate_database(server, db, duplicate) {
-            errors.push(err);
-        }
-    }
 }
 
 fn validate_database(
@@ -72,19 +66,22 @@ fn validate_database(
     db: &Database,
     duplicate: bool,
 ) -> Result<(), ConfigFileError> {
+    validate_database_values(server, db)?;
     reject_wildcard_name("database", &db.name)?;
     if duplicate {
         return Err(ConfigFileError::Invalid(format!(
-            "duplicate database `{}` in server `{}`",
-            db.name, server.name
+            "duplicate database {} in server {}",
+            Name(&db.name),
+            Name(&server.name)
         )));
     }
     // The value is not echoed: a password pasted into `role:` must not reach
     // the boot log.
     if validate_role(&db.role).is_err() {
         return Err(ConfigFileError::Invalid(format!(
-            "database `{}` in server `{}`: `role` must match ^[a-zA-Z_][a-zA-Z0-9_]*$",
-            db.name, server.name
+            "database {} in server {}: `role` must match ^[a-zA-Z_][a-zA-Z0-9_]*$",
+            Name(&db.name),
+            Name(&server.name)
         )));
     }
     reject_superuser_role(&db.role, server.kind, &db.name, &server.name)?;
@@ -100,12 +97,13 @@ fn validate_database(
         && auth_db.trim().is_empty()
     {
         return Err(ConfigFileError::Invalid(format!(
-            "database `{}` in server `{}` has empty `auth_database`; \
+            "database {} in server {} has empty `auth_database`; \
              omit the field to fall back to `name`, or set a non-blank value",
-            db.name, server.name
+            Name(&db.name),
+            Name(&server.name)
         )));
     }
-    Ok(())
+    validate_connect_name(server, db)
 }
 
 /// A Redis database is a logical index: `name` must be its canonical decimal
@@ -114,16 +112,18 @@ fn validate_database(
 fn validate_redis_database(db: &Database, server_name: &str) -> Result<(), ConfigFileError> {
     if RedisDbIndex::parse(&db.name).is_none() {
         return Err(ConfigFileError::Invalid(format!(
-            "database `{}` in redis server `{server_name}` must be a logical database \
+            "database {} in redis server {} must be a logical database \
              index written as a plain decimal number (e.g. `0`)",
-            db.name
+            Name(&db.name),
+            Name(server_name)
         )));
     }
     if db.auth_database.is_some() {
         return Err(ConfigFileError::Invalid(format!(
-            "database `{}` in redis server `{server_name}` sets `auth_database`, which \
+            "database {} in redis server {} sets `auth_database`, which \
              redis targets do not use; remove it",
-            db.name
+            Name(&db.name),
+            Name(server_name)
         )));
     }
     Ok(())

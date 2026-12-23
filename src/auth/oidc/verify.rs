@@ -5,7 +5,8 @@ use jsonwebtoken::Validation;
 
 use super::helpers::claim_is_true;
 use super::jwks::{self, JwksCache, Probe};
-use super::{OidcClient, VerifiedIdentity, discovery::get_json, groups};
+use super::refetch::Refetch;
+use super::{DEFAULT_IDP_TIMEOUT, OidcClient, VerifiedIdentity, discovery::get_json, groups};
 use crate::auth::errors::AuthError;
 use crate::auth::session::is_service_subject;
 
@@ -52,18 +53,7 @@ impl OidcClient {
             return Err(AuthError::IdToken);
         }
 
-        let sub = claims
-            .get("sub")
-            .and_then(|v| v.as_str())
-            .ok_or(AuthError::IdToken)?
-            .to_string();
-        if is_service_subject(&sub) {
-            // The subject itself stays out of the log: it is IdP-controlled.
-            tracing::warn!(
-                "ID token subject uses the reserved service-account prefix; login refused"
-            );
-            return Err(AuthError::IdToken);
-        }
+        let sub = subject(&claims)?;
         // Email is the audit/admin identity: persisted to `permissions_users`
         // and stamped on every audit row. Many IdPs let a user set an arbitrary
         // address that stays `email_verified: false`, so trusting an unverified
@@ -79,10 +69,9 @@ impl OidcClient {
         if !claim_is_true(claims.get("email_verified")) {
             return Err(AuthError::EmailUnverified);
         }
-        let groups_claim = self.config.groups_claim.as_str();
-        let groups = groups::from_claim(
-            groups_claim,
-            claims.get(groups_claim),
+        let groups = groups::read(
+            &claims,
+            &self.config.groups_claim,
             self.options.groups_prefix.as_ref(),
         );
 
@@ -96,12 +85,16 @@ impl OidcClient {
         if let Some(key) = self.probe_jwks(kid).await? {
             return Ok(key);
         }
-        let _refresh = self.jwks_refresh.lock().await;
+        // Before the turn at the JWKS, whose time limit is for that fetch alone.
+        let jwks_uri = self.discover().await?.jwks_uri;
+        let mut refetch = Refetch::queue(&self.jwks_refresh).await;
         if let Some(key) = self.probe_jwks(kid).await? {
             return Ok(key);
         }
-        let discovery = self.discover().await?;
-        let cache = JwksCache::new(get_json(&self.http, &discovery.jwks_uri).await?);
+        let jwks = refetch
+            .run(DEFAULT_IDP_TIMEOUT, get_json(&self.http, &jwks_uri))
+            .await?;
+        let cache = JwksCache::new(jwks);
         let key = cache.get(kid);
         *self.jwks.write().await = Some(cache);
         key.ok_or(AuthError::IdToken)
@@ -114,5 +107,65 @@ impl OidcClient {
             Probe::Fetch => Ok(None),
             Probe::Unknown => Err(AuthError::IdToken),
         }
+    }
+}
+
+/// The `sub` claim: the id sessions, revocation and the audit log know a user
+/// by. An empty one (an IdP mapping `sub` from an unset attribute) would make
+/// every user it is minted for one and the same.
+fn subject(claims: &serde_json::Value) -> Result<String, AuthError> {
+    let sub = claims
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .ok_or(AuthError::IdToken)?;
+    // The subject itself stays out of the log: it is IdP-controlled.
+    if sub.trim().is_empty() {
+        tracing::warn!("ID token subject is empty; login refused");
+        return Err(AuthError::IdToken);
+    }
+    if is_service_subject(sub) {
+        tracing::warn!("ID token subject uses the reserved service-account prefix; login refused");
+        return Err(AuthError::IdToken);
+    }
+    Ok(sub.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::auth::AuthConfig;
+
+    /// With the turn at the JWKS taken, a caller still asks for the discovery
+    /// document, and hears at once that nobody answers there.
+    #[tokio::test]
+    async fn the_discovery_document_takes_no_time_from_the_jwks_fetch() {
+        let client = OidcClient::new(AuthConfig {
+            issuer: "http://127.0.0.1:1".into(),
+            ..AuthConfig::default()
+        })
+        .expect("client");
+        let _ahead = Refetch::queue(&client.jwks_refresh).await;
+        let answer = tokio::time::timeout(DEFAULT_IDP_TIMEOUT, client.verify_key("kid")).await;
+        assert!(matches!(answer, Ok(Err(AuthError::Discovery))));
+    }
+
+    #[test]
+    fn a_subject_that_names_nobody_is_refused() {
+        for claims in [
+            json!({}),
+            json!({"sub": ""}),
+            json!({"sub": "  "}),
+            json!({"sub": 7}),
+            json!({"sub": "Service:ci"}),
+        ] {
+            assert!(
+                matches!(subject(&claims), Err(AuthError::IdToken)),
+                "{claims}"
+            );
+        }
+        let named = subject(&json!({"sub": "00u1a2b3"}));
+        assert!(matches!(named.as_deref(), Ok("00u1a2b3")));
     }
 }

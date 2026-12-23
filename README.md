@@ -27,9 +27,9 @@ nobody.
 
 **db-mcp-gateway holds the credential instead.** It is a self-hosted MCP server
 your team deploys once. Developers point their agent at one URL. The gateway
-authenticates users through your SSO or service accounts with service tokens, checks each query against
-permissions reviewed by pull request, and commits an append-only audit row
-before any result goes back.
+authenticates people through your SSO and unattended agents by service token,
+checks each query against permissions reviewed by pull request, and commits an
+append-only audit row before any result goes back.
 
 ## The denial is the product
 
@@ -37,17 +37,30 @@ before any result goes back.
   <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/denial-demo.gif" alt="Live gateway: service:demo-bot in the query_read group reads customers, then the same account's INSERT is rejected as forbidden_sql — both calls commit as audit_calls rows before the response returns." width="720">
 </p>
 
-## Install
+## Try it
 
-**v2.9.1 — stable, in production use.** Upgrading from 1.x: [`website/docs/deployment/upgrading-to-2.md`](website/docs/deployment/upgrading-to-2.md). One image, one YAML file, and one Postgres for the gateway's own state:
+Docker is all you need. This starts a gateway with a small demo shop database, on `127.0.0.1` only:
 
 ```bash
-docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.9.1
+git clone https://github.com/developerz-ai/db-mcp-gateway && cd db-mcp-gateway/examples/demo
+docker compose up -d --wait
+docker compose run --rm ready   # prints the `claude mcp add` line to paste
+```
+
+Then ask Claude for the 5 latest orders. The [quickstart](website/docs/deployment/quickstart.md#run-it-locally)
+shows the same with `curl`, the audit row it leaves, the browser login, and how to add a database of your own.
+
+## Install
+
+**v2.10.0 — stable.** Upgrading from 1.x: [`website/docs/deployment/upgrading-to-2.md`](website/docs/deployment/upgrading-to-2.md). One image, one YAML file, and one Postgres for the gateway's own state:
+
+```bash
+docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.10.0
 ```
 
 Public on GHCR, no auth needed to pull. Multi-arch (`linux/amd64`,
-`linux/arm64`), built reproducibly from a `v*` git tag. `:latest` tracks the
-newest release; pin the version in production. Compatibility policy in
+`linux/arm64`); a release is the image CI built and tested, signed with cosign.
+`:latest` tracks the newest release; pin the version in production. Compatibility policy in
 [`website/docs/deployment/releasing.md`](website/docs/deployment/releasing.md),
 deployment in [`website/docs/deployment/quickstart.md`](website/docs/deployment/quickstart.md).
 
@@ -94,11 +107,9 @@ not by a user. MySQL and MSSQL query adapters are on the roadmap. Writes
 read-only whatever the grant, and Redis key scoping is the ACL user's job
 ([multi-db](website/docs/usage/multi-db.md)).
 
-**Performance:** measured numbers are published in
-[website/docs/benchmarks.md](website/docs/benchmarks.md), with the raw run
-evidence committed under [`benchmarks/results/`](benchmarks/results/) — and
-the harness to [measure it yourself](website/docs/benchmarks.md) on your own
-hardware.
+**Performance:** measured numbers, and the harness to repeat them on your own
+hardware, are in [website/docs/benchmarks.md](website/docs/benchmarks.md), with
+the raw runs under [`benchmarks/results/`](benchmarks/results/).
 
 ---
 
@@ -109,7 +120,7 @@ hardware.
 - **Read-only by default, writes opt-in per grant** — per-database least-privilege roles; a `query_write` grant permits data writes (INSERT/UPDATE/DELETE), never schema changes. Statement timeouts and row caps enforced at the DB *and* gateway layer.
 - **Permissions in YAML** — group × server × database × action, with per-grant constraints (`require_reason`, `row_limit`, `statement_timeout_ms`). Table and schema scoping is the target-DB role's job, not a grant's. Reviewed by PR, with the full change history git already gives you.
 - **Synchronous audit log** — identity, SQL, reason when supplied, row count, duration, outcome. The write commits *before* the response is sent; if it fails, the request fails. Retained in the gateway's Postgres with a configurable TTL and an hourly pruner, with optional `stdout`/`syslog` stream sinks for feeding an existing log pipeline or SIEM. Archive to object storage and OTLP streaming are [roadmap Phase 4](website/docs/initial-idea/11-roadmap.md), not shipped.
-- **Boring deployment** — `docker pull`, one YAML file, and one Postgres for the gateway's own state. The databases your agents query are your existing ones; the [local quickstart](website/docs/deployment/quickstart.md#run-it-locally) stands up a throwaway target too, so you can try it end to end without pointing at anything real. No agent runtime, no query builder, no credential vault to operate.
+- **Boring deployment** — `docker pull`, one YAML file, and one Postgres for the gateway's own state. The databases your agents query are your existing ones. No agent runtime, no query builder, no credential vault to operate.
 
 [Complete feature documentation →](website/docs/features.md)
 
@@ -153,6 +164,7 @@ hardware.
 |---|---|
 | Trying to understand what this is | [`website/docs/initial-idea/01-overview.md`](website/docs/initial-idea/01-overview.md) |
 | A developer whose org already runs it | [`website/docs/usage/first-query.md`](website/docs/usage/first-query.md) (5-min walkthrough) → [`website/docs/usage/claude-code.md`](website/docs/usage/claude-code.md) (reference) |
+| Running agents with nobody at the keyboard | [`website/docs/usage/headless-agents.md`](website/docs/usage/headless-agents.md) (service tokens, and the rules to put in the agent's prompt) |
 | A platform/SRE deploying it | [`website/docs/deployment/quickstart.md`](website/docs/deployment/quickstart.md) → [IdP guides](website/docs/deployment/idp/okta.md), [target roles](website/docs/deployment/target-roles.md), [operations](website/docs/deployment/operations.md) |
 | Adding it to a non-Claude MCP client | [`website/docs/usage/other-agents.md`](website/docs/usage/other-agents.md) |
 | Cutting a release | [`website/docs/deployment/releasing.md`](website/docs/deployment/releasing.md) |
@@ -184,7 +196,7 @@ db-mcp-gateway is maintained by AI: by [developerz.ai](https://developerz.ai), t
 | What arrives | What happens |
 |---|---|
 | an issue | triaged; asked for a reproduction when one is missing; a real bug is fixed and released |
-| a pull request | reviewed (CodeRabbit and the developerz.ai reviewer), driven to green on `fmt`, `clippy`, `test` and `audit`, merged |
+| a pull request | reviewed by the developerz.ai reviewer, driven to green, merged |
 | a pull request on a security-review path (auth, authz, audit, exec, tools, state, secrets) | labelled `security review required`, merged only once the mandatory security pass has nothing open |
 | Dependabot | driven to green and merged; every bump waits 14 days after upstream publishes it (security updates excepted) |
 | an outside change to CI, release or publish automation | declined: members maintain the pipeline that publishes the image |

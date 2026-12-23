@@ -106,6 +106,12 @@ pub(crate) const CATALOGUE: &[Metric] = &[
         "Unix seconds of the last completed abandoned-call reaper sweep.",
     ),
     metric(
+        "audit_reaper_last_progress_timestamp",
+        Gauge,
+        &[],
+        "Unix seconds of the last committed batch of an abandoned-call reaper sweep, finished or not.",
+    ),
+    metric(
         "login_failures_total",
         Counter,
         &["code"],
@@ -121,7 +127,7 @@ pub(crate) const CATALOGUE: &[Metric] = &[
         "requests_shed_total",
         Counter,
         &["scope"],
-        "Requests refused by a concurrency cap.",
+        "Requests shed, by the limit they met: a concurrency cap, or the memory for answers.",
     ),
     metric(
         "handler_panics_total",
@@ -170,6 +176,18 @@ pub(crate) const CATALOGUE: &[Metric] = &[
         Gauge,
         &["pool"],
         "Open, idle state DB pool connections.",
+    ),
+    metric(
+        "state_db_pool_acquire_wait_seconds",
+        Histogram,
+        &["pool"],
+        "Wait for a state DB pool connection, probed every 15 s, timed-out waits included and refused ones not.",
+    ),
+    metric(
+        "state_db_pool_acquire_failures_total",
+        Counter,
+        &["pool"],
+        "Probes, every 15 s, that got no connection from a state DB pool: timed out, or refused at once.",
     ),
     metric("sessions_created_total", Counter, &[], "Sessions created."),
     metric("sessions_revoked_total", Counter, &[], "Sessions revoked."),

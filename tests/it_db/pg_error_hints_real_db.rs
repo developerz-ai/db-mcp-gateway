@@ -3,7 +3,7 @@
 //! names closest to a typo'd table or column — only names the read role can
 //! see, and nothing at all for an error raised over row data.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use db_mcp_gateway::exec::{
     Access, DbAdapter, DbRejection, ExecError, ExecQuery, ExplainQuery, GuardedSql,
@@ -16,6 +16,10 @@ use crate::common::audit::latest_audit;
 use crate::common::gateway::spawn_logged_in;
 use crate::common::idp::MockUser;
 use crate::common::pg_target::{READ_ROLE, adapter, config_yaml, owner_url, writable_adapter};
+
+/// How long a statement is repeated before a lookup that keeps offering
+/// nothing is a failure.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 async fn owner() -> PgPool {
     PgPoolOptions::new()
@@ -48,6 +52,27 @@ async fn rejected(adapter: &dyn DbAdapter, sql: &str) -> DbRejection {
     match adapter.execute(query(sql)).await {
         Err(ExecError::Rejected(rejection)) => rejection,
         other => panic!("{sql:?}: expected a rejection, got {other:?}"),
+    }
+}
+
+/// [`rejected`], repeated until the near-miss lookup has answered.
+///
+/// The lookup is best effort, inside a budget of a few hundred milliseconds:
+/// on a busy box it gives up and the refusal carries no names. That says
+/// nothing about which names it offers, so a test of those waits for a refusal
+/// that has some.
+async fn rejected_with_names(adapter: &dyn DbAdapter, sql: &str) -> DbRejection {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let rejection = rejected(adapter, sql).await;
+        if !rejection.near_misses().is_empty() {
+            return rejection;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{sql:?}: no names: {rejection:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -88,9 +113,9 @@ async fn a_typo_gets_its_position_hint_and_near_misses() {
     let a = adapter().await;
 
     let sql = format!("SELECT emial FROM {}", table.name);
-    let column = rejected(&a, &sql).await;
+    let column = rejected_with_names(&a, &sql).await;
     let sql = format!("SELECT id FROM {}", table.typo());
-    let relation = rejected(&a, &sql).await;
+    let relation = rejected_with_names(&a, &sql).await;
     let syntax = rejected(&a, "SELECT 1 FORM t").await;
     let name = table.name.clone();
     table.drop().await;
@@ -121,7 +146,7 @@ async fn the_parser_hint_is_passed_on() {
     let table = Table::create().await;
     let a = adapter().await;
     let sql = format!("SELECT t.emial FROM {} t", table.name);
-    let rejection = rejected(&a, &sql).await;
+    let rejection = rejected_with_names(&a, &sql).await;
     let missing = rejected(&a, "SELECT dbmcp_no_such_fn(1)").await;
     table.drop().await;
 
@@ -149,53 +174,58 @@ async fn an_explain_position_counts_from_the_callers_statement() {
     let table = Table::create().await;
     let a = adapter().await;
     let sql = format!("SELECT emial FROM {}", table.name);
-    let guarded = GuardedSql::parse(&sql, Access::ReadOnly).expect("guarded");
-    let result = a
-        .explain(ExplainQuery {
-            sql: guarded,
-            analyze: false,
-            statement_timeout_ms: None,
-            request_id: Uuid::new_v4(),
-        })
-        .await;
-    table.drop().await;
-    let Err(ExecError::Rejected(rejection)) = result else {
-        panic!("expected a rejection, got {result:?}");
+    let deadline = Instant::now() + PATIENCE;
+    let rejection = loop {
+        let guarded = GuardedSql::parse(&sql, Access::ReadOnly).expect("guarded");
+        let result = a
+            .explain(ExplainQuery {
+                sql: guarded,
+                analyze: false,
+                statement_timeout_ms: None,
+                request_id: Uuid::new_v4(),
+            })
+            .await;
+        let Err(ExecError::Rejected(rejection)) = result else {
+            panic!("expected a rejection, got {result:?}");
+        };
+        // As in `rejected_with_names`.
+        if !rejection.near_misses().is_empty() || Instant::now() >= deadline {
+            break rejection;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    table.drop().await;
     assert_eq!(rejection.position(), Some(8));
     assert!(rejection.near_misses().iter().any(|n| n == "email"));
 }
 
-/// A name the read role cannot see is never offered — even when it is the
-/// closest one there is.
+/// A name the read role cannot see is never offered, though it is as close as
+/// one that is.
 #[tokio::test]
-#[serial_test::serial(world)]
+#[serial_test::parallel(world)]
 async fn near_misses_are_only_names_the_read_role_can_see() {
     let a = writable_adapter().await;
     let owner = owner().await;
-    let hidden = format!("hid{}", &Uuid::new_v4().simple().to_string()[..8]);
-    exec(&owner, &format!("CREATE SCHEMA {hidden}")).await;
-    exec(
-        &owner,
-        &format!("CREATE TABLE {hidden}.ledger_rows (x int)"),
-    )
-    .await;
-    let rejection = rejected(&a, "SELECT * FROM ledger_rosw").await;
-    exec(&owner, &format!("DROP SCHEMA {hidden} CASCADE")).await;
+    let run = &Uuid::new_v4().simple().to_string()[..8];
+    let (schema, hidden) = (format!("hid{run}"), format!("ledger{run}x"));
+    let (visible, typed) = (format!("ledger{run}y"), format!("ledger{run}z"));
+    exec(&owner, &format!("CREATE SCHEMA {schema}")).await;
+    exec(&owner, &format!("CREATE TABLE {schema}.{hidden} (x int)")).await;
+    exec(&owner, &format!("CREATE TABLE public.{visible} (x int)")).await;
+    let rejection = rejected_with_names(&a, &format!("SELECT * FROM {typed}")).await;
+    exec(&owner, &format!("DROP SCHEMA {schema} CASCADE")).await;
+    exec(&owner, &format!("DROP TABLE public.{visible}")).await;
 
     assert_eq!(rejection.sqlstate(), "42P01");
-    assert!(
-        !rejection
-            .near_misses()
-            .iter()
-            .any(|n| n.contains("ledger_rows")),
-        "{rejection:?}"
-    );
+    let near = rejection.near_misses();
+    assert!(near.contains(&visible), "{rejection:?}");
+    assert!(!near.iter().any(|n| n.contains(&hidden)), "{rejection:?}");
 }
 
 /// Postgres suggests a column for a typo from the whole relation, column
 /// grants aside: the server's hint for an undefined column is never passed
-/// on, so a column the read role cannot see is never named.
+/// on, so a column the read role cannot see is never named, though it is as
+/// close as one that is.
 // Parallel: the grants touch only this test's own schema and table.
 #[tokio::test]
 #[serial_test::parallel(world)]
@@ -205,17 +235,21 @@ async fn an_undefined_column_hint_never_names_a_hidden_column() {
     let schema = format!("hcol{}", &Uuid::new_v4().simple().to_string()[..8]);
     for sql in [
         format!("CREATE SCHEMA {schema}"),
-        format!("CREATE TABLE {schema}.payroll (id int, salary_band text)"),
+        format!("CREATE TABLE {schema}.payroll (salary_bond int, salary_band text)"),
         format!("GRANT USAGE ON SCHEMA {schema} TO {READ_ROLE}"),
-        format!("GRANT SELECT (id) ON {schema}.payroll TO {READ_ROLE}"),
+        format!("GRANT SELECT (salary_bond) ON {schema}.payroll TO {READ_ROLE}"),
     ] {
         exec(&owner, &sql).await;
     }
     let sql = format!("SELECT t.salary_bnad FROM {schema}.payroll t");
-    let rejection = rejected(&a, &sql).await;
+    let rejection = rejected_with_names(&a, &sql).await;
     exec(&owner, &format!("DROP SCHEMA {schema} CASCADE")).await;
 
     assert_eq!(rejection.sqlstate(), "42703");
+    assert!(
+        rejection.near_misses().iter().any(|n| n == "salary_bond"),
+        "{rejection:?}"
+    );
     let told = format!("{:?}", (rejection.hint(), rejection.near_misses()));
     assert!(!told.contains("salary_band"), "{rejection:?}");
 }
@@ -281,27 +315,36 @@ async fn a_typo_over_http_is_audited_as_undefined_object() {
     )
     .await;
     let sql = format!("SELECT emial FROM {}", table.name);
-    let response: Value = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
+    let client = reqwest::Client::builder()
+        .timeout(PATIENCE)
         .build()
-        .expect("client")
-        .post(format!("{}/mcp", gateway.url))
-        .bearer_auth(&gateway.bearer)
-        .json(&json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": "run_query",
-                        "arguments": { "server": "target", "database": "app", "sql": sql } }
-        }))
-        .send()
-        .await
-        .expect("gateway answers")
-        .json()
-        .await
-        .expect("JSON-RPC body");
+        .expect("client");
+    let deadline = Instant::now() + PATIENCE;
+    let body = loop {
+        let response: Value = client
+            .post(format!("{}/mcp", gateway.url))
+            .bearer_auth(&gateway.bearer)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "run_query",
+                            "arguments": { "server": "target", "database": "app", "sql": sql } }
+            }))
+            .send()
+            .await
+            .expect("gateway answers")
+            .json()
+            .await
+            .expect("JSON-RPC body");
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str();
+        let body: Value = serde_json::from_str(text.expect("tool error text")).expect("JSON body");
+        // As in `rejected_with_names`.
+        if body.get("near_misses").is_some() || Instant::now() >= deadline {
+            break body;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     table.drop().await;
-    assert_eq!(response["result"]["isError"], true, "{response}");
-    let text = response["result"]["content"][0]["text"].as_str();
-    let body: Value = serde_json::from_str(text.expect("tool error text")).expect("JSON body");
     assert_eq!(body["position"], 8, "{body}");
     assert!(
         body["near_misses"]

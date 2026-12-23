@@ -12,17 +12,31 @@ Boot-time validation (issue #16):
   **errors** with a line:column pointer and the list of expected fields. A
   typo like `statemnt_timeout_ms` aborts startup rather than silently
   dropping the constraint, and `auth:` or a misspelled section name aborts
-  it too.
+  it too. The one exception, until 3.0: another key on a `kind: stdout` sink
+  is a `WARN`, and an error in `--check`.
 - Every `${ENV:…}` / `${FILE:…}` ref must resolve cleanly; an unset or empty
   env var, or a missing or empty file, aborts startup (issue #15).
 - Server and database names may not be `*` (reserved for the grant wildcard).
-- Every validation error is reported at once (one boot abort lists them all),
-  and every unresolved secret ref is named by its site
-  (`servers[prod].databases[app].write_password (write tier)`), never its value.
+- Errors are reported together, each with the `file:line:column` of the server,
+  database, grant, account or sink it is about: first every entry that cannot be
+  read by itself (a missing `ca_file`, an unknown profile, an account without a
+  token), then, once those are fixed, everything else in the file. Every unresolved
+  secret ref is named by its site
+  (`servers[prod].databases[app].write_password (write tier)`), its path or
+  variable and the cause, never its value; after those come a service token of the
+  wrong shape or used twice, and a syslog sink's `ca_file` that holds no CA.
+- A mistake that a released 2.x boots with is a `WARN` at boot and at each
+  reload, and an error only in `--check`, until 3.0 refuses it: other keys on a
+  `kind: stdout` sink, `session_max_age_secs: 0`, white space around
+  `admin.group`, a `tls_ca_file` that cannot be read as a file, holds no
+  usable certificate or is larger than 1 MiB, and a `password` that is almost a secret reference.
+  What each does until then: [spec 08](../initial-idea/08-config.md#refused-from-30).
+- An unknown key or value names the gateway's version. If the config is for a
+  newer gateway, roll out that image first, then the config.
 
 Check a config without booting — every error, warnings (unverified TLS,
-inert constraints, mistyped env vars) and the connection budget — with
-`db-mcp-gateway --config config.yml --check [--no-secrets]`; see the
+inert constraints, expired grants, mistyped env vars) and the connection budget — with
+`db-mcp-gateway --config config.yml --check [--no-secrets] [--json]`; see the
 [operator CLI](cli.md#--check--validate-a-config-without-booting). The
 shape of this page is also published as a JSON Schema,
 [`config.schema.json`](pathname:///config.schema.json), for editor
@@ -58,7 +72,7 @@ a test pins its keys to the parser's.
 | `host` | string | **yes** | — | DNS or IP of the target DB. |
 | `port` | u16 | no | `6379` for `redis`, `443` for `kubernetes`, else `5432` | Set it for Mongo (`27017`) and YugabyteDB YSQL (`5433`) — the default is the Postgres port. |
 | `tls` | `required` \| `verify_full` \| `insecure` | no | `required` | `required` encrypts; on Postgres it does **not** verify the certificate (boot warns), on Mongo and Redis it verifies chain + hostname. `verify_full` verifies chain + hostname. `insecure` is plaintext (boot warns). No client certificates (mTLS) on any target. |
-| `tls_ca_file` | path | no | system roots | CA bundle (PEM) for `verify_full`. Boot error when set without `verify_full` or when unreadable. |
+| `tls_ca_file` | path | no | system roots | CA bundle (PEM) for `verify_full`. Boot error when set without `verify_full` or when the file is missing; one that cannot be read or holds no usable certificate is a boot error from 3.0 and fails `--check` today ([list](../initial-idea/08-config.md#refused-from-30)). Rotated in place, a Redis target picks it up by itself: the call that meets a certificate the old file does not verify fails `unavailable`, the next one reads the file again. A MongoDB target reads it once, when its pool opens: after rotating it, restart the gateway. |
 | `pool` | [Pool](#pool) | no | built-in defaults | Applies to every database on the server; a database's own `pool` wins per field. |
 | `role` | string | no | none | Default read `role` for every database entry that names none. Same checks as a database's `role`, applied to each database it reaches. |
 | `password` | [secret ref](#secret-references) | no | none | Default `password` for those entries. Same forms and production-literal rule. A database that ends up with no `role` or no `password` (neither its own nor the server's) aborts boot, naming the database. |
@@ -92,7 +106,7 @@ servers:
 | `ca_file` | path | **yes** | | PEM bundle the API server's certificate must chain to; system roots are not used. Read once, when the config is loaded, and not again: a missing file, one that is not a regular file, one over 1 MiB, or one without a usable certificate is a boot error. A new CA takes a reload. |
 | `token_file` | path | **yes** | | The gateway's service-account token. Read again for every call, so a rotated token needs no reload. Missing or empty is a boot error. |
 | `loki_url` | URL | no | none | Behind `logs_query`; without it the tool answers `unsupported_backend`. http(s), no credentials, query or fragment. Never receives the cluster token. |
-| `loki_selector` | `{ label, value }` | when another server has the same `loki_url` | none | The stream label that is this cluster's in a shared Loki. Every `logs_query` of the server carries it, a caller's matcher may not name it, and free LogQL is refused. `label` is a label name other than `namespace`; `value` is not empty; needs `loki_url`. All servers with the same `loki_url` are checked as one group: each needs one, all on the same `label`, each with a `value` no other has, or boot fails. |
+| `loki_selector` | `{ label, value }` | when another server has the same `loki_url` | none | The stream label that is this cluster's in a shared Loki. Every `logs_query` of the server carries it, a caller's matcher on it may only repeat it, and free LogQL is refused. `label` is a label name other than `namespace`; `value` is not empty; needs `loki_url`. All servers with the same `loki_url` are checked as one group: each needs one, all on the same `label`, each with a `value` no other has, or boot fails. |
 | `prometheus_url` | URL | no | none | Behind `metrics_query`, same rules. |
 | `prometheus_selector` | `{ label, value }` | when another server has the same `prometheus_url` | none | As `loki_selector`, for `metrics_query` and free PromQL. `label` may not be `namespace` or `exported_namespace`. |
 | `job_run` | list of `{ namespace, cronjob }` | no | `[]` | The CronJobs `job_run` may start. |
@@ -163,17 +177,13 @@ The gateway never creates or grants either role — see
   `currentOp` and cancelled — `comment` on an arbitrary command requires
   MongoDB 4.4+. Older servers are unsupported; there is no compatibility
   fallback.
-- **Cancellation is best-effort, and off by default.** `killOp` is a
-  cluster-admin action, not part of a least-privilege read-only role. If the
-  gateway's mongo `role` lacks it, a disconnected agent's operation keeps
-  running until it finishes or hits `statement_timeout_ms` — bounded, same
-  as before this was added, just not actively killed. To opt in, grant the
-  role the built-in `clusterManager` role (or the narrower `inprog` +
-  `killop` privileges on the `cluster` resource) in addition to its
-  read-only grant on the target database. Even with the privilege, the
-  cancel is a best-effort lookup-then-kill (see the `cancel` module docs in
-  `src/exec/mongo/cancel.rs`) — `statement_timeout_ms` remains the
-  guaranteed bound either way.
+- **Cancellation needs no extra privilege** on a standalone or replica set:
+  there a user may see and kill its own operations, and the gateway only ever
+  looks for its own. Through a `mongos` the role also needs `inprog` +
+  `killop` on the `cluster` resource, best in a custom role: of the built-in
+  roles `clusterMonitor` holds only the first and `hostManager` only the
+  second, each beside much more. Either way it is a lookup and then a kill,
+  so `statement_timeout_ms` remains the guaranteed bound.
 
 ### Redis
 
@@ -221,11 +231,13 @@ servers:
   ahead of use). One connection per in-flight command, so a slow command
   never queues another caller behind it. A connection is reused only after
   a complete reply or a server error reply; a timeout, client disconnect or
-  I/O error closes it. A connection the server closed while idle fails that
-  one call with `unavailable` — no retry.
+  I/O error closes it. A connection the server closed while idle is
+  replaced once and the command, always a read, run again.
 - **Errors.** `WRONGPASS` / `NOAUTH` at connect → `unavailable`, and the
   adapter reconnects with a freshly resolved password on the next call
-  (rotation without restart); other connect failures → `unavailable`. The
+  (rotation without restart); a certificate that does not verify →
+  `unavailable`, and the next call reads `tls_ca_file` again; other connect
+  failures → `unavailable`. The
   server's connect-time message is never passed through. `NOPERM` on a
   command → `permission_denied`.
 
@@ -249,7 +261,7 @@ database index is not `0` (see the security note below the table).
 | `%R~app:*` | **Read-only** access to keys matching `app:*`. `%R~` (Redis 7+) grants read permission only, so even a command that slipped past the gateway's allowlist could not write those keys. Repeat for more patterns; use `%R~*` for the whole keyspace. |
 | `resetchannels` | No Pub/Sub channels — the gateway never subscribes. |
 | `-@all` | Starts from no commands at all. |
-| `+@read` | Adds the read-only command category. It includes `HSCAN` / `SSCAN`, which the gateway uses internally to serve `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` in bounded steps — a hand-written ACL that lists commands one by one must allow them too. |
+| `+@read` | Adds the read-only command category. It includes `HSCAN` / `SSCAN`, which the gateway uses internally to serve `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` in bounded steps — a hand-written ACL that lists commands one by one must allow them too, and beside each read the command that tells its size: `STRLEN` for `GET`, `MGET`, `GETRANGE` and `SUBSTR`; `HSTRLEN` for `HGET` and `HMGET`; `LLEN` for `LRANGE` and `LPOS`; `ZCARD` for `ZRANGE` and `ZREVRANGE`; `SCARD` and `MEMORY USAGE` for `SUNION`, `SINTER` and `SDIFF` ([when each is asked](../usage/multi-db.md#redis-result-shape)). |
 | `-keys` | Removes `KEYS` again (it is in `@read`); it blocks the server for the whole keyspace walk. The gateway refuses it too — this makes the ACL agree. |
 | `-scan -dbsize` (optional) | Removes `SCAN` and `DBSIZE`. Add them when key *names* are sensitive — see below. Leave `HSCAN` / `SSCAN` in place. Agents then cannot list keys and must know them. |
 | `+select` (non-zero DB only) | The gateway selects the configured index on connect; without it a DB other than `0` fails to connect. |
@@ -283,7 +295,7 @@ Check it with `ACL GETUSER gateway_ro` and, logged in as that user,
 |---|---|---|---|---|
 | `enabled` | bool | no | `false` | When `false` (or `admin:` absent), `/admin/*` returns 404 — the route never mounts. |
 | `group` | string | **yes when `enabled: true`** | — | SSO group claim that authorizes admin calls. Required and non-blank when `enabled: true` — empty/whitespace aborts boot (every authenticated user would otherwise be an admin). Optional and ignored when disabled. |
-| `session_max_age_secs` | u64 | no | no cap | Reject admin requests from sessions older than this many seconds, forcing a re-login. Group membership is frozen at login, so this caps how long someone removed from the admin group in the IdP keeps admin access (otherwise up to `SESSION_TTL_HOURS`). See [spec 04](../initial-idea/04-auth-sso.md). |
+| `session_max_age_secs` | u64 | no | no cap | Reject admin requests from sessions older than this many seconds, forcing a re-login. `0` refuses every admin session: a `WARN` at boot, refused from 3.0 on. Group membership is frozen at login, so this caps how long someone removed from the admin group in the IdP keeps admin access (otherwise up to `SESSION_TTL_HOURS`). See [spec 04](../initial-idea/04-auth-sso.md). |
 
 ## PermissionsStore
 
@@ -305,7 +317,7 @@ Check it with `ACL GETUSER gateway_ro` and, logged in as that user,
 | `group` | string | **yes** | — | The single permissions group the token acts as. Must be declared in `permissions:` (an empty `grants:` list recognizes a group that grants nothing) and must not equal `admin.group` when the admin surface is enabled — both abort boot. |
 | `token` | [secret ref](#secret-references) | one of `token` / `tokens` | — | `${ENV:…}` or `${FILE:…}` (spec 14 — YAML carries the secret reference, never the bearer value). An inline literal token is accepted under the default `gateway.env: development` (dev/test parity with `password:`) and **rejected at boot under `gateway.env: production`**. Committed config is also checked in CI by the `secret-scan` job, which blocks the merge on any literal `dbmcp_svc_<64hex>` in a tracked file. Resolved value must match `dbmcp_svc_` followed by exactly 64 lowercase hexadecimal characters (`0-9a-f`) — mint with `db-mcp-gateway mint-service-token <name>` (or the `bin/mint-service-token` wrapper). Short, overlong, non-hex, or mixed-case bodies abort boot with `ServiceTokenError::WeakToken`. Two accounts resolving to the same value abort boot (audit attribution would be ambiguous). |
 | `tokens` | list of [secret ref](#secret-references) | one of `token` / `tokens` | — | Several tokens for one account — the same-name rotation window ([spec 14 §Rotate](../initial-idea/14-service-tokens.md#mint--rotate--revoke)). Every entry obeys the `token` rules and authenticates as the same `service:<name>`, group and limits. Setting both `token` and `tokens`, neither, or an empty list aborts boot; a value repeated within the list or shared with another account aborts boot too. |
-| `max_concurrent_requests` | u32 > 0 | no | `MAX_CONCURRENT_PER_IDENTITY` (16) | In-flight request cap for this token, replacing the per-identity cap so a fleet of agents behind one token is not throttled as one user. The global `MAX_CONCURRENT_REQUESTS` cap still applies. `0` aborts boot. |
+| `max_concurrent_requests` | u32 > 0 | no | `MAX_CONCURRENT_PER_IDENTITY` (16) | In-flight request cap for this token, replacing the per-identity cap so a fleet of agents behind one token is not throttled as one user. It raises the number of requests only: for the memory of their answers the whole fleet is one caller, with half of `ANSWER_MEMORY_MIB`, so raise that too where agents read large results side by side. The global `MAX_CONCURRENT_REQUESTS` cap still applies. `0` aborts boot. |
 | `require_upstream` | bool | no | `false` | Reject calls that lack the `x-dbmcp-run-id` and `x-dbmcp-on-behalf-of` headers (`invalid_arguments`). The headers are **claimed** by the caller: stored on the audit row, never verified, never used for authorization. The audit identity stays `service:<name>`. |
 
 Minting the first production token is an operator action, not a deploy side effect: run `bin/mint-service-token <name>`, store the value in the secret store, deliver it as a SealedSecret env/file, PR the stanza, roll.
@@ -325,11 +337,11 @@ syslog (Loki etc.) are separate retention surfaces — set them to match.
 
 ### StreamSink
 
-Tagged by `kind`; unknown keys and unshipped kinds (`otlp`, `kafka`) abort boot.
+Tagged by `kind`. Unknown keys on a `syslog` sink and unshipped kinds (`otlp`, `kafka`) abort boot.
 
 | `kind` | Other keys | Notes |
 |---|---|---|
-| `stdout` | none | Emits the full audit row as a tracing event with `target: "audit_stream"` on the JSON stdout log. That target always logs at INFO, whatever `RUST_LOG` says. Lines dropped by a full log queue count in `log_lines_dropped_total` — see [logging.md](logging.md). |
+| `stdout` | none (others are ignored with a `WARN`; refused from 3.0 on) | Emits the full audit row as a tracing event with `target: "audit_stream"` on the JSON stdout log. That target always logs at INFO, whatever `RUST_LOG` says. Lines dropped by a full log queue count in `log_lines_dropped_total` — see [logging.md](logging.md). |
 | `syslog` | `host` (string, non-blank), `port` (u16, non-zero), `transport` (`udp` \| `tcp` \| `tls`, default `udp`), `ca_file` (path) | RFC 5424 over the chosen transport. `tls` verifies the receiver's certificate against the PEM CA bundle in `ca_file` only — never system roots — so `ca_file` is required with `tls` and rejected with `udp`/`tcp` (either mistake aborts boot, as do a blank `host` or `port: 0`). An unreadable or certificate-less `ca_file` fails boot, or keeps the running config on reload. |
 
 ## Grant
@@ -345,6 +357,7 @@ Tagged by `kind`; unknown keys and unshipped kinds (`otlp`, `kafka`) abort boot.
 | `profile` | string | no | none | Name of a `constraint_profiles:` entry, merged with `constraints` most-restrictively when the config is parsed. An unknown name aborts boot. |
 | `except` | list of string | no | `[]` | Only with `database: "*"`: databases the wildcard leaves out. Each must name a declared database (on `server`, or on any server for `server: "*"`); otherwise boot fails. A `query_write` wildcard needs a `write_role` only on the databases it still covers. |
 | `scope` | `cluster_wide` \| `{ namespaces: [..] }` | with `cluster_read`, `cluster_act`, `mint`; refused elsewhere | | How far the grant reaches on its server. |
+| `expires_at` | RFC 3339 time with an offset (`2030-01-31T18:00:00Z`) | no | never | From this instant on the grant gives nothing: judged at every call, so it ends without a reload. No offset, an empty value or one that does not parse aborts boot; one already past is a `WARN` at boot and at each reload. When a grant ends, its constraints end with it, so put the tighter limit on the grant that stays ([spec 06](../initial-idea/06-permissions.md#expiry)). |
 
 ### Actions granted by name only
 
@@ -355,7 +368,7 @@ permissions:
   - group: svc-incident-agents
     grants:
       - { server: prod-cluster, action: cluster_read, scope: cluster_wide }
-      - { server: prod-cluster, action: cluster_act, scope: { namespaces: [web] } }
+      - { server: prod-cluster, action: cluster_act, scope: { namespaces: [web] }, expires_at: 2030-01-31T18:00:00Z }
       - { server: prod-cluster, action: mint, scope: { namespaces: [web] } }
 ```
 
@@ -408,19 +421,24 @@ Used wherever the schema expects a password.
 Boot-time guarantees (issue #15):
 
 - Missing env var → boot abort with `EnvNotSet(name)`.
-- Missing or empty file → boot abort with `FileUnreadable` / `FileEmpty(path)`.
+- Missing or empty file → boot abort with `FileUnreadable` / `FileEmpty(path)`,
+  naming the path and the cause (`No such file or directory`, `Permission denied`).
 - A `${FILE:…}` value drops its trailing `\n` / `\r`; a file that is only a
   newline counts as empty. A `${ENV:…}` value is used byte for byte.
 - Every unresolved ref is reported in one abort, each naming its site:
   `servers[<server>].databases[<db>].password (read tier)`,
   `….write_password (write tier)`, `service_accounts[<name>].tokens[<i>]`.
 - Malformed `${…}` ref (legacy `${VAR}` syntax, empty `${ENV:}`, unknown
-  scheme) → YAML parse error pointing at the line.
+  scheme) → YAML parse error pointing at the line. A `password` with text
+  before or after the braces, or without the closing one, is used as a literal
+  password, with a `WARN` that names the key and never the value.
 
 ## Hot reload
 
 `SIGHUP` re-reads the file, validates it and resolves every secret ref; any
-failure keeps the running config whole. A successful reload swaps
+failure keeps the running config whole, logs `config reload failed; keeping
+previous config` at `ERROR` with every reason, and counts in
+`config_reloads_total{result="error"}`. A successful reload swaps
 permissions, service accounts, stream sinks and changed target pools at once.
 Some settings are fixed at boot, and a reload that changes them is refused:
 `admin` (enabled, `group`, `session_max_age_secs`), `permissions_store.driver`,

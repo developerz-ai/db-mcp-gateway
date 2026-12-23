@@ -5,6 +5,8 @@
 use sqlx::types::Json;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 
+use super::begin;
+
 /// Insert a pending login, first evicting the soonest-expiring flows so the
 /// table stays under `cap`: `/authorize` is unauthenticated, so refusing at
 /// the cap would let a flood block every real login. An advisory lock held to
@@ -17,7 +19,7 @@ pub async fn insert_flow(
     ttl: chrono::Duration,
     cap: i64,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin(pool).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('oauth_pending_flows', 0))")
         .execute(&mut *tx)
         .await?;
@@ -84,9 +86,10 @@ pub struct ConsentCaps {
 
 /// Insert a consent, first evicting the subject's soonest-expiring consents
 /// down to `per_subject - 1` and then the table's down to `total - 1`, in
-/// `tx` so the evictions and the insert land together. An advisory lock held
-/// to the end of `tx` serialises consent inserts across replicas: without it
-/// two racing inserts each evict for themselves and both caps overshoot.
+/// `tx` so the evictions and the insert land together. `tx` holds the subject's
+/// lock already. An advisory lock held to its end serialises consent inserts
+/// across replicas: without it two racing inserts each evict for themselves
+/// and both caps overshoot.
 pub async fn insert_consent(
     tx: &mut Transaction<'_, Postgres>,
     consent: &NewConsent<'_>,
@@ -151,13 +154,15 @@ impl std::fmt::Debug for ConsentRow {
 }
 
 /// Delete-and-return a live consent in one statement: single-use, whatever
-/// the decision or CSRF check that follows.
+/// the decision or CSRF check that follows. Live by the clock, as for
+/// [`take_auth_code`](super::take_auth_code).
 pub async fn take_consent(
     conn: impl PgExecutor<'_>,
     consent_hash: &[u8],
 ) -> Result<Option<ConsentRow>, sqlx::Error> {
     sqlx::query_as(
-        "DELETE FROM oauth_pending_consents WHERE consent_hash = $1 AND expires_at > now() \
+        "DELETE FROM oauth_pending_consents \
+         WHERE consent_hash = $1 AND expires_at > clock_timestamp() \
          RETURNING csrf_hash, user_sub, email, groups, bridge",
     )
     .bind(consent_hash)

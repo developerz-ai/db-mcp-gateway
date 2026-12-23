@@ -224,7 +224,7 @@ async fn search_matches_table_and_column_names_across_schemas() {
     let s = fixture.schema.as_str();
 
     // A column name matches: the table is listed whole. No schema named:
-    // every schema is searched, and the schemas are listed.
+    // every schema is searched, and each table says which one it is in.
     let (found, sql) = describe(&gateway, json!({ "search": "CUSTOMER_I" })).await;
     assert_eq!(sql.as_deref(), Some("*"));
     let ours: Vec<&Value> = found["tables"]
@@ -234,10 +234,7 @@ async fn search_matches_table_and_column_names_across_schemas() {
     let names_found: Vec<&str> = ours.iter().filter_map(|t| t["name"].as_str()).collect();
     assert_eq!(names_found, ["big_orders", "orders"]);
     assert_eq!(ours[1]["columns"].as_array().map(Vec::len), Some(3));
-    let schemas = found["schemas"].as_array().expect("schemas listed");
-    assert!(schemas.contains(&json!(s)), "{schemas:?}");
-    assert!(schemas.contains(&json!("public")), "{schemas:?}");
-    assert!(!schemas.contains(&json!("pg_catalog")), "{schemas:?}");
+    assert!(found.get("schemas").is_none(), "{found}");
 
     let (found, _) = describe(
         &gateway,
@@ -248,8 +245,13 @@ async fn search_matches_table_and_column_names_across_schemas() {
     assert_eq!(names(&found), ["big_orders", "customers", "orders"]);
 
     // Bound, never spliced: a quote is just a character to match.
-    let (found, _) = describe(&gateway, json!({ "schema": s, "search": "' OR 1=1 --" })).await;
+    let (found, sql) = describe(&gateway, json!({ "schema": s, "search": "' OR 1=1 --" })).await;
     assert_eq!(names(&found), Vec::<&str>::new());
+    assert_eq!(sql, Some(format!("{s} [schemas listed]")));
+    let schemas = found["schemas"].as_array().expect("a miss lists them");
+    assert!(schemas.contains(&json!(s)), "{schemas:?}");
+    assert!(schemas.contains(&json!("public")), "{schemas:?}");
+    assert!(!schemas.contains(&json!("pg_catalog")), "{schemas:?}");
 
     fixture.drop().await;
 }
@@ -262,7 +264,7 @@ async fn a_call_without_a_schema_lists_the_schemas() {
     let gateway = boot().await;
     let (payload, sql) = describe(&gateway, json!({})).await;
     fixture.drop().await;
-    assert_eq!(sql.as_deref(), Some("public"));
+    assert_eq!(sql.as_deref(), Some("public [schemas listed]"));
     assert!(
         payload["tables"]
             .as_array()

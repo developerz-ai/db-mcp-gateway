@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, OnceCell};
 
-use super::super::adapter::DbAdapter;
+use super::super::adapter::{DbAdapter, ExecError};
 use super::FAILED_OPEN_TTL;
 use super::fingerprint::Fingerprint;
 
@@ -26,7 +26,7 @@ use super::fingerprint::Fingerprint;
 pub(super) struct Slot {
     pub(super) fingerprint: Fingerprint,
     pub(super) adapter: OnceCell<Arc<dyn DbAdapter>>,
-    failed_at: Mutex<Option<Instant>>,
+    failed: Mutex<Option<(Instant, ExecError)>>,
     born: Instant,
     /// Milliseconds after `born` of the latest lookup; atomic so the
     /// read-locked hot path can stamp it.
@@ -38,21 +38,22 @@ impl Slot {
         Self {
             fingerprint,
             adapter: OnceCell::new(),
-            failed_at: Mutex::new(None),
+            failed: Mutex::new(None),
             born: Instant::now(),
             last_lookup_ms: AtomicU64::new(0),
         }
     }
 
-    pub(super) async fn recently_failed(&self) -> bool {
-        self.failed_at
-            .lock()
-            .await
-            .is_some_and(|at| at.elapsed() < FAILED_OPEN_TTL)
+    /// What a caller gets while the last failed open is remembered.
+    pub(super) async fn recent_failure(&self) -> Option<ExecError> {
+        match &*self.failed.lock().await {
+            Some((at, err)) if at.elapsed() < FAILED_OPEN_TTL => Some(repeated(err)),
+            _ => None,
+        }
     }
 
-    pub(super) async fn record_failure(&self) {
-        *self.failed_at.lock().await = Some(Instant::now());
+    pub(super) async fn record_failure(&self, err: &ExecError) {
+        *self.failed.lock().await = Some((Instant::now(), repeated(err)));
     }
 
     pub(super) fn touch(&self) {
@@ -63,5 +64,19 @@ impl Slot {
     pub(super) fn idle_for(&self) -> Duration {
         let last = Duration::from_millis(self.last_lookup_ms.load(Ordering::Relaxed));
         self.born.elapsed().saturating_sub(last)
+    }
+}
+
+/// A failure as later callers get it: a broken configuration stays one, or
+/// the second caller would be told the target is down and to try again.
+/// Anything else is `unavailable`.
+fn repeated(err: &ExecError) -> ExecError {
+    match err {
+        ExecError::PasswordUnresolved { kind, reference } => ExecError::PasswordUnresolved {
+            kind,
+            reference: reference.clone(),
+        },
+        ExecError::UnsupportedAdapter(kind) => ExecError::UnsupportedAdapter(*kind),
+        _ => ExecError::Unavailable,
     }
 }

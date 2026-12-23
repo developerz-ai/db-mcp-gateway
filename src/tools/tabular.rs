@@ -10,10 +10,15 @@ use serde_json::Value;
 
 use crate::config::ServerKind;
 use crate::exec::ExecResult;
+use crate::exec::answer_memory::AnswerMemory;
+use crate::mcp::answer::AnswerText;
 
-use caps::{ByteCaps, RowLimit, Sizing};
+use caps::{ByteCaps, Effect, RowLimit, Sizing};
 
-use super::audit_dispatch::{Outcome, OutcomeCode, error_outcome, success_outcome};
+use super::DATA_NOTICE;
+use super::audit_dispatch::{
+    Outcome, OutcomeCode, error_outcome, no_memory, success_outcome, written_outcome,
+};
 
 #[derive(Debug, Serialize)]
 struct TabularPayload<'a> {
@@ -55,12 +60,17 @@ pub(super) struct RowShaping {
 
 #[derive(Debug, Serialize)]
 struct RowsPayload<'a, E> {
+    /// Absent without rows: column names alone are the caller's own `SELECT`
+    /// list, or the table's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_notice: Option<&'static str>,
     columns: &'a [String],
     /// The type of each column, beside `columns`; absent on a backend with
     /// no type info.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     column_types: &'a [String],
-    rows: &'a [Vec<Value>],
+    /// Always empty here: [`with_rows`] puts them in.
+    rows: [(); 0],
     #[serde(flatten)]
     sizing: &'a Sizing,
     elapsed_ms: u64,
@@ -69,36 +79,78 @@ struct RowsPayload<'a, E> {
 }
 
 /// Success outcome for a row result sized by `shaping`, with the tool's own
-/// `extra` fields beside the shared ones.
+/// `extra` fields beside the shared ones. A read is refused when there is no
+/// memory for its answer. A write, rolled back or not, answers without its
+/// rows: it must not read as failed, and to run it again is not free of
+/// effects.
 pub(super) fn rows_outcome<E: Serialize>(
     id: Value,
     result: ExecResult,
     shaping: RowShaping,
+    effect: Effect,
     extra: E,
 ) -> Outcome {
-    let (rows, sizing) = caps::shape(
-        result.rows,
-        result.truncated,
-        shaping.limit,
-        shaping.caps,
-        shaping.kind,
-    );
+    let read = effect == Effect::Nothing;
+    let elapsed_ms = Some(i64::try_from(result.elapsed_ms).unwrap_or(i64::MAX));
+    let memory = AnswerMemory::current();
+    let refused = memory.as_ref().and_then(AnswerMemory::refused);
+    if let Some(full) = refused.filter(|_| read) {
+        return no_memory(full, elapsed_ms);
+    }
+    let shape = |rows, truncated| {
+        let RowShaping { limit, caps, kind } = shaping;
+        caps::shape(rows, truncated, limit, caps, kind, &result.columns)
+    };
+    let (mut rows, mut sizing) = shape(result.rows, result.truncated);
+    // The rows are held for already, and go as the text grows. The text is the
+    // larger of the two when there is much in it to escape.
+    if let Some(memory) = &memory
+        && let Err(full) = memory.at_least(sizing.json_bytes)
+    {
+        if read {
+            return no_memory(full, elapsed_ms);
+        }
+        (rows, sizing) = shape(Vec::new(), true);
+    }
+    sizing.of_a_change(effect);
+    sizing.withhold_cursor(shaping.kind, &result.columns, &mut rows);
     let payload = RowsPayload {
+        data_notice: (!rows.is_empty()).then_some(DATA_NOTICE),
         columns: &result.columns,
         column_types: &result.column_types,
-        rows: &rows,
+        rows: [],
         sizing: &sizing,
         elapsed_ms: result.elapsed_ms,
         extra,
     };
-    let Ok(text) = serde_json::to_string(&payload) else {
+    let Ok(around) = serde_json::to_string(&payload) else {
         return error_outcome(OutcomeCode::Internal, "failed to serialize result");
     };
-    success_outcome(
-        id,
-        text,
-        Some(i64::try_from(result.elapsed_ms).unwrap_or(i64::MAX)),
-        Some(i64::try_from(rows.len()).unwrap_or(i64::MAX)),
-        Some(sizing.truncated),
-    )
+    let row_count = Some(i64::try_from(rows.len()).unwrap_or(i64::MAX));
+    let text = with_rows(&around, rows);
+    if let Some(memory) = &memory {
+        // Never refused: no more than `at_least` made sure of, but for the
+        // text around the rows.
+        let _ = memory.hold(text.held_bytes());
+    }
+    written_outcome(id, text, elapsed_ms, row_count, Some(sizing.truncated))
+}
+
+/// `around`, a payload whose `rows` are empty, with `rows` in their place.
+/// Each row is given back as it is rendered.
+fn with_rows(around: &str, rows: Vec<Vec<Value>>) -> AnswerText {
+    // Not to be found in a string of the payload, where quotes are escaped.
+    const EMPTY_ROWS: &str = "\"rows\":[]";
+    let mut text = AnswerText::default();
+    let Some((head, tail)) = around.split_once(EMPTY_ROWS) else {
+        text.push_json(around);
+        return text;
+    };
+    text.push_json(head);
+    text.push_json("\"rows\":");
+    text.push_list('[', rows, ']', |text, row| {
+        text.push_value(Value::Array(row))
+    });
+    text.push_json(tail);
+    text
 }

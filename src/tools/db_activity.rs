@@ -28,7 +28,8 @@ use super::audit_dispatch::{
 };
 use super::tabular::tabular_outcome;
 use super::target::{
-    Target, ensure_reason, ensure_run_scoped, forbidden, record_intent, resolve_target, run_scope,
+    Target, ensure_reason, ensure_run_scoped, record_intent, refuse_target, resolve_target,
+    run_scope,
 };
 
 const TOOL_NAME: &str = super::DB_ACTIVITY;
@@ -96,7 +97,7 @@ async fn compute_outcome(
         &args.server,
         &args.database,
     ) else {
-        return forbidden();
+        return refuse_target(ctx, db_grants, TOOL_NAME, &args.server, &args.database);
     };
     if let Err(rejected) = ensure_reason(&target.constraints, args.reason.as_deref()) {
         return *rejected;

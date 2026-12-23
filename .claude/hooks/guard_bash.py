@@ -35,6 +35,7 @@ RELEASE_TAG = re.compile(r"\A\+?(?:refs/tags/)?v\d+\.\d+\.\d+\S*\Z")
 COMMIT_NO_VERIFY = re.compile(r"\A-[^mFCctSu-]*n")
 TAG_MOVE_OR_DELETE = re.compile(r"\A(?:-(?![-mFu])[a-zA-Z]*[fd]|--force\Z|--delete\Z)")
 QUOTED_WORD = re.compile(r"""(["'])(?!-)([\w./:+@*-]*)\1""")
+COMMENT = re.compile(r"(?<!\S)#.*")
 REDIRECTION = re.compile(r"\d*[<>]+&?\s*[^\s;|&()<>]*")
 # `.`, `..`, `./`, `*`, `:/` and the like.
 WHOLE_TREE = re.compile(r"\A(?::/)?[./*]*\Z")
@@ -69,6 +70,7 @@ def segments(command):
     text = QUOTED_WORD.sub(r"\2", text)
     text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
     text = re.sub(r"'[^']*'", "''", text)
+    text = COMMENT.sub("", text)
     text = REDIRECTION.sub(" ", text)
     parts = re.split(r"[;|&()\n]", text)
     return [tokens for tokens in (strip_prefix(part.split()) for part in parts) if tokens]

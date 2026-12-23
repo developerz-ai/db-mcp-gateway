@@ -54,8 +54,9 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
 
 async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     let cluster = call.mint(&args.server, &args.namespace)?;
+    call.check_namespace(Some(&args.namespace))?;
     if !is_subdomain(&args.secret) {
-        return Err(call.invalid("`secret` is not a usable Secret name"));
+        return Err(call.invalid("`secret` takes the name of one Secret, e.g. \"db-password\""));
     }
     if !is_data_key(&args.key) {
         return Err(call.invalid("`key` must match ^[A-Za-z0-9._-]+$"));

@@ -14,6 +14,7 @@ use crate::tools::audit_dispatch::{
 /// The access `sql` needs, after the guard at the caller's grant level:
 /// `ReadWrite` only for a data write under a `query_write` grant.
 pub(super) async fn statement_access(
+    caller: &str,
     sql: &str,
     writes_allowed: bool,
 ) -> Result<Access, Box<Outcome>> {
@@ -22,7 +23,7 @@ pub(super) async fn statement_access(
     } else {
         Access::ReadOnly
     };
-    GuardedSql::parse_async(sql, grant)
+    GuardedSql::parse_async_for(caller, sql, grant)
         .await
         .map(|guarded| guarded.required_access())
         .map_err(|err| Box::new(guard_rejected(&err)))

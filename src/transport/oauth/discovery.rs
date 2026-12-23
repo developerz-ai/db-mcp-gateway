@@ -43,7 +43,35 @@ pub async fn authorization_server_metadata(State(state): State<OAuthState>) -> R
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
+        // Left out, RFC 8414 §2 reads it as `client_secret_basic`: a secret
+        // no registration here ever issues.
+        "revocation_endpoint_auth_methods_supported": ["none"],
         "scopes_supported": [MCP_SCOPE],
+        // `authorization_response_iss_parameter_supported` (RFC 9207 §3) is
+        // left out until the next minor. It lets a client refuse an answer
+        // without `iss`, which is what a pod of the release before this one
+        // sends when it finishes a login during a rolling update.
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::to_bytes;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::transport::app_state::offline_for_tests;
+
+    /// RFC 8414 §2 defaults an absent list to `client_secret_basic`.
+    #[tokio::test]
+    async fn every_endpoint_a_client_authenticates_to_says_none() {
+        let response = authorization_server_metadata(State(offline_for_tests().oauth)).await;
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let metadata: Value = serde_json::from_slice(&body).unwrap();
+        for endpoint in ["token", "revocation"] {
+            let methods = &metadata[format!("{endpoint}_endpoint_auth_methods_supported")];
+            assert_eq!(methods, &json!(["none"]), "{endpoint}");
+        }
+    }
 }

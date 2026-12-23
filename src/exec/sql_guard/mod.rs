@@ -10,6 +10,7 @@
 //! - [`Access::ReadOnly`] (the `query_read` default) accepts only:
 //!   - a single `SELECT` (with or without CTEs), recursively read-only
 //!   - a single non-`ANALYZE` `EXPLAIN` wrapping one of the above
+//!   - a single `SHOW`, of one setting or `ALL`
 //! - [`Access::ReadWrite`] (requires a `query_write` grant) additionally
 //!   accepts a single top-level `INSERT` / `UPDATE` / `DELETE` — **data
 //!   writes only**. Schema modification stays blocked in *both* modes:
@@ -48,16 +49,20 @@
 
 mod bounds;
 mod budget;
+mod denied_names;
 mod denylist;
 mod error;
 #[cfg(any(test, feature = "test-support"))]
 pub mod hold;
 mod lexical;
+mod message;
 mod metered;
 mod parse;
 mod pg_scan;
 mod shape;
+mod statement;
 mod tokens;
+mod turns;
 mod visitor;
 
 #[cfg(test)]
@@ -68,13 +73,16 @@ mod tests;
 use sqlparser::ast::{Statement, Visit};
 use std::ops::ControlFlow;
 
-pub use error::{GuardError, SqlLocation};
+pub use error::{Call, GuardError, Near, Placed, SqlLocation};
 
-use bounds::{check_bounds, check_length, off_the_worker, with_parser_stack};
+use bounds::{check_bounds, check_length, with_parser_stack};
 use lexical::check_lexical;
 use parse::parse;
-use shape::{check_statement_shape, explain_analyzes, required_access};
-use tokens::check_tokens;
+use pg_scan::Lexeme;
+use shape::{check_statement_shape, required_access, unwrap_explain};
+use statement::{never_runs, opening};
+use tokens::{check_show, check_single, check_tokens};
+use turns::off_the_worker;
 use visitor::GuardVisitor;
 
 /// How much a query is allowed to do, decided upstream by the caller's grant
@@ -94,10 +102,9 @@ pub fn is_read_only(sql: &str) -> Result<(), GuardError> {
 }
 
 /// SQL text that passed the guard, plus the access the statement itself
-/// needs: [`Access::ReadOnly`] for a `SELECT`, [`Access::ReadWrite`] for a
-/// data write. [`GuardedSql::parse_async`] and [`GuardedSql::parse`] are the
-/// only constructors, so holding one
-/// proves the guard already ran — the exec layer's `explain` takes this
+/// needs: [`Access::ReadOnly`] for a query or a `SHOW`, [`Access::ReadWrite`]
+/// for a data write. [`GuardedSql::parse_async`] and [`GuardedSql::parse`] are
+/// the only constructors, so holding one proves the guard already ran — the exec layer's `explain` takes this
 /// instead of a bare `&str`, and picks the role and the `ANALYZE` rule from
 /// [`GuardedSql::required_access`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,11 +115,46 @@ pub struct GuardedSql<'a> {
 
 impl<'a> GuardedSql<'a> {
     /// Guard `sql` at the caller's `access` (its grant). A `query_read`
-    /// caller can only ever obtain a read statement. On the async runtime, a
-    /// long statement is guarded off its worker, in turn with the others.
+    /// caller can only ever obtain a read statement. A long statement is
+    /// guarded off the async worker, in turn with the others.
     pub async fn parse_async(sql: &'a str, access: Access) -> Result<Self, GuardError> {
+        Self::in_turn(None, sql, access, false).await
+    }
+
+    /// [`GuardedSql::parse_async`] for `caller`, the audit subject: its long
+    /// statements are guarded one at a time, so they never keep another
+    /// caller's waiting for more than one of them.
+    pub async fn parse_async_for(
+        caller: &str,
+        sql: &'a str,
+        access: Access,
+    ) -> Result<Self, GuardError> {
+        Self::in_turn(Some(caller), sql, access, false).await
+    }
+
+    /// [`GuardedSql::parse_async_for`] for a statement the gateway will put an
+    /// `EXPLAIN` in front of: refused as if the caller had written it.
+    pub async fn parse_explained_for(
+        caller: &str,
+        sql: &'a str,
+        access: Access,
+    ) -> Result<Self, GuardError> {
+        Self::in_turn(Some(caller), sql, access, true).await
+    }
+
+    async fn in_turn(
+        caller: Option<&str>,
+        sql: &'a str,
+        access: Access,
+        explained: bool,
+    ) -> Result<Self, GuardError> {
         check_length(sql)?;
-        let required = off_the_worker(sql.len(), || guard_here(sql, access)).await?;
+        // The turn can outlast a caller that goes away, so it has its own copy.
+        let owned = sql.to_owned();
+        let guarding = off_the_worker(caller, sql.len(), move || {
+            guard_here(&owned, access, explained)
+        });
+        let required = guarding.await?;
         Ok(Self { sql, required })
     }
 
@@ -144,47 +186,53 @@ pub fn check_sql(sql: &str, access: Access) -> Result<(), GuardError> {
 /// [`check_sql`], returning the access the admitted statement needs.
 fn guard(sql: &str, access: Access) -> Result<Access, GuardError> {
     check_length(sql)?;
-    guard_here(sql, access)
+    guard_here(sql, access, false)
 }
 
-fn guard_here(sql: &str, access: Access) -> Result<Access, GuardError> {
+/// `explained`: the statement will run under an `EXPLAIN` of the gateway's own.
+fn guard_here(sql: &str, access: Access, explained: bool) -> Result<Access, GuardError> {
     #[cfg(any(test, feature = "test-support"))]
     hold::wait_if_held(sql);
     let lexemes = check_lexical(sql)?;
     check_bounds(sql, &lexemes)?;
-    let required = with_parser_stack(|| inspect(sql, access))?;
+    check_single(sql, &lexemes)?;
+    let opens_with = opening(sql, &lexemes);
+    let inspected = with_parser_stack(|| inspect(sql, &lexemes, (access, explained), opens_with));
+    let required = match inspected {
+        // The parser reads some statements only in part, and some not at all.
+        Err(GuardError::Parse(_)) if never_runs(opens_with) => {
+            return Err(GuardError::NotAllowed(opens_with));
+        }
+        inspected => inspected?,
+    };
     check_tokens(sql, &lexemes)?;
     Ok(required)
 }
 
-/// Parse, walk and drop the tree: sqlparser work only, and all of it, so no
-/// part of a tree — partial or refused — outlives the stack sized for it.
-fn inspect(sql: &str, access: Access) -> Result<Access, GuardError> {
+/// Parse, walk and drop the tree: all of sqlparser's work, so no part of a
+/// tree — partial or refused — outlives the stack sized for it.
+fn inspect(
+    sql: &str,
+    lexemes: &[Lexeme],
+    (access, explained): (Access, bool),
+    opens_with: &'static str,
+) -> Result<Access, GuardError> {
     let statements = parse(sql)?;
-    match statements.len() {
-        0 => return Err(GuardError::Parse(None)),
-        1 => {}
-        n => return Err(GuardError::MultiStatement(n)),
-    }
-
-    // Unwrap `EXPLAIN` wrappers so shape and visitor operate on the actual
-    // target statement. ANALYZE — in either spelling — executes the wrapped
-    // statement, so it fails fast here before any further inspection.
-    let mut stmt: &Statement = &statements[0];
-    while let Statement::Explain {
-        analyze,
-        options,
-        statement,
-        ..
-    } = stmt
-    {
-        if explain_analyzes(*analyze, options.as_deref()) {
-            return Err(GuardError::ExplainAnalyze);
+    // `check_single` counted one; the parser must agree.
+    let statement = match statements.as_slice() {
+        [] => return Err(GuardError::Empty),
+        [statement] => statement,
+        several => {
+            let count = Placed::new(several.len(), None);
+            return Err(GuardError::MultiStatement(count));
         }
-        stmt = statement;
-    }
+    };
 
-    check_statement_shape(stmt, access)?;
+    let stmt = unwrap_explain(statement, (access, explained), opens_with)?;
+    check_statement_shape(stmt, access, opens_with)?;
+    if matches!(stmt, Statement::ShowVariable { .. }) {
+        check_show(sql, lexemes)?;
+    }
 
     match stmt.visit(&mut GuardVisitor::new()) {
         ControlFlow::Continue(()) => Ok(required_access(stmt)),

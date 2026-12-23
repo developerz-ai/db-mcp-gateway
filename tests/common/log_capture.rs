@@ -1,12 +1,27 @@
 //! An in-memory `tracing` writer: a test installs a subscriber writing here
-//! and reads back the lines it logged.
+//! and reads back the lines it logged. The library's own tests use this file
+//! too (`src/lib.rs`).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use tracing::{Dispatch, subscriber::NoSubscriber};
 use tracing_subscriber::fmt::MakeWriter;
 
-#[derive(Clone, Default)]
+/// While a process has a single subscriber, `tracing` asks only the thread that
+/// comes to a log line first whether anybody wants it, and keeps the answer. A
+/// thread without a subscriber, of another test for one, then turns the line
+/// off for the test that waits for it. With a second one it asks them all.
+static SECOND: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::default()));
+
+#[derive(Clone)]
 pub struct BufWriter(pub Arc<Mutex<Vec<u8>>>);
+
+impl Default for BufWriter {
+    fn default() -> Self {
+        LazyLock::force(&SECOND);
+        Self(Arc::default())
+    }
+}
 
 impl BufWriter {
     /// Everything written so far, as UTF-8.

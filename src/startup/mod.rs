@@ -8,9 +8,12 @@ use db_mcp_gateway::transport::tls;
 
 mod background;
 mod boot;
+mod boot_error;
 mod logging;
+mod memory;
 mod metrics;
 mod serve;
+mod settings;
 mod shutdown;
 mod state_db;
 
@@ -18,19 +21,26 @@ pub(crate) use background::{
     AuthGcTargets, spawn_audit_pruner, spawn_audit_reaper, spawn_auth_state_gc, spawn_fence_sweeper,
 };
 pub(crate) use boot::build_app_state;
+pub(crate) use boot_error::{OwnDb, boot_db_error, report as report_boot_error};
 pub(crate) use logging::{init_logging, spawn_dropped_lines_exporter};
+pub(crate) use memory::warn_if_tight as warn_if_memory_is_tight;
+pub(crate) use metrics::loaded::{git_sha, record_boot_load};
 pub(crate) use metrics::state_pools::spawn_state_pool_sampler;
 pub(crate) use metrics::{install_recorder, spawn_listener as spawn_metrics_listener};
 pub(crate) use serve::serve;
+pub(crate) use settings::Settings;
 pub(crate) use shutdown::Shutdown;
 pub(crate) use state_db::{connect_budget_from_env, connect_state_db};
 
-/// Install the shutdown signal handlers and return a future that resolves on
-/// the first Ctrl-C or (on Unix) SIGTERM, so containers drain cleanly on
-/// `docker stop`. The awaited future cancels `stop` — the token `AppState`
-/// carries as `shutdown` — *before* axum starts draining, so `/healthz` and
-/// `/readyz` go 503 in time for k8s to pull the pod out of the Service
-/// endpoint set, and background loops wind down.
+/// Cancel `stop` on the first Ctrl-C or (on Unix) SIGTERM, so containers
+/// drain cleanly on `docker stop`. `stop` is the token `AppState` carries as
+/// `shutdown`: `/healthz` and `/readyz` go 503, k8s pulls the pod out of the
+/// Service endpoint set, background loops wind down and the server drains.
+///
+/// Called first thing in boot: the gateway is PID 1 in its container, and the
+/// kernel drops a SIGTERM PID 1 has no handler for. One that arrived while
+/// boot waited for the state DB was lost, and the pod then served until the
+/// SIGKILL at the end of its grace period, with no drain.
 ///
 /// The SIGTERM handler is registered **synchronously** here so a registration
 /// failure surfaces as an `Err` the caller bubbles to `main`, failing boot —
@@ -39,13 +49,11 @@ pub(crate) use state_db::{connect_budget_from_env, connect_state_db};
 /// exposes no separate install step, so its (rare) failure can only be caught
 /// when the future is polled; there we log and stall that arm so `select!`
 /// still waits for a real signal rather than shutting down spuriously.
-pub(crate) fn install_shutdown_signal(
-    stop: CancellationToken,
-) -> std::io::Result<impl std::future::Future<Output = ()>> {
+pub(crate) fn spawn_shutdown_signal(stop: CancellationToken) -> std::io::Result<()> {
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    Ok(async move {
+    tokio::spawn(async move {
         let ctrl_c = async {
             if let Err(error) = tokio::signal::ctrl_c().await {
                 tracing::error!(%error, "failed to install Ctrl-C handler");
@@ -65,33 +73,48 @@ pub(crate) fn install_shutdown_signal(
             _ = terminate => {},
         }
 
-        stop.cancel();
         tracing::info!("shutdown signal received");
-    })
+        stop.cancel();
+    });
+    Ok(())
 }
 
-/// Install the SIGHUP handler and spawn the reload loop: on every signal,
-/// re-read cert+key (when TLS is on) into the running `RustlsConfig`, then
-/// reload the YAML config ([`config::reload::reload`]). Either failure is
+/// The SIGHUPs since [`hangups`]; one that nobody has seen yet is kept.
+#[cfg(unix)]
+pub(crate) type Hangups = tokio::signal::unix::Signal;
+#[cfg(not(unix))]
+pub(crate) type Hangups = ();
+
+/// Install the SIGHUP handler, first thing in boot like that for SIGTERM: the
+/// config is read before the wait for the state DB, and a change announced
+/// during it would be lost. Whether or not TLS is on: SIGHUP's default
+/// disposition terminates the process, so with TLS off an operator's
+/// `kill -HUP` (the documented reload signal) used to kill the gateway.
+#[cfg(unix)]
+pub(crate) fn hangups() -> std::io::Result<Hangups> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+}
+
+/// SIGHUP doesn't exist outside Unix; deployment targets are Linux only.
+#[cfg(not(unix))]
+pub(crate) fn hangups() -> std::io::Result<Hangups> {
+    Ok(())
+}
+
+/// Spawn the reload loop: on every signal, re-read cert+key (when TLS is on)
+/// into the running `RustlsConfig`, then reload the YAML config
+/// ([`config::reload::reload`]). Either failure is
 /// logged loudly but never crashes the gateway — the previous cert and config
-/// keep serving until the next signal succeeds.
-///
-/// Installed whether or not TLS is on: SIGHUP's default disposition
-/// terminates the process, so with TLS off an operator's `kill -HUP` (the
-/// documented reload signal) used to kill the gateway.
-///
-/// The handler is registered **synchronously** so a registration failure
-/// bubbles to `main` and fails boot. The loop runs in a detached task until
-/// `stop` fires.
+/// keep serving until the next signal succeeds. The loop runs in a detached
+/// task until `stop` fires.
 #[cfg(unix)]
 pub(crate) fn spawn_reload_on_sighup(
+    mut hup: Hangups,
     tls_config: TlsConfig,
     rustls: Option<axum_server::tls_rustls::RustlsConfig>,
     reload: ReloadTargets,
     stop: CancellationToken,
-) -> std::io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut hup = signal(SignalKind::hangup())?;
+) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -111,7 +134,6 @@ pub(crate) fn spawn_reload_on_sighup(
             }
         }
     });
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -155,13 +177,12 @@ async fn reload_config(targets: &ReloadTargets) {
 
 #[cfg(not(unix))]
 pub(crate) fn spawn_reload_on_sighup(
+    _hup: Hangups,
     _tls_config: TlsConfig,
     _rustls: Option<axum_server::tls_rustls::RustlsConfig>,
     _reload: ReloadTargets,
     _stop: CancellationToken,
-) -> std::io::Result<()> {
-    // SIGHUP doesn't exist outside Unix; deployment targets are Linux only.
-    Ok(())
+) {
 }
 
 #[cfg(all(test, unix))]

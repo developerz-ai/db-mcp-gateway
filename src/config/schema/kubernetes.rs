@@ -9,6 +9,8 @@ use reqwest::Certificate;
 use serde::Deserialize;
 use url::Url;
 
+use super::super::shown::path_name;
+
 /// The block as written on a `kind: kubernetes` server.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,19 +72,19 @@ pub struct ServiceAccountRef {
 }
 
 /// Far more than any cluster's CA bundle.
-const CA_MAX_BYTES: u64 = 1024 * 1024;
+pub(in crate::config) const CA_MAX_BYTES: u64 = 1024 * 1024;
 
 impl KubernetesTarget {
     /// Read `ca_file` into `ca`. A device or a pipe could block the start or
     /// never end, so only a regular file is opened and only so much is read.
     pub(super) fn read_ca(mut self) -> Result<Self, String> {
-        let path = self.ca_file.display().to_string();
-        let unreadable = |err: std::io::Error| format!("`ca_file` `{path}` is not readable: {err}");
+        let path = path_name(&self.ca_file);
+        let unreadable = |err: std::io::Error| format!("`ca_file` {path} is not readable: {err}");
         if !std::fs::metadata(&self.ca_file)
             .map_err(unreadable)?
             .is_file()
         {
-            return Err(format!("`ca_file` `{path}` is not a regular file"));
+            return Err(format!("`ca_file` {path} is not a regular file"));
         }
         let file = std::fs::File::open(&self.ca_file).map_err(unreadable)?;
         let mut pem = Vec::new();
@@ -90,7 +92,7 @@ impl KubernetesTarget {
             .read_to_end(&mut pem)
             .map_err(unreadable)?;
         if pem.len() as u64 > CA_MAX_BYTES {
-            return Err(format!("`ca_file` `{path}` is larger than 1 MiB"));
+            return Err(format!("`ca_file` {path} is larger than 1 MiB"));
         }
         let certs = Certificate::from_pem_bundle(&pem).unwrap_or_default();
         // Only building a client reads the certificates themselves. No
@@ -98,7 +100,7 @@ impl KubernetesTarget {
         let builder = reqwest::Client::builder().tls_certs_only(certs.clone());
         if certs.is_empty() || builder.build().is_err() {
             return Err(format!(
-                "`ca_file` `{path}` is not a PEM bundle of certificates"
+                "`ca_file` {path} is not a PEM bundle of certificates"
             ));
         }
         self.ca = certs;

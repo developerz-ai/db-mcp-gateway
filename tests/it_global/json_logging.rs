@@ -23,14 +23,14 @@ use tracing_subscriber::fmt::MakeWriter;
 
 const TOKEN: &str = "dbmcp_svc_7777777777777777777777777777777777777777777777777777777777777777";
 const SUB: &str = "service:json-log-bot";
-/// A query grant on a server nothing listens on: `run_query` gets past
+/// A query grant on a server whose host does not exist: `run_query` gets past
 /// authz and the SQL guard (emitting its pre-dispatch line), then fails to
-/// connect — a real dispatch with no target DB.
+/// connect — a real dispatch with no target DB. A host that merely refuses
+/// would be retried for the whole 5 s acquire timeout.
 const YAML: &str = "servers:
   - name: dead
     kind: postgres
-    host: 127.0.0.1
-    port: 1
+    host: target.example.invalid
     databases:
       - { name: app, role: ro, password: unused }
 permissions:
@@ -170,7 +170,7 @@ async fn real_dispatch_log_lines_match_field_contract() {
 
     // The log and the audit row must tell the same story.
     let outcome = dispatched["outcome"].as_str().expect("outcome string");
-    assert_ne!(outcome, "success", "nothing listens on the target");
+    assert_ne!(outcome, "success", "the target does not exist");
     assert_audit_outcome(
         &pool,
         SUB,

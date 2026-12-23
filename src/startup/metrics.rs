@@ -16,19 +16,25 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::http::{HeaderValue, header};
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use db_mcp_gateway::tools::audit_dispatch::failure_hold::audit_failures;
+use db_mcp_gateway::transport::{ReadDeadlines, cut_off_unread};
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 use metrics_util::MetricKindMask;
 use tokio_util::sync::CancellationToken;
+
+use super::boot_error::BindError;
+use super::serve::{IDLE_BOUNDS, bounded, http, log_accept_errors};
 
 /// Fixed buckets so the series aggregate across replicas (summaries do not).
 /// Spans a fast catalog read to the slowest statement timeout.
 const QUERY_DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
-/// From an idle connection handed straight over to the 5 s acquire timeout.
+/// From an idle connection handed straight over to the 5 s acquire timeout,
+/// which target and state DB pools share.
 const POOL_ACQUIRE_BUCKETS: &[f64] = &[
     0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
 ];
@@ -65,6 +71,10 @@ fn builder_with_idle_timeout(idle: Duration) -> Result<PrometheusBuilder, BuildE
         .set_buckets_for_metric(
             Matcher::Full("pool_acquire_wait_seconds".to_owned()),
             POOL_ACQUIRE_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("state_db_pool_acquire_wait_seconds".to_owned()),
+            POOL_ACQUIRE_BUCKETS,
         )
         .map(|b| {
             b.idle_timeout(
@@ -99,30 +109,42 @@ pub(crate) fn install_recorder(shutdown: CancellationToken) -> anyhow::Result<Pr
 }
 
 /// Bind the metrics listener now (a taken port fails boot) and serve it until
-/// `shutdown` fires.
+/// `shutdown` fires, when the process ends: a scrape under way is cut off.
 pub(crate) async fn spawn_listener(
     bind: SocketAddr,
     handle: PrometheusHandle,
     shutdown: CancellationToken,
 ) -> anyhow::Result<SocketAddr> {
-    spawn_listener_with(bind, handle, probes::probe_state(), shutdown).await
+    let deadlines = ReadDeadlines::default();
+    spawn_listener_with(bind, handle, probes::probe_state(), deadlines, shutdown).await
 }
 
 async fn spawn_listener_with(
     bind: SocketAddr,
     handle: PrometheusHandle,
     probe: &'static probes::ProbeState,
+    deadlines: ReadDeadlines,
     shutdown: CancellationToken,
 ) -> anyhow::Result<SocketAddr> {
     let listener = tokio::net::TcpListener::bind(bind)
         .await
-        .map_err(|err| anyhow::anyhow!("failed to bind METRICS_BIND {bind}: {err}"))?;
+        .map_err(|source| BindError {
+            var: "METRICS_BIND",
+            addr: bind,
+            source,
+        })?;
     let local = listener.local_addr()?;
+    let running = axum_server::Handle::new();
+    let server = bounded(http(listener.into_std()?)?, IDLE_BOUNDS)
+        .accept_error_handler(log_accept_errors("METRICS_BIND"))
+        .handle(running.clone());
     tokio::spawn(async move {
-        let served = axum::serve(listener, router(handle, probe))
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await;
-        if let Err(error) = served {
+        shutdown.cancelled().await;
+        running.shutdown();
+    });
+    let app = router(handle, probe).layer(from_fn_with_state(deadlines, cut_off_unread));
+    tokio::spawn(async move {
+        if let Err(error) = server.serve(app.into_make_service()).await {
             tracing::error!(%error, "metrics listener stopped");
         }
     });
@@ -177,6 +199,8 @@ async fn render(handle: PrometheusHandle) -> Response {
     response
 }
 
+#[cfg(test)]
+mod bounds_tests;
 #[cfg(test)]
 mod docs_tests;
 #[cfg(test)]

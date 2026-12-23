@@ -34,10 +34,14 @@ The tagged commit must be on `main` (preflight refuses any other). So a `v1.6.1`
 ```bash
 # 1. Bump the version on a branch and open a PR
 git switch -c release/X.Y.Z
+old=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 sed -i '0,/^version = .*/s//version = "X.Y.Z"/' Cargo.toml
 cargo update -w
-git add Cargo.toml Cargo.lock
-git commit -m "chore(release): X.Y.Z"
+# Every pin of the old version: both READMEs, examples/, the quickstart, deploy/.
+git grep -lF "$old" -- README.md README.zh-CN.md examples deploy website/docs/deployment/quickstart.md \
+  | xargs sed -i "s/${old//./\\.}/X.Y.Z/g"
+bin/test --test doc_drift --test deploy_catalogue   # fails on a pin left behind
+git commit -am "chore(release): X.Y.Z"
 gh pr create --fill
 
 # 2. After the PR is merged, tag the merge commit on main and push the tag
@@ -69,7 +73,7 @@ Post-1.0:
 
 ## Image provenance
 
-The image is built once, from a clean checkout, by `ci.yml` on the `main` push; `release.yml` only re-tags it. Each per-arch image carries a BuildKit SBOM and max-mode SLSA provenance. `release.yml` then signs the release index (cosign keyless, the workflow's own OIDC identity) and attests its build provenance, in both registries, before `latest` moves; the Helm chart is signed and attested the same way. Verify the image against its own tag and deploy the digest that was verified (the chart: [Kubernetes](kubernetes.md#install-with-helm)):
+The image is built once, from a clean checkout, by `ci.yml` on the `main` push; `release.yml` only re-tags it. Each per-arch image carries a BuildKit SBOM and max-mode SLSA provenance. `release.yml` then signs the release index (cosign keyless, the workflow's own OIDC identity) and attests its build provenance, in both registries, before `latest` moves; the Helm chart is signed and attested the same way. Verify the image against its own tag, with cosign 3 (2.x answers `no signatures found`: it does not read the bundle format the release writes), and deploy the digest that was verified (the chart: [Kubernetes](kubernetes.md#install-with-helm)):
 
 ```bash
 image=ghcr.io/developerz-ai/db-mcp-gateway

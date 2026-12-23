@@ -44,6 +44,8 @@ pub struct McpState {
     pub adapter_registry: AdapterRegistry,
     /// Gateway state DB: audit rows, `/readyz`, admin writes.
     pub state_db: PgPool,
+    /// Write fences' own connections to the state DB ([`fence_pool`]).
+    pub fence_db: PgPool,
     /// Per-user DB-grant cache (#49), invalidated by admin writes.
     pub permissions_cache: PermissionsCache,
     /// Permissions store the admin API reads and writes.
@@ -101,6 +103,7 @@ impl AppState {
             )),
             config: Arc::new(ArcSwap::from_pointee(config)),
             adapter_registry: AdapterRegistry::with_detached(detached.clone()),
+            fence_db: crate::state::fence_pool(&state_db),
             state_db,
             permissions_cache: PermissionsCache::new(repo.clone(), cache_ttl)
                 .with_detached(detached.clone()),

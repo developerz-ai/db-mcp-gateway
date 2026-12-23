@@ -4,7 +4,7 @@ use super::*;
 
 fn denied_as(sql: &str, want: &str) {
     match is_read_only(sql) {
-        Err(GuardError::DeniedRelation(got)) => assert_eq!(got, want, "for `{sql}`"),
+        Err(Refusal::DeniedRelation(got)) => assert_eq!(got, want, "for `{sql}`"),
         other => panic!("expected DeniedRelation({want}) for `{sql}`, got {other:?}"),
     }
 }
@@ -66,7 +66,12 @@ fn extension_statement_views_rejected() {
         ),
         ("SELECT * FROM pg_show_plans", "pg_show_plans"),
         ("SELECT * FROM pg_show_plans()", "pg_show_plans"),
+        ("SELECT query FROM pg_show_plans_q", "pg_show_plans_q"),
         ("SELECT plan FROM pg_store_plans", "pg_store_plans"),
+        (
+            "SELECT query FROM pg_stat_kcache_detail",
+            "pg_stat_kcache_detail",
+        ),
         ("SELECT * FROM pg_qualstats", "pg_qualstats*"),
         ("SELECT * FROM pg_qualstats_all", "pg_qualstats*"),
         ("SELECT pg_qualstats_example_query(1)", "pg_qualstats*"),
@@ -127,7 +132,7 @@ fn session_statement_views_rejected_in_write_mode() {
     ] {
         assert_eq!(
             check_sql(sql, Access::ReadWrite),
-            Err(GuardError::DeniedRelation("pg_stat_activity")),
+            Err(Refusal::DeniedRelation("pg_stat_activity")),
             "for `{sql}`"
         );
     }
@@ -151,8 +156,6 @@ fn other_statistics_views_still_allowed() {
 
 #[test]
 fn refusal_points_at_db_activity() {
-    let msg = is_read_only("SELECT * FROM pg_stat_activity")
-        .expect_err("refused")
-        .to_string();
+    let msg = refused("SELECT * FROM pg_stat_activity").to_string();
     assert!(msg.contains("db_activity"), "{msg}");
 }

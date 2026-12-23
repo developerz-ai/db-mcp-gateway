@@ -5,10 +5,10 @@
 //! immutable, so an unlocked read of it picks the branch before any lock.
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Extension, Path, State};
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
 use crate::audit::permissions::{PermissionsAuditAction as Action, PermissionsAuditTargetType};
@@ -16,15 +16,16 @@ use crate::state::permissions::PermissionsChange;
 use crate::state::permissions::pg::{grants, users};
 
 use super::super::audited_tx::AuditedTx;
+use super::super::charged;
 use super::super::error::AdminError;
 use super::super::middleware::AdminActor;
-use super::super::page_query::{PageQuery, invalid_query};
+use super::super::page_query::PageQuery;
 use super::super::payload::{grant_payload, user_payload};
 use super::super::validation::{
-    check_unchanged, internal, invalid_body, invalid_id, not_found, store_error,
+    check_unchanged, internal, invalid_body, invalid_id, not_found, same_id, store_error,
 };
 use super::{CreateUserRequest, UpdateUserRequest, UserResponse, UsersState};
-use super::{sso_subject, valid_email, validate_groups};
+use super::{same_subject, sso_subject, valid_email, validate_groups};
 
 const USER: PermissionsAuditTargetType = PermissionsAuditTargetType::User;
 
@@ -83,15 +84,16 @@ pub async fn create(
 pub async fn list(
     State(state): State<UsersState>,
     Extension(actor): Extension<AdminActor>,
-    page: Result<Query<PageQuery>, QueryRejection>,
-) -> Result<Json<Vec<UserResponse>>, AdminError> {
-    let Query(page) = page.map_err(|_| invalid_query(&actor.request_id))?;
+    uri: Uri,
+) -> Result<Response, AdminError> {
+    let page = PageQuery::read(&uri, &actor.request_id)?;
     let users = state
         .repo
-        .list_users(page.to_page())
+        .list_users(page)
         .await
-        .map_err(|err| internal("list_users", err, &actor.request_id))?;
-    Ok(Json(users.into_iter().map(UserResponse::from).collect()))
+        .map_err(|err| store_error("list_users", err, &actor.request_id))?;
+    let users: Vec<_> = users.into_iter().map(UserResponse::from).collect();
+    charged(users, &actor.request_id)
 }
 
 pub async fn get_one(
@@ -119,6 +121,7 @@ pub async fn patch(
     let rid = actor.request_id.as_str();
     let Path(id) = id.map_err(|_| invalid_id("user", rid))?;
     let Json(body) = body.map_err(|rejection| invalid_body(&rejection, rid))?;
+    same_id(body.id, id, rid)?;
     if body.user_email.is_none() && body.groups.is_none() {
         return Err(
             AdminError::invalid("PATCH body must set at least one of user_email, groups")
@@ -142,6 +145,7 @@ pub async fn patch(
         .await
         .map_err(|err| store_error("lock_user", err, rid))?
         .ok_or_else(|| not_found(rid))?;
+    same_subject(&body, &before, rid)?;
     check_unchanged(body.expected_updated_at, before.updated_at, rid)?;
     let after = users::tx_update_user(atx.tx(), id, user_email.as_deref(), groups.as_deref())
         .await

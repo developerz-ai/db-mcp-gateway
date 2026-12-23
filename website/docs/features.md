@@ -1,231 +1,80 @@
 # Features
 
-Comprehensive feature breakdown of db-mcp-gateway with technical benefits and implementation details.
+What the gateway does today, with a pointer to the page that specifies each part. What it does not do yet is in the [roadmap](initial-idea/11-roadmap.md), what it never will in the [non-goals](initial-idea/10-non-goals.md).
 
----
+## Credentials
 
-## 🔐 Credential Security
+- **The gateway holds them.** Database passwords come from environment variables or files on the gateway's side. No tool, error, log line or admin endpoint returns one ([credentials](initial-idea/05-credentials.md)).
+- **Clients hold a session instead.** People get a short-lived token from their SSO login (8 hours by default, renewed for a day). Unattended agents get a [service token](usage/headless-agents.md) that opens the gateway and nothing else.
+- **Rotation happens in one place.** `${FILE:…}` references are read again whenever a connection pool opens, so a changed password is picked up without a restart.
 
-### Credentials Never Leave the Gateway
-- **What it does:** Database credentials are stored exclusively in the gateway's configuration and never exposed to clients or logs
-- **How it works:** Clients receive JWT tokens via SSO, gateway authenticates to databases using its own credentials
-- **Security benefit:** No database URLs, passwords, or connection strings ever reach AI agents or developer laptops
-- **Audit benefit:** Credential rotation only required at gateway, not across every developer's machine
+## Identity
 
-### Token-Based Authentication
-- **What it does:** Clients authenticate via SSO and receive short-lived gateway-signed session JWTs (8h default) plus a refresh token
-- **How it works:** Generic OIDC authorization-code flow with PKCE against any IdP whose ID token carries a verified `email` and a groups claim — see the [IdP guides](deployment/idp/okta.md)
-- **Security benefit:** No shared passwords, tokens expire automatically, no credential cleanup required
-- **Operations benefit:** SSO integration leverages existing corporate directory and group memberships
+- **Any OIDC provider** whose ID token carries a verified email and a groups claim: [Okta](deployment/idp/okta.md), [Entra ID](deployment/idp/entra.md), [Keycloak](deployment/idp/keycloak.md), [Zitadel](deployment/idp/zitadel.md), and [Google Workspace](deployment/idp/google.md) through a broker. The gateway keeps no accounts of its own and speaks no SAML or SCIM.
+- **Every call has a name on it.** The audit row carries the person's subject, email and groups, or `service:<name>`. A service token can add which run it is and who asked for it; both are recorded as claims, never used for access.
+- **Groups are read at login.** Someone removed from a group keeps the old one until their last session ends: up to `REFRESH_TTL_DAYS` plus `SESSION_TTL_HOURS` after the login, 32 hours by default. `GROUPS_MAX_AGE` shortens that, and an admin can end a person's sessions at once.
 
----
+## Permissions
 
-## 👤 Identity and Attribution
+- **A grant is group × server × database × action**, in YAML that goes through review, or through the SSO-gated, audited [admin API](deployment/admin-api.md). There is no web UI for it. Nothing granted means nothing visible.
+- **Four database actions.** `schema_read`, `query_read` and `query_write`, each including the one before it, and `history_read` on its own. Three more, `cluster_read`, `cluster_act` and `mint`, exist for Kubernetes and are never covered by a wildcard.
+- **Three constraints.** `require_reason`, `row_limit` and `statement_timeout_ms`. Where several grants match, the strictest value of each wins ([permissions](initial-idea/06-permissions.md)).
+- **A grant can end by itself.** `expires_at` is judged at every call, so access lent for one incident needs no second change.
+- **Tables and schemas are the database role's job.** The gateway has no table filter: a SQL parser cannot see through views, functions or `search_path`, and the database can. Give each role exactly the tables it may read ([target roles](deployment/target-roles.md)).
 
-### End-to-End User Identity
-- **What it does:** Every database query is attributed to the specific SSO user who initiated it
-- **How it works:** The session (stored in the state DB, referenced by the JWT) carries the user identity and the group snapshot taken at login; both land on every audit row
-- **Security benefit:** Complete attribution for compliance and security investigations
-- **Operations benefit:** No more "who ran this query?" investigations
+## Query safety
 
-### Group-Based Authorization
-- **What it does:** Database access granted via group memberships defined in YAML configuration
-- **How it works:** Users inherit grants from all groups they belong to, evaluated per-query
-- **Security benefit:** Access control follows organizational structure (teams, departments)
-- **Operations benefit:** User onboarding/offboarding handled via SSO, not database permissions
+- **Read-only by default.** On Postgres every read runs as a read-only role, in a `READ ONLY` transaction, behind a statement guard that refuses writes, DDL, several statements at once and a list of functions with side effects. MongoDB and Redis run allowlisted read commands only, whatever the grant.
+- **Writes are opt-in twice.** They need a `query_write` grant and a separate write role on that database, which the gateway never creates. Then one `INSERT`, `UPDATE` or `DELETE` per call, with `dry_run` to rehearse it and [write fences](initial-idea/03-mcp-tools.md#write-fences) for work that moves between workers. Never schema changes.
+- **Every query ends.** 30 seconds at most, less where the grant says so, enforced by the database and by the gateway (on Redis by the gateway alone). When the agent disconnects, the statement is cancelled on Postgres and MongoDB (through a `mongos`, if the role may).
+- **Every result is bounded.** 1,000 rows unless the caller asks for more, 100,000 at most, less where the grant says so, and 32 MiB in any case. A cut result says `truncated: true`, which cap cut it and how to page on. The gateway stops reading; it does not add a `LIMIT` to your SQL. The cap limits what the agent sees, never how many rows a write changes.
+- **One caller cannot take a database.** 16 calls in flight per identity, and at most all but one of a pool's connections.
 
----
+## Audit
 
-## 🛡️ Query Safety and Resource Limits
+- **The row is written first.** Identity, SQL, reason, row count, duration and outcome commit before the answer leaves. If the write fails, the call fails. A call the gateway refuses is recorded too. One shed for load (`429`, `503`) is a log line and a metric, unless it had already run and only the memory for its answer was missing: that one has its row.
+- **A call that was cut off still shows.** An intent row commits before a target is reached, so a crash in between is recorded as `abandoned` ([logging and retention](initial-idea/07-logging-retention.md)).
+- **People can read their own history** with `get_query_history`, never anybody else's. Operators query the table, or `GET /admin/v1/audit/calls`.
+- **90 days by default** (`AUDIT_RETENTION_DAYS`), pruned hourly. Each row can also go to `stdout` or to a syslog receiver over UDP, TCP or TLS ([logging](deployment/logging.md)). OTLP, Kafka and archiving to object storage are not built.
 
-### Read-Only Enforcement
-- **What it does:** All queries default to read-only access unless explicitly granted write permissions
-- **How it works:** On Postgres, every read runs as the database's read-only role inside a `READ ONLY` transaction, and a statement guard rejects writes and DDL first; Mongo and Redis targets run only allowlisted read commands
-- **Security benefit:** AI agents cannot accidentally modify data, even if prompted incorrectly
-- **Operations benefit:** Production data protection without monitoring every agent conversation
+## Tools
 
-### Statement Timeouts
-- **What it does:** Every query has an execution time limit — 30,000 ms by default, which is also the ceiling; a grant's `statement_timeout_ms` can only tighten it
-- **How it works:** A gateway-side deadline on every backend, plus `SET LOCAL statement_timeout` on Postgres and `maxTimeMS` on Mongo (Redis has only the gateway deadline)
-- **Performance benefit:** Prevents runaway queries from impacting database performance
-- **Operations benefit:** No more "who locked up production?" incidents
+What an agent sees depends on the database's kind and on its grants; `list_servers` tells it, per database, which tools and limits apply. Arguments and answers: [MCP tool surface](initial-idea/03-mcp-tools.md).
 
-### Row Limits
-- **What it does:** Result sets are truncated at the effective row cap (grant `row_limit`, caller `limit`, else 1000 rows) or at a result-size cap, and flagged `truncated: true`
-- **How it works:** The gateway stops returning rows at the cap — it never rewrites your SQL to add a `LIMIT`. On Postgres a **read** the adapter cuts (row cap or the 32 MiB budget) is cancelled; one cut only by the caller's `max_bytes` has already finished, and shaping just drops rows. A write with truncated `RETURNING` rows runs to completion and commits — unless it is a `dry_run`, which always rolls back — so the cap limits what the agent sees, never how many rows a write changes
-- **Performance benefit:** Prevents large result sets from overwhelming network or agent context
-- **Operations benefit:** Cost control on databases that charge per query byte
+| Tool | What it answers | Needs |
+|---|---|---|
+| `list_servers` | The servers and databases you can reach, with actions, tools and limits | any grant |
+| `list_databases` | The same for one server | `schema_read` |
+| `whoami` | Your identity, groups, session expiry and grants | nothing |
+| `describe_schema` | Tables, columns, keys, indexes; `search` finds a table by a column's name | `schema_read` |
+| `table_stats` | Table and index sizes, row estimates, vacuum state (Postgres) | `schema_read` |
+| `db_activity` | Your own statements running right now (Postgres) | `schema_read` |
+| `sample_table` | A few rows of one table | `query_read` |
+| `run_query` | One statement: SQL, a MongoDB command document or a Redis command | `query_read`, for writes `query_write` |
+| `explain` | The query plan, with real timings for reads if asked (Postgres) | `query_read` |
+| `cancel_query` | Stops one of your own running statements (Postgres) | `query_read` |
+| `advance_fence` | Records a new lease holder's epoch, so the old holder's late write is refused | `query_write` |
+| `get_query_history` | Your own past queries | `history_read` |
+| `k8s_get` | Kubernetes objects, cut to a list of safe fields; key names only for a Secret or ConfigMap | `cluster_read` |
+| `k8s_logs` | The tail of a container's log | `cluster_read` |
+| `k8s_events` | Recent events, newest first | `cluster_read` |
+| `k8s_top` | CPU and memory of pods or nodes now | `cluster_read` |
+| `rollout_status` | Whether a Deployment finished rolling out, or failed to | `cluster_read` |
+| `logs_query` | Loki, held to one namespace | `cluster_read` |
+| `metrics_query` | Prometheus, held to one namespace | `cluster_read` |
+| `job_run` | Starts a CronJob the operator listed | `cluster_act` |
+| `mint_kube_token` | A cluster token that ends by itself within 16 minutes | `mint` |
+| `mint_secret` | Writes a random value into a Secret; the answer is its fingerprint | `mint` |
 
-### Schema and Table Scoping
-- **What it does:** Which schemas and tables a caller can read is decided by the target-DB role the grant connects as — there is no `allowed_schemas` / `denied_tables` grant constraint
-- **How it works:** Grant each read-only role exactly the tables it may `SELECT` (`GRANT SELECT ON …`); the database enforces that for every statement, including through views, functions and `search_path`, which a gateway-side SQL parser cannot see through ([spec 06](initial-idea/06-permissions.md))
-- **Security benefit:** Multi-tenant databases expose only the schemas the role was granted
-- **Operations benefit:** A single database server can serve multiple security domains, one role per domain
+The cluster and minting tools are listed only to a caller who can use them ([clusters and minting](initial-idea/15-clusters-and-minting.md)).
 
----
+## Databases
 
-## 📋 Permissions and Configuration
+PostgreSQL, YugabyteDB, MongoDB and Redis-protocol servers (Redis, Dragonfly, Valkey, KeyDB) behind one gateway. MySQL and SQL Server are refused at boot. What differs between them: [multi-DB targets](usage/multi-db.md).
 
-### YAML-Based Configuration
-- **What it does:** Permissions defined in human-readable YAML reviewed via PR — or, when enabled, through the SSO-gated, synchronously audited [admin API](deployment/admin-api.md)
-- **How it works:** Config file maps groups → servers → databases → actions with constraints
-- **Operations benefit:** No admin UI to maintain; YAML changes tracked in git history, admin-API changes in `permissions_audit`
-- **Security benefit:** Changes require code review, not ad-hoc admin panel clicks
+## Operations
 
-### Granular Grant System
-- **What it does:** Four-tier permission structure: group × server × database × action
-- **How it works:** Each grant names one action: `schema_read`, `query_read`, `query_write` (each implies the one before it) or the standalone `history_read`
-- **Flexibility benefit:** Can grant schema-only access to analysts, full access to DBAs
-- **Security benefit:** Principle of least privilege enforced at technical level
-
-### Constraint System
-- **What it does:** Each grant can specify constraints: `require_reason`, `row_limit`, `statement_timeout_ms`. When several grants match, the most restrictive value of each wins
-- **How it works:** Constraints evaluated per-query before execution
-- **Compliance benefit:** Production queries automatically require incident ticket numbers
-- **Operations benefit:** Different constraints for development vs. production environments
-
----
-
-## 📊 Audit and Compliance
-
-### Synchronous Audit Log
-- **What it does:** Every database query logged before result returned to client
-- **What it captures:** User identity, SQL statement, reason (if required), row count, duration, outcome
-- **How it works:** Append-only log in gateway's state database, with a configurable retention TTL and an hourly pruner
-- **Compliance benefit:** Complete query history for security reviews and compliance audits
-
-### Query History API
-
-- **Status:** Shipped via [#169](https://github.com/developerz-ai/db-mcp-gateway/issues/169). The `get_query_history` MCP tool reads from the same audit log; users see only their own queries.
-- **What it does:** Lets a user retrieve their own recent queries (SQL, timestamp, duration, row count, outcome) for a configured `(server, database)`.
-- **How it works:** Reads `audit_calls` rows scoped by `user_sub = $1 AND server_name = $2 AND database_name = $3` (the SSO-verified identity, never a client-supplied field). Requires the standalone `history_read` grant.
-- **Privacy benefit:** Users see their own history, not teammates' queries
-- **Operations benefit:** Self-service audit access reduces support burden
-
-### Retention (hot tier + stdout/syslog streams shipped; archive and OTLP/Kafka on the roadmap)
-
-- **What it does today:** Audit logs live in the gateway's Postgres with a configurable TTL (default 90 days) and an hourly pruner that deletes past it. Operators can also mirror every full audit row out to `stdout` or a syslog receiver via `logging.stream: [{kind: stdout}, {kind: syslog, host: ..., port: ...}]` — see [SIEM Integration](#siem-integration-stdoutsyslog-shipped-otlpkafka-on-the-roadmap) below.
-- **Not shipped:** Cold-tier archive (S3/GCS/Azure) and the remaining streaming sink kinds (`otlp`, `kafka`) are [roadmap Phase 4](initial-idea/11-roadmap.md) — there is no `archive` config key yet, and the parser rejects the unshipped `stream` kinds.
-- **Operations benefit:** Hot data stays fast today; cold-tier retention lands when Phase 4 ships.
-
----
-
-## 🤖 MCP Integration
-
-### Complete MCP Tool Surface
-
-- **What it does:** Twelve MCP tools cover all database interaction patterns; eleven more, listed only under grants of their own, cover clusters and minted credentials ([design](initial-idea/15-clusters-and-minting.md))
-- **Tools included:**
-  - `list_servers` - Enumerate target servers visible to the caller
-  - `list_databases` - Enumerate available databases on a server
-  - `describe_schema` - Get table/column metadata with types
-  - `sample_table` - Preview data with configurable sample size
-  - `run_query` - Execute SQL with safety limits; a `fence` refuses a write from a superseded lease holder
-  - `advance_fence` - Record a new lease holder's write-fence epoch, so the previous holder's late write is refused
-  - `explain` - Get query execution plans
-  - `get_query_history` - Retrieve a user's own recent queries from the audit log
-  - `table_stats` - Table and index sizes, row estimates, scan and vacuum statistics
-  - `db_activity` - The caller's own statements the gateway is running right now (`run_scoped: true`: refuse unless narrowed to the caller's run)
-  - `whoami` - Your identity, groups, session expiry and grants
-  - `cancel_query` - Cancel one of the caller's own running statements by `request_id` (same `run_scoped`)
-  - `k8s_get` - Kubernetes objects of the built-in kinds, each cut to an allowlist of its fields with no free text; a Secret or ConfigMap answers its key names only, and Secrets are never listed
-  - `k8s_logs` - The tail of a container's log
-  - `k8s_events` - Recent events, newest first
-  - `k8s_top` - Current CPU and memory of pods or nodes
-  - `rollout_status` - Whether a Deployment finished rolling out, or failed to
-  - `logs_query` - Loki, confined to a namespace and, in a shared Loki, to the cluster
-  - `metrics_query` - Prometheus, confined to a namespace and, in a shared Prometheus, to the cluster
-  - `job_run` - Start a listed CronJob now
-  - `mint_kube_token` - A cluster token for a listed service account, 10 to 15 minutes
-  - `mint_secret` - A random value written into a Secret, answered by fingerprint
-
-### Multi-Database Support
-- **What it does:** Single gateway instance fronts PostgreSQL, YugabyteDB (YSQL, as a Postgres target), MongoDB and Redis-protocol targets (Redis, Dragonfly, Valkey, KeyDB). MongoDB and Redis are read-only; MySQL/MSSQL are rejected at boot — see [multi-db](usage/multi-db.md)
-- **How it works:** Abstracted database drivers with unified MCP interface
-- **Operations benefit:** One deployment serves mixed database environments
-- **Workflow benefit:** AI agents can cross-reference data across database types
-
-### Claude Code Optimization
-- **What it does:** Dedicated integration patterns for Claude Code (Anthropic's AI coding agent)
-- **Features:** Project-scoped configs, automatic SSO flow, query attribution in conversations
-- **Developer benefit:** `claude mcp add` and start querying, no manual authentication
-
----
-
-## 🏗️ Deployment and Operations
-
-### Small Deployment Footprint
-- **What it does:** Gateway runs as a single Docker container with one Postgres dependency (plus your IdP)
-- **How it works:** `docker pull` + YAML config + Postgres state database
-- **Operations benefit:** No complex multi-service deployments or Kubernetes clusters required
-- **Testing benefit:** Easy to run locally for development and testing
-
-### Health and Readiness Endpoints
-- **What it does:** `/readyz` endpoint for load balancer health checks (state-DB reachable + not shutting down); `/healthz` is a plain liveness probe (200 if the binary is up)
-- **How it works:** `/readyz` returns 200 when the gateway's **state DB** answers `SELECT 1` within 2 s, 503 otherwise or while shutting down. It does not probe target databases — a target outage shows as `unavailable` on tool calls, not as an unready pod
-- **Operations benefit:** Standard load balancer integration for high availability
-
-### Tested Release Images
-- **What it does:** Every `v*` git tag publishes the multi-arch image CI already built and tested for that commit
-- **How it works:** The release re-tags the tested per-arch images (amd64 + arm64) by digest; it rebuilds only when no tested image exists. Builds are pinned (`--locked`, digest-pinned base images) but not bit-for-bit reproducible
-- **Security benefit:** Pin production to an exact version tag or digest; the moving `latest`, `X` and `X.Y` tags only ever move forward ([releasing](deployment/releasing.md))
-- **Operations benefit:** Consistent behavior across development, testing, and production
-
----
-
-## 🔌 Enterprise Integration
-
-### SSO Integration
-- **What it does:** SSO via any OIDC-compliant identity provider — the gateway speaks generic OIDC, not provider-specific integrations
-- **Security benefit:** No user accounts to manage, leverage existing corporate directory
-- **Operations benefit:** User onboarding/offboarding handled centrally, not per application
-
-### SIEM Integration (stdout/syslog shipped; OTLP/Kafka on the roadmap)
-
-- **What it does today:** `logging.stream: [{kind: stdout}]` emits every full audit row as a distinct `target: "audit_stream"` tracing event — separate from the gateway's own operational logs (application logs are JSON-per-line to stdout too, but that's an operational log, not an audit export, and doesn't satisfy this on its own). `logging.stream: [{kind: syslog, host: ..., port: ...}]` sends the same row as an RFC 5424 message over UDP, fire-and-forget — a broken or unreachable receiver never delays or fails the agent's request.
-- **Not shipped:** `otlp` and `kafka` sink kinds — the config parser rejects them; [roadmap Phase 4](initial-idea/11-roadmap.md). This list mirrors the retention spec's [`Storage` table](initial-idea/07-logging-retention.md#storage).
-
-### Multi-Cloud Archive (roadmap, not shipped)
-
-- **What it will do:** Archive audit logs to S3, Google Cloud Storage, or Azure Blob Storage past the hot-tier retention window
-- **Status:** No archive exporter is implemented and there is no `archive` config key; [roadmap Phase 4](initial-idea/11-roadmap.md).
-
----
-
-## 🎯 Platform Features
-
-### Time Windows (roadmap, not shipped)
-- **What it will do:** Let a grant apply only within a time range (e.g. business hours)
-- **Status:** No `time_window` constraint exists yet — the parser rejects it; see the [roadmap](initial-idea/11-roadmap.md)
-
-### Reason Requirement
-- **What it does:** Production grants can require human-readable reason per query
-- **How it works:** Gateway rejects queries without reason, reason stored in audit log
-- **Compliance benefit:** Every production query tied to incident ticket or user story
-- **Operations benefit:** Audit reviews can quickly understand query context
-
-### Constraint Evaluation
-- **What it does:** All constraints evaluated before query execution, fast rejection
-- **How it works:** Grant match, action and `require_reason` are checked before the database is touched; row limits and timeouts bound the query as it runs
-- **Performance benefit:** Invalid queries rejected without database round-trip
-- **Operations benefit:** Clear error messages help users understand permission boundaries
-
----
-
-## 🚫 Security by Design
-
-### No Admin UI
-- **What it does:** Permissions change only through reviewed YAML or the SSO-gated admin API — there is no web interface
-- **Security benefit:** Every admin-API change commits a `permissions_audit` row in the same transaction, or does not happen
-- **Operations benefit:** YAML changes have code review and git history; API changes have an audit row naming the admin
-
-### No Credential Exposure
-- **What it does:** Database credentials never appear in logs, error messages, or API responses
-- **Security benefit:** Logs can be safely shared without redaction
-- **Operations benefit:** Debugging and support without credential exposure risks
-
-### No Self-Elevation
-- **What it does:** Agents cannot grant themselves additional permissions
-- **How it works:** Permission evaluation happens server-side, agents cannot modify gateway config
-- **Security benefit:** AI agents limited to defined grants, cannot escape constraints
-- **Operations benefit:** Prompt injection cannot expand the agent's server-side permissions or bypass grant constraints
+- **One container and one Postgres** for its own state. Amd64 and arm64 images, signed, with an SBOM and build provenance ([releasing](deployment/releasing.md)). A Helm chart, a kustomize base, alerts and a dashboard ship in the repository ([Kubernetes](deployment/kubernetes.md)).
+- **Replicas need no sticky routing.** Sessions and logins live in the state DB.
+- **Config errors stop the boot** and name their place in the file. `--check` finds them in CI, without the secrets ([CLI](deployment/cli.md)). `SIGHUP` reloads config and certificates in place.
+- **Probes and metrics.** `/healthz`, `/readyz` (rides out a state-DB stall of up to 15 s, counted from the first probe that fails; a target's outage never takes the gateway out of rotation) and Prometheus metrics on a listener of their own ([metric catalogue](deployment/quickstart.md#probes--metrics)).

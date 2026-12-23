@@ -52,7 +52,6 @@ struct WhoamiResult<'a> {
 }
 
 pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
-    let arguments = Some(arguments.unwrap_or_else(|| Value::Object(Default::default())));
     if let Err(message) = parse_arguments::<Arguments>(arguments) {
         return reject_arguments(ctx, id, TOOL_NAME, &message).await;
     }

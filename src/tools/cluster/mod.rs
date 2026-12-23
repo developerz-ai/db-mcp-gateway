@@ -8,10 +8,13 @@
 //! is no tool that applies a manifest, and none that deletes a claim, a
 //! namespace, a database or a backup.
 
+mod args;
+mod backend;
 mod call;
 mod events;
 mod failure;
 mod get;
+mod grant;
 mod job_run;
 mod list;
 mod logs;

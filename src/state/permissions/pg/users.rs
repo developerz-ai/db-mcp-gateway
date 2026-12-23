@@ -4,20 +4,25 @@
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use super::super::super::stall;
 use super::super::{Page, PermissionsUser, RepoError};
-use super::rows::{USER_COLUMNS, user_from_row};
+use super::rows::{USER_COLUMNS, charged, row_bytes, user_from_row};
+use crate::exec::weight::buffer;
 
 pub(super) async fn get_user(
     pool: &PgPool,
     id: Uuid,
 ) -> Result<Option<PermissionsUser>, RepoError> {
-    let sql = format!(
+    let sql = &format!(
         "SELECT {USER_COLUMNS} FROM permissions_users WHERE id = $1 AND deleted_at IS NULL"
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+    let row = stall::read(pool, |mut conn| async move {
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+    })
+    .await?;
     row.as_ref().map(user_from_row).transpose()
 }
 
@@ -27,16 +32,24 @@ pub(super) async fn list_users(
 ) -> Result<Vec<PermissionsUser>, RepoError> {
     // `created_at, id`: created_at alone is not unique, and a
     // non-deterministic tiebreak lets a row repeat or vanish across pages.
-    let sql = format!(
+    let sql = &format!(
         "SELECT {USER_COLUMNS} FROM permissions_users WHERE deleted_at IS NULL \
          ORDER BY created_at, id LIMIT $1 OFFSET $2"
     );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(page.limit())
-        .bind(page.offset())
-        .fetch_all(pool)
-        .await?;
-    rows.iter().map(user_from_row).collect()
+    stall::read(pool, |mut conn| async move {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(page.limit())
+            .bind(page.offset())
+            .fetch(&mut *conn);
+        charged(rows, user_from_row, user_bytes).await
+    })
+    .await?
+}
+
+pub(super) fn user_bytes(user: &PermissionsUser) -> usize {
+    let texts = [&user.user_sub, &user.user_email];
+    row_bytes::<PermissionsUser>(texts.into_iter().chain(&user.groups))
+        + buffer(user.groups.capacity() * size_of::<String>())
 }
 
 /// Lock the acting admin's live row, inserting it from the session snapshot

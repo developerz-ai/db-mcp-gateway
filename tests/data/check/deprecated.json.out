@@ -1,0 +1,13 @@
+{
+  "gateway_version": "<version>",
+  "git_sha": "unknown",
+  "config": "-",
+  "valid": false,
+  "secrets_resolved": false,
+  "errors": [
+    "<stdin>:6:3: admin.session_max_age_secs: 0 refuses every admin session; omit it for no cap, or set a positive number of seconds; gateway 2.x still boots with it, 3.0 will not",
+    "<stdin>:12:7: logging.stream[0] is `kind: stdout`, which ignores `host`; remove it, or write the `kind` it belongs to; gateway 2.x still boots with it, 3.0 will not"
+  ],
+  "warnings": [],
+  "secret_refs": []
+}

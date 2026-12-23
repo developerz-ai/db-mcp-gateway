@@ -5,10 +5,12 @@ use sqlparser::ast::{
     AccessExpr, Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, Query, SelectItem, SetExpr,
     Statement, TableFactor, Visitor,
 };
+use sqlparser::tokenizer::Span;
 use std::ops::ControlFlow;
 
-use super::GuardError;
-use super::denylist::{denied_alias_call, denied_function, denied_schema, same_name};
+use super::denylist::{denied_attribute, denied_function, denied_schema, same_name};
+use super::error::{Call, Placed};
+use super::{GuardError, SqlLocation};
 
 /// Substructure guard, run once the top-level [`check_statement_shape`] has
 /// admitted the statement. Enforces four things via sqlparser's `Visit`
@@ -48,16 +50,19 @@ impl Visitor for GuardVisitor {
             self.top_seen = true;
             return break_on(check_write_target(stmt));
         }
-        let kind = match stmt {
-            Statement::Insert(_) => "INSERT",
-            Statement::Update { .. } => "UPDATE",
-            Statement::Delete(_) => "DELETE",
+        let (kind, token) = match stmt {
+            Statement::Insert(insert) => ("INSERT", &insert.insert_token),
+            Statement::Update(update) => ("UPDATE", &update.update_token),
+            Statement::Delete(delete) => ("DELETE", &delete.delete_token),
+            Statement::Merge(merge) => ("MERGE", &merge.merge_token),
             // Any other nested statement type (implausible in a real query,
             // but syntactically expressible) is deny-by-default rather than
             // leave the caller wondering which read position it slipped past.
-            _ => return ControlFlow::Break(GuardError::NotAllowed("nested statement")),
+            _ => {
+                return ControlFlow::Break(GuardError::Unreadable("a statement inside a query"));
+            }
         };
-        ControlFlow::Break(GuardError::WriteInReadPath(kind))
+        ControlFlow::Break(GuardError::WriteInReadPath(placed(kind, token.0.span)))
     }
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<GuardError> {
@@ -79,7 +84,8 @@ impl Visitor for GuardVisitor {
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<GuardError> {
         break_on(match expr {
             Expr::Function(f) => check_denied_name(&f.name),
-            Expr::CompoundIdentifier(parts) => check_compound_identifier(parts),
+            // `x.name`: a column of `x`, or a call of `name` with `x`.
+            Expr::CompoundIdentifier(parts) => parts.last().map_or(Ok(()), check_attribute),
             Expr::CompoundFieldAccess { access_chain, .. } => {
                 access_chain.iter().try_for_each(check_access)
             }
@@ -133,7 +139,7 @@ fn check_table_commands(body: &SetExpr) -> Result<(), GuardError> {
         SetExpr::Table(table) => {
             let schema = table.schema_name.as_ref();
             match schema.and_then(|schema| denied_schema(&schema.value)) {
-                Some(label) => Err(GuardError::DeniedRelation(label)),
+                Some(label) => Err(GuardError::DeniedRelation(Placed::new(label, None))),
                 None => Ok(()),
             }
         }
@@ -196,28 +202,11 @@ fn check_write_target(stmt: &Statement) -> Result<(), GuardError> {
     } else {
         relation.into_iter().collect()
     };
-    if names
+    let settings = names
         .iter()
-        .any(|ident| same_name(&ident.value, "pg_settings"))
-    {
-        return Err(GuardError::DeniedFunction("set_config"));
-    }
-    Ok(())
-}
-
-/// `alias.name` passes the alias to `name`: a row, or the bare value of a
-/// function in FROM. `t.col.name` passes a column's value. Either is any
-/// one-argument call.
-fn check_compound_identifier(parts: &[Ident]) -> Result<(), GuardError> {
-    let Some(last) = parts.last() else {
-        return Ok(());
-    };
-    let denied = match parts.len() {
-        2 => denied_alias_call(&last.value),
-        _ => denied_function(&last.value),
-    };
-    match denied {
-        Some(denied) => Err(GuardError::DeniedFunction(denied)),
+        .find(|ident| same_name(&ident.value, "pg_settings"));
+    match settings {
+        Some(ident) => Err(denied(Call::Named("set_config"), ident.span)),
         None => Ok(()),
     }
 }
@@ -228,16 +217,24 @@ fn check_access(access: &AccessExpr) -> Result<(), GuardError> {
     match access {
         AccessExpr::Dot(Expr::Identifier(ident)) => check_attribute(ident),
         AccessExpr::Dot(Expr::Function(_)) | AccessExpr::Subscript(_) => Ok(()),
-        AccessExpr::Dot(_) => Err(GuardError::NotAllowed("computed field access")),
+        AccessExpr::Dot(_) => Err(GuardError::Unreadable("a computed field")),
     }
 }
 
 /// A name in attribute position (`x.name`): a column, or a call of `name`.
 fn check_attribute(ident: &Ident) -> Result<(), GuardError> {
-    match denied_function(&ident.value) {
-        Some(denied) => Err(GuardError::DeniedFunction(denied)),
+    match denied_attribute(&ident.value) {
+        Some(name) => Err(denied(Call::AfterADot(name), ident.span)),
         None => Ok(()),
     }
+}
+
+fn placed<T>(part: T, at: Span) -> Placed<T> {
+    Placed::new(part, SqlLocation::of(at.start))
+}
+
+fn denied(call: Call, at: Span) -> GuardError {
+    GuardError::DeniedFunction(placed(call, at))
 }
 
 fn break_on(result: Result<(), GuardError>) -> ControlFlow<GuardError> {
@@ -252,28 +249,28 @@ fn break_on(result: Result<(), GuardError>) -> ControlFlow<GuardError> {
 /// caught too. Case-insensitive to match SQL identifier semantics.
 fn check_denied_name(name: &ObjectName) -> Result<(), GuardError> {
     if let Some(label) = schema_label(name) {
-        return Err(GuardError::DeniedFunction(label));
+        let call = Placed::new(Call::Named(label.part), label.at);
+        return Err(GuardError::DeniedFunction(call));
     }
+    let Some(part) = name.0.last() else {
+        return Ok(());
+    };
     // A non-identifier name part (a dialect's `IDENTIFIER(...)`-style computed
     // name) cannot be matched against the denylist, so it is refused outright.
-    let fn_name = match name.0.last() {
-        None => "",
-        Some(part) => match part.as_ident() {
-            Some(ident) => ident.value.as_str(),
-            None => return Err(GuardError::NotAllowed("computed function name")),
-        },
+    let Some(ident) = part.as_ident() else {
+        return Err(GuardError::Unreadable("a computed function name"));
     };
-    match denied_function(fn_name) {
-        Some(denied) => Err(GuardError::DeniedFunction(denied)),
+    match denied_function(&ident.value) {
+        Some(name) => Err(denied(Call::Named(name), ident.span)),
         None => Ok(()),
     }
 }
 
-/// The label of a denied schema among `name`'s qualifiers.
-fn schema_label(name: &ObjectName) -> Option<&'static str> {
+/// The label of a denied schema among `name`'s qualifiers, and where it is.
+fn schema_label(name: &ObjectName) -> Option<Placed<&'static str>> {
     let qualifiers = name.0.split_last().map_or(&[][..], |(_, q)| q);
     qualifiers
         .iter()
         .filter_map(|part| part.as_ident())
-        .find_map(|ident| denied_schema(&ident.value))
+        .find_map(|ident| denied_schema(&ident.value).map(|label| placed(label, ident.span)))
 }

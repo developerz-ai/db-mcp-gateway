@@ -5,34 +5,30 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
 
 use crate::cli_check::gateway;
 
-/// Accept one connection on `listener` (if any arrives within the wait),
-/// answer it with an empty JSON list, and report whether it came.
-fn answer_once(listener: TcpListener) -> mpsc::Receiver<bool> {
-    let (tx, rx) = mpsc::channel();
-    listener.set_nonblocking(true).expect("nonblocking");
+/// Answer every connection to `listener` with an empty JSON list. The count
+/// goes up before the answer goes out, so once a client has finished it says
+/// whether that client came here.
+fn answering(listener: TcpListener) -> Arc<AtomicUsize> {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
     thread::spawn(move || {
-        for _ in 0..100 {
-            if let Ok((mut stream, _)) = listener.accept() {
-                stream.set_nonblocking(false).expect("blocking");
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n[]",
-                );
-                let _ = tx.send(true);
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
+        for stream in listener.incoming() {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut stream = stream.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n[]",
+            );
         }
-        let _ = tx.send(false);
     });
-    rx
+    hits
 }
 
 #[test]
@@ -61,10 +57,10 @@ fn assert_proxy_bypassed(scheme: &str) {
     .expect("session file");
     fs::set_permissions(&session, fs::Permissions::from_mode(0o600)).expect("0600");
 
-    let gw_hit = answer_once(gw);
-    let proxy_hit = answer_once(proxy);
+    let gw_hits = answering(gw);
+    let proxy_hits = answering(proxy);
     let session = session.to_str().expect("utf-8 path");
-    let _ = gateway(
+    let output = gateway(
         &["grants", "list", "--token-file", session],
         &[
             ("HTTP_PROXY", &proxy_url),
@@ -74,12 +70,14 @@ fn assert_proxy_bypassed(scheme: &str) {
         ],
     );
 
-    assert!(
-        gw_hit.recv().expect("gateway result"),
-        "the CLI never reached the loopback gateway at {gw_url}"
+    let hits = (
+        gw_hits.load(Ordering::SeqCst),
+        proxy_hits.load(Ordering::SeqCst),
     );
-    assert!(
-        !proxy_hit.recv().expect("proxy result"),
-        "the admin request to {gw_url} went through the environment proxy"
+    assert_eq!(
+        hits,
+        (1, 0),
+        "(gateway, proxy) requests for {gw_url}: the CLI must reach the loopback gateway and \
+         never the environment proxy; {output:?}"
     );
 }

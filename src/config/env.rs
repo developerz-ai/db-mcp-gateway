@@ -8,10 +8,12 @@ pub use error::ConfigError;
 pub use flag::{BoolFlagError, bool_flag_from_env};
 use mcp_path::validate_mcp_path;
 use parse::{
-    parse_audit_retention, parse_bind, parse_cache_ttl, parse_cap, parse_metrics_bind,
-    parse_pool_size, tls_from_env,
+    parse_answer_memory, parse_audit_retention, parse_bind, parse_cache_ttl, parse_cap,
+    parse_metrics_bind, parse_pool_size, tls_from_env,
 };
 use session_ttl::parse_session_cache_ttl;
+
+use crate::exec::answer_memory::DEFAULT_ANSWER_MEMORY_BYTES;
 
 mod error;
 mod flag;
@@ -76,6 +78,9 @@ pub struct Config {
     /// Per-identity ceiling on concurrent in-flight gated requests
     /// (`MAX_CONCURRENT_PER_IDENTITY`; past it, 429).
     pub max_concurrent_per_identity: usize,
+    /// Memory all answers in flight may take together, one caller's at most
+    /// half of it (`ANSWER_MEMORY_MIB`; past it, 429 or 503).
+    pub answer_memory_bytes: usize,
 }
 
 /// TLS state — present-and-on or explicitly-off-for-dev. Modeled as an enum
@@ -136,6 +141,7 @@ impl Default for Config {
             session_cache_ttl_seconds: DEFAULT_SESSION_CACHE_TTL_SECONDS,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             max_concurrent_per_identity: DEFAULT_MAX_CONCURRENT_PER_IDENTITY,
+            answer_memory_bytes: DEFAULT_ANSWER_MEMORY_BYTES,
         }
     }
 }
@@ -208,6 +214,13 @@ impl Config {
             .transpose();
         if let Some(cap) = keep(&mut errors, per_identity) {
             config.max_concurrent_per_identity = cap;
+        }
+        let answer_memory = std::env::var("ANSWER_MEMORY_MIB")
+            .ok()
+            .map(parse_answer_memory)
+            .transpose();
+        if let Some(bytes) = keep(&mut errors, answer_memory) {
+            config.answer_memory_bytes = bytes;
         }
         // An unreadable cap is its own error; the pool is not judged against it.
         let ceiling = if global_failed {

@@ -15,18 +15,16 @@
 //!      reached `work.await` (so the guard is armed).
 //!   4. Abort the task and await its `JoinHandle` — the returned
 //!      `JoinError::is_cancelled` proves the task's drop-guard has run.
-//!   5. Poll for the audit row with a bounded timeout — the guard's
-//!      detached `tokio::spawn` writes it whenever the runtime schedules it.
+//!   5. Drain the tracked tasks, as shutdown does: the guard's write runs on
+//!      one, under its own deadline (`AUDIT_WRITE_TIMEOUT`).
 //!   6. Assert the row exists with `outcome = "cancelled"`.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use crate::common::audit::{DispatchSinks, find_audit, latest_audit};
+use crate::common::audit::{DispatchSinks, latest_audit};
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::env::state_pool;
 use crate::common::log_capture::BufWriter;
-use db_mcp_gateway::audit;
 use db_mcp_gateway::auth::{Identity, SessionId};
 use db_mcp_gateway::config::StreamSinkConfig;
 use db_mcp_gateway::tools::audit_dispatch::{
@@ -36,69 +34,17 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-/// How long the drop-guard's detached audit write is allowed to take before we
-/// give up polling. Generous because the state DB may be under load in CI and
-/// this is fire-and-forget from a spawned task — but bounded so a genuine
-/// regression (guard never fires) fails the test in a finite time.
-const POLL_TIMEOUT: Duration = Duration::from_secs(5);
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-/// Poll `find_audit` until it returns `Some` or the deadline elapses.
-/// Replaces the old fixed-sleep pattern — the detached `tokio::spawn` fired
-/// from `CancelledAuditGuard::drop` completes on its own schedule, so waiting
-/// on the row's existence is what we actually care about.
-async fn wait_for_audit_row(
-    pool: &sqlx::PgPool,
-    user_sub: &str,
-    tool: &str,
-) -> Option<audit::AuditRow> {
-    let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
-    loop {
-        if let Some(row) = find_audit(pool, user_sub, tool).await {
-            return Some(row);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-}
-
-/// Poll the captured tracing output for an `audit_stream` event carrying the
-/// given `request_id`. The stream fan-out fires from the drop-guard's
-/// detached spawn, so waiting on the buffer is the honest equivalent of
-/// waiting on the audit row. Returns the parsed event on success or the
-/// full captured text on timeout, so the caller can render it in a panic.
-///
-/// Collects *all* matching records rather than stopping at the first: spec
-/// 07 guarantees "one JSON-per-line record on stdout" per dispatch, so a
-/// silent duplicate is a regression. Panics rather than returning if the
-/// count is >1 — `find` would have hidden the second record.
-async fn wait_for_audit_stream_event(buf: &BufWriter, request_id: &str) -> Result<Value, String> {
-    let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
-    loop {
-        let raw = buf.contents();
-        let matches: Vec<Value> = raw
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|v| {
-                v["target"].as_str() == Some("audit_stream")
-                    && v["request_id"].as_str() == Some(request_id)
-            })
-            .collect();
-        match matches.len() {
-            0 => {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(raw);
-                }
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
-            1 => return Ok(matches.into_iter().next().unwrap()),
-            n => panic!(
-                "expected exactly 1 audit_stream event for request_id {request_id}, got {n} in:\n{raw}"
-            ),
-        }
-    }
+/// The `audit_stream` events captured for `request_id`. All of them: spec 07
+/// guarantees one record per dispatch, so a duplicate is a regression too.
+fn audit_stream_events(captured: &str, request_id: &str) -> Vec<Value> {
+    captured
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| {
+            v["target"].as_str() == Some("audit_stream")
+                && v["request_id"].as_str() == Some(request_id)
+        })
+        .collect()
 }
 
 fn identity(user_sub: &str) -> Identity {
@@ -136,6 +82,8 @@ async fn dropped_dispatch_leaves_cancelled_audit_row() {
     let armed = Arc::new(Notify::new());
     let armed_for_work = armed.clone();
 
+    let sinks = Arc::new(DispatchSinks::new(&[]));
+    let sinks_in = sinks.clone();
     let pool_for_dispatch = p.clone();
     let id_in = id.clone();
     let user_in = user.clone();
@@ -161,7 +109,7 @@ async fn dropped_dispatch_leaves_cancelled_audit_row() {
             &identity,
             &ctx,
             header,
-            DispatchSinks::new(&[]).store(&pool_for_dispatch),
+            sinks_in.store(&pool_for_dispatch),
             work,
         )
         .await;
@@ -169,9 +117,8 @@ async fn dropped_dispatch_leaves_cancelled_audit_row() {
 
     // Wait for the guard to arm, then abort. Awaiting the task (JoinError
     // with `is_cancelled`) proves abort finished tearing the task down,
-    // which is what fires `CancelledAuditGuard::drop`. The detached audit
-    // write inside Drop runs on the runtime and lands whenever it lands —
-    // poll for it below rather than sleep on a fixed timer.
+    // which is what fires `CancelledAuditGuard::drop`, so its write is
+    // tracked by now and `settle` waits for it.
     armed.notified().await;
     task.abort();
     let join = task.await;
@@ -180,9 +127,8 @@ async fn dropped_dispatch_leaves_cancelled_audit_row() {
         "task should have been cancelled, got {join:?}"
     );
 
-    let row = wait_for_audit_row(&p, &user, "run_query")
-        .await
-        .expect("cancelled audit row was written");
+    sinks.settle().await;
+    let row = latest_audit(&p, &user, "run_query", "dropped dispatch").await;
     assert_eq!(row.outcome, "cancelled");
     assert_eq!(row.user_sub, user);
     assert_eq!(row.tool, "run_query");
@@ -238,6 +184,8 @@ async fn dropped_dispatch_streams_cancelled_row_when_stdout_configured() {
     let armed = Arc::new(Notify::new());
     let armed_for_work = armed.clone();
 
+    let sinks = Arc::new(DispatchSinks::new(&[StreamSinkConfig::Stdout]));
+    let sinks_in = sinks.clone();
     let pool_for_dispatch = p.clone();
     let id_in = id.clone();
     let user_in = user.clone();
@@ -260,7 +208,7 @@ async fn dropped_dispatch_streams_cancelled_row_when_stdout_configured() {
             &identity,
             &ctx,
             header,
-            DispatchSinks::new(&[StreamSinkConfig::Stdout]).store(&pool_for_dispatch),
+            sinks_in.store(&pool_for_dispatch),
             work,
         )
         .await;
@@ -274,18 +222,21 @@ async fn dropped_dispatch_streams_cancelled_row_when_stdout_configured() {
         "task should have been cancelled, got {join:?}"
     );
 
-    let row = wait_for_audit_row(&p, &user, "run_query")
-        .await
-        .expect("cancelled audit row was written");
+    sinks.settle().await;
+    let row = latest_audit(&p, &user, "run_query", "dropped dispatch").await;
     assert_eq!(row.outcome, "cancelled");
     assert_eq!(row.request_id, request_id.to_string());
 
-    // The stream event fires from the same detached spawn — right after
-    // `audit::log` succeeds. Poll the buffer with the same bounded window
-    // instead of praying that 500 ms was enough.
-    let event = wait_for_audit_stream_event(&buf, &request_id.to_string())
-        .await
-        .unwrap_or_else(|raw| panic!("no audit_stream event for cancelled row in:\n{raw}"));
+    // The stream event fires from the same tracked task, right after
+    // `audit::log` succeeds, so it has been captured too.
+    let captured = buf.contents();
+    let events = audit_stream_events(&captured, &request_id.to_string());
+    let [event] = &events[..] else {
+        panic!(
+            "{} audit_stream events for the cancelled row in:\n{captured}",
+            events.len()
+        );
+    };
     assert_eq!(event["outcome"].as_str(), Some("cancelled"));
     assert_eq!(event["user_sub"].as_str(), Some(&*user));
 

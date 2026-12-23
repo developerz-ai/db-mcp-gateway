@@ -9,10 +9,12 @@ mod groups;
 mod helpers;
 mod jwks;
 mod options;
+mod refetch;
 mod types;
 mod verify;
 
 use jwks::JwksCache;
+use refetch::{Refetch, RefetchLock};
 use types::TokenResponse;
 
 pub(crate) use helpers::is_loopback;
@@ -25,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use secrecy::ExposeSecret;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
 use super::config::AuthConfig;
 use super::errors::AuthError;
@@ -41,10 +43,10 @@ pub struct OidcClient {
     http: reqwest::Client,
     discovery: Arc<RwLock<Option<(DiscoveryDocument, Instant)>>>,
     /// Serializes discovery refetches; holders re-check the cache first.
-    discovery_refresh: Arc<Mutex<()>>,
+    discovery_refresh: Arc<RefetchLock>,
     jwks: Arc<RwLock<Option<JwksCache>>>,
     /// Serializes JWKS refetches; holders re-check the cache first.
-    jwks_refresh: Arc<Mutex<()>>,
+    jwks_refresh: Arc<RefetchLock>,
 }
 
 /// Discovery is re-read this often, so an IdP that moves an endpoint or its
@@ -100,9 +102,9 @@ impl OidcClient {
             options: Arc::new(options),
             http,
             discovery: Arc::new(RwLock::new(None)),
-            discovery_refresh: Arc::new(Mutex::new(())),
+            discovery_refresh: Arc::default(),
             jwks: Arc::new(RwLock::new(None)),
-            jwks_refresh: Arc::new(Mutex::new(())),
+            jwks_refresh: Arc::default(),
         })
     }
 
@@ -204,11 +206,16 @@ impl OidcClient {
         if let Some(doc) = self.fresh_discovery().await {
             return Ok(doc);
         }
-        let _refresh = self.discovery_refresh.lock().await;
+        let mut refetch = Refetch::queue(&self.discovery_refresh).await;
         if let Some(doc) = self.fresh_discovery().await {
             return Ok(doc);
         }
-        let doc = discovery::fetch(&self.http, &self.issuer).await?;
+        let doc = refetch
+            .run(
+                DEFAULT_IDP_TIMEOUT,
+                discovery::fetch(&self.http, &self.issuer),
+            )
+            .await?;
         *self.discovery.write().await = Some((doc.clone(), Instant::now()));
         Ok(doc)
     }
@@ -229,11 +236,43 @@ fn form_urlencode(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
     fn the_code_exchange_fits_inside_the_login_budget() {
         assert!(TOKEN_EXCHANGE_TIMEOUT <= LOGIN_IDP_BUDGET);
+    }
+
+    /// The unauthenticated `/auth/login` and `/authorize` need the discovery
+    /// document: a burst of them while the IdP hangs must cost one fetch, not
+    /// one after another.
+    #[tokio::test]
+    async fn a_burst_of_logins_asks_a_failing_idp_once() {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fetches);
+        let app = axum::Router::new().fallback(move || async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            axum::http::StatusCode::BAD_GATEWAY
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let issuer = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = OidcClient::new(AuthConfig {
+            issuer,
+            ..AuthConfig::default()
+        })
+        .expect("client");
+
+        let logins = (0..8).map(|_| client.authorize_url("state", "nonce", "challenge"));
+        for answer in futures::future::join_all(logins).await {
+            assert!(matches!(answer, Err(AuthError::Discovery)));
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 
     #[test]

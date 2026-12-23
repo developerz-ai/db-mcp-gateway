@@ -20,6 +20,17 @@ const ASKED_10: RowLimit = RowLimit {
     asked: 10,
 };
 
+/// [`super::shape`] of a result whose column names do not matter.
+fn shape(
+    rows: Vec<Vec<Value>>,
+    exec_truncated: bool,
+    limit: RowLimit,
+    caps: ByteCaps,
+    kind: ServerKind,
+) -> (Vec<Vec<Value>>, Sizing) {
+    super::shape(rows, exec_truncated, limit, caps, kind, &[])
+}
+
 #[test]
 fn untruncated_result_has_no_cause_or_hint() {
     let (kept, sizing) = shape(
@@ -123,6 +134,67 @@ fn an_oversized_cell_is_replaced_by_the_marker() {
     assert!(!sizing.truncated, "capping a cell drops no row");
 }
 
+/// The cursor of a `SCAN` page is not data: cut, the scan could not go on.
+/// Another backend's column of that name is.
+#[test]
+fn max_cell_bytes_leaves_the_cursor_of_a_redis_page_whole() {
+    let cursor = "96-00ff00ff00ff00ff-224";
+    let columns = ["next_cursor", "member"].map(str::to_owned);
+    let caps = ByteCaps {
+        max_cell_bytes: cap(5),
+        ..ByteCaps::default()
+    };
+    let page = |kind| {
+        let rows = vec![vec![json!(cursor), json!("a long member")]];
+        super::shape(rows, false, ASKED_10, caps, kind, &columns)
+    };
+    let (kept, sizing) = page(ServerKind::Redis);
+    assert_eq!(kept[0][0], json!(cursor));
+    assert!(kept[0][1].get(CELL_MARKER).is_some(), "{kept:?}");
+    assert_eq!(sizing.cells_truncated, 1);
+
+    for kind in [ServerKind::Postgres, ServerKind::Mongo] {
+        let (kept, sizing) = page(kind);
+        assert!(kept[0][0].get(CELL_MARKER).is_some(), "{kind:?}: {kept:?}");
+        assert_eq!(sizing.cells_truncated, 2);
+    }
+    // Nor is the first column of any other Redis reply a cursor.
+    let rows = vec![vec![json!("a long value")]];
+    let (kept, _) = shape(rows, false, ASKED_10, caps, ServerKind::Redis);
+    assert!(kept[0][0].get(CELL_MARKER).is_some(), "{kept:?}");
+}
+
+/// Cut, a page has `null` where its cursor was, one byte more than `"0"`: it
+/// is what is sent that keeps to `max_bytes`.
+#[test]
+fn a_cut_redis_page_keeps_to_max_bytes_without_its_cursor() {
+    let columns = ["next_cursor", "key"].map(str::to_owned);
+    for cap in 2..60 {
+        let caps = ByteCaps {
+            max_bytes: max_bytes(cap),
+            ..ByteCaps::default()
+        };
+        let page = vec![vec![json!("0"), json!("a")]; 4];
+        let kind = ServerKind::Redis;
+        let (mut kept, mut sizing) =
+            super::shape(page.clone(), false, ASKED_10, caps, kind, &columns);
+        sizing.withhold_cursor(kind, &columns, &mut kept);
+        let sent = json!(kept).to_string();
+        assert!(sent.len() <= cap as usize, "{cap}: {sent}");
+        // Whole it is 41 bytes, and has its cursor.
+        assert_eq!(kept == page, cap >= 41, "{cap}: {sent}");
+        assert_eq!(sizing.truncated, cap < 41, "{cap}: {sent}");
+    }
+    // So does one the adapter had cut before: 11 bytes, and 12 with `null`.
+    let caps = ByteCaps {
+        max_bytes: max_bytes(11),
+        ..ByteCaps::default()
+    };
+    let page = vec![vec![json!("0"), json!("a")]];
+    let (kept, _) = super::shape(page, true, ASKED_10, caps, ServerKind::Redis, &columns);
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
 /// Rows past the byte cut are dropped before their cells are shaped: only
 /// the returned rows' cells become markers, and only they are counted.
 #[test]
@@ -154,9 +226,11 @@ fn rows_past_the_byte_cap_are_never_shaped() {
 fn fitting_never_visits_rows_after_the_first_rejected_one() {
     let wide = || (0..50).map(|_| json!("x".repeat(64))).collect::<Vec<_>>();
     let mut rows: Vec<_> = (0..1000).map(|_| wide()).collect();
-    let (keep, replaced) = fit_rows(&mut rows, cap(1), 4096);
+    let (keep, replaced, json_bytes) = fit_rows(&mut rows, false, cap(1), 0, 4096);
     assert!(keep > 0 && keep < 999, "{keep} rows kept");
     assert_eq!(replaced, keep * 50);
+    // Counted with a comma after the last row, too.
+    assert_eq!(json_bytes, json_len(&&rows[..keep]) + 1);
     assert!(
         rows[keep][0].get(CELL_MARKER).is_some(),
         "the rejected row was measured"

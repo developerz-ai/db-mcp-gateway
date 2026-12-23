@@ -118,7 +118,7 @@ fn ops_with_wildcard_sees_all_of_prod() {
 fn user_with_no_grants_gets_forbidden_not_empty() {
     let outcome = compute_for(&["finance"], Some("prod"));
     assert_eq!(outcome.code, OutcomeCode::Forbidden);
-    assert!(matches!(outcome.reply, Reply::ToolError));
+    assert!(matches!(outcome.reply, Reply::Directed(_)));
 }
 
 /// A `history_read`-only database does not make `list_databases` answer.

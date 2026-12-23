@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::ConfigFileError;
+use super::faults::{Faults, Place};
 
 /// Raw YAML shape of `admin:` (spec 12 §"Admin API"). Lives only between
 /// deserialization and [`AdminConfig::from_block`]; nothing downstream sees it.
@@ -53,6 +54,35 @@ impl AdminConfig {
                 session_max_age: block.session_max_age_secs.map(Duration::from_secs),
             }),
             Some(_) | None => Ok(Self::Disabled),
+        }
+    }
+
+    /// Two settings that lock every admin out.
+    pub(super) fn deprecations(&self, faults: &mut Faults) {
+        let Self::Enabled {
+            group,
+            session_max_age,
+        } = self
+        else {
+            return;
+        };
+        if group.0.trim() != group.0 {
+            faults.deprecate(
+                Place::Admin,
+                "group",
+                "admin.group has white space around it, so it matches only a group claim \
+                 spelled with the same white space; remove it"
+                    .to_string(),
+            );
+        }
+        if session_max_age.is_some_and(|age| age.is_zero()) {
+            faults.deprecate(
+                Place::Admin,
+                "session_max_age_secs",
+                "admin.session_max_age_secs: 0 refuses every admin session; omit it for no \
+                 cap, or set a positive number of seconds"
+                    .to_string(),
+            );
         }
     }
 }

@@ -2,11 +2,15 @@
 //! export/diff document so the two describe a grant identically.
 
 use chrono::{DateTime, Utc};
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value as JsonValue, json};
 use uuid::Uuid;
 
+use crate::authz::loader::has_expired;
+use crate::authz::{self, LoadError};
 use crate::config::schema::Subject;
 use crate::config::{Constraints, Grant};
+use crate::state::permissions::LiveGrant;
 
 pub(super) fn subject_json(subject: &Subject) -> JsonValue {
     match subject {
@@ -23,11 +27,60 @@ pub(super) fn constraints_json(c: &Constraints) -> JsonValue {
     })
 }
 
+/// A list whose items are made as they are written, one at a time: in memory
+/// they take several times what their text does.
+pub(super) struct Each<I>(pub I);
+
+impl<I: Iterator<Item: Serialize> + Clone> Serialize for Each<I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.clone())
+    }
+}
+
 /// Where a grant lives: a YAML block, or a DB row by id.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Origin {
     Yaml,
     Db(Uuid),
+}
+
+/// A stored grant evaluation cannot use, with its owner, and why.
+pub(super) struct Unusable(pub (String, LiveGrant), LoadError);
+
+impl Serialize for Unusable {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self((user_sub, row), err) = self;
+        json!({
+            "grant_id": row.id,
+            "subject": { "user": user_sub },
+            "server": row.server,
+            "database": row.db_name.as_deref().unwrap_or("*"),
+            "action": row.action.as_db_str(),
+            "problem": err.to_string(),
+        })
+        .serialize(serializer)
+    }
+}
+
+/// The stored grants of `user_sub`, with their ids: those evaluation can use,
+/// and the others. One of the latter denies every call of that user, so it is
+/// what an operator has to see, not an error in its place. Once expired at
+/// `now` it denies nothing, and is in neither.
+pub(super) fn usable_grants(
+    rows: impl IntoIterator<Item = (String, LiveGrant)>,
+    now: DateTime<Utc>,
+) -> (Vec<(Uuid, String, Grant)>, Vec<Unusable>) {
+    let mut usable = Vec::new();
+    let mut unusable = Vec::new();
+    for (user_sub, row) in rows {
+        let id = row.id;
+        match authz::to_config_grant(row.clone()) {
+            Ok(grant) => usable.push((id, user_sub, grant)),
+            Err(_) if has_expired(&row, now) => {}
+            Err(err) => unusable.push(Unusable((user_sub, row), err)),
+        }
+    }
+    (usable, unusable)
 }
 
 /// `{source, subject, server, database, action, constraints, …}`; optional

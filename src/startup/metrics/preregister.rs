@@ -54,8 +54,17 @@ pub(crate) fn register_static() {
         counter!("audit_pruner_runs_total", "result" => result).increment(0);
         counter!("config_reloads_total", "result" => result).increment(0);
     }
-    for scope in ["global", "identity", "oauth"] {
+    for scope in [
+        "global",
+        "identity",
+        "oauth",
+        "answers_global",
+        "answers_identity",
+    ] {
         counter!("requests_shed_total", "scope" => scope).increment(0);
+    }
+    for pool in ["request", "background", "permissions_mysql"] {
+        counter!("state_db_pool_acquire_failures_total", "pool" => pool).increment(0);
     }
     counter!("audit_stream_dropped_total", "sink" => "syslog").increment(0);
     for layer in ["http", "tool_work"] {

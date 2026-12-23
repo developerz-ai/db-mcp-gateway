@@ -111,7 +111,10 @@ fn a_part_that_is_not_what_it_claims_is_refused() {
     assert!(metric_query("web", parts("job:up:rate5m")).is_ok());
     for label in ["namespace", "", "a=\"b\"}", "1a", "a b"] {
         let matchers = [matcher(label, MatchOp::Equal, "x")];
-        assert!(selector("web", &[], &matchers).is_err(), "{label:?}");
+        assert!(
+            log_query("web", None, &matchers, &[], &[]).is_err(),
+            "{label:?}"
+        );
     }
     let by = ["pod) (up".to_string()];
     let smuggled = MetricParts {
@@ -120,6 +123,123 @@ fn a_part_that_is_not_what_it_claims_is_refused() {
         ..parts("up")
     };
     assert!(metric_query("web", smuggled).is_err());
+}
+
+/// The namespace and the server's own label, said again as they are, change
+/// nothing; any other matcher on them is refused with what to do.
+#[test]
+fn a_matcher_that_only_repeats_the_gateways_is_dropped() {
+    let own = ClusterSelector {
+        label: "cluster".into(),
+        value: "eu-1".into(),
+    };
+    let repeated = [
+        matcher("namespace", MatchOp::Equal, "web"),
+        matcher("cluster", MatchOp::Equal, "eu-1"),
+        matcher("app", MatchOp::Equal, "a"),
+    ];
+    assert_eq!(
+        log_query("web", Some(&own), &repeated, &[], &[]).as_deref(),
+        Ok(r#"{namespace="web",cluster="eu-1",app="a"}"#)
+    );
+    for (label, op, value) in [
+        ("namespace", MatchOp::Equal, "other"),
+        ("namespace", MatchOp::NotEqual, "web"),
+        ("namespace", MatchOp::Regex, "web"),
+        ("namespace", MatchOp::Regex, "web|other"),
+        ("namespace", MatchOp::NotRegex, "x"),
+        ("cluster", MatchOp::Equal, "us-1"),
+        ("cluster", MatchOp::NotEqual, "eu-1"),
+        ("cluster", MatchOp::Regex, "eu-1"),
+    ] {
+        let matchers = [matcher(label, op, value)];
+        let refused = log_query("web", Some(&own), &matchers, &[], &[]).unwrap_err();
+        assert!(refused.contains(&format!("`{label}`")), "{refused}");
+        assert!(refused.contains("drop that matcher"), "{refused}");
+        assert!(!refused.contains("eu-1"), "{refused}");
+    }
+}
+
+/// A Kubernetes label key is not a label of either backend; the refusal gives
+/// the name such a key is stored under, and repeats no other text.
+#[test]
+fn a_kubernetes_label_key_is_answered_with_the_stored_name() {
+    let refusal = |label: &str| {
+        let matchers = [matcher(label, MatchOp::Equal, "x")];
+        log_query("web", None, &matchers, &[], &[]).unwrap_err()
+    };
+    let key = refusal("app.kubernetes.io/name");
+    assert!(key.contains("`app_kubernetes_io_name`"), "{key}");
+    for odd in ["a\"b", "1a", "", &"a.".repeat(400)] {
+        assert!(!refusal(odd).contains("may be"), "{odd:?}");
+    }
+}
+
+/// Each refused part is answered with its name and a right one.
+#[test]
+fn a_refused_part_names_itself_and_an_example() {
+    let by = ["pod".to_string()];
+    let many = vec!["a".to_string(); MATCHERS_MAX + 1];
+    let matchers = vec![matcher("app", MatchOp::Equal, "a"); MATCHERS_MAX + 1];
+    let refusal = |parts: MetricParts<'_>| metric_query("web", parts).unwrap_err();
+    for (refused, named, example) in [
+        (
+            refusal(parts("up{a=\"b\"}")),
+            "`metric`",
+            "container_memory",
+        ),
+        (
+            refusal(MetricParts {
+                by: &by,
+                ..parts("up")
+            }),
+            "`by`",
+            r#""aggregate": "sum""#,
+        ),
+        (
+            refusal(MetricParts {
+                by: &many,
+                ..parts("up")
+            }),
+            "`by`",
+            r#"["pod"]"#,
+        ),
+        (
+            refusal(MetricParts {
+                matchers: &matchers,
+                ..parts("up")
+            }),
+            "`matchers`",
+            "web|api",
+        ),
+    ] {
+        assert!(
+            refused.contains(named) && refused.contains(example),
+            "{refused}"
+        );
+    }
+}
+
+/// What Go's `strconv.Unquote`, with which both backends read a string, makes
+/// of `quoted`.
+fn unquoted(quoted: &str) -> String {
+    let inner = quoted.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+    let mut chars = inner.chars();
+    let mut text = String::new();
+    while let Some(c) = chars.next() {
+        assert!(c != '"' && c != '\n', "ends or breaks the string: {quoted}");
+        text.push(match c {
+            '\\' => match chars.next().unwrap() {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                same @ ('\\' | '"') => same,
+                other => panic!("\\{other} in {quoted}"),
+            },
+            c => c,
+        });
+    }
+    text
 }
 
 proptest::proptest! {
@@ -136,5 +256,31 @@ proptest::proptest! {
         proptest::prop_assert_eq!(shape.matches('{').count(), 1);
         proptest::prop_assert_eq!(shape.matches('}').count(), 1);
         proptest::prop_assert!(!shape.contains(" or "));
+    }
+
+    /// The same of a metric query, whose texts sit inside a function and an
+    /// aggregate; the values are the texts sent, byte for byte.
+    #[test]
+    fn no_text_escapes_a_metric_query(
+        values in proptest::collection::vec("[\\PC\n\t\r\"\\\\{}\\[\\]()|=~#`']{0,24}", 1..5),
+    ) {
+        let by = ["pod".to_string()];
+        let ops = [MatchOp::Equal, MatchOp::NotEqual, MatchOp::Regex, MatchOp::NotRegex];
+        let matchers: Vec<Matcher> =
+            values.iter().zip(ops).map(|(v, op)| matcher("app", op, v)).collect();
+        let query = metric_query("web", MetricParts {
+            matchers: &matchers,
+            function: Some(RangeFunction::Rate),
+            aggregate: Some(Aggregate::Sum),
+            by: &by,
+            ..parts("up")
+        })
+        .unwrap();
+        let ops: String = matchers.iter().map(|m| format!(",app{}", m.op.as_str())).collect();
+        let shape = format!("sum by (pod) (rate(up{{namespace=,exported_namespace=~{ops}}}[300s]))");
+        proptest::prop_assert_eq!(outside_strings(&query), shape);
+        for value in &values {
+            proptest::prop_assert_eq!(&unquoted(&quoted(value)), value);
+        }
     }
 }

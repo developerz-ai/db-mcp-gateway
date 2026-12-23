@@ -27,7 +27,7 @@ proptest! {
         constraint in proptest::sample::select(vec!["", " ON a", " USING (a)", " AS on", ", u", " UNION SELECT 1 FROM t"]),
     ) {
         let sql = format!("SELECT 1 FROM t{}", format!(" JOIN t{constraint}").repeat(MAX_JOINS + extra));
-        let refused = matches!(is_read_only(&sql), Err(GuardError::TooComplex { .. }));
+        let refused = matches!(is_read_only(&sql), Err(Refusal::TooComplex { .. }));
         prop_assert!(refused, "admitted: {constraint:?}");
     }
 }

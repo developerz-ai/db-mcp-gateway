@@ -60,6 +60,9 @@ fn zero_and_blank_values_fail_boot() {
         let err = rejected(yaml).to_string();
         assert!(err.contains(needle), "{yaml}: {err}");
     }
+    // What looks like a password in `role:` stays out of every message.
+    let blank_name = "servers:\n  - { name: s, kind: postgres, host: h, databases: [{ name: '', role: 'S3cr3t!', password: x }] }\n";
+    assert!(!rejected(blank_name).to_string().contains("S3cr3t"));
     for field in ["row_limit", "statement_timeout_ms"] {
         let yaml = with_server(&format!(
             "permissions:\n  - group: g\n    grants:\n      - {{ server: s, database: d, action: query_read, constraints: {{ {field}: 0 }} }}\n"

@@ -14,6 +14,7 @@ pub const KNOWN_ENV: &[&str] = &[
     "METRICS_BIND",
     "MAX_CONCURRENT_REQUESTS",
     "MAX_CONCURRENT_PER_IDENTITY",
+    "ANSWER_MEMORY_MIB",
     "STATE_DB_POOL_SIZE",
     "STATE_DB_CONNECT_TIMEOUT_SECONDS",
     "OIDC_ISSUER",
@@ -54,6 +55,9 @@ pub const GATEWAY_ENV_PREFIXES: &[&str] = &[
     "MCP_",
     "METRICS_",
     "MAX_CONCURRENT_",
+    "ANSWER_MEMORY_",
+    "TRUSTED_PROX",
+    "ALLOW_INSECURE_",
     "OIDC_",
     "GROUPS_",
     "SESSION_",
@@ -62,3 +66,18 @@ pub const GATEWAY_ENV_PREFIXES: &[&str] = &[
     "AUDIT_",
     "PG_CANCEL_",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Or a typo in the rest of the name passes `--check` without a word.
+    #[test]
+    fn every_variable_of_the_gateway_has_a_prefix() {
+        let others = ["SENTRY_DSN", "SENTRY_ENVIRONMENT", "RUST_LOG", "GIT_SHA"];
+        for name in KNOWN_ENV.iter().filter(|name| !others.contains(name)) {
+            let known = GATEWAY_ENV_PREFIXES.iter().any(|p| name.starts_with(p));
+            assert!(known, "{name}");
+        }
+    }
+}

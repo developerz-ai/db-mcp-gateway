@@ -7,50 +7,122 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use sqlx::PgPool;
-use sqlx::pool::PoolConnection;
-use sqlx::postgres::Postgres;
-use tokio::sync::Mutex;
+use sqlx::{ConnectOptions, PgPool};
+use tokio::sync::{Mutex, watch};
 
 use super::app_state::AppState;
 
-/// Cap how long a `SELECT 1` is allowed to take before /readyz gives up and
-/// returns 503. Probes fire on a fast cadence; a slow DB shouldn't wedge them.
-const READYZ_DB_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long one state-DB probe may take before it counts as unanswered.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long one state-DB probe answers `/readyz`. Probes are unauthenticated
+/// How long `/readyz` waits for that probe before answering from what it
+/// already knows. Half the kubelet's default `timeoutSeconds` (1): an answer
+/// after the kubelet gave up is a failed probe whatever it says.
+const ANSWER_WITHIN: Duration = Duration::from_millis(500);
+
+/// How long one probe result answers `/readyz`. Probes are unauthenticated
 /// and uncapped, so without this every probe (or a flood posing as one) would
 /// take a state-DB connection.
-const READYZ_CACHE_TTL: Duration = Duration::from_secs(1);
+const RESULT_TTL: Duration = Duration::from_secs(1);
 
-/// The last state-DB probe result and when it ran, plus a gate so at most one
-/// probe runs at a time.
-#[derive(Clone, Debug, Default)]
+/// How long probes may fail before the pod stops being ready, from the first
+/// one that did: the state DB is asked only when somebody asks here, and a
+/// checker that comes every 30 s must not find its last answer too old. Every
+/// replica shares that DB, so a stall or failover that unreadies one unreadies
+/// them all, and callers lose the retryable error a ready gateway would have
+/// given them.
+const STALL_GRACE: Duration = Duration::from_secs(15);
+
+/// What the state-DB probes have shown so far. One probe runs at a time, on a
+/// task of its own: a prober that hangs up early must not lose the result.
+#[derive(Clone, Debug)]
 pub struct ReadinessCache {
-    last: Arc<ArcSwapOption<(Instant, bool)>>,
+    seen: Arc<watch::Sender<Seen>>,
     probing: Arc<Mutex<()>>,
 }
 
-impl ReadinessCache {
-    /// Never queues: while one probe runs, concurrent callers get the last
-    /// result (not ready if there is none yet) instead of waiting on it.
-    async fn state_db_ready(&self, pool: &PgPool) -> bool {
-        let cached = self.last.load_full();
-        if let Some((at, ready)) = cached.as_deref().copied()
-            && at.elapsed() < READYZ_CACHE_TTL
-        {
-            return ready;
+impl Default for ReadinessCache {
+    fn default() -> Self {
+        Self {
+            seen: Arc::new(watch::Sender::new(Seen::default())),
+            probing: Arc::default(),
         }
-        let Ok(_probing) = self.probing.try_lock() else {
-            return cached.is_some_and(|last| last.1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    /// When the last probe finished, whatever it found.
+    probed_at: Option<Instant>,
+    state_db: StateDb,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StateDb {
+    #[default]
+    NeverAnswered,
+    Up,
+    /// Since the first probe it did not answer.
+    FailingSince(Instant),
+}
+
+impl Seen {
+    fn is_fresh(&self) -> bool {
+        self.probed_at.is_some_and(|at| at.elapsed() < RESULT_TTL)
+    }
+
+    fn ready(&self) -> bool {
+        match self.state_db {
+            StateDb::NeverAnswered => false,
+            StateDb::Up => true,
+            StateDb::FailingSince(at) => at.elapsed() < STALL_GRACE,
+        }
+    }
+
+    /// What is known once the probe begun at `asked` has finished; `up`: the
+    /// state DB answered it.
+    fn after(self, asked: Instant, up: bool) -> Self {
+        let state_db = match self.state_db {
+            _ if up => StateDb::Up,
+            StateDb::Up => StateDb::FailingSince(asked),
+            failing => failing,
         };
-        let ready = probe_state_db(pool).await.is_ok();
-        self.last.store(Some(Arc::new((Instant::now(), ready))));
-        ready
+        Self {
+            probed_at: Some(Instant::now()),
+            state_db,
+        }
+    }
+}
+
+impl ReadinessCache {
+    /// Whether the state DB is up, within [`ANSWER_WITHIN`].
+    async fn state_db_ready(&self, pool: &PgPool) -> bool {
+        let mut results = self.seen.subscribe();
+        let seen = *results.borrow_and_update();
+        if seen.is_fresh() {
+            return seen.ready();
+        }
+        self.start_probe(pool);
+        // Elapsed or not, the answer is what has been seen by now.
+        let _ = tokio::time::timeout(ANSWER_WITHIN, results.changed()).await;
+        results.borrow().ready()
+    }
+
+    /// Probe in the background, unless a probe is already running.
+    fn start_probe(&self, pool: &PgPool) {
+        let Ok(probing) = self.probing.clone().try_lock_owned() else {
+            return;
+        };
+        let (seen, pool) = (self.seen.clone(), pool.clone());
+        tokio::spawn(async move {
+            let asked = Instant::now();
+            let up = state_db_answers(&pool).await;
+            seen.send_modify(|seen| *seen = seen.after(asked, up));
+            drop(probing);
+        });
     }
 }
 
@@ -65,8 +137,8 @@ pub async fn healthz(State(state): State<AppState>) -> Response {
 }
 
 /// Readiness: can we serve traffic right now? 503 during shutdown or when the
-/// state DB is unreachable — k8s yanks the pod out of the Service endpoint set
-/// on a 503 without restarting it.
+/// state DB has not answered for [`STALL_GRACE`], or never has — k8s yanks the
+/// pod out of the Service endpoint set on a 503 without restarting it.
 pub async fn readyz(State(state): State<AppState>) -> Response {
     if state.shutdown.is_cancelled() {
         return (StatusCode::SERVICE_UNAVAILABLE, "shutting down").into_response();
@@ -78,20 +150,9 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
     }
 }
 
-/// `SELECT 1` on a connection taken without queueing behind request traffic.
-/// A pool at its size limit with no idle connection is busy serving queries,
-/// which proves the database is up — that counts as ready, not as a failure.
-async fn probe_state_db(pool: &PgPool) -> Result<(), ()> {
-    let probe = async {
-        let mut conn: PoolConnection<Postgres> = match pool.try_acquire() {
-            Some(conn) => conn,
-            None if pool.size() >= pool.options().get_max_connections() => return Ok(()),
-            None => pool.acquire().await?,
-        };
-        crate::state::ping(&mut conn).await
-    };
-    match tokio::time::timeout(READYZ_DB_TIMEOUT, probe).await {
-        Ok(Ok(())) => Ok(()),
+async fn state_db_answers(pool: &PgPool) -> bool {
+    match tokio::time::timeout(PROBE_TIMEOUT, ping_state_db(pool)).await {
+        Ok(Ok(())) => true,
         Ok(Err(err)) => {
             // A `sqlx::Error` can render the DSN, password included: only
             // its credential-free class reaches the log (MUST #1), and the
@@ -100,106 +161,47 @@ async fn probe_state_db(pool: &PgPool) -> Result<(), ()> {
                 error_class = %crate::state::connect_error_class(&err),
                 "readyz: state db query failed"
             );
-            Err(())
+            false
         }
         Err(_elapsed) => {
             tracing::warn!(
-                timeout_secs = READYZ_DB_TIMEOUT.as_secs(),
+                timeout_secs = PROBE_TIMEOUT.as_secs(),
                 "readyz: state db probe timed out"
             );
-            Err(())
+            false
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::Router;
-    use axum::body::{Body, to_bytes};
-    use axum::http::{Request, StatusCode};
-    use axum::routing::get;
-    use tower::ServiceExt;
-
-    use crate::transport::app_state::offline_for_tests;
-
-    /// Bodies in these tests are short fixed strings; an 8KiB cap is more than
-    /// the real responses ever produce.
-    const MAX_BODY_BYTES: usize = 8 * 1024;
-
-    fn router_with_state(state: AppState) -> Router {
-        Router::new()
-            .route("/healthz", get(healthz))
-            .route("/readyz", get(readyz))
-            .with_state(state)
+/// Ask on a connection taken without queueing behind request traffic. A pool
+/// at its size limit with none idle is busy serving queries, or still waiting
+/// for every one of them to open: a connection of the probe's own tells.
+async fn ping_state_db(pool: &PgPool) -> Result<(), sqlx::Error> {
+    if let Some(mut idle) = pool.try_acquire() {
+        let answer = tokio::time::timeout(ANSWER_WITHIN, crate::state::ping(&mut idle)).await;
+        if matches!(answer, Ok(Ok(()))) {
+            return Ok(());
+        }
+        // An idle connection that is dead or silent proves nothing: a proxy
+        // or a failover may have dropped it while it sat there. Detached, so
+        // the pool has room for the new connection that can tell.
+        drop(idle.detach());
     }
-
-    async fn body_text(response: Response) -> String {
-        let bytes = to_bytes(response.into_body(), MAX_BODY_BYTES)
-            .await
-            .unwrap();
-        String::from_utf8(bytes.to_vec()).unwrap()
+    if pool.size() >= pool.options().get_max_connections() {
+        match pool.connect_options().connect().await {
+            Ok(mut own) => return crate::state::ping(&mut own).await,
+            // No room for one more, or a login no longer good. The server, or
+            // a pooler, is up, but the pool may be refused just the same: only
+            // a connection it has tells, and a pool that serves queries has
+            // one free again in moments.
+            Err(sqlx::Error::Database(_)) => {}
+            Err(err) => return Err(err),
+        }
     }
-
-    fn get_request(uri: &str) -> Request<Body> {
-        Request::builder().uri(uri).body(Body::empty()).unwrap()
-    }
-
-    #[tokio::test]
-    async fn healthz_returns_ok_when_live() {
-        let app = router_with_state(offline_for_tests());
-        let response = app.oneshot(get_request("/healthz")).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(body_text(response).await, "ok");
-    }
-
-    #[tokio::test]
-    async fn healthz_returns_503_during_shutdown() {
-        let state = offline_for_tests();
-        state.shutdown.cancel();
-        let app = router_with_state(state);
-        let response = app.oneshot(get_request("/healthz")).await.unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    /// Unreachable state DB → not ready. Mirrors the boot-window state where
-    /// the pod is up but hasn't connected to Postgres yet.
-    #[tokio::test]
-    async fn readyz_returns_503_without_state_db() {
-        let app = router_with_state(offline_for_tests());
-        let response = app.oneshot(get_request("/readyz")).await.unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    /// A fresh cached result answers `/readyz` without touching the (here
-    /// unreachable) state DB.
-    #[tokio::test]
-    async fn readyz_answers_from_a_fresh_cached_probe() {
-        let state = offline_for_tests();
-        state
-            .readiness
-            .last
-            .store(Some(Arc::new((Instant::now(), true))));
-        let app = router_with_state(state);
-        let response = app.oneshot(get_request("/readyz")).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    /// The probe path must not leak DB internals on failure. Cover the
-    /// boot-window error body — the body must stay generic, no driver name,
-    /// no role name, no host.
-    #[tokio::test]
-    async fn readyz_error_body_does_not_leak_internals() {
-        let app = router_with_state(offline_for_tests());
-        let response = app.oneshot(get_request("/readyz")).await.unwrap();
-        let body = body_text(response).await;
-        assert!(
-            !body.contains("postgres"),
-            "body leaked driver name: {body}"
-        );
-        assert!(
-            !body.contains("password"),
-            "body leaked password word: {body}"
-        );
-    }
+    let mut fresh = pool.acquire().await?;
+    crate::state::ping(&mut fresh).await
 }
+
+#[cfg(test)]
+#[path = "probes_tests.rs"]
+mod tests;

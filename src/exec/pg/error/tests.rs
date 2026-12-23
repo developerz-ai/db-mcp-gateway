@@ -1,7 +1,5 @@
-use std::io::Write;
-use std::sync::{Arc, Mutex};
-
 use super::*;
+use crate::log_capture::BufWriter;
 
 const APP: Origin<'static> = Origin {
     server: "prod",
@@ -83,34 +81,18 @@ fn only_the_targets_own_rollbacks_are_retryable() {
     }
 }
 
-/// Collects what the JSON subscriber would print.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log buffer").extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The log line names the request and the database as event fields: the
 /// production subscriber prints no span (`startup::logging`), so a field
 /// that lived only on the tool-dispatch span would not be on the line.
 #[test]
 fn a_target_error_log_line_names_its_request_and_database() {
-    let captured = Captured::default();
-    let writer = captured.clone();
+    let captured = BufWriter::default();
     let subscriber = tracing_subscriber::fmt()
         .json()
         .flatten_event(true)
         .with_current_span(false)
         .with_span_list(false)
-        .with_writer(move || writer.clone())
+        .with_writer(captured.clone())
         .finish();
     let request_id = Uuid::new_v4();
     let origin = Origin {
@@ -122,7 +104,7 @@ fn a_target_error_log_line_names_its_request_and_database() {
         log_discarded(&io_reset(), None, "connection reset failed; discarding");
     });
 
-    let logged = String::from_utf8(captured.0.lock().expect("log buffer").clone()).expect("UTF-8");
+    let logged = captured.contents();
     let lines: Vec<serde_json::Value> = logged
         .lines()
         .map(|line| serde_json::from_str(line).expect("one JSON object per line"))

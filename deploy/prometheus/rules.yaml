@@ -11,9 +11,76 @@
 # other jobs in the same Prometheus export a series of the same name, add a
 # `job` matcher to these expressions.
 groups:
+  # What GatewayAuditUnavailable reads. Every 15 s, whatever the global interval:
+  # with a scrape a minute a refusal shows for one minute only (two scrapes in
+  # the 2m, in Prometheus 3), and an answer that ends a burst shows without it
+  # for the time between two scrapes. A rule that runs less often misses either
+  # (and this one a lone answer, where scrapes are less than 15 s apart).
+  - name: db-mcp-gateway.audit-refused
+    interval: 15s
+    rules:
+      # The share of the last 2m's calls that were refused for want of their
+      # audit row; nothing while nobody calls. increase(), not changes() of a
+      # sum, which counts a pod that goes away.
+      - record: service:audit_refused:ratio2m
+        expr: >-
+          sum by (job, namespace, service) (increase(tool_calls{outcome="audit_unavailable"}[2m]))
+          / (sum by (job, namespace, service) (increase(tool_calls[2m])) > 0)
+      # Since when most calls are refused. It carries its own last value on, also
+      # while nobody calls, until most calls are answered, or for 15m after the
+      # last one: 13m, and the 2m that one is in the ratio.
+      - record: service:audit_refused_since:timestamp
+        expr: >-
+          (service:audit_refused_since:timestamp or timestamp(service:audit_refused:ratio2m > 0.5))
+          and last_over_time(service:audit_refused:ratio2m[13m]) > 0.5
+
   - name: db-mcp-gateway.audit
     rules:
       - alert: GatewayAuditUnavailable
+        # Calls keep failing closed, per deployment (as in
+        # GatewayAuditReaperStale). Two ways to be more than a passing stall:
+        # - The reaper has committed nothing for 4m, or ever: it needs the same
+        #   state DB and the same rights every 60 s, and a stall costs it one or
+        #   two sweeps. Its batches count, not only whole sweeps: a restarted
+        #   reaper first walks every retained intent, which can take longer. An
+        #   image before 2.10 has no gauge for them. A refusal starts the page.
+        #   It then holds itself (ALERTS) until the reaper gets on: /readyz
+        #   takes the pods out of the Service, so an outage has refusals only in
+        #   its first seconds.
+        # - Refusals over more than about 2m, whatever the tool or pod: the state
+        #   DB answers but takes no row (a full disk). Each shows for 2m less a
+        #   scrape interval, which the 210 s include. They count from the first since
+        #   most calls were last answered (service:audit_refused_since:timestamp):
+        #   a call that was answered has its row, so refusals before it, or among
+        #   others, are no outage. With nobody else calling two are enough.
+        # GatewayAuditWriteFailed covers the single refusal, at once.
+        expr: >-
+          (
+            (
+              sum by (job, namespace, service) (increase(tool_calls{outcome="audit_unavailable"}[5m])) > 0
+              or max by (job, namespace, service) (max_over_time(audit_failure_recent{kind="write"}[5m])) > 0
+            )
+            and on (job, namespace, service) group by (job, namespace, service) (build_info)
+            or
+            group by (job, namespace, service) (ALERTS{alertname="GatewayAuditUnavailable", alertstate="firing"})
+            and on (job, namespace, service) group by (job, namespace, service) (max_over_time(build_info[15m]))
+          )
+          unless on (job, namespace, service)
+          max by (job, namespace, service) (
+            max_over_time(audit_reaper_last_progress_timestamp[5m])
+            or max_over_time(audit_reaper_last_success_timestamp[5m])
+          ) > time() - 240
+          or
+          max_over_time(timestamp(service:audit_refused:ratio2m)[15m:15s])
+          - service:audit_refused_since:timestamp
+          > 210
+        labels:
+          severity: critical
+        annotations:
+          summary: The gateway keeps refusing calls because it cannot write their audit rows.
+          description: 'Audit is synchronous (MUST #4), so calls are answered audit_unavailable while the state DB does not take their rows, and it has not recovered.'
+          runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewayauditunavailable
+      - alert: GatewayAuditWriteFailed
         # The gauge is 1 until 15m after the last refusal, timed by the gateway
         # on its monotonic clock, so a pod first scraped within those 15m still
         # shows a refusal increase() cannot (a counter born above 0 has none),
@@ -21,16 +88,17 @@ groups:
         # counts, so one between two evaluations, or the last before a pod goes
         # away, still fires. Resolves up to 5m after the hold (20m after the
         # refusal), or within 5m of the last scrape when the pod goes away, plus
-        # one evaluation interval. Evaluate and scrape at least every 2m.
+        # one evaluation interval. Evaluate at least every 2m and scrape at least
+        # every 1m: GatewayAuditUnavailable needs two samples within 2m.
         # An image without the gauge keeps only increase(): roll the image
         # before these rules (GatewayOlderThanRules).
         expr: sum(increase(tool_calls{outcome="audit_unavailable"}[5m])) > 0 or max(max_over_time(audit_failure_recent{kind="write"}[5m])) > 0
         labels:
-          severity: critical
+          severity: warning
         annotations:
           summary: Tool calls or admin API requests failed because their audit row was not confirmed durable.
           description: 'In the last 20m tool calls were answered audit_unavailable, or admin API requests failed, because the durability of their audit row could not be confirmed (its write, the NOTIFY beside it or the commit failed). Audit is synchronous (MUST #4): those callers get no answers.'
-          runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewayauditunavailable
+          runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewayauditwritefailed
       - alert: GatewayAuditWriteSlow
         expr: histogram_quantile(0.95, sum by (le) (rate(audit_write_duration_seconds_bucket[5m]))) > 0.25
         for: 10m
@@ -41,7 +109,7 @@ groups:
           description: 'Audit write p95 is {{ $value | humanizeDuration }}. Every response waits on this insert; at 15 s it becomes audit_unavailable.'
           runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewayauditwriteslow
       - alert: GatewayAuditFallbackFailures
-        # As in GatewayAuditUnavailable; this gauge holds for 30m (resolves up
+        # As in GatewayAuditWriteFailed; this gauge holds for 30m (resolves up
         # to 35m after the failure plus one evaluation interval), increase()
         # looks back 15m.
         expr: sum(increase(audit_fallback_failures_total[15m])) > 0 or max(max_over_time(audit_failure_recent{kind="fallback"}[5m])) > 0
@@ -141,7 +209,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: Requests refused by the {{ $labels.scope }} concurrency cap.
+          summary: Requests shed ({{ $labels.scope }}).
           description: '{{ $value | humanize }} requests/s shed for 10m.'
           runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewayrequestsshed
       - alert: GatewayTlsCertExpiringSoon
@@ -196,19 +264,48 @@ groups:
           severity: warning
         annotations:
           summary: State DB pool {{ $labels.pool }} above 90% in use.
-          description: 'Pool use is {{ $value | humanizePercentage }}. Audit writes queue behind it.'
+          description: 'Pool use is {{ $value | humanizePercentage }}. Audit writes queue behind the request pool, the audit reaper and the other sweeps behind the background one, writes with a fence behind the fence one.'
           runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaystatedbpoolsaturated
+      - alert: GatewayStateDbPoolWait
+        # The gateway takes a connection every 15 s as a request would: most of
+        # them late or refused is a state, not a blip. So: all tries, more than
+        # twice those that had one within 1 s. A try either had one within the
+        # 5 s it waits at most (le="5") or failed: a wait that timed out is in
+        # the histogram too, but above 5 s, and is counted once. One refused at
+        # once (a rotated password, DNS) is only in the failures, and with
+        # nothing but those there is no histogram: 0 of them had one. Prometheus
+        # 3 writes le="1.0". An image before 2.10 exports neither series, so
+        # nothing fires for it, and GatewayOlderThanRules does not name it.
+        expr: >-
+          sum by (job, namespace, service, pool) (
+            increase(state_db_pool_acquire_wait_seconds_bucket{le=~"5|5.0"}[5m])
+            or increase(state_db_pool_acquire_failures_total[5m])
+          )
+          > 2 * (
+            sum by (job, namespace, service, pool) (increase(state_db_pool_acquire_wait_seconds_bucket{le=~"1|1.0"}[5m]))
+            or 0 * sum by (job, namespace, service, pool) (increase(state_db_pool_acquire_failures_total[5m]))
+          )
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: State DB pool {{ $labels.pool }} hands out connections late or not at all.
+          description: 'Half of the connections the gateway takes from it to try it, one every 15 s, came after more than 1 s or not at all. Every call waits on the request pool for its session and its audit row, for 5 s at most; the audit reaper and the other sweeps wait on the background one.'
+          runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaystatedbpoolwait
 
   - name: db-mcp-gateway.tools
     rules:
       - alert: GatewayTargetUnavailable
+        # Counts the reads refused for lack of memory too: no series tells them
+        # apart by database, and taking the total of requests_shed_total out
+        # would hide a target that is down.
         expr: sum by (db) (rate(tool_calls_by_db{outcome="unavailable"}[10m])) / sum by (db) (rate(tool_calls_by_db[10m])) > 0.25
         for: 10m
         labels:
           severity: critical
         annotations:
           summary: Calls to {{ $labels.db }} answered unavailable.
-          description: '{{ $value | humanizePercentage }} of calls to {{ $labels.db }} answered unavailable for 10m.'
+          description: '{{ $value | humanizePercentage }} of calls to {{ $labels.db }} answered unavailable for 10m: the database, or no memory for the answers (requests_shed_total, scopes answers_*).'
           runbook_url: https://github.com/developerz-ai/db-mcp-gateway/blob/main/deploy/runbook.md#gatewaytargetunavailable
       - alert: GatewayToolServerErrorRatio
         expr: sum(rate(tool_calls{outcome=~"internal|timeout|unavailable|audit_unavailable"}[10m])) / sum(rate(tool_calls[10m])) > 0.05

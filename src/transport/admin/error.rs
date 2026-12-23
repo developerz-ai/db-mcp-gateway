@@ -16,9 +16,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as JsonValue, json};
 
+use crate::exec::answer_memory::Full;
+use crate::transport::errors::retry_later;
+use crate::transport::limit::no_memory;
+
 /// Admin-API failure modes. Variants map 1:1 to stable JSON error codes:
 /// `forbidden`, `unauthorized`, `not_found`, `invalid_request`, `conflict`,
-/// `internal`, `session_too_old`, `audit_unavailable`, `payload_too_large`.
+/// `internal`, `session_too_old`, `audit_unavailable`, `payload_too_large`,
+/// `timeout`.
 #[derive(Debug)]
 pub enum AdminErrorKind {
     /// Caller authenticated but is not in the configured admin group.
@@ -42,6 +47,11 @@ pub enum AdminErrorKind {
     /// The audit row for an admin read could not be written, so the read is
     /// refused (CLAUDE.md MUST #4). Retryable once the state DB recovers.
     AuditUnavailable,
+    /// There is no room for the answer. It is refused in the shape of every shed
+    /// request here (spec 03 §Resource safety), not in that of the others.
+    NoMemory(Full),
+    /// The request ran past the admin routes' deadline and was dropped.
+    Timeout,
     /// Anything we can't classify — DB outage, audit-write failure, encoder
     /// bug. Logged with the source; the user-facing body is generic.
     Internal,
@@ -96,6 +106,14 @@ impl AdminError {
         Self::new(AdminErrorKind::AuditUnavailable)
     }
 
+    pub const fn no_memory(full: Full) -> Self {
+        Self::new(AdminErrorKind::NoMemory(full))
+    }
+
+    pub const fn timeout() -> Self {
+        Self::new(AdminErrorKind::Timeout)
+    }
+
     pub const fn internal() -> Self {
         Self::new(AdminErrorKind::Internal)
     }
@@ -130,7 +148,11 @@ impl AdminError {
             AdminErrorKind::Invalid(_) => StatusCode::BAD_REQUEST,
             AdminErrorKind::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             AdminErrorKind::Conflict(_) => StatusCode::CONFLICT,
-            AdminErrorKind::AuditUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            AdminErrorKind::NoMemory(Full::Caller) => StatusCode::TOO_MANY_REQUESTS,
+            AdminErrorKind::NoMemory(Full::Process) | AdminErrorKind::AuditUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            AdminErrorKind::Timeout => StatusCode::GATEWAY_TIMEOUT,
             AdminErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -145,6 +167,9 @@ impl AdminError {
             AdminErrorKind::PayloadTooLarge => "payload_too_large",
             AdminErrorKind::Conflict(_) => "conflict",
             AdminErrorKind::AuditUnavailable => "audit_unavailable",
+            AdminErrorKind::NoMemory(Full::Caller) => "concurrency_limit_exceeded",
+            AdminErrorKind::NoMemory(Full::Process) => "service_overloaded",
+            AdminErrorKind::Timeout => "timeout",
             AdminErrorKind::Internal => "internal",
         }
     }
@@ -166,6 +191,17 @@ impl AdminError {
             AdminErrorKind::AuditUnavailable => {
                 "audit log unavailable; the read was not performed".to_string()
             }
+            // Answers in flight may have taken the room, or it is too large
+            // for all there is.
+            AdminErrorKind::NoMemory(_) => "no memory for this answer now; if that stays so, ask \
+                 a list for less with `limit`, or have ANSWER_MEMORY_MIB raised for an export or \
+                 a diff"
+                .to_string(),
+            // Dropped mid-commit, a write may still have landed.
+            AdminErrorKind::Timeout => {
+                "the request took too long and was stopped; re-read before repeating a write"
+                    .to_string()
+            }
             AdminErrorKind::Internal => "internal error".to_string(),
         }
     }
@@ -173,6 +209,18 @@ impl AdminError {
 
 impl IntoResponse for AdminError {
     fn into_response(self) -> Response {
+        if let AdminErrorKind::NoMemory(full) = self.kind {
+            let category = match full {
+                Full::Caller => "rate_limited",
+                Full::Process => "overloaded",
+            };
+            let request_id = self.request_id.as_deref().unwrap_or_default();
+            let error = json!({
+                "category": category, "code": self.code(), "message": self.message(),
+            });
+            let body = json!({ "error": error, "request_id": request_id });
+            return no_memory(full, &body, request_id);
+        }
         // Build the object directly so the error path stays panic-free —
         // `json!({...})` + `as_object_mut().expect(...)` would panic if the
         // macro ever returned a non-object value. CLAUDE.md: no expect/unwrap
@@ -187,7 +235,11 @@ impl IntoResponse for AdminError {
             err.insert("request_id".to_string(), json!(rid));
         }
         let body = json!({ "error": JsonValue::Object(err) });
-        (self.status(), Json(body)).into_response()
+        let response = (self.status(), Json(body)).into_response();
+        match self.kind {
+            AdminErrorKind::AuditUnavailable => retry_later(response),
+            _ => response,
+        }
     }
 }
 

@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # bin/check-deploy — validate deploy/ with the real tools, each a digest-pinned
 # image (Docker only, no Rust): `promtool check rules` and the rule unit tests
-# (rules.test.yaml), `helm lint --strict` on the chart with every optional
+# (rules.test.yaml, by Prometheus 2 and 3), `helm lint --strict` on the chart with every optional
 # template on (ci/full-values.yaml), the values the chart must refuse to
-# render, and kubeconform --strict on the rendered chart and the rendered
-# kustomize base. CI's `deploy` job runs exactly this. The
+# render, and kubeconform --strict on the rendered chart, the chart with each
+# top-level key of values.yaml set to null, and the rendered kustomize base. CI's `deploy` job runs exactly this. The
 # catalogue and invariant checks are Rust tests (tests/deploy_catalogue.rs).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PROMTOOL=prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3
+# Its range windows are open on the left: a sample fewer than version 2 has.
+PROMTOOL_3=prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
 HELM=alpine/helm:3.16.4@sha256:9b25e60ae264940b276e32866d37e3088e70c4e2d1784b964dc3f90346281a74
 KUBECTL=registry.k8s.io/kubectl:v1.31.0@sha256:99b37df34bc4f99ee322521d4c85cb98c1ceb8f70ff0618bef84eec9fe1ebc20
 KUBECONFORM=ghcr.io/yannh/kubeconform:v0.6.7@sha256:0925177fb05b44ce18574076141b5c3d83235e1904d3f952182ac99ddc45762c
@@ -26,12 +28,17 @@ trap 'rm -rf "$work"' EXIT
 # deploy/ read-only and no network, except kubeconform's schema fetch.
 tool() { docker run --rm --network=none -v "$PWD/deploy:/deploy:ro" "$@"; }
 
-# Unsafe values the chart must refuse: each `--set` on top of full-values.yaml
-# has to fail in the chart's own `fail`/`required`, not for another reason.
+# What the chart must refuse: each `--set` on top of full-values.yaml has to
+# fail in the chart's own `fail`/`required` or its values.schema.json, by the
+# name of that very key. Every other top-level key may be null, Helm's way to
+# drop a default and what `--reuse-values` makes of a key the last release did
+# not have.
 REFUSED=(
   networkPolicy.ingress.gatewayFrom=null
   networkPolicy.ingress.gatewayFrom=all
   tls.certManager.dnsNames=null
+  {image,config,secrets,oidc,stateDb,tls,tls.enabled,service,metrics,probes,networkPolicy}'=null'
+  {workerThreads,terminationGracePeriodSeconds}'=null'
 )
 
 kubeconform() {
@@ -45,7 +52,9 @@ echo '→ promtool check rules'
 tool --entrypoint promtool "$PROMTOOL" check rules /deploy/prometheus/rules.yaml
 
 echo '→ promtool test rules'
-tool -w /deploy/prometheus --entrypoint promtool "$PROMTOOL" test rules rules.test.yaml
+for promtool in "$PROMTOOL" "$PROMTOOL_3"; do
+  tool -w /deploy/prometheus --entrypoint promtool "$promtool" test rules rules.test.yaml
+done
 
 echo '→ helm lint --strict'
 tool "$HELM" lint --strict "$CHART" -f "$CHART/ci/full-values.yaml"
@@ -57,13 +66,28 @@ for value in "${REFUSED[@]}"; do
     echo "the chart rendered with --set $value; it must refuse it" >&2
     exit 1
   fi
-  if ! grep -q 'execution error at' "$work/refusal"; then
-    echo "--set $value failed, but not in the chart's own check:" >&2
+  key=${value%%=*}
+  section='(root)'
+  [[ $key != *.* ]] || section=${key%.*}
+  if ! grep -qF -e "): $key:" -e "): $key must " -e "- $section: ${key##*.} is required" "$work/refusal"; then
+    echo "--set $value failed, but not in the chart's own check of $key:" >&2
     cat "$work/refusal" >&2
     exit 1
   fi
   echo "  refused: $value"
 done
+
+echo '→ kubeconform: helm template with each other top-level key null'
+keys=$(grep -oE '^[A-Za-z]+:' "deploy/helm/db-mcp-gateway/values.yaml" | tr -d :)
+: > "$work/nulls.yaml"
+for key in $keys; do
+  [[ " ${REFUSED[*]} " == *" $key=null "* ]] && continue
+  echo "  $key"
+  echo '---' >> "$work/nulls.yaml"
+  tool "$HELM" template db-mcp-gateway "$CHART" -f "$CHART/ci/full-values.yaml" \
+    --set "$key=null" >> "$work/nulls.yaml"
+done
+kubeconform "$work/nulls.yaml"
 
 echo '→ kubeconform: helm template'
 tool "$HELM" template db-mcp-gateway "$CHART" -f "$CHART/ci/full-values.yaml" > "$work/chart.yaml"

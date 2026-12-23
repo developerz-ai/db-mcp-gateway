@@ -104,17 +104,37 @@ struct Refusal {
     state: &'static [u8],
 }
 
-/// A TCP forwarder to the target that gives the armed [`Refusal`] once.
+/// A TCP forwarder to the target that gives the armed [`Refusal`]: once, or
+/// to every message it fits until another is armed.
 struct Pooler {
     port: u16,
-    armed: Arc<Mutex<Option<Refusal>>>,
+    armed: Arc<Mutex<Armed>>,
+}
+
+#[derive(Default)]
+struct Armed {
+    refusal: Option<Refusal>,
+    lasting: bool,
+    given: usize,
+}
+
+impl Armed {
+    /// The refusal of a message holding `text`, if it gets one.
+    fn refuse(&mut self, text: &str) -> Option<Refusal> {
+        let refusal = self.refusal.take_if(|armed| text.contains(armed.to))?;
+        self.given += 1;
+        if self.lasting {
+            self.refusal = Some(refusal.clone());
+        }
+        Some(refusal)
+    }
 }
 
 impl Pooler {
     async fn start() -> Self {
         let listener = TcpListener::bind((TARGET_HOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let armed: Arc<Mutex<Option<Refusal>>> = Arc::default();
+        let armed: Arc<Mutex<Armed>> = Arc::default();
         let arm = armed.clone();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
@@ -125,16 +145,34 @@ impl Pooler {
     }
 
     fn arm(&self, refusal: Refusal) {
-        *self.armed.lock().unwrap() = Some(refusal);
+        *self.armed.lock().unwrap() = Armed {
+            refusal: Some(refusal),
+            ..Armed::default()
+        };
+    }
+
+    /// As [`Self::arm`], for as long as the target is out of reach.
+    fn arm_lasting(&self, refusal: Refusal) {
+        self.arm(refusal);
+        self.armed.lock().unwrap().lasting = true;
+    }
+
+    fn disarm(&self) {
+        self.armed.lock().unwrap().refusal = None;
+    }
+
+    /// How many messages were refused since the last arming.
+    fn given(&self) -> usize {
+        self.armed.lock().unwrap().given
     }
 
     fn fired(&self) -> bool {
-        self.armed.lock().unwrap().is_none()
+        self.given() > 0
     }
 
     /// The driver reads a batch's whole answer before it sends the next, so
     /// the target has nothing in flight when the refused message arrives.
-    async fn serve(mut client: TcpStream, armed: Arc<Mutex<Option<Refusal>>>) {
+    async fn serve(mut client: TcpStream, armed: Arc<Mutex<Armed>>) {
         let mut server = connect_target(&client).await;
         let (mut from_client, mut from_server) = (vec![0u8; 65536], vec![0u8; 65536]);
         let mut frames = Frames::from_client();
@@ -147,10 +185,7 @@ impl Pooler {
                     for frame in frames.feed(&from_client[..n]) {
                         if refusing.is_none() && matches!(frame.kind, Some(b'Q' | b'P')) {
                             let text = String::from_utf8_lossy(frame.body());
-                            let mut armed = armed.lock().unwrap();
-                            if armed.as_ref().is_some_and(|armed| text.contains(armed.to)) {
-                                refusing = armed.take();
-                            }
+                            refusing = armed.lock().unwrap().refuse(&text);
                         }
                         let Some(refusal) = &refusing else {
                             if server.write_all(&frame.raw).await.is_err() {
@@ -201,19 +236,27 @@ async fn a_poolers_own_error_is_unavailable() {
         ("BEGIN", &bouncer, b"I"),
         ("BEGIN", &relayed, b"I"),
         ("BEGIN", &odyssey, b"I"),
-        ("SET TRANSACTION", &pgcat, b"T"),
         (sql, &pgcat, b"T"),
         (sql, &bouncer, b"T"),
         ("COMMIT", &pgcat, b"T"),
     ] {
         let label = format!("{to}: {}", String::from_utf8_lossy(error));
-        pooler.arm(Refusal {
+        let refusal = Refusal {
             to,
             error: error.clone(),
             state,
-        });
+        };
+        // A refused opening is tried again on another connection.
+        if to == "BEGIN" {
+            pooler.arm_lasting(refusal);
+        } else {
+            pooler.arm(refusal);
+        }
         let (body, outcome, audited) = run_query(&gw, sql, json!({})).await;
         assert!(pooler.fired(), "{label}: never sent");
+        // Each connection that sat idle, then one opened for the call.
+        assert!(pooler.given() <= 5, "{label}: {} tries", pooler.given());
+        pooler.disarm();
         assert_eq!(body["code"], "unavailable", "{label}: {body}");
         assert_eq!(body["retryable"], true, "{label}: {body}");
         assert_eq!(outcome, "unavailable", "{label}");
@@ -250,6 +293,10 @@ async fn a_commit_the_pooler_answered_is_unknown() {
         // The session ended: not the rollback these codes mean as an `ERROR`.
         ("FATAL", false, "40001"),
         ("FATAL", false, "25P03"),
+        // Codes that are a refusal when the server raises them.
+        ("ERROR", true, "40001"),
+        ("ERROR", true, "23514"),
+        ("ERROR", true, "XX000"),
         ("ERROR", true, "57014"),
     ] {
         pooler.arm(Refusal {
@@ -281,7 +328,8 @@ async fn a_commit_the_pooler_answered_is_unknown() {
 
 /// The server's own refusal of a `COMMIT`, here a deferred trigger's, rolled
 /// the write back: that much is known, whatever the code. Only `53`, also
-/// raised where the server ran out in the middle, stays unknown.
+/// raised where the server ran out in the middle, and an internal error,
+/// which does not say how far it got, stay unknown.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_commit_the_server_refused_is_not_applied() {
@@ -307,6 +355,7 @@ async fn a_commit_the_server_refused_is_not_applied() {
         ("28000", "unavailable", "not_applied"),
         ("40001", "unavailable", "not_applied"),
         ("53100", "unavailable", "unknown"),
+        ("XX000", "unavailable", "unknown"),
     ] {
         let sql = format!("INSERT INTO {name} VALUES ('{sqlstate}')");
         let answer = run_query(&gw, &sql, json!({})).await;

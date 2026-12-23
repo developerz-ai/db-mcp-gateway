@@ -26,6 +26,8 @@ impl Fingerprint {
         server.host.hash(&mut hasher);
         server.port.hash(&mut hasher);
         server.tls_ca_file.hash(&mut hasher);
+        // The name itself is the slot's key; this is where it leads.
+        database.connect_name().hash(&mut hasher);
         database.role.hash(&mut hasher);
         database.auth_database.hash(&mut hasher);
         hash_password(Some(&database.password), &mut hasher);
@@ -102,6 +104,26 @@ mod tests {
     fn literal_password_change_is_a_different_fingerprint() {
         let keys = RandomState::new();
         assert_ne!(print(&keys, "ro", "a"), print(&keys, "ro", "b"));
+    }
+
+    /// Re-pointed at another database on the server, the logical name must
+    /// not go on answering from the old one.
+    #[test]
+    fn connect_name_change_is_a_different_fingerprint() {
+        let keys = RandomState::new();
+        let (server, before) = target("ro", "a");
+        let after = Database {
+            connect_name: Some("d_v2".into()),
+            ..before.clone()
+        };
+        let print = |database: &Database| Fingerprint::of(&keys, &server, database);
+        assert_ne!(print(&before), print(&after));
+        // Spelling out the default changes nothing.
+        let spelled = Database {
+            connect_name: Some(before.name.clone()),
+            ..before.clone()
+        };
+        assert_eq!(print(&before), print(&spelled));
     }
 
     #[test]

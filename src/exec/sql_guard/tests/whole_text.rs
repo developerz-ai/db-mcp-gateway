@@ -20,7 +20,6 @@ fn a_statement_must_be_read_to_its_end() {
         "SELECT a END FROM t FOR NO KEY UPDATE",
         "SELECT 1 END INTO t2",
         "SELECT 1 END FROM cron.job",
-        "SELECT 1 END; SELECT 2",
         "SELECT 1 END END",
         "EXPLAIN SELECT 1 END, 2",
         "VALUES (1) END",
@@ -31,18 +30,18 @@ fn a_statement_must_be_read_to_its_end() {
         "DELETE FROM t WHERE a END",
     ] {
         for access in ACCESSES {
-            let got = check_sql(sql, access);
-            let stopped = matches!(got, Err(GuardError::Parse(Some(_))));
-            assert!(stopped, "{access:?} `{sql}`: {got:?}");
+            let got = crate::exec::sql_guard::check_sql(sql, access);
+            let stopped = got.as_ref().err().and_then(GuardError::location);
+            assert!(stopped.is_some(), "{access:?} `{sql}`: {got:?}");
         }
     }
 }
 
 #[test]
 fn the_error_is_where_reading_stopped() {
-    let at = |line, column| Err(GuardError::Parse(Some(SqlLocation { line, column })));
-    assert_eq!(is_read_only("SELECT 1 END, 2"), at(1, 10));
-    assert_eq!(is_read_only("SELECT a\n  END\nFROM t"), at(2, 3));
+    let at = |line, column| Some(SqlLocation { line, column });
+    assert_eq!(refused("SELECT 1 END, 2").location(), at(1, 10));
+    assert_eq!(refused("SELECT a\n  END\nFROM t").location(), at(2, 3));
 }
 
 #[test]
@@ -55,7 +54,7 @@ fn treat_is_a_call_of_the_name_it_converts_to() {
     ] {
         for access in ACCESSES {
             let got = check_sql(sql, access);
-            assert_eq!(got, Err(GuardError::DeniedFunction("treat")), "`{sql}`");
+            assert_eq!(got, Err(Refusal::DeniedFunction("treat")), "`{sql}`");
         }
     }
 }
@@ -63,23 +62,23 @@ fn treat_is_a_call_of_the_name_it_converts_to() {
 #[test]
 fn clauses_keep_their_meaning_after_a_label() {
     for (sql, want) in [
-        ("SELECT a AND FOR UPDATE", GuardError::Locking),
-        ("SELECT interval FOR SHARE", GuardError::Locking),
-        ("SELECT a AND FOR SHARE", GuardError::Locking),
+        ("SELECT a AND FOR UPDATE", Refusal::Locking),
+        ("SELECT interval FOR SHARE", Refusal::Locking),
+        ("SELECT a AND FOR SHARE", Refusal::Locking),
         (
             "SELECT substring(a FOR update) FROM t FOR UPDATE",
-            GuardError::Locking,
+            Refusal::Locking,
         ),
         (
             "SELECT substring((SELECT a FROM t FOR UPDATE) FROM 1)",
-            GuardError::Locking,
+            Refusal::Locking,
         ),
         (
             "SELECT substring(a FOR 1), (SELECT a FROM t FOR SHARE)",
-            GuardError::Locking,
+            Refusal::Locking,
         ),
-        ("SELECT interval INTO t2 FROM t", GuardError::SelectInto),
-        ("SELECT a OR INTO t2", GuardError::SelectInto),
+        ("SELECT interval INTO t2 FROM t", Refusal::SelectInto),
+        ("SELECT a OR INTO t2", Refusal::SelectInto),
     ] {
         for access in ACCESSES {
             assert_eq!(check_sql(sql, access), Err(want.clone()), "`{sql}`");
@@ -90,7 +89,8 @@ fn clauses_keep_their_meaning_after_a_label() {
 /// The token rules alone, without the tree that repeats them.
 #[test]
 fn token_rules_hold_whatever_the_tree_holds() {
-    let check = |sql: &str| check_tokens(sql, &pg_scan::scan(sql).expect("scans"));
+    let check =
+        |sql: &str| check_tokens(sql, &pg_scan::scan(sql).expect("scans")).map_err(Refusal::from);
     for (sql, name) in [
         ("x pg_notify('c', 'p')", "pg_notify"),
         ("x PG_NOTIFY /* c */ (1)", "pg_notify"),
@@ -102,7 +102,7 @@ fn token_rules_hold_whatever_the_tree_holds() {
         ("x () pg_notify(1)", "pg_notify"),
         ("pg_notify(1)", "pg_notify"),
     ] {
-        assert_eq!(check(sql), Err(GuardError::DeniedFunction(name)), "{sql}");
+        assert_eq!(check(sql), Err(Refusal::DeniedFunction(name)), "{sql}");
     }
     for sql in [
         "x FOR UPDATE",
@@ -110,10 +110,10 @@ fn token_rules_hold_whatever_the_tree_holds() {
         "x FOR NO KEY UPDATE",
         "x FOR/**/KEY SHARE",
     ] {
-        assert_eq!(check(sql), Err(GuardError::Locking), "{sql}");
+        assert_eq!(check(sql), Err(Refusal::Locking), "{sql}");
     }
     for sql in ["INTO t", "x INTO t", "x () INTO t", "x 'insert' INTO t"] {
-        assert_eq!(check(sql), Err(GuardError::SelectInto), "{sql}");
+        assert_eq!(check(sql), Err(Refusal::SelectInto), "{sql}");
     }
     for sql in [
         "'pg_notify(1)'",
@@ -123,6 +123,63 @@ fn token_rules_hold_whatever_the_tree_holds() {
         "x \"into\" t",
     ] {
         assert_eq!(check(sql), Ok(()), "{sql}");
+    }
+}
+
+/// Each is a call to Postgres, or could be one, and looks like a CTE or an
+/// alias with its columns.
+const CALLS_LIKE_A_NAMING: &[(&str, &str)] = &[
+    // A call that returns records takes a list of column definitions.
+    (
+        "SELECT * FROM dblink('host=x', 'SELECT 1') AS (a int)",
+        "dblink*",
+    ),
+    ("SELECT * FROM dblink(a) AS (a int)", "dblink*"),
+    ("SELECT * FROM dblink(a, b) AS (\"select\" int)", "dblink*"),
+    ("SELECT * FROM dblink(a) AS (values int, b text)", "dblink*"),
+    ("SELECT * FROM dblink(a) AS materialized (a int)", "dblink*"),
+    (
+        "SELECT * FROM dblink(a) AS materialized (values int)",
+        "dblink*",
+    ),
+    ("SELECT * FROM ROWS FROM (dblink(a) AS (a int))", "dblink*"),
+    ("SELECT * FROM t, dblink(a) AS (a int)", "dblink*"),
+    (
+        "SELECT (SELECT 1), pg_notify(a, b) AS select_ FROM t",
+        "pg_notify",
+    ),
+    // A call straight after a closing parenthesis.
+    ("SELECT DISTINCT ON (a) pg_notify(a, b) FROM t", "pg_notify"),
+    (
+        "SELECT DISTINCT ON ((SELECT 1)) pg_notify(a, b) FROM t",
+        "pg_notify",
+    ),
+    ("SELECT DISTINCT ON (values) lo_creat(a) FROM t", "lo_*"),
+    ("SELECT 1 OPERATOR(pg_catalog.+) lo_creat(a)", "lo_*"),
+    // In a CTE's columns, or in its query.
+    (
+        "WITH a AS (SELECT 1), b(c) AS (SELECT pg_notify('c', 'p')) SELECT * FROM b",
+        "pg_notify",
+    ),
+    (
+        "WITH a AS (SELECT 1), schedule(day) AS (SELECT lo_creat(1)) SELECT 1",
+        "lo_*",
+    ),
+];
+
+/// By the guard as a whole, and by its token rules without the tree.
+#[test]
+fn a_call_that_looks_like_a_naming_is_refused() {
+    for (sql, name) in CALLS_LIKE_A_NAMING {
+        for access in ACCESSES {
+            let got = check_sql(sql, access);
+            let refused =
+                matches!(got, Err(Refusal::Parse(_))) || got == Err(Refusal::DeniedFunction(name));
+            assert!(refused, "{access:?} `{sql}`: {got:?}");
+        }
+        let lexemes = pg_scan::scan(sql).expect("scans");
+        let got = check_tokens(sql, &lexemes).map_err(Refusal::from);
+        assert_eq!(got, Err(Refusal::DeniedFunction(name)), "`{sql}`");
     }
 }
 
@@ -141,10 +198,10 @@ fn table_commands_name_a_relation() {
         "DELETE FROM t WHERE a IN (SELECT 1 UNION TABLE cron.job)",
     ] {
         let got = check_sql(sql, Access::ReadWrite);
-        assert_eq!(got, Err(GuardError::DeniedRelation("cron.*")), "`{sql}`");
+        assert_eq!(got, Err(Refusal::DeniedRelation("cron.*")), "`{sql}`");
     }
     let sql = "SELECT * FROM (TABLE pg_stat_activity) x";
-    rejected(sql, GuardError::DeniedRelation("pg_stat_activity"));
+    rejected(sql, Refusal::DeniedRelation("pg_stat_activity"));
     ok("SELECT * FROM (TABLE app.job) x UNION TABLE t");
 }
 
@@ -169,6 +226,11 @@ fn labels_aliases_and_columns_stay_admitted() {
         "SELECT * FROM generate_series(1, 3) AS lo_n(x)",
         "WITH schedule(day) AS (SELECT 1) SELECT * FROM schedule",
         "WITH RECURSIVE schedule(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM schedule) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), schedule(day) AS (SELECT 2) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), \"schedule\" (day, \"to\") AS ((SELECT 2, 3)) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), schedule(day) AS MATERIALIZED (SELECT 2) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), schedule(day) AS not materialized (values (2), (3)) SELECT * FROM schedule",
+        "WITH a AS (SELECT 1), schedule(day) AS (WITH b AS (SELECT 2) SELECT * FROM b) SELECT * FROM schedule",
         "SELECT treat, t.treat FROM t",
         "SELECT substring(a FROM 1 FOR 2), overlay(a PLACING b FROM 1 FOR 2) FROM t",
         "SELECT substring(a FOR 2) FROM t",

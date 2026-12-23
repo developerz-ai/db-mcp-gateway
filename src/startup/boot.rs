@@ -7,38 +7,45 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 
 use db_mcp_gateway::audit::drain::DetachedTasks;
-use db_mcp_gateway::audit::stream::StreamSinks;
 use db_mcp_gateway::auth::jwt::SessionJwt;
 use db_mcp_gateway::auth::oauth::{
     AuthCodes, AuthFacade, ClientRegistry, PendingFlows, RefreshTokens,
 };
 use db_mcp_gateway::auth::{
-    AuthConfig, LoginOptions, OidcClient, ServiceTokenStore, SessionCacheConfig, SessionStore,
+    AuthConfig, LoginOptions, OidcClient, SessionCacheConfig, SessionStore,
 };
 use db_mcp_gateway::authz::PermissionsCache;
-use db_mcp_gateway::config::{Config, ConfigFile, PermissionsStoreDriver};
-use db_mcp_gateway::exec::{AdapterRegistry, pg};
+use db_mcp_gateway::config::{Config, PermissionsDsnMissing, PermissionsStoreDriver, Ready};
+use db_mcp_gateway::exec::AdapterRegistry;
 use db_mcp_gateway::state;
 use db_mcp_gateway::state::permissions::PermissionsRepo;
 use db_mcp_gateway::state::permissions::mysql::MysqlPermissionsRepo;
 use db_mcp_gateway::state::permissions::pg::{PgPermissionsRepo, notify};
 use db_mcp_gateway::transport::{AppState, McpState, OAuthState};
+use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
 use tokio_util::sync::CancellationToken;
 
+use super::boot_error::{OwnDb, boot_db_error};
 use super::{Shutdown, metrics};
 
-/// Wire every `AppState` dependency. Moves `config_file` and `auth_config` in.
+/// Wire every `AppState` dependency. Moves `ready` and `auth_config` in.
 /// Probes go 503 at `shutdown.stop`.
 pub(crate) async fn build_app_state(
-    config_file: ConfigFile,
+    ready: Ready,
     config: &Config,
     auth_config: AuthConfig,
-    service_tokens: ServiceTokenStore,
+    login: LoginOptions,
     shutdown: &Shutdown,
     state_db: &PgPool,
 ) -> anyhow::Result<AppState> {
+    let Ready {
+        config: config_file,
+        service_tokens,
+        permissions_dsn,
+        audit_sinks,
+    } = ready;
     let sessions = SessionStore::with_cache_config(
         state_db.clone(),
         SessionCacheConfig {
@@ -46,28 +53,32 @@ pub(crate) async fn build_app_state(
             ..SessionCacheConfig::default()
         },
     );
-    let oidc = OidcClient::with_options(auth_config.clone(), LoginOptions::from_env()?)?;
+    let oidc = OidcClient::with_options(auth_config.clone(), login)?;
     // Captured before `auth_config` moves into the facade below.
     let refresh_ttl = auth_config.refresh_ttl;
     // One drain set: detached audit writes and target-side cancels both
     // finish (bounded) before shutdown closes the pools.
     let detached = DetachedTasks::new();
+    let store = (config_file.permissions_store_driver(), permissions_dsn);
     let (permissions_repo, permissions_cache) =
-        build_permissions(&config_file, config, state_db, &detached, shutdown).await?;
-    pg::init_cancel_pool_size_from_env()?;
+        build_permissions(store, config, state_db, &detached, shutdown).await?;
     metrics::preregister::register_targets(&config_file);
     metrics::state_pools::spawn_state_pool_sampler(
         "request",
         state_db.clone(),
         shutdown.finished.clone(),
     );
+    let fence_db = state::fence_pool(state_db);
+    metrics::state_pools::spawn_lazy_pool_sampler(
+        "fence",
+        fence_db.clone(),
+        shutdown.finished.clone(),
+    );
     let mcp = McpState {
-        audit_sinks: Arc::new(ArcSwap::from_pointee(
-            StreamSinks::from_config(&config_file.logging.stream)
-                .map_err(|e| anyhow::Error::new(e).context("logging.stream: syslog sink"))?,
-        )),
+        audit_sinks: Arc::new(ArcSwap::from_pointee(audit_sinks)),
         config: Arc::new(ArcSwap::from_pointee(config_file)),
         adapter_registry: AdapterRegistry::with_detached(detached.clone()),
+        fence_db,
         state_db: state_db.clone(),
         permissions_cache,
         permissions_repo,
@@ -107,24 +118,25 @@ pub(crate) async fn build_app_state(
 /// separate pool keyed by `PERMISSIONS_DB_DSN` and relies on the cache TTL;
 /// `driver: none` (YAML-only) starts neither a store nor a listener.
 async fn build_permissions(
-    config_file: &ConfigFile,
+    (driver, dsn): (PermissionsStoreDriver, Option<SecretString>),
     config: &Config,
     state_db: &PgPool,
     detached: &DetachedTasks,
     shutdown: &Shutdown,
 ) -> anyhow::Result<(Arc<dyn PermissionsRepo>, PermissionsCache)> {
     let ttl = Duration::from_secs(config.permissions_cache_ttl_seconds);
-    match config_file.permissions_store_driver() {
+    match driver {
         PermissionsStoreDriver::Pg => {
             let repo: Arc<dyn PermissionsRepo> = Arc::new(PgPermissionsRepo::new(state_db.clone()));
             let cache = PermissionsCache::new(repo.clone(), ttl).with_detached(detached.clone());
             let listener_db = state::listener_options(&config.state_db.url)
-                .map_err(|err| boot_db_error("permissions listener", err))?;
+                .map_err(|err| boot_db_error(OwnDb::StateListener, err))?;
             spawn_permissions_listener(listener_db, cache.clone(), shutdown.drained.clone());
             Ok((repo, cache))
         }
         PermissionsStoreDriver::Mysql => {
-            let repo = connect_mysql_repo(config, shutdown.finished.clone()).await?;
+            let dsn = dsn.ok_or(PermissionsDsnMissing)?;
+            let repo = connect_mysql_repo(&dsn, config, shutdown.finished.clone()).await?;
             let cache = PermissionsCache::new(repo.clone(), ttl).with_detached(detached.clone());
             Ok((repo, cache))
         }
@@ -168,52 +180,17 @@ fn spawn_permissions_listener(
 }
 
 async fn connect_mysql_repo(
+    dsn: &SecretString,
     config: &Config,
     finished: CancellationToken,
 ) -> anyhow::Result<Arc<dyn PermissionsRepo>> {
-    let dsn = std::env::var("PERMISSIONS_DB_DSN").map_err(|_| {
-        anyhow::anyhow!("permissions_store.driver = mysql requires PERMISSIONS_DB_DSN env")
-    })?;
-    let pool = state::connect_permissions_mysql(&dsn, config.state_db.pool_size)
+    let pool = state::connect_permissions_mysql(dsn.expose_secret(), config.state_db.pool_size)
         .await
-        .map_err(|err| boot_db_error("mysql permissions store", err))?;
+        .map_err(|err| boot_db_error(OwnDb::MysqlPermissions, err))?;
     tracing::info!(
         pool_size = config.state_db.pool_size,
         "mysql permissions store connected, migrations applied"
     );
     metrics::state_pools::spawn_state_pool_sampler("permissions_mysql", pool.clone(), finished);
     Ok(Arc::new(MysqlPermissionsRepo::new(pool)))
-}
-
-/// Collapse a boot-time database bring-up failure into a credential-free error.
-///
-/// `StateDbError::Connect` wraps a `sqlx::Error` whose `Display` can embed the
-/// DSN — and therefore the password — when the URL is malformed or auth is
-/// rejected. `main` returns `anyhow::Result`, and a returned error is rendered
-/// to stderr through its source chain on process exit, so propagating that
-/// `#[source]` would print the credential. We log the error *type* plus the
-/// credential-free class from [`state::connect_error_class`] (same discipline
-/// as the admin handlers in `transport/admin/`) and return a source-free error
-/// that names the class — `error_type` alone is the constant
-/// `sqlx_core::error::Error`, so it told the operator nothing and made every
-/// distinct boot failure one indistinguishable GlitchTip issue. The class
-/// travels in the returned message for exactly that reason. `Migrate` failures
-/// name only migration versions, never credentials, so they're surfaced in full
-/// for operator debugging. CLAUDE.md non-negotiable #1.
-pub(super) fn boot_db_error(store: &'static str, err: state::StateDbError) -> anyhow::Error {
-    match err {
-        state::StateDbError::Connect(source) => {
-            let class = state::connect_error_class(&source);
-            tracing::error!(
-                store,
-                error_type = std::any::type_name_of_val(&source),
-                error_class = %class,
-                "boot database bring-up failed at connect"
-            );
-            anyhow::anyhow!("{store}: failed to connect ({class}; DSN withheld)")
-        }
-        state::StateDbError::Migrate(source) => {
-            anyhow::Error::new(source).context(format!("{store}: migrations failed"))
-        }
-    }
 }

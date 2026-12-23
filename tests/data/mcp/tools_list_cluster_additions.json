@@ -42,16 +42,18 @@
           },
           "namespace": {
             "type": "string",
-            "description": "Omit to span the cluster; that needs a cluster_wide grant."
+            "description": "One namespace your grant covers: see `capabilities` in list_servers. Without it the call spans the cluster, which needs a cluster_wide grant."
           },
           "name": {
             "type": "string"
           },
           "label_selector": {
-            "type": "string"
+            "type": "string",
+            "description": "Of a list, not with `name`."
           },
           "field_selector": {
-            "type": "string"
+            "type": "string",
+            "description": "Of a list, not with `name`."
           },
           "limit": {
             "type": "integer",
@@ -82,7 +84,7 @@
     {
       "name": "k8s_logs",
       "title": "Container logs",
-      "description": "The tail of one container's log, with timestamps, up to 256 KiB. `previous` reads the instance before the last restart. Needs cluster_read on the namespace.",
+      "description": "The tail of one container's log, with timestamps, up to 256 KiB: the last line written is always there (one of over 4 MiB may be refused), and `truncated_by` says what left older ones out. `previous` reads the instance before the last restart. Needs cluster_read on the namespace.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -91,7 +93,8 @@
             "description": "Logical server name from list_servers."
           },
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "description": "One namespace your grant covers: see `capabilities` in list_servers."
           },
           "pod": {
             "type": "string"
@@ -103,7 +106,8 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 5000,
-            "default": 200
+            "default": 200,
+            "description": "Counted as `kubectl logs --tail` does: a line of over 16 KiB is several, so a few may start inside one."
           },
           "since_seconds": {
             "type": "integer",
@@ -143,7 +147,7 @@
           },
           "namespace": {
             "type": "string",
-            "description": "Omit to span the cluster; that needs a cluster_wide grant."
+            "description": "One namespace your grant covers: see `capabilities` in list_servers. Without it the call spans the cluster, which needs a cluster_wide grant."
           },
           "object": {
             "type": "string",
@@ -195,7 +199,7 @@
           },
           "namespace": {
             "type": "string",
-            "description": "Omit to span the cluster; that needs a cluster_wide grant."
+            "description": "One namespace your grant covers: see `capabilities` in list_servers. Without it the call spans the cluster, which needs a cluster_wide grant."
           },
           "limit": {
             "type": "integer",
@@ -229,7 +233,8 @@
             "description": "Logical server name from list_servers."
           },
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "description": "One namespace your grant covers: see `capabilities` in list_servers."
           },
           "name": {
             "type": "string"
@@ -263,7 +268,8 @@
             "description": "Logical server name from list_servers."
           },
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "description": "One namespace your grant covers: see `capabilities` in list_servers."
           },
           "matchers": {
             "type": "array",
@@ -294,19 +300,21 @@
               ],
               "additionalProperties": false
             },
-            "description": "Label matchers added to the namespace's."
+            "description": "Label matchers added to the namespace's, e.g. [{\"label\": \"app\", \"value\": \"web\"}]. Not `namespace`, which the gateway sets. Labels are the backend's: `app_kubernetes_io_name`, not `app.kubernetes.io/name`."
           },
           "contains": {
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Keep lines holding every one of these texts (plain text, no regular expression)."
           },
           "excludes": {
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Drop lines holding any of these texts."
           },
           "query": {
             "type": "string",
@@ -316,7 +324,8 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 86400,
-            "default": 3600
+            "default": 3600,
+            "description": "Range back from now; at most 24 h."
           },
           "limit": {
             "type": "integer",
@@ -369,10 +378,12 @@
             "description": "Logical server name from list_servers."
           },
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "description": "One namespace your grant covers: see `capabilities` in list_servers."
           },
           "metric": {
-            "type": "string"
+            "type": "string",
+            "description": "One metric name, no braces or functions."
           },
           "matchers": {
             "type": "array",
@@ -403,7 +414,7 @@
               ],
               "additionalProperties": false
             },
-            "description": "Label matchers added to the namespace's."
+            "description": "Label matchers added to the namespace's, e.g. [{\"label\": \"app\", \"value\": \"web\"}]. Not `namespace`, which the gateway sets. Labels are the backend's: `app_kubernetes_io_name`, not `app.kubernetes.io/name`."
           },
           "function": {
             "type": "string",
@@ -419,7 +430,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 86400,
-            "default": 300
+            "description": "Needs `function`, which looks back over it; 300 when left out."
           },
           "aggregate": {
             "type": "string",
@@ -435,7 +446,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Labels to group by; needs `aggregate`."
           },
           "query": {
             "type": "string",
@@ -449,7 +461,7 @@
           "step_seconds": {
             "type": "integer",
             "minimum": 1,
-            "default": 60
+            "description": "Needs `since_seconds`: between the points of that range; 60 when left out. Raised where that makes more than 500 points."
           },
           "limit": {
             "type": "integer",
@@ -507,7 +519,8 @@
             "description": "Logical server name from list_servers."
           },
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "description": "One namespace your grant covers: see `capabilities` in list_servers."
           },
           "cronjob": {
             "type": "string"
@@ -548,7 +561,8 @@
             "description": "Logical server name from list_servers."
           },
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "description": "One namespace your grant covers: see `capabilities` in list_servers."
           },
           "service_account": {
             "type": "string"
@@ -589,7 +603,8 @@
             "description": "Logical server name from list_servers."
           },
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "description": "One namespace your grant covers: see `capabilities` in list_servers."
           },
           "secret": {
             "type": "string"

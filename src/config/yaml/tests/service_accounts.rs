@@ -1,7 +1,8 @@
 //! `service_accounts:` (spec 14).
 
+use crate::config::ConfigLoadError;
 use crate::config::secret::SecretError;
-use crate::config::yaml::{ConfigFile, ConfigFileError, ConfigLoadError};
+use crate::config::yaml::{ConfigFile, ConfigFileError};
 
 // ------------------------------------------------------------------
 // service_accounts (spec 14)
@@ -89,6 +90,23 @@ fn rejects_bad_service_account_names() {
     }
 }
 
+/// A token pasted one line too high must not reach the boot log.
+#[test]
+fn a_token_in_the_name_is_not_echoed() {
+    let token = format!("dbmcp_svc_{}", "0123456789abcdef".repeat(4));
+    let yaml = SERVICE_YAML.replace("name: ci-bot", &format!("name: {token}"));
+    let err = ConfigFile::from_yaml_str(&yaml).expect_err("a token is no name");
+    assert!(!format!("{err} {err:?}").contains(&token), "{err}");
+}
+
+/// The `permissions:` side is trimmed, so this one must be too.
+#[test]
+fn padding_does_not_hide_a_group() {
+    let padded = SERVICE_YAML.replace("group: svc-ci\n    token", "group: ' svc-ci '\n    token");
+    let config = ConfigFile::from_yaml_str(&padded).expect("the group is declared");
+    assert_eq!(config.service_accounts[0].group, "svc-ci");
+}
+
 #[test]
 fn rejects_service_account_with_blank_group() {
     let yaml = SERVICE_YAML.replace("group: svc-ci\n    token", "group: \"  \"\n    token");
@@ -101,7 +119,8 @@ fn rejects_service_account_with_blank_group() {
 
 /// A token bound to a group with no `permissions:` block authenticates
 /// cleanly and then reaches nothing — almost always a typo. Fail at boot,
-/// same rule as grants on unknown servers.
+/// same rule as grants on unknown servers. The group is not repeated: it may
+/// be the token.
 #[test]
 fn rejects_service_account_group_without_permissions_block() {
     let yaml = SERVICE_YAML.replace("group: svc-ci\n    token", "group: svc-typo\n    token");
@@ -109,7 +128,8 @@ fn rejects_service_account_group_without_permissions_block() {
     let ConfigFileError::Invalid(msg) = err else {
         panic!("expected Invalid, got {err:?}");
     };
-    assert!(msg.contains("svc-typo"), "{msg}");
+    assert!(!msg.contains("svc-typo"), "{msg}");
+    assert!(msg.contains("`ci-bot`"), "{msg}");
     assert!(msg.contains("permissions:"), "{msg}");
 }
 
@@ -144,9 +164,12 @@ fn load_aborts_on_unresolved_service_token_ref() {
         "token: ${ENV:DB_MCP_SVC_TEST_DEFINITELY_UNSET}",
     );
     let err = ConfigFile::load_yaml_str(&yaml).expect_err("unresolved ref must abort load");
+    let ConfigLoadError::Secrets(errors) = &err else {
+        panic!("expected ConfigLoadError::Secrets, got {err:?}");
+    };
     assert!(
-        matches!(err, ConfigLoadError::Secret(SecretError::EnvNotSet(_))),
-        "expected ConfigLoadError::Secret(EnvNotSet), got {err:?}"
+        matches!(errors[0].error, SecretError::EnvNotSet(_)),
+        "{err}"
     );
 }
 

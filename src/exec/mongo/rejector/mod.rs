@@ -26,17 +26,24 @@
 //!     stored code), not application data. That holds for every collection
 //!     a pipeline stage reads too ([`namespace`]).
 //!  4. The denied operators — `$out`, `$merge`, `$function`, `$where`,
-//!     `$accumulator` — are rejected at *any* depth in the document tree.
+//!     `$accumulator`, every `$_…` server-internal one — and the stages that
+//!     answer with server state are rejected at *any* depth in the document
+//!     tree ([`operators`]).
 //!
 //! Mongo's wire format is BSON, but the gateway accepts the command as
 //! JSON text (the same channel as pg's SQL string). serde_json parses it;
 //! the rejector walks the resulting `serde_json::Value` tree. Sticking to
-//! the JSON layer keeps the rejector decoupled from `bson` and avoids
-//! pulling extended-JSON's `{$date: ...}` ambiguity into the deny check.
+//! the JSON layer avoids pulling extended-JSON's `{$date: ...}` ambiguity
+//! into the deny check; only an accepted text is then read as BSON.
 
+use mongodb::bson::{Bson, Document};
 use serde_json::Value;
 
 mod namespace;
+mod operators;
+mod reason;
+
+pub use reason::RejectReason;
 
 /// Allowed top-level command names. The first JSON object key is the
 /// command name (mongo's wire convention). Anything outside this set is
@@ -112,75 +119,50 @@ fn allowed_fields(command: &str) -> &'static [&'static str] {
     }
 }
 
-/// Denied operator keys. Reject at any depth — an aggregation pipeline
-/// stage, a projection, a filter, an embedded subdocument: anywhere a `$`
-/// prefix appears. Each operator was chosen because it can drive a write
-/// or arbitrary JS execution:
-///
-/// - `$out` — writes the pipeline output to a collection.
-/// - `$merge` — same, but with upsert semantics (mongo's `$out` successor).
-/// - `$function` — server-side JS evaluation (any side effect).
-/// - `$where` — JS predicate evaluation. Static analysis of arbitrary JS
-///   for purity is impossible, so the conservative choice is reject all.
-/// - `$accumulator` — custom aggregation accumulator running server-side
-///   JS (`init`/`accumulate`/`merge`/`finalize`), reachable inside an
-///   allowed `aggregate` pipeline (e.g. nested in `$group`). Same JS
-///   execution risk class as `$function`/`$where`.
-const DENIED_OPERATORS: &[&str] = &["$out", "$merge", "$function", "$where", "$accumulator"];
-
-/// Why a command was rejected. `Display` is operator-facing and never
-/// carries any of the command's *values* — the structured rejection is the
-/// audit signal; values stay in the original command for the audit row.
-#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
-pub enum RejectReason {
-    /// Where serde_json stopped reading: 1-based line and column. Its
-    /// message is not kept — it can quote the payload.
-    #[error("mongo command is not valid JSON at line {line}, column {column}")]
-    Malformed { line: usize, column: usize },
-
-    #[error("mongo command must be a JSON object with at least one field")]
-    EmptyCommand,
-
-    #[error("mongo command `{0}` is not in the read-only allow set")]
-    DisallowedCommand(String),
-
-    #[error("mongo command uses disallowed operator `{0}`")]
-    DisallowedOperator(&'static str),
-
-    #[error("mongo command `{command}` does not allow top-level field `{field}`")]
-    DisallowedField { command: String, field: String },
-
-    #[error("mongo command `{0}` may not read a `system.*` collection")]
-    SystemCollection(String),
-
-    #[error("mongo stage `{0}` must name a collection of this database")]
-    ForeignNamespace(&'static str),
-}
-
-impl RejectReason {
-    /// The payload is not a JSON object with a command in it (as opposed to
-    /// a command refused by policy): the caller's argument error.
-    pub fn is_malformed(&self) -> bool {
-        matches!(self, Self::Malformed { .. } | Self::EmptyCommand)
-    }
+/// Whether the command in `json` is one that takes the top-level `field`.
+pub(super) fn takes_field(json: &str, field: &str) -> bool {
+    let command: Option<Value> = serde_json::from_str(json).ok();
+    command
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|object| object.keys().next())
+        .is_some_and(|name| allowed_fields(name).contains(&field))
 }
 
 /// Read-only enforcement for a mongo command. Returns `Ok(())` iff the
 /// command name is in [`ALLOWED_COMMANDS`], every other top-level key is in
-/// its [`allowed_fields`], AND no [`DENIED_OPERATORS`] appear anywhere in
-/// the parsed tree.
+/// its [`allowed_fields`], no refused operator appears anywhere in the
+/// parsed tree, AND the text reads as BSON.
 pub fn validate_command(json: &str) -> Result<(), RejectReason> {
+    parse_command(json).map(drop)
+}
+
+/// [`validate_command`], carrying the accepted command as the document to
+/// send: the text judged and the text run are one.
+pub(super) fn parse_command(json: &str) -> Result<Document, RejectReason> {
     let value: Value = serde_json::from_str(json).map_err(|err| RejectReason::Malformed {
         line: err.line(),
         column: err.column(),
     })?;
+    let command = check_command(&value)?;
+    let document: Document =
+        serde_json::from_str(json).map_err(|err| RejectReason::NotExtendedJson {
+            line: err.line(),
+            column: err.column(),
+        })?;
+    check_target(command, document.get(command))?;
+    Ok(document)
+}
+
+/// The name of the command in `value`, when nothing it holds is refused.
+fn check_command(value: &Value) -> Result<&'static str, RejectReason> {
     let object = value.as_object().ok_or(RejectReason::EmptyCommand)?;
 
     // Mongo wire convention: the first field is the command name.
-    let (command, _) = object.iter().next().ok_or(RejectReason::EmptyCommand)?;
-    if !ALLOWED_COMMANDS.contains(&command.as_str()) {
-        return Err(RejectReason::DisallowedCommand(command.clone()));
-    }
+    let requested = object.keys().next().ok_or(RejectReason::EmptyCommand)?;
+    let Some(command) = ALLOWED_COMMANDS.iter().copied().find(|c| c == requested) else {
+        return Err(RejectReason::DisallowedCommand(requested.clone()));
+    };
     let allowed = allowed_fields(command);
     if let Some(field) = object
         .keys()
@@ -188,20 +170,30 @@ pub fn validate_command(json: &str) -> Result<(), RejectReason> {
         .find(|k| !allowed.contains(&k.as_str()))
     {
         return Err(RejectReason::DisallowedField {
-            command: command.clone(),
+            command: command.to_owned(),
             field: field.clone(),
         });
     }
+    namespace::check_namespaces(command, value)?;
+    operators::check_operators(value)?;
+    Ok(command)
+}
 
-    if let Some(Value::String(collection)) = object.get(command)
-        && command != "listIndexes"
-        && is_system_collection(collection)
-    {
-        return Err(RejectReason::SystemCollection(command.clone()));
+/// The collection `command` reads: a plain name, so that neither a UUID
+/// (which names any collection, a `system.*` one included) nor another BSON
+/// type reaches the server in its place. `aggregate: 1` reads none, however
+/// Extended JSON spells the number: judged is the value that is sent.
+fn check_target(command: &'static str, target: Option<&Bson>) -> Result<(), RejectReason> {
+    match target {
+        _ if command == "listCollections" => Ok(()),
+        Some(Bson::String(name)) if command != "listIndexes" && is_system_collection(name) => {
+            Err(RejectReason::SystemCollection(command.to_owned()))
+        }
+        Some(Bson::String(_)) => Ok(()),
+        Some(Bson::Int32(1) | Bson::Int64(1)) if command == "aggregate" => Ok(()),
+        Some(Bson::Double(n)) if command == "aggregate" && *n == 1.0 => Ok(()),
+        _ => Err(RejectReason::CollectionName(command)),
     }
-    namespace::check_namespaces(command, &value)?;
-
-    walk_for_denied(&value)
 }
 
 /// A collection under Mongo's reserved `system.` prefix.
@@ -209,40 +201,11 @@ pub fn is_system_collection(name: &str) -> bool {
     name.starts_with("system.")
 }
 
-/// Recursive walk for any `$op` key in [`DENIED_OPERATORS`]. The walk is
-/// over the whole tree because mongo's deny-shaped operators can appear in
-/// pipelines, projections, filters, sub-pipelines (`$lookup`'s pipeline),
-/// `$facet` branches, or as the *value* of a key.
-fn walk_for_denied(value: &Value) -> Result<(), RejectReason> {
-    match value {
-        Value::Object(map) => {
-            for (key, child) in map {
-                if let Some(denied) = denied_match(key) {
-                    return Err(RejectReason::DisallowedOperator(denied));
-                }
-                walk_for_denied(child)?;
-            }
-            Ok(())
-        }
-        Value::Array(items) => {
-            for item in items {
-                walk_for_denied(item)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn denied_match(key: &str) -> Option<&'static str> {
-    DENIED_OPERATORS
-        .iter()
-        .copied()
-        .find(|denied| *denied == key)
-}
-
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod namespace_tests;
+
+#[cfg(test)]
+mod refusal_tests;

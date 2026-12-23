@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use chrono::Utc;
 
-use super::{AuthCodes, GrantIdentity, MintError, Minted, PendingFlows, RefreshTokens, Rotation};
+use super::{
+    AuthCode, AuthCodes, Minted, PendingConsent, PendingFlows, RefreshTokens, Rotation, StoreError,
+};
 use crate::auth::{
     AuthConfig, AuthError, Identity, OidcClient, ServiceTokenStore, SessionId, SessionStore,
     jwt::SessionJwt,
@@ -63,25 +66,41 @@ impl std::fmt::Debug for IssuedTokens {
 }
 
 impl AuthFacade {
-    /// Fresh authorization: a new session, its access JWT, and a refresh token
-    /// starting a new chain paired with that session.
-    pub async fn issue_tokens(
+    /// Fresh authorization: spend `code` for a new session, its access JWT, and
+    /// a refresh token starting a new chain paired with that session. `None`
+    /// when the code is no longer there: spent, lapsed, or revoked with its
+    /// subject since it was read.
+    pub async fn redeem_code(
         &self,
-        identity: GrantIdentity,
+        code: &AuthCode,
         refresh_token: String,
-    ) -> Result<IssuedTokens, MintError> {
+    ) -> Result<Option<IssuedTokens>, AuthError> {
+        let session_ttl = self.login_session_ttl();
         let minted = self
             .refresh
-            .mint(
+            .redeem(
                 &self.sessions,
-                identity,
+                &self.codes,
+                code,
                 refresh_token,
-                self.login_session_ttl(),
+                session_ttl,
             )
             .await?;
-        // The grant is committed: failing to sign its bearer is not a
-        // failure a retry of the same authorization may repeat the mint for.
-        self.bearer_pair(minted).map_err(|_| MintError::Unconfirmed)
+        minted.map(|minted| self.bearer_pair(minted)).transpose()
+    }
+
+    /// The user approved `consent`: spend it for `code`. `false` when it is no
+    /// longer there: answered elsewhere, lapsed, or revoked with its subject
+    /// since it was read. The code may be handed out only on `true`.
+    pub async fn approve_consent(
+        &self,
+        consent_id: &str,
+        consent: &PendingConsent,
+        code: &str,
+    ) -> Result<bool, StoreError> {
+        self.flows
+            .spend_consent(consent_id, consent, &self.codes, code)
+            .await
     }
 
     /// Refresh grant: rotate `presented` into `refresh_token`, revoking the
@@ -139,16 +158,43 @@ impl AuthFacade {
             .await
     }
 
+    /// Good for what is left of the stored session: the COMMIT may have taken
+    /// its time. With nothing left the client refreshes at once, and is told
+    /// whether it has to sign in again.
     fn bearer_pair(&self, minted: Minted) -> Result<IssuedTokens, AuthError> {
-        let access_token = self.jwt.issue(
-            minted.session.id,
-            &minted.session.user_sub,
-            minted.session_ttl,
-        )?;
+        let session = minted.session;
+        let left = (session.expires_at - Utc::now())
+            .to_std()
+            .unwrap_or_default();
         Ok(IssuedTokens {
-            access_token,
+            access_token: self.jwt.issue(session.id, &session.user_sub, left)?,
             refresh_token: minted.refresh_token,
-            expires_in_secs: minted.session_ttl.as_secs(),
+            expires_in_secs: left.as_secs(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::app_state::offline_for_tests;
+
+    #[tokio::test]
+    async fn a_pair_delivered_late_ends_with_its_stored_session() {
+        let auth = offline_for_tests().oauth.auth;
+        for (left, expected) in [(90, 80..=90), (-2, 0..=0)] {
+            let mut session =
+                SessionStore::prepare("u", "u@example.com", &[], Duration::ZERO, None);
+            session.expires_at += chrono::Duration::seconds(left);
+            let refresh_token = "r".to_owned();
+            let minted = Minted {
+                session,
+                refresh_token,
+            };
+            let pair = auth.bearer_pair(minted).expect("signed");
+            let claims = auth.jwt.verify(&pair.access_token).expect("in the leeway");
+            assert!(expected.contains(&pair.expires_in_secs), "{pair:?}");
+            assert_eq!(claims.exp - claims.iat, pair.expires_in_secs);
+        }
     }
 }

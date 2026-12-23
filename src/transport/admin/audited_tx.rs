@@ -21,6 +21,7 @@ use crate::audit::permissions::{
     self, PermissionsAuditAction, PermissionsAuditRow, PermissionsAuditTargetType,
 };
 use crate::authz::PermissionsCache;
+use crate::state::oauth::begin;
 use crate::state::permissions::pg::{notify, users};
 use crate::state::permissions::{PermissionsChange, RepoError};
 use crate::tools::audit_dispatch::failure_hold::{FailedAuditWrite, audit_failures};
@@ -39,8 +40,7 @@ impl<'a> AuditedTx<'a> {
     /// Begin without touching the actor row — for a users mutation that must
     /// first learn whether its target *is* the actor.
     pub(super) async fn begin(pool: &PgPool, actor: &'a AdminActor) -> Result<Self, AdminError> {
-        let tx = pool
-            .begin()
+        let tx = begin(pool)
             .await
             .map_err(|err| internal("begin tx", err, &actor.request_id))?;
         Ok(Self {

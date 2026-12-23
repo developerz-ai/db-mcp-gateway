@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{GrantIdentity, RefreshTokens, hash_secret};
 use crate::auth::{AuthError, SessionId, SessionStore};
 use crate::state::oauth::{self as db, NewRefreshToken};
+use crate::state::ping;
 
 /// Size cap on stored refresh tokens. Bounds resource exhaustion from tokens
 /// belonging to many users or leaked tokens stored indefinitely.
@@ -122,6 +123,8 @@ impl RefreshTokens {
         mut tx: Transaction<'_, Postgres>,
         presented: &str,
     ) -> Result<bool, AuthError> {
+        // A token that a standby has not heard of yet is not one already dead.
+        ping(&mut tx).await?;
         let presented_hash = hash_secret(presented);
         let chain = match db::live_chain(&mut *tx, &presented_hash).await? {
             Some(chain) => Some(chain),
@@ -132,8 +135,7 @@ impl RefreshTokens {
             return Ok(false);
         };
         let revoked = end_chain(&mut tx, &sub, chain_id).await?;
-        tx.commit().await?;
-        sessions.committed(None, &revoked).await;
+        sessions.commit_revoke(tx, &revoked).await?;
         Ok(true)
     }
 }

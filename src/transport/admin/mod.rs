@@ -16,6 +16,7 @@
 //! the data write ([`audited_tx`]). Audit failure rolls back. CLAUDE.md
 //! non-negotiable #4.
 
+mod answer;
 pub mod audit_calls;
 mod audited_tx;
 pub mod databases;
@@ -24,6 +25,7 @@ pub mod explain;
 mod grant_view;
 pub mod grants;
 pub mod middleware;
+mod name;
 pub mod openapi;
 pub mod page_query;
 mod payload;
@@ -51,6 +53,7 @@ use crate::authz::PermissionsCache;
 use crate::config::{AdminGroup, ConfigFile};
 use crate::state::permissions::PermissionsRepo;
 
+use self::answer::charged;
 use self::databases::DatabasesState;
 use self::grants::GrantsState;
 use self::middleware::{AdminMiddlewareState, require_admin_group};
@@ -183,12 +186,12 @@ pub fn router(deps: AdminDeps) -> Router {
         .merge(read_routes)
         .route("/admin/v1/openapi.json", get(openapi::document))
         .route_layer(axum_mw::from_fn_with_state(mw_state, require_admin_group))
-        .route_layer(axum_mw::map_response(no_store))
 }
 
 /// Admin bodies carry subjects, emails and grant sets: no shared or browser
-/// cache may keep one. Outermost, so the admin-group refusals carry it too.
-async fn no_store(mut response: Response) -> Response {
+/// cache may keep one. `transport::router` maps every admin response through
+/// it, outermost, so each refusal carries the header too.
+pub(super) async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

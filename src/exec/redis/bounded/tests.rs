@@ -8,38 +8,62 @@ fn argv(items: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn non_negative_index_ranges_are_clamped_without_a_length() {
-    assert!(!needs_length(0, 999_999));
-    assert_eq!(bounded_indices(0, 999_999, None, 11), (0, 10));
+fn a_range_from_the_front_needs_no_length() {
+    assert_eq!(bounded_without_length(0, 999_999, 11), Some((0, 10)));
     assert_eq!(
-        bounded_indices(5, 7, None, 11),
-        (5, 7),
+        bounded_without_length(5, 7, 11),
+        Some((5, 7)),
         "a small range is kept"
     );
     assert_eq!(
-        bounded_indices(7, 5, None, 11),
-        (1, 0),
+        bounded_without_length(7, 5, 11),
+        Some((1, 0)),
         "an empty range stays empty"
     );
+    // `0 -1`, the usual way to ask for everything.
+    assert_eq!(bounded_without_length(0, -1, 11), Some((0, 10)));
     assert_eq!(
-        bounded_indices(i64::MAX - 1, i64::MAX, None, 11).0,
-        i64::MAX - 1
+        bounded_without_length(i64::MAX - 1, i64::MAX, 11),
+        Some((i64::MAX - 1, i64::MAX))
     );
 }
 
 #[test]
-fn negative_indices_resolve_against_the_length_first() {
-    assert!(needs_length(0, -1));
-    assert!(needs_length(-3, 10));
-    // `0 -1` on a million elements → the first 11.
-    assert_eq!(bounded_indices(0, -1, Some(1_000_000), 11), (0, 10));
+fn a_short_tail_needs_no_length_and_a_long_one_does() {
+    assert_eq!(bounded_without_length(-3, -1, 11), Some((-3, -1)));
+    assert_eq!(bounded_without_length(-1, -5, 11), Some((1, 0)));
+    // Past the cap, or past what is read in one go: where it starts in a
+    // collection shorter than the tail is the length's to say.
+    assert_eq!(bounded_without_length(-50, -1, 11), None);
+    assert_eq!(bounded_without_length(-500, -1, 1_001), None);
+    assert_eq!(bounded_without_length(0, -2, 11), None);
+    assert_eq!(bounded_without_length(-3, 10, 11), None);
+    assert_eq!(bounded_without_length(3, i64::MIN, 11), None);
+    assert_eq!(bounded_without_length(i64::MIN, -1, 11), None);
+}
+
+#[test]
+fn an_index_from_the_end_resolves_against_the_length() {
+    // `0 -2` on a million elements → the first 11.
+    assert_eq!(bounded_indices(0, -2, 1_000_000, 11), (0, 10));
     // The last three of ten.
-    assert_eq!(bounded_indices(-3, -1, Some(10), 11), (7, 9));
+    assert_eq!(bounded_indices(-3, -1, 10, 11), (7, 9));
     // A negative start past the front clamps to 0, like Redis.
-    assert_eq!(bounded_indices(-50, -1, Some(10), 4), (0, 3));
+    assert_eq!(bounded_indices(-50, -1, 10, 4), (0, 3));
     // Empty collection or inverted range → empty.
-    assert_eq!(bounded_indices(0, -1, Some(0), 11), (1, 0));
-    assert_eq!(bounded_indices(-1, -5, Some(10), 11), (1, 0));
+    assert_eq!(bounded_indices(0, -1, 0, 11), (1, 0));
+    assert_eq!(bounded_indices(-1, -5, 10, 11), (1, 0));
+}
+
+#[test]
+fn the_last_of_a_repeated_option_counts() {
+    let args = argv(&["z", "0", "9", "LIMIT", "0", "3", "limit", "5", "7"]);
+    assert_eq!(last_value(&args, "LIMIT", 2), Some(7));
+    assert_eq!(last_value(&args, "COUNT", 1), None);
+    assert_eq!(
+        last_value(&argv(&["s", "-", "+", "COUNT"]), "COUNT", 1),
+        None
+    );
 }
 
 #[test]

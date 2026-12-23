@@ -1,5 +1,5 @@
 config: tests/data/check/good.yaml
-secrets: not resolved (--no-secrets)
+secrets: not resolved, service tokens not checked (--no-secrets)
 error: environment variable METRICS_BIND: boot refuses its value
 error: environment variable SESSION_CACHE_TTL_SECONDS: boot refuses its value
 error: environment variable SESSION_TTL_HOURS: boot refuses its value

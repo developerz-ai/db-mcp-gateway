@@ -6,17 +6,22 @@ use serde_json::json;
 use super::{REASON_DESCRIPTION, RUN_SCOPED_DESCRIPTION};
 use crate::mcp::protocol::{
     DB_ACTIVITY_TOOL, DESCRIBE_SCHEMA_TOOL, GET_QUERY_HISTORY_TOOL, LIST_DATABASES_TOOL,
-    LIST_SERVERS_TOOL, TABLE_STATS_TOOL, Tool, ToolAnnotations, WHOAMI_TOOL,
+    LIST_SERVERS_TOOL, TABLE_STATS_TOOL, Tool, ToolAnnotations, ToolMeta, WHOAMI_TOOL,
 };
+
+/// The longest `describe_schema` answer worth showing the model whole rather
+/// than as a file it must open: some 1,500 columns, about 25,000 tokens.
+const SCHEMA_INLINE_CHARS: u32 = 100_000;
 
 pub(super) fn list_servers() -> Tool {
     Tool {
         name: LIST_SERVERS_TOOL,
         title: "List servers",
-        description: "List the database servers you may use: logical name, kind \
-                      (postgres, mongo, redis), description and `databases` — each with \
-                      the actions, tools and limits your grants give you there. No \
-                      connection info. Start here."
+        description: "List the servers you may use: logical name, kind (postgres, mongo, \
+                      redis, kubernetes), description and `databases` — each with the \
+                      actions, tools and limits your grants give you there. A kubernetes \
+                      server has no databases but `capabilities`: the cluster tools you may \
+                      call and the namespaces you may name. No connection info. Start here."
             .to_owned(),
         input_schema: json!({
             "type": "object",
@@ -24,6 +29,7 @@ pub(super) fn list_servers() -> Tool {
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),
+        meta: None,
     }
 }
 
@@ -35,7 +41,8 @@ pub(super) fn list_databases() -> Tool {
                       server you can see when `server` is omitted: logical name, \
                       description, kind, your actions, whether writes can succeed, \
                       the tools that work there and the row/timeout/reason limits \
-                      your grants enforce. No connection info."
+                      your grants enforce. A kubernetes server has none: see its \
+                      `capabilities` in list_servers. No connection info."
             .to_owned(),
         input_schema: json!({
             "type": "object",
@@ -47,6 +54,7 @@ pub(super) fn list_databases() -> Tool {
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),
+        meta: None,
     }
 }
 
@@ -76,12 +84,18 @@ pub(super) fn describe_schema() -> Tool {
                 "search":   { "type": "string",
                               "description": "Case-insensitive substring of a table or \
                                               column name." },
+                "max_bytes": { "type": "integer", "minimum": 2,
+                               "description": "Cap on the JSON size of the listing; tables \
+                                               past it are named in `omitted`." },
                 "reason":   { "type": "string", "description": REASON_DESCRIPTION }
             },
             "required": ["server", "database"],
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),
+        meta: Some(ToolMeta {
+            max_result_size_chars: SCHEMA_INLINE_CHARS,
+        }),
     }
 }
 
@@ -122,6 +136,7 @@ pub(super) fn get_query_history() -> Tool {
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),
+        meta: None,
     }
 }
 
@@ -147,6 +162,7 @@ pub(super) fn table_stats() -> Tool {
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),
+        meta: None,
     }
 }
 
@@ -172,6 +188,7 @@ pub(super) fn db_activity() -> Tool {
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),
+        meta: None,
     }
 }
 
@@ -188,5 +205,6 @@ pub(super) fn whoami() -> Tool {
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),
+        meta: None,
     }
 }

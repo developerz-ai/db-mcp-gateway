@@ -21,6 +21,11 @@ pub enum ConfigError {
     #[error("invalid MCP_PATH `{0}`: must be a non-empty absolute path (e.g. `/mcp`)")]
     McpPath(String),
     #[error(
+        "invalid MCP_PATH `{0}`: the router cannot mount it as it is written. Use a plain path \
+         such as `/mcp`: no `{{`, `}}`, `?` or `#`, and no segment that starts with `:` or `*`"
+    )]
+    McpPathUnroutable(String),
+    #[error(
         "invalid MCP_PATH `{0}`: that path is already served by the gateway \
          (probes, OAuth, discovery metadata, or the admin API). Pick another, e.g. `/mcp`"
     )]
@@ -45,6 +50,8 @@ pub enum ConfigError {
     },
     #[error("invalid {name} `{value}`: must be a positive integer (0 would shed every request)")]
     ConcurrencyCap { name: &'static str, value: String },
+    #[error("invalid ANSWER_MEMORY_MIB `{value}`: must be a whole number, at least {least}")]
+    AnswerMemory { value: String, least: usize },
     #[error("invalid AUDIT_RETENTION_DAYS `{value}`: {source}")]
     AuditRetentionDays {
         value: String,
@@ -90,11 +97,12 @@ impl ConfigError {
         match self {
             Self::Bind { .. } => "GATEWAY_BIND",
             Self::MetricsBind { .. } | Self::MetricsBindCollides(_) => "METRICS_BIND",
-            Self::McpPath(_) | Self::McpPathReserved(_) => "MCP_PATH",
+            Self::McpPath(_) | Self::McpPathUnroutable(_) | Self::McpPathReserved(_) => "MCP_PATH",
             Self::StateDbPoolSize { .. }
             | Self::StateDbPoolSizeZero
             | Self::StateDbPoolSizeAboveConcurrency { .. } => "STATE_DB_POOL_SIZE",
             Self::ConcurrencyCap { name, .. } => name,
+            Self::AnswerMemory { .. } => "ANSWER_MEMORY_MIB",
             Self::AuditRetentionDays { .. } | Self::AuditRetentionZero(_) => "AUDIT_RETENTION_DAYS",
             Self::PermissionsCacheTtl { .. } | Self::PermissionsCacheTtlTooLong(_) => {
                 "PERMISSIONS_CACHE_TTL_SECONDS"

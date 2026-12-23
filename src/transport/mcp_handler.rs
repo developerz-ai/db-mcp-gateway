@@ -19,11 +19,14 @@ use serde_json::Value;
 use super::app_state::McpState;
 use super::client_ip::ClientIp;
 use super::dispatch;
+use super::limit;
 use super::mcp_headers;
 use super::request_id::{ClientRequestId, GatewayRequestId};
 use super::upstream;
+use crate::audit::prefix_at_char_boundary;
 use crate::auth::{Identity, ServicePolicy};
-use crate::mcp::jsonrpc::{self, ErrorObject, Request, RequestId};
+use crate::exec::answer_memory::AnswerMemory;
+use crate::mcp::jsonrpc::{self, ErrorObject, Request, RequestId, SERVER_OVERLOADED};
 use crate::mcp::protocol::PROTOCOL_VERSION;
 use crate::tools;
 
@@ -31,6 +34,12 @@ const TOOLS_CALL: &str = "tools/call";
 const TOOLS_LIST: &str = "tools/list";
 const INITIALIZE: &str = "initialize";
 const MCP_CLIENT_HEADER: HeaderName = HeaderName::from_static("x-mcp-client");
+/// Bytes of the caller's `method` a log line or an answer keeps; the body may
+/// hold 1 MiB.
+const LOGGED_METHOD_BYTES: usize = 64;
+/// The longest `id`, as JSON. Clients count, or send a UUID; one that filled
+/// the body would make every small answer a large one.
+const MAX_ID_BYTES: usize = 4 * 1024;
 
 /// Who `bearer_auth` authenticated: the `Identity` (absent only on the
 /// auth-less `test_router`) and, for a service token, its account policy.
@@ -108,8 +117,9 @@ pub(super) async fn post_handler(
     let user_sub = identity
         .as_ref()
         .map_or("anonymous", |i| i.user_sub.as_str());
+    let method = prefix_at_char_boundary(&request.method, LOGGED_METHOD_BYTES);
     tracing::debug!(
-        method = %request.method,
+        method,
         %user_sub,
         %request_id,
         client_request_id = client_request_id.as_ref().map(|c| c.as_str()),
@@ -129,7 +139,7 @@ pub(super) async fn post_handler(
             return StatusCode::ACCEPTED.into_response();
         }
         Err(response) => {
-            tracing::warn!(%user_sub, %request_id, method = %request.method, "rejected request id");
+            tracing::warn!(%user_sub, %request_id, method, "rejected request id");
             return Json(response).into_response();
         }
     };
@@ -137,10 +147,10 @@ pub(super) async fn post_handler(
     if request.method == TOOLS_LIST {
         let config = state.config.load();
         let list = tools::advertised_extra(identity.as_ref(), &config);
-        return Json(jsonrpc::Response::result(id, &list)).into_response();
+        return answer(jsonrpc::Response::result(id, &list), None);
     }
     if request.method != TOOLS_CALL {
-        return Json(dispatch::dispatch(id, &request.method)).into_response();
+        return Json(dispatch::dispatch(id, method)).into_response();
     }
 
     // `bearer_auth` guarantees an identity on the production router; a
@@ -167,11 +177,22 @@ pub(super) async fn post_handler(
         registry: &state.adapter_registry,
         permissions_cache: &state.permissions_cache,
         state_db: &state.state_db,
+        fence_db: &state.fence_db,
         audit_sinks: &audit_sinks,
         detached: &state.detached,
         request: &request_ctx,
     };
-    Json(tools::dispatch_call(id, ctx, request.params).await).into_response()
+    let mut response = tools::dispatch_call(id, ctx, request.params).await;
+    let memory = AnswerMemory::current();
+    if let Some(error) = &mut response.error {
+        if error.code == SERVER_OVERLOADED
+            && let Some(full) = memory.as_ref().and_then(AnswerMemory::refused)
+        {
+            return limit::no_memory(full, &response, request_id);
+        }
+        complete_refusal(error, request_id);
+    }
+    answer(response, memory)
 }
 
 /// `GET <mcp_path>`: the gateway never initiates server→client messages, so
@@ -193,6 +214,13 @@ fn parse(body: &[u8]) -> Result<Request, Box<jsonrpc::Response>> {
             Value::Null,
             ErrorObject::invalid_request_with("batch requests are not supported"),
         ));
+    }
+    // Every answer repeats the id, and none is charged for it
+    // (`exec::answer_memory`).
+    if value["id"].to_string().len() > MAX_ID_BYTES {
+        let message = format!("the id is longer than {MAX_ID_BYTES} bytes");
+        let error = ErrorObject::invalid_request_with(message);
+        return Err(rejection(Value::Null, error));
     }
     let recovered_id = match value.get("id") {
         Some(id) if !id.is_null() => id.clone(),
@@ -243,6 +271,10 @@ fn checked_id(id: &RequestId) -> Result<Option<Value>, Box<jsonrpc::Response>> {
 fn rejection(id: Value, error: ErrorObject) -> Box<jsonrpc::Response> {
     Box::new(jsonrpc::Response::error(id, error))
 }
+
+#[path = "mcp_answer.rs"]
+mod answer;
+use answer::{answer, complete_refusal};
 
 #[cfg(test)]
 #[path = "mcp_handler_tests.rs"]

@@ -35,7 +35,7 @@ fn the_name_at_the_error_position_is_kept_as_the_caller_spelled_it() {
             "column does not exist: t.nöpe",
         ),
     ] {
-        assert_eq!(rejection_message(sqlstate, Some(position), sql), want);
+        assert_eq!(rejection_message(sqlstate, None, Some(position), sql), want);
     }
 }
 
@@ -47,13 +47,20 @@ fn an_error_raised_over_row_data_names_nothing() {
         "3F000", "22P02", "22021", "23505", "P0001", "XX000", "55000",
     ] {
         for position in [None, Some(8), Some(26)] {
-            let message = rejection_message(sqlstate, position, sql);
-            assert_eq!(message, wording(sqlstate), "{sqlstate} at {position:?}");
+            let message = rejection_message(sqlstate, None, position, sql);
+            assert_eq!(
+                message,
+                wording(sqlstate, None),
+                "{sqlstate} at {position:?}"
+            );
         }
     }
     // A parser-class code without a position was raised at run time.
     for sqlstate in ["42P01", "42704", "42883", "42601", "42501"] {
-        assert_eq!(rejection_message(sqlstate, None, sql), wording(sqlstate));
+        assert_eq!(
+            rejection_message(sqlstate, None, None, sql),
+            wording(sqlstate, None)
+        );
     }
 }
 
@@ -66,7 +73,7 @@ fn a_position_on_a_cast_names_nothing() {
         ("SELECT CAST(email AS regclass) FROM users", 8),
         ("SELECT 'users'::regclass", 8),
     ] {
-        let message = rejection_message("42P01", Some(position), sql);
+        let message = rejection_message("42P01", None, Some(position), sql);
         assert_eq!(message, "relation does not exist", "{sql} at {position}");
     }
 }
@@ -80,22 +87,25 @@ fn a_position_on_no_identifier_names_nothing() {
         ("SELECT 1 + 'a'", 10),
         (r#"SELECT "unterminated"#, 8),
     ] {
-        let message = rejection_message("42601", Some(position), sql);
+        let message = rejection_message("42601", None, Some(position), sql);
         assert_eq!(message, "syntax error", "{sql} at {position}");
     }
     let long = format!("SELECT * FROM {}", "t".repeat(MAX_NAME_CHARS + 1));
     assert_eq!(
-        rejection_message("42P01", Some(15), &long),
+        rejection_message("42P01", None, Some(15), &long),
         "relation does not exist"
     );
 }
 
 #[test]
 fn unlisted_codes_fall_back_to_class_then_generic_wording() {
-    assert_eq!(wording("22999"), "data exception");
-    assert_eq!(wording("P0999"), "error raised by a database function");
-    assert_eq!(wording("F0000"), UNKNOWN);
-    assert_eq!(wording(""), UNKNOWN);
+    assert_eq!(wording("22999", None), "data exception");
+    assert_eq!(
+        wording("P0999", None),
+        "error raised by a database function"
+    );
+    assert_eq!(wording("F0000", None), UNKNOWN);
+    assert_eq!(wording("", None), UNKNOWN);
 }
 
 #[test]
@@ -117,4 +127,67 @@ fn a_hint_passes_only_for_a_located_parser_diagnostic_off_a_cast() {
     let cast = "SELECT email::regclass FROM users";
     assert_eq!(safe_hint("42P01", Some(8), cast, hint), None);
     assert_eq!(safe_hint("42601", Some(10), "SELECT 1 2", None), None);
+}
+
+/// One SQLSTATE, unlike mistakes: `SELECT o.id FROM orders` has its table, and
+/// `WHERE count(*) > 1` lacks no GROUP BY.
+#[test]
+fn the_raising_function_tells_mistakes_of_one_sqlstate_apart() {
+    for (sqlstate, raised_by, sql, marker, want) in [
+        (
+            "42P01",
+            "errorMissingRTE",
+            "SELECT o.id FROM orders",
+            "o.id",
+            "missing FROM-clause entry for the table of: o.id",
+        ),
+        (
+            "42P01",
+            "parserOpenTable",
+            "SELECT 1 FROM ordres",
+            "ordres",
+            "relation does not exist: ordres",
+        ),
+        (
+            "42803",
+            "check_ungrouped_columns_walker",
+            "SELECT a, count(*) FROM t",
+            "a,",
+            "column must appear in GROUP BY or an aggregate: a",
+        ),
+        (
+            "42803",
+            "check_agglevels_and_constraints",
+            "SELECT 1 FROM t WHERE count(*) > 1",
+            "count",
+            "an aggregate cannot stand here (in WHERE, ON or GROUP BY, or inside another); \
+             HAVING filters groups: count",
+        ),
+        (
+            "42883",
+            "op_error",
+            "SELECT 1 FROM t WHERE a <= $1",
+            "<=",
+            "operator does not exist for these types: <=",
+        ),
+        (
+            "42883",
+            "op_error",
+            "SELECT 1 FROM t WHERE a IN ($1)",
+            "IN",
+            "operator does not exist for these types: IN",
+        ),
+        // Class 22 is raised over values: the literal is never repeated.
+        (
+            "22P02",
+            "enum_in",
+            "SELECT 1 FROM t WHERE a = 'x'",
+            "'x'",
+            "not a value of the enum type",
+        ),
+    ] {
+        let position = sql.find(marker).map(|at| at + 1);
+        let message = rejection_message(sqlstate, Some(raised_by), position, sql);
+        assert_eq!(message, want, "{sql}");
+    }
 }

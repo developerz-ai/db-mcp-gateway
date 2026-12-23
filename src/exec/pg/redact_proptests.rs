@@ -31,7 +31,7 @@ fn sqlstate() -> impl Strategy<Value = &'static str> {
 /// What `pg::error::rejection` builds from a refused statement.
 fn rejection(sqlstate: &str, position: usize, sql: &str, hint: &str, role: &str) -> DbRejection {
     let at = Some(position);
-    DbRejection::new(sqlstate, &rejection_message(sqlstate, at, sql), role)
+    DbRejection::new(sqlstate, &rejection_message(sqlstate, None, at, sql), role)
         .with_position(at)
         .with_hint(safe_hint(sqlstate, at, sql, Some(hint)), role)
 }

@@ -5,9 +5,11 @@
 //! revoke-sessions endpoint can run them inside their own transaction.
 
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgExecutor;
 use sqlx::types::Json;
+use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
+
+use super::stall;
 
 /// A session row to insert. `revoked_at` starts NULL.
 pub struct NewSession<'a> {
@@ -80,13 +82,16 @@ pub async fn insert(
     Ok(())
 }
 
-pub async fn fetch(conn: impl PgExecutor<'_>, id: Uuid) -> Result<Option<SessionRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT id, user_sub, user_email, groups, issued_at, expires_at, revoked_at \
-         FROM sessions WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(conn)
+pub async fn fetch(pool: &PgPool, id: Uuid) -> Result<Option<SessionRow>, sqlx::Error> {
+    stall::read(pool, |mut conn| async move {
+        sqlx::query_as(
+            "SELECT id, user_sub, user_email, groups, issued_at, expires_at, revoked_at \
+             FROM sessions WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+    })
     .await
 }
 

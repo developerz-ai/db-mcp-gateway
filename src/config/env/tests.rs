@@ -10,9 +10,35 @@ fn valid_paths_are_accepted() {
 fn invalid_paths_are_rejected() {
     for bad in ["", " ", "/", "mcp", "/with space", "  "] {
         assert!(
-            validate_mcp_path(bad.into()).is_err(),
+            matches!(validate_mcp_path(bad.into()), Err(ConfigError::McpPath(_))),
             "expected `{bad}` to be rejected"
         );
+    }
+}
+
+/// These panic the router at boot, take paths that are not theirs, or mount a
+/// path no request reaches. The refusal names what may not be in one.
+#[test]
+fn paths_the_router_would_not_take_literally_are_rejected() {
+    for bad in [
+        "/:mcp",
+        "/v1/*rest",
+        "/mcp?x=1",
+        "/mcp#x",
+        "/{mcp",
+        "/mcp}",
+        "/{x}",
+        "/v1/{*rest}",
+        "/a{{b}}",
+    ] {
+        let refused = validate_mcp_path(bad.into()).expect_err(bad);
+        assert!(
+            matches!(refused, ConfigError::McpPathUnroutable(_)),
+            "`{bad}`: {refused:?}"
+        );
+        let message = refused.to_string();
+        assert!(message.contains("no `{`, `}`, `?` or `#`"), "{message}");
+        assert_eq!(refused.variable(), "MCP_PATH");
     }
 }
 
@@ -26,6 +52,7 @@ fn paths_the_gateway_already_serves_are_rejected() {
         "/readyz",
         "/metrics",
         "/authorize",
+        "/authorize/consent",
         "/token",
         "/revoke",
         "/register",
@@ -143,6 +170,20 @@ fn concurrency_caps_reject_zero_and_garbage() {
         parse_cap("MAX_CONCURRENT_PER_IDENTITY", "4".into()).ok(),
         Some(4)
     );
+}
+
+/// Below what one full answer needs, that answer could never be given.
+#[test]
+fn answer_memory_has_room_for_the_largest_answer() {
+    const MIB: usize = 1024 * 1024;
+    assert_eq!(parse_answer_memory("80".into()).ok(), Some(80 * MIB));
+    assert!(Config::default().answer_memory_bytes >= 80 * MIB);
+    for bad in ["79", "0", "-1", "96MiB", "", "18446744073709551615"] {
+        assert!(matches!(
+            parse_answer_memory(bad.into()),
+            Err(ConfigError::AnswerMemory { least: 80, .. })
+        ));
+    }
 }
 
 #[test]

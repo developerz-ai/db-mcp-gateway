@@ -53,6 +53,19 @@ const REFUSED: &[(&str, &str)] = &[
         "pg_terminate_backend",
     ),
     ("SELECT ('select 1'::text).ts_stat", "ts_stat"),
+    (
+        "SELECT pid.pg_terminate_backend FROM generate_series(0, 0) AS pid",
+        "cancel_query",
+    ),
+    (
+        "SELECT q.ts_stat FROM unnest(ARRAY['select 1']) q",
+        "`ts_stat` after a dot",
+    ),
+    ("SELECT set_limit(0.1)", "set_limit"),
+    ("SELECT autoprewarm_dump_now()", "autoprewarm_*"),
+    ("SET search_path = x; SELECT 1", "a call of its own"),
+    ("SHOW TABLES", "describe_schema"),
+    ("DO $$ BEGIN END $$", "statement `DO`"),
     ("SELECT r.http FROM (SELECT 'GET', 'http://x') r", "`http`"),
     ("SELECT query FROM pg_stat_activity", "db_activity"),
     (
@@ -106,7 +119,8 @@ async fn boot() -> LoggedInGateway {
     spawn_logged_in(&config_yaml(YAML), user).await
 }
 
-async fn call_tool(gateway: &LoggedInGateway, tool: &str, sql: &str) -> Value {
+/// The tool's result: its payload and whether it is an error.
+async fn call_tool(gateway: &LoggedInGateway, tool: &str, sql: &str) -> (Value, bool) {
     let response: Value = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .build()
@@ -128,17 +142,18 @@ async fn call_tool(gateway: &LoggedInGateway, tool: &str, sql: &str) -> Value {
         .json()
         .await
         .expect("JSON-RPC body");
-    assert_eq!(response["result"]["isError"], true, "{sql:?}: {response}");
     let text = response["result"]["content"][0]["text"]
         .as_str()
-        .expect("error payload is text content");
-    serde_json::from_str(text).expect("error payload is JSON")
+        .unwrap_or_else(|| panic!("{sql:?}: no text content: {response}"));
+    let payload = serde_json::from_str(text).expect("the payload is JSON");
+    (payload, response["result"]["isError"] == true)
 }
 
 /// The refusal's own audit row: `forbidden_sql`, keyed by the request id
 /// the error body carries.
 async fn assert_refused_and_audited(gateway: &LoggedInGateway, tool: &str, sql: &str, names: &str) {
-    let body = call_tool(gateway, tool, sql).await;
+    let (body, is_error) = call_tool(gateway, tool, sql).await;
+    assert!(is_error, "{sql:?}: {body}");
     assert_eq!(body["code"], "forbidden_sql", "{sql:?}: {body}");
     let message = body["message"].as_str().unwrap_or_default();
     assert!(message.contains(names), "{sql:?}: {message}");
@@ -150,6 +165,7 @@ async fn assert_refused_and_audited(gateway: &LoggedInGateway, tool: &str, sql: 
         Some(row.request_id.as_str()),
         "{sql:?}: the audit row is this request's"
     );
+    assert_eq!(row.error_message.as_deref(), Some(message), "{sql:?}");
 }
 
 #[tokio::test]
@@ -167,5 +183,23 @@ async fn explain_refuses_each_shape_and_audits_it() {
     let gateway = boot().await;
     for (sql, names) in REFUSED {
         assert_refused_and_audited(&gateway, "explain", sql, names).await;
+    }
+}
+
+/// `SHOW` of one setting is a read like any other, audited as one.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn run_query_shows_a_setting_and_audits_it() {
+    let gateway = boot().await;
+    for (sql, want) in [
+        ("SHOW transaction_read_only", "on"),
+        ("SHOW standard_conforming_strings;", "on"),
+        ("SHOW TRANSACTION ISOLATION LEVEL -- c", "read committed"),
+    ] {
+        let (body, is_error) = call_tool(&gateway, "run_query", sql).await;
+        assert!(!is_error, "{sql:?}: {body}");
+        assert_eq!(body["rows"], json!([[want]]), "{sql:?}: {body}");
+        let row = latest_audit(&gateway.state_db, &gateway.user_sub, "run_query", sql).await;
+        assert_eq!(row.outcome, "success", "{sql:?}");
     }
 }

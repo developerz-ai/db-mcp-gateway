@@ -20,7 +20,8 @@ use mongodb::bson::raw::RawBsonRef;
 use mongodb::bson::spec::ElementType;
 use serde_json::{Value, json};
 
-use super::super::adapter::ExecError;
+use super::super::budget::RowWeight;
+use super::bson_json::Unrendered;
 
 /// Nesting followed into sub-documents (`a.b.c`); deeper fields are
 /// reported at this depth as `object`.
@@ -33,9 +34,12 @@ const LEVEL_FIELDS: usize = MAX_FIELDS + 1;
 const MAX_NAME_BYTES: usize = 1024;
 
 /// One document's `{fields: [[path, type]], truncated}`. Bounded whatever
-/// the document: it stops at [`LEVEL_FIELDS`] fields a level, without
-/// reading the rest.
-pub(super) fn field_list(document: &RawDocument) -> Result<Value, ExecError> {
+/// the document, and so not weighed while it is made: it stops at
+/// [`LEVEL_FIELDS`] fields a level, without reading the rest.
+pub(super) fn field_list(
+    document: &RawDocument,
+    _: &mut RowWeight<'_>,
+) -> Result<Value, Unrendered> {
     let mut list = FieldList {
         fields: Vec::new(),
         left: [LEVEL_FIELDS; MAX_DEPTH],
@@ -158,16 +162,17 @@ mod tests {
     use mongodb::bson::{Bson, Document, RawDocumentBuf, doc, oid::ObjectId};
 
     use super::*;
+    use crate::exec::budget::ResultBudget;
 
     fn inferred(documents: &[Document]) -> Value {
-        let lists: Vec<Value> = documents
-            .iter()
-            .map(|document| {
-                let raw = RawDocumentBuf::try_from(document).expect("encodes");
-                field_list(&raw).expect("lists")
-            })
-            .collect();
+        let lists: Vec<Value> = documents.iter().map(listed).collect();
         infer_fields(&lists, false)
+    }
+
+    fn listed(document: &Document) -> Value {
+        let raw = RawDocumentBuf::try_from(document).expect("encodes");
+        let budget = ResultBudget::new(1);
+        field_list(&raw, &mut RowWeight::new(&budget)).expect("lists")
     }
 
     fn types(inferred: &Value, name: &str) -> Value {
@@ -235,8 +240,7 @@ mod tests {
         assert_eq!(inferred(&[wide(MAX_FIELDS)])["truncated"], false);
         assert_eq!(inferred(&[wide(LEVEL_FIELDS + 1)])["truncated"], true);
         // Two parents share their children's level.
-        let raw = RawDocumentBuf::try_from(&doc! { "a": wide(150), "b": wide(150) });
-        let list = field_list(&raw.expect("encodes")).expect("lists");
+        let list = listed(&doc! { "a": wide(150), "b": wide(150) });
         assert_eq!(list["truncated"], true);
         assert_eq!(
             list["fields"].as_array().map(Vec::len),

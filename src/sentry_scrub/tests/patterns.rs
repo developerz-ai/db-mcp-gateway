@@ -115,7 +115,7 @@ fn benign_text_is_byte_identical() {
 
 #[test]
 fn benign_sibling_survives_a_redacted_key() {
-    let out = scrubber().scrub_str("state_db_url: postgres://db.internal/app ok=1");
+    let out = scrubber().scrub_str("ok=1 state_db_url: postgres://db.internal/app");
     assert!(out.contains("ok=1"), "benign sibling key clobbered: {out}");
     assert!(!out.contains("db.internal"), "{out}");
 }

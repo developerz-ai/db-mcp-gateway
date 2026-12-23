@@ -13,7 +13,7 @@ use db_mcp_gateway::auth::oauth::{
 };
 use db_mcp_gateway::auth::{AuthConfig, LoginOptions, OidcClient, ServiceTokenStore, SessionStore};
 use db_mcp_gateway::authz::PermissionsCache;
-use db_mcp_gateway::config::{AdminConfig, AdminGroup, Config, ConfigFile};
+use db_mcp_gateway::config::{AdminConfig, AdminGroup, Config, ConfigFile, Ready};
 use db_mcp_gateway::state::permissions::PermissionsRepo;
 use db_mcp_gateway::transport::{self, AppState};
 use serde_json::Value;
@@ -117,6 +117,7 @@ pub struct GatewayBuilder {
     db_flows: bool,
     login_options: LoginOptions,
     public_url: Option<String>,
+    answer_memory_bytes: usize,
 }
 
 impl GatewayBuilder {
@@ -133,6 +134,7 @@ impl GatewayBuilder {
             db_flows: false,
             login_options: LoginOptions::default(),
             public_url: None,
+            answer_memory_bytes: Config::default().answer_memory_bytes,
         }
     }
 
@@ -207,6 +209,12 @@ impl GatewayBuilder {
         self
     }
 
+    /// `ANSWER_MEMORY_MIB`, in bytes, and also less than boot would take.
+    pub fn answer_memory(mut self, bytes: usize) -> Self {
+        self.answer_memory_bytes = bytes;
+        self
+    }
+
     pub async fn spawn(self, pool: PgPool) -> TestGateway {
         let (listener, _) = bind().await;
         self.spawn_on(listener, pool)
@@ -229,8 +237,11 @@ impl GatewayBuilder {
         if let Some(admin) = self.admin {
             config_file.admin = admin;
         }
-        let service_tokens = ServiceTokenStore::from_config(&config_file.service_accounts)
-            .expect("fixture tokens satisfy the boot rules");
+        let Ready {
+            config: config_file,
+            service_tokens,
+            ..
+        } = Ready::of(config_file).expect("fixture satisfies the boot rules");
         let mut auth = auth_facade(&pool, &auth_config, self.refresh, service_tokens);
         auth.codes = self.codes;
         auth.oidc = OidcClient::with_options(auth_config.clone(), self.login_options)
@@ -253,6 +264,7 @@ impl GatewayBuilder {
 
         let config = Config {
             bind: addr,
+            answer_memory_bytes: self.answer_memory_bytes,
             ..Config::default()
         };
         serve(

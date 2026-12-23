@@ -134,8 +134,8 @@ impl AdapterRegistry {
                 None => {}
             }
 
-            if slot.recently_failed().await {
-                return Err(ExecError::Unavailable);
+            if let Some(err) = slot.recent_failure().await {
+                return Err(err);
             }
             return slot
                 .adapter
@@ -143,12 +143,12 @@ impl AdapterRegistry {
                     // Callers queued behind a failed open run this closure
                     // in turn; without the recheck each would pay its own
                     // connect timeout against the same dead target.
-                    if slot.recently_failed().await {
-                        return Err(ExecError::Unavailable);
+                    if let Some(err) = slot.recent_failure().await {
+                        return Err(err);
                     }
                     let opened = open(server, database, &self.detached).await;
-                    if opened.is_err() {
-                        slot.record_failure().await;
+                    if let Err(err) = &opened {
+                        slot.record_failure(err).await;
                     }
                     opened
                 })

@@ -1,13 +1,21 @@
-//! How a `run_query` result becomes its outcome: the write fields beside the
-//! shared row-result ones, and the note on a write that may have committed.
+//! How a `run_query` statement ended, as its outcome: the write fields beside
+//! the shared row-result ones, and what every answer to a write has to say of
+//! the change.
+
+use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
-use crate::exec::ExecResult;
-use crate::tools::audit_dispatch::{Outcome, OutcomeCode};
+use crate::exec::{Access, ExecError, ExecResult};
+use crate::tools::audit_dispatch::{
+    Outcome, OutcomeCode, WriteEffect, note_timeout_limit, outcome_from_exec_error, write_state,
+};
+use crate::tools::tabular::caps::Effect;
 use crate::tools::tabular::{RowShaping, rows_outcome};
+
+use super::ERROR_MESSAGES;
 
 /// `run_query`'s fields beside the shared row-result ones.
 #[derive(Debug, Serialize)]
@@ -18,6 +26,59 @@ struct WriteFields {
     /// The write was rolled back.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dry_run: bool,
+}
+
+/// The statement as it was sent.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::tools) struct Sent {
+    pub access: Access,
+    pub dry_run: bool,
+    pub timeout_ms: Option<u32>,
+    pub started: Instant,
+}
+
+impl Sent {
+    /// What it does to the target, if it succeeds.
+    fn effect(self) -> Effect {
+        match (self.access, self.dry_run) {
+            (Access::ReadOnly, _) => Effect::Nothing,
+            (Access::ReadWrite, true) => Effect::RolledBack,
+            (Access::ReadWrite, false) => Effect::Committed,
+        }
+    }
+}
+
+/// The outcome of what was `sent`. Whatever became of a write, its answer says
+/// so, and none that may be in the target is told to send it again.
+pub(in crate::tools) fn ended(
+    id: Value,
+    executed: Result<ExecResult, ExecError>,
+    shaping: RowShaping,
+    sent: Sent,
+) -> Outcome {
+    let state = write_state(&executed, sent.dry_run);
+    let (mut outcome, rows_affected) = match executed {
+        Ok(result) => {
+            let rows_affected = result.rows_affected;
+            let outcome = result_outcome(id, result, shaping, sent.effect());
+            (outcome, rows_affected)
+        }
+        Err(err) => {
+            let outcome = outcome_from_exec_error(err, sent.started, &ERROR_MESSAGES);
+            (outcome, None)
+        }
+    };
+    if sent.access == Access::ReadWrite {
+        outcome.write = Some(WriteEffect {
+            rows_affected: rows_affected.map(|rows| i64::try_from(rows).unwrap_or(i64::MAX)),
+            state,
+        });
+    }
+    note_timeout_limit(&mut outcome, sent.timeout_ms);
+    if sent.access == Access::ReadWrite {
+        note_indeterminate_write(&mut outcome, sent.dry_run);
+    }
+    outcome
 }
 
 /// A write cut off by the deadline or `cancel_query` may have been cut off
@@ -34,17 +95,13 @@ pub(super) fn note_indeterminate_write(outcome: &mut Outcome, dry_run: bool) {
     }
 }
 
-pub(super) fn result_outcome(
-    id: Value,
-    result: ExecResult,
-    shaping: RowShaping,
-    dry_run: bool,
-) -> Outcome {
+fn result_outcome(id: Value, result: ExecResult, shaping: RowShaping, effect: Effect) -> Outcome {
+    let dry_run = effect == Effect::RolledBack;
     let fields = WriteFields {
         rows_affected: result.rows_affected,
         dry_run,
     };
-    let mut outcome = rows_outcome(id, result, shaping, fields);
+    let mut outcome = rows_outcome(id, result, shaping, effect, fields);
     if dry_run && outcome.code == OutcomeCode::Success {
         outcome.code = OutcomeCode::DryRun;
     }

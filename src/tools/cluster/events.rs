@@ -14,8 +14,10 @@ use crate::tools::ToolCtx;
 use crate::tools::args::parse_arguments;
 use crate::tools::audit_dispatch::reject_arguments;
 
+use super::args;
 use super::call::{Answer, Call, audited, fit, header};
 use super::get::MAX_ITEMS;
+use super::grant::EVERY_NAMESPACE;
 use super::list::{SCAN_ITEMS, list};
 
 const TOOL: &str = crate::mcp::protocol::K8S_EVENTS_TOOL;
@@ -25,14 +27,14 @@ const DEFAULT_EVENTS: u32 = 50;
 #[serde(deny_unknown_fields)]
 struct Arguments {
     server: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::namespace")]
     namespace: Option<String>,
     /// Only events about the object of this name.
     #[serde(default)]
     object: Option<String>,
     #[serde(default)]
     warnings_only: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "args::count")]
     limit: Option<u32>,
     #[serde(default)]
     reason: Option<String>,
@@ -58,17 +60,20 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
         args.reason.as_deref(),
     );
     let args = &args;
-    audited(ctx, id, header, |call| compute(call, args, scope)).await
+    audited(ctx, id, header, |call| compute(call, args)).await
 }
 
-async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
-    let cluster = call.read(&args.server, scope)?;
+async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
+    let cluster = call.read(&args.server, args.namespace.as_deref(), &EVERY_NAMESPACE)?;
+    call.check_namespace(args.namespace.as_deref())?;
     if args
         .object
         .as_deref()
         .is_some_and(|name| !is_object_name(name))
     {
-        return Err(call.invalid("`object` is not an object name"));
+        return Err(call.invalid(
+            "`object` takes the bare name of one object, e.g. \"web-1\", without its kind",
+        ));
     }
     let path = object_path("v1", args.namespace.as_deref(), "events", None)
         .map_err(|err| call.failed(err))?;
@@ -99,7 +104,7 @@ async fn compute(call: Call<'_>, args: &Arguments, scope: &str) -> Answer {
     let payload = json!({
         "events": events, "truncated": truncated, "scan_complete": !listed.more,
     });
-    Ok(call.ok(&payload, Some(rows), Some(truncated || listed.more)))
+    Ok(call.content(payload, rows, truncated || listed.more))
 }
 
 /// The newest of the times an event may carry; which are set depends on the

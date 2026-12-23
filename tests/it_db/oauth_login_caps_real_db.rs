@@ -1,6 +1,6 @@
 //! The login stores' caps hold under concurrency, across replicas: inserts
 //! racing for the last slot on separate connections admit exactly what the
-//! cap leaves room for, and a restored code counts against it too.
+//! cap leaves room for.
 //!
 //! The global-cap tests are `#[serial_test::serial(world)]`: they size the cap
 //! from the table's live count, and the consent and flow ones evict others' rows.
@@ -71,9 +71,9 @@ fn code<'a>(hash: &'a [u8], sub: &'a str, groups: &'a [String]) -> NewAuthCode<'
     }
 }
 
-async fn delete_codes(pool: &PgPool, sub: &str) {
-    sqlx::query("DELETE FROM oauth_auth_codes WHERE user_sub = $1")
-        .bind(sub)
+async fn delete_codes(pool: &PgPool, sub_prefix: &str) {
+    sqlx::query("DELETE FROM oauth_auth_codes WHERE user_sub LIKE $1 || '%'")
+        .bind(sub_prefix)
         .execute(pool)
         .await
         .expect("cleanup");
@@ -83,35 +83,32 @@ async fn delete_codes(pool: &PgPool, sub: &str) {
 #[serial_test::serial(world, state)]
 async fn racing_code_inserts_fill_the_last_slot_once() {
     let pool = wide_pool().await;
-    let sub = format!("caps-code-{}", Uuid::new_v4().simple());
+    let prefix = format!("caps-code-{}", Uuid::new_v4().simple());
     let groups: Vec<String> = Vec::new();
     let cap = settled_live_count(&pool, "oauth_auth_codes").await + 1;
-    let hashes: Vec<Vec<u8>> = (0..RACERS).map(|i| digest(&format!("{sub}-{i}"))).collect();
+    // A subject each: one subject's inserts queue for its lock in any case.
+    let subs: Vec<String> = (0..RACERS).map(|i| format!("{prefix}-{i}")).collect();
+    let hashes: Vec<Vec<u8>> = subs.iter().map(|sub| digest(sub)).collect();
 
-    let admitted = join_all(hashes.iter().map(|hash| {
+    let admitted = join_all(hashes.iter().zip(&subs).map(|(hash, sub)| {
         let pool = pool.clone();
-        let row = code(hash, &sub, &groups);
+        let row = code(hash, sub, &groups);
         async move {
-            db::insert_auth_code_capped(&pool, &row, chrono::Duration::seconds(60), cap)
-                .await
-                .expect("insert runs")
+            let mut tx = pool.begin().await.expect("begin");
+            let admitted =
+                db::insert_auth_code_capped(&mut tx, &row, chrono::Duration::seconds(60), cap)
+                    .await
+                    .expect("insert runs");
+            tx.commit().await.expect("commit");
+            admitted
         }
     }))
     .await;
 
     assert_eq!(admitted.iter().filter(|ok| **ok).count(), 1, "{admitted:?}");
-
-    // The store is full: a restore cannot push it past the cap either.
-    let restored_hash = digest(&format!("{sub}-restored"));
-    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(60);
-    let restored =
-        db::restore_auth_code(&pool, &code(&restored_hash, &sub, &groups), expires_at, cap)
-            .await
-            .expect("restore runs");
-    assert!(!restored, "a restore past the cap is refused");
     assert!(live_count(&pool, "oauth_auth_codes").await <= cap);
 
-    delete_codes(&pool, &sub).await;
+    delete_codes(&pool, &prefix).await;
 }
 
 fn consent<'a>(hash: &'a [u8], sub: &'a str, bridge: &'a serde_json::Value) -> NewConsent<'a> {

@@ -6,6 +6,7 @@
 //! Every test scopes its rows by a fresh `user_sub` and backdates them far
 //! enough that rows of concurrently running tests are never in play.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use db_mcp_gateway::audit::stream::StreamSinks;
 use db_mcp_gateway::audit::{self, CallIntent, pruner};
 use db_mcp_gateway::auth::{Identity, IdentityKind, SessionId};
 use db_mcp_gateway::exec::Access;
+use db_mcp_gateway::state;
 use db_mcp_gateway::tools::audit_dispatch::{
     AuditHeader, Outcome, RequestContext, Upstream, audit_dispatch,
 };
@@ -183,15 +185,15 @@ async fn reaper_cursor_resumes_without_rescanning_or_skipping() {
     delete_audit_calls(&p, &user).await;
 }
 
-/// Volume past one batch: `REAP_BATCH_ROWS` is 10,000, so 10,003 aged intents
-/// force a second batch inside the SAME `run_once` sweep. The sweep stays
+/// Volume past one batch: `REAP_BATCH_ROWS` is 1,000, so 10,003 aged intents
+/// force more of them inside the SAME `run_once` sweep. The sweep stays
 /// bounded and resumable, yet still records every abandon — and a call that
 /// did complete is never given an `abandoned` row on the way past.
 #[tokio::test]
 #[serial_test::serial(world, state)]
 async fn reaper_records_abandons_across_batch_boundaries() {
     // Production runs the reaper on the background pool, whose 60 s statement
-    // timeout covers a 10,000-row batch. The request pool's 10 s ceiling does
+    // timeout covers a full batch. The request pool's 10 s ceiling does
     // not; use the same pool the reaper runs on in deployment.
     let p = db_mcp_gateway::state::connect_background(&state_db_url())
         .await
@@ -204,11 +206,11 @@ async fn reaper_records_abandons_across_batch_boundaries() {
     // One statement: SEED write intents two hours old — past the grace, one
     // more than a single batch examines. Deterministic request_ids let the
     // assertions spot-check the batch boundaries below.
-    let seeded_request_id = |g: i64| format!("reap-boundary-{token}-{g}");
+    let seeded_request_id = |g: i64| format!("reap-boundary-{token}-{g:05}");
     sqlx::query(
         "INSERT INTO audit_call_intents \
          (request_id, occurred_at, user_sub, user_email, tool, server_name, database_name, access) \
-         SELECT 'reap-boundary-' || $2 || '-' || g, now() - interval '2 hours', $1, \
+         SELECT 'reap-boundary-' || $2 || '-' || lpad(g::text, 5, '0'), now() - interval '2 hours', $1, \
                 'i@example.com', 'run_query', 'prod', 'app', 'write' \
          FROM generate_series(1, $3) AS g",
     )
@@ -229,7 +231,7 @@ async fn reaper_records_abandons_across_batch_boundaries() {
         .expect("a lone replica holds the reaper lock and sweeps");
     assert!(
         reaped >= u64::try_from(SEED).expect("10,003 fits u64"),
-        "one sweep settled both batches: {reaped}"
+        "one sweep settled every batch: {reaped}"
     );
 
     let abandoned: i64 = sqlx::query_scalar(
@@ -245,9 +247,9 @@ async fn reaper_records_abandons_across_batch_boundaries() {
         "{abandoned} abandoned rows for {user}, want exactly one per intent"
     );
 
-    // The batch boundaries: first row, the 10,000 cap, the one past it —
+    // Rows on both sides of a batch's end, and the last —
     // each seeded intent carries exactly one `abandoned` row, never two.
-    for g in [1, 10_000, SEED] {
+    for g in [1_000, 1_001, SEED] {
         let rows = calls_for_request(&p, &seeded_request_id(g)).await;
         assert_eq!(rows.len(), 1, "seeded intent {g}: {rows:?}");
         assert_eq!(rows[0].0, "abandoned", "seeded intent {g}: {rows:?}");
@@ -274,9 +276,13 @@ fn identity(user_sub: &str) -> Identity {
 }
 
 /// Commit an intent with `access`, then drop the dispatch mid-work (client
-/// disconnect) and drain: the `cancelled` row's message.
-async fn cancelled_message_after_drop(access: Access) -> Option<String> {
-    let p = state_pool().await;
+/// disconnect) and drain: the `cancelled` row's message. The dispatch has one
+/// state-DB connection, and another call keeps it for `busy` after the drop.
+async fn cancelled_message_after_drop(access: Access, busy: Duration) -> Option<String> {
+    let one = NonZeroU32::new(1).expect("non-zero");
+    let p = state::connect(&state_db_url(), one)
+        .await
+        .expect("state DB");
     let user = format!("integrity-drop-{}", Uuid::new_v4().simple());
     let request_id = Uuid::new_v4();
     audit::intent::record(
@@ -334,13 +340,16 @@ async fn cancelled_message_after_drop(access: Access) -> Option<String> {
         })
     };
     armed.notified().await;
+    let held = p.acquire().await.expect("the only connection");
     task.abort();
     assert!(task.await.err().is_some_and(|e| e.is_cancelled()));
-    sinks
-        .tasks
-        .drain(Duration::from_secs(10))
-        .await
-        .expect("fallback write finishes inside the bound");
+    let give_back = async {
+        tokio::time::sleep(busy).await;
+        drop(held);
+    };
+    let bound = busy + Duration::from_secs(10);
+    let (drained, ()) = tokio::join!(sinks.tasks.drain(bound), give_back);
+    drained.expect("fallback write finishes inside the bound");
 
     let row = find_audit(&p, &user, "run_query")
         .await
@@ -355,13 +364,25 @@ async fn cancelled_message_after_drop(access: Access) -> Option<String> {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn dropped_write_is_audited_as_possibly_committed() {
-    let write = cancelled_message_after_drop(Access::ReadWrite)
+    let write = cancelled_message_after_drop(Access::ReadWrite, Duration::ZERO)
         .await
         .unwrap_or_default();
     assert!(write.contains(WRITE_MAY_HAVE_COMMITTED), "{write}");
 
-    let read = cancelled_message_after_drop(Access::ReadOnly)
+    let read = cancelled_message_after_drop(Access::ReadOnly, Duration::ZERO)
         .await
         .unwrap_or_default();
     assert!(!read.contains(WRITE_MAY_HAVE_COMMITTED), "{read}");
+}
+
+/// The state DB has no connection to give just when the drop guard asks what
+/// the call's access was. It asks again rather than leave the note out.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_dropped_write_is_flagged_although_the_first_lookup_failed() {
+    let one_failed_wait = state::ACQUIRE_TIMEOUT + Duration::from_secs(1);
+    let write = cancelled_message_after_drop(Access::ReadWrite, one_failed_wait)
+        .await
+        .unwrap_or_default();
+    assert!(write.contains(WRITE_MAY_HAVE_COMMITTED), "{write}");
 }

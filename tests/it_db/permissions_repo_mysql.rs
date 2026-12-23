@@ -6,6 +6,7 @@
 //! backend, validating that callers don't need to know which is in use.
 
 use crate::common::env::mysql_pool;
+use db_mcp_gateway::authz::{LoadError, load_db_grants_for};
 use db_mcp_gateway::state::permissions::mysql::MysqlPermissionsRepo;
 use db_mcp_gateway::state::permissions::{
     DbType, GrantAction, GrantTarget, Page, PermissionsRepo, PermissionsSeed,
@@ -891,4 +892,63 @@ async fn live_grants_for_sub_drops_soft_deleted_databases() {
     assert!(live.iter().all(|g| g.server == server));
     cleanup_user(&pool, &sub).await;
     cleanup_server(&pool, &server).await;
+}
+
+/// The gateway never writes this store, so nothing keeps a database row called
+/// `*` out of it. A grant on that one row must not read as a grant on every
+/// database: the load fails, and the subject's calls are denied.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_on_a_row_named_star_fails_the_load() {
+    let repo = repo().await;
+    let pool = mysql_pool().await;
+    let sub = unique_sub("star-row");
+    let server = unique_sub("star-server");
+    let user = repo.upsert_user(&sub, "u@example.com", &[]).await.unwrap();
+    let row = repo
+        .create_database(&server, "*", DbType::Postgres)
+        .await
+        .expect("the store itself takes the name");
+    let grant = repo
+        .create_grant(
+            user.id,
+            GrantTarget::Specific {
+                database_id: row.id,
+            },
+            GrantAction::QueryRead,
+            json!({ "row_limit": 10 }),
+        )
+        .await
+        .unwrap();
+
+    let loaded = load_db_grants_for(&repo, &sub).await;
+    cleanup_user(&pool, &sub).await;
+    cleanup_server(&pool, &server).await;
+    assert!(
+        matches!(loaded, Err(LoadError::ReservedName { grant_id }) if grant_id == grant.id),
+        "{loaded:?}"
+    );
+}
+
+/// The column's collation ignores a zero-width space, so `=` alone would hand
+/// one subject's grants to another whose `sub` only looks the same.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_look_alike_sub_reads_no_grants() {
+    let r = repo().await;
+    let pool = mysql_pool().await;
+    let sub = unique_sub("look-alike");
+    let user = r.upsert_user(&sub, "l@example.com", &[]).await.unwrap();
+    let target = GrantTarget::Wildcard {
+        server: "look-alike".into(),
+    };
+    r.create_grant(user.id, target, GrantAction::QueryRead, json!({}))
+        .await
+        .unwrap();
+
+    let own = r.live_grants_for_sub(&sub).await.unwrap().len();
+    let other = format!("{sub}\u{200b}");
+    let theirs = r.live_grants_for_sub(&other).await.unwrap().len();
+    cleanup_user(&pool, &sub).await;
+    assert_eq!((own, theirs), (1, 0));
 }

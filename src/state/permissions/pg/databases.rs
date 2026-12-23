@@ -4,21 +4,25 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use super::super::super::stall;
 use super::super::{DbType, Page, PermissionsDatabase, RepoError};
-use super::rows::{DATABASE_COLUMNS, database_from_row};
+use super::rows::{DATABASE_COLUMNS, charged, database_from_row, row_bytes};
 
 pub(super) async fn get_database(
     pool: &PgPool,
     id: Uuid,
 ) -> Result<Option<PermissionsDatabase>, RepoError> {
-    let sql = format!(
+    let sql = &format!(
         "SELECT {DATABASE_COLUMNS} FROM permissions_databases \
          WHERE id = $1 AND deleted_at IS NULL"
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+    let row = stall::read(pool, |mut conn| async move {
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+    })
+    .await?;
     row.as_ref().map(database_from_row).transpose()
 }
 
@@ -27,16 +31,22 @@ pub(super) async fn list_databases(
     page: Page,
 ) -> Result<Vec<PermissionsDatabase>, RepoError> {
     // `(server, db_name)` is unique among live rows: already a total order.
-    let sql = format!(
+    let sql = &format!(
         "SELECT {DATABASE_COLUMNS} FROM permissions_databases WHERE deleted_at IS NULL \
          ORDER BY server, db_name LIMIT $1 OFFSET $2"
     );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(page.limit())
-        .bind(page.offset())
-        .fetch_all(pool)
-        .await?;
-    rows.iter().map(database_from_row).collect()
+    stall::read(pool, |mut conn| async move {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(page.limit())
+            .bind(page.offset())
+            .fetch(&mut *conn);
+        charged(rows, database_from_row, database_bytes).await
+    })
+    .await?
+}
+
+pub(super) fn database_bytes(database: &PermissionsDatabase) -> usize {
+    row_bytes::<PermissionsDatabase>([&database.server, &database.db_name])
 }
 
 pub async fn tx_create_database(

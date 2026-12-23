@@ -8,10 +8,14 @@
 //! transaction-scoped advisory lock: a large backlog never holds one long
 //! transaction or bloats the synchronous audit insert's lock queue, and two
 //! replicas never delete the same batch. A replica that finds the lock taken
-//! stops — the other one is pruning.
+//! stops — the other one is pruning. Between batches the pruner stands back
+//! for as long as the last one took, at most a second, and a batch the state DB
+//! does not serve is retried for a few minutes before the run fails.
 //!
 //! `run_once` is the DB call tests drive directly; the background loop in
 //! `startup` ticks hourly and calls it.
+
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -19,8 +23,12 @@ use sqlx::PgPool;
 use crate::state::audit::{
     RetentionTable, delete_expired_batch, referenced_expired_parents, retention_cutoff,
 };
+use crate::state::stall::{gave_up, make_way, ride_out};
 
 use super::AuditError;
+
+/// What the retry lines of a stalled run call it.
+const SWEEP: &str = "audit_pruner";
 
 /// Advisory-lock key for retention batches — arbitrary, fixed, distinct from
 /// the reaper's.
@@ -39,12 +47,11 @@ fn effective_ttl_days(ttl: u32) -> u32 {
     ttl.max(1)
 }
 
-/// Tables in prune order. Every expired intent goes before any completion:
-/// one cutoff for both keeps "intent survives ⇒ its completion survives" (a
-/// completion is never older than its intent), so the reaper never sees a
-/// kept intent whose completion was pruned and records a call that finished
-/// as `abandoned`. Revoked grants go before the users and databases they
-/// reference, so a parent's FK children are gone by the time it is reached.
+/// Tables in prune order. Every expired intent goes before any completion: a
+/// completion is kept while its intent is there, so that the reaper never
+/// records a call that finished as `abandoned`, and this way both go in one
+/// run. Revoked grants go before the users and databases they reference, so a
+/// parent's FK children are gone by the time it is reached.
 const PRUNE_ORDER: [RetentionTable; 6] = [
     RetentionTable::Intents,
     RetentionTable::Calls,
@@ -61,7 +68,7 @@ const PRUNE_ORDER: [RetentionTable; 6] = [
 pub async fn run_once(pool: &PgPool, ttl_days: u32) -> Result<u64, AuditError> {
     let days = effective_ttl_days(ttl_days);
     let days = i32::try_from(days).unwrap_or(i32::MAX);
-    let cutoff = retention_cutoff(pool, days)
+    let cutoff = ride_out(SWEEP, || retention_cutoff(pool, days))
         .await
         .map_err(AuditError::Write)?;
     prune_before(pool, cutoff).await
@@ -90,7 +97,7 @@ async fn warn_on_referenced_parents(
     pool: &PgPool,
     cutoff: DateTime<Utc>,
 ) -> Result<(), AuditError> {
-    let (users, databases) = referenced_expired_parents(pool, cutoff)
+    let (users, databases) = ride_out(SWEEP, || referenced_expired_parents(pool, cutoff))
         .await
         .map_err(AuditError::Write)?;
     if users + databases > 0 {
@@ -125,13 +132,21 @@ async fn prune_table(
 ) -> Result<Pruned, AuditError> {
     let mut deleted = 0;
     loop {
-        let batch = delete_expired_batch(
-            pool,
-            PRUNER_LOCK_KEY,
-            table,
-            cutoff,
-            i64::from(PRUNE_BATCH_ROWS),
-        )
+        let started = Instant::now();
+        let mut tried = false;
+        let batch = ride_out(SWEEP, || {
+            let limit = i64::from(PRUNE_BATCH_ROWS);
+            let again = std::mem::replace(&mut tried, true);
+            async move {
+                match delete_expired_batch(pool, PRUNER_LOCK_KEY, table, cutoff, limit).await? {
+                    // Perhaps not another replica: the server works on a try
+                    // whose connection was lost, and holds its lock, until it
+                    // has an answer to send.
+                    None if again => Err(gave_up()),
+                    batch => Ok(batch),
+                }
+            }
+        })
         .await
         .map_err(AuditError::Write)?;
         let Some(batch_deleted) = batch else {
@@ -147,6 +162,7 @@ async fn prune_table(
                 drained: Drained::Complete,
             });
         }
+        make_way(started.elapsed()).await;
     }
 }
 

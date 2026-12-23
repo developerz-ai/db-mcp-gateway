@@ -9,14 +9,15 @@
 //!   `currentOp` entry back to *this* request) requires MongoDB **4.4+**.
 //!   The gateway's minimum supported Mongo version is 4.4 — see
 //!   `config-reference.md` §Mongo.
-//! - Cancellation needs TWO cluster-admin actions, neither of which belongs
-//!   to a least-privilege read-only role: `inprog` (for the `currentOp`
-//!   lookup, which uses `$ownOps: false`) and `killop`. The built-in
-//!   `clusterManager` role covers both. Operators who want mongo
-//!   cancellation must grant them explicitly on the gateway's mongo role;
-//!   deployment docs call this out. Without them, the lookup or `killOp`
-//!   fails, the guard logs a warning, and `maxTimeMS` remains the only
-//!   bound — identical to pre-#141 behavior.
+//! - A role may always see and kill its *own* operations on a `mongod`
+//!   (standalone or replica set), and every command of this adapter runs as
+//!   the one role the cancel itself logs in as. So the lookup asks for
+//!   `$ownOps: true`, which needs no privilege beyond the read-only grant;
+//!   `$ownOps: false` would need the cluster-wide `inprog`. Through a
+//!   `mongos` both actions do need `inprog` (built-in role
+//!   `clusterMonitor`) and `killop` (`hostManager`). Without them the lookup
+//!   fails, the guard logs a warning, and what is left is the server noticing
+//!   the closed connection, with `maxTimeMS` as the hard bound.
 //! - The lookup is inherently best-effort: `currentOp` is polled once, after
 //!   the drop fires, and races the operation's own registration. A very
 //!   short-lived operation may already be gone by the time we look. This is
@@ -151,10 +152,9 @@ async fn kill_ops_by_marker(client: &Client, marker: &str) {
     let admin = client.database("admin");
     for opid in find_opids_by_marker(&admin, marker).await {
         if let Err(err) = admin.run_command(doc! { "killOp": 1, "op": opid }).await {
-            // `killOp` commonly fails with "unauthorized" when the role lacks
-            // the privilege documented in the module docs — that is an
-            // expected, not exceptional, outcome for operators who haven't
-            // opted in. Warn, don't error: `maxTimeMS` is still the backstop.
+            // `killOp` fails with "unauthorized" through a `mongos` when the
+            // role lacks the privilege documented in the module docs.
+            // Warn, don't error: `maxTimeMS` is still the backstop.
             // Log only the driver's error category — never `%err`, whose
             // `Display` can surface `Authentication` / `ServerSelection`
             // messages carrying credentials or hostnames (CLAUDE.md
@@ -197,7 +197,7 @@ async fn find_opids_by_marker(admin: &mongodb::Database, marker: &str) -> Vec<Bs
     let Ok(response) = admin
         .run_command(doc! {
             "currentOp": 1,
-            "$ownOps": false,
+            "$ownOps": true,
             "command.comment": marker,
         })
         .await

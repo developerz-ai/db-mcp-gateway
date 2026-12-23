@@ -1,8 +1,8 @@
 //! The state-DB login stores (migration 0022) against real Postgres: rows hold
 //! digests, never the bearer values or the IdP-side login secrets; every take
 //! is single-use, also under concurrency and across store instances (two
-//! replicas); lapsed rows read as absent and the GC sweeps only them; a
-//! restored code keeps its deadline.
+//! replicas); lapsed rows read as absent and the GC sweeps only them;
+//! looking a code up changes nothing about it.
 //!
 //! The GC test is `#[serial_test::serial(world)]` (a table-wide sweep); the
 //! rest touch only their own rows.
@@ -205,18 +205,20 @@ async fn lapsed_rows_read_as_absent() {
     expire(&pool, "oauth_auth_codes", "code_hash", &code).await;
 
     assert!(flows.take(&state).await.unwrap().is_none());
+    assert!(flows.find_consent(&consent_id).await.unwrap().is_none());
     assert!(flows.take_consent(&consent_id).await.unwrap().is_none());
+    assert!(codes.find(&code).await.unwrap().is_none());
     assert!(codes.take(&code).await.unwrap().is_none());
     assert!(codes.take(&unique("never-issued")).await.unwrap().is_none());
 }
 
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_restored_code_keeps_its_deadline() {
+async fn looking_a_code_up_leaves_it_as_it_was() {
     let pool = state_pool().await;
     let codes = AuthCodes::with_db(pool.clone());
-    let code = unique("restore-code");
-    insert_code(&codes, &code, "restore-user").await;
+    let code = unique("lookup-code");
+    insert_code(&codes, &code, "lookup-user").await;
     let deadline = || async {
         sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
             "SELECT expires_at FROM oauth_auth_codes \
@@ -228,11 +230,12 @@ async fn a_restored_code_keeps_its_deadline() {
         .unwrap()
     };
     let before = deadline().await.expect("row");
-    let entry = codes.take(&code).await.unwrap().expect("live");
-    assert!(deadline().await.is_none(), "taken means deleted");
-    codes.restore(&code, entry).await.unwrap();
+    let found = codes.find(&code).await.unwrap().expect("live");
+    assert_eq!(found.identity.sub, "lookup-user");
     assert_eq!(deadline().await, Some(before));
     assert!(codes.take(&code).await.unwrap().is_some());
+    assert!(deadline().await.is_none(), "taken means deleted");
+    assert!(codes.find(&code).await.unwrap().is_none());
 }
 
 #[tokio::test]

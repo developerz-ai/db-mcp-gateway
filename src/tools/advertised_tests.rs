@@ -167,13 +167,44 @@ fn a_write_grant_counts_only_where_a_write_can_land() {
 
 /// DB grants may widen an SSO caller, and the list does not read them.
 #[test]
-fn an_sso_caller_is_always_answered_the_mutating_list() {
+fn an_sso_caller_who_may_hold_store_grants_is_answered_the_mutating_list() {
     for groups in [&["readers"][..], &["sandbox-writers"], &[]] {
         assert!(mutating_for(groups, IdentityKind::Sso), "{groups:?}");
     }
 }
 
+/// With `permissions_store: {driver: none}` the YAML grants are all there
+/// are, so a person is judged by them like a service account.
+#[test]
+fn an_sso_caller_without_a_store_is_judged_by_the_yaml_grants() {
+    let yaml = format!("{YAML}permissions_store: {{ driver: none }}\n");
+    let config = ConfigFile::from_yaml_str(&yaml).expect("yaml parses");
+    let mutating = |groups: &[&str]| mutating_under(&config, groups, IdentityKind::Sso);
+    assert!(!mutating(&["readers"]));
+    assert!(!mutating(&[]));
+    assert!(mutating(&["sandbox-writers"]));
+}
+
+/// No grant, wherever it is stored, writes to a database without a
+/// `write_role`.
+#[test]
+fn nobody_is_answered_the_mutating_list_when_no_database_accepts_writes() {
+    let mut config = config();
+    for database in config.servers.iter_mut().flat_map(|s| &mut s.databases) {
+        database.write_role = None;
+    }
+    for kind in [IdentityKind::Sso, IdentityKind::Service] {
+        for groups in [&["readers"][..], &["sandbox-writers"]] {
+            assert!(!mutating_under(&config, groups, kind), "{groups:?}");
+        }
+    }
+}
+
+/// Not even then without a caller: nothing says whose list it is.
 #[test]
 fn no_identity_is_the_mutating_list() {
-    assert!(std::ptr::eq(advertised(None, &config()), &*TOOLS_LIST));
+    let nothing_configured = ConfigFile::from_yaml_str("servers: []\n").expect("yaml parses");
+    for config in [config(), nothing_configured] {
+        assert!(std::ptr::eq(advertised(None, &config), &*TOOLS_LIST));
+    }
 }

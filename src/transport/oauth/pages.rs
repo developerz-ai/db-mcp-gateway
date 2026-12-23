@@ -80,7 +80,15 @@ pub(in crate::transport) struct Notice<'a> {
 }
 
 impl Notice<'_> {
+    /// Logged here, for every notice alike: the page tells the user to quote
+    /// its request id, so the operator must be able to find that id.
     pub(in crate::transport) fn render(&self, page: &PageContext) -> Response {
+        tracing::info!(
+            request_id = %page.request_id,
+            status = self.status.as_u16(),
+            notice = self.heading,
+            "login stopped; the user was shown a notice"
+        );
         let body = self.html(page);
         with_page_headers((self.status, Html(body)).into_response(), None)
     }

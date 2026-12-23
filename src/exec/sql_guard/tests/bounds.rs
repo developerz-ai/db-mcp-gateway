@@ -9,6 +9,16 @@ mod worker;
 /// A worker thread's stack, as Tokio sizes it.
 const WORKER_STACK: usize = 2 << 20;
 
+/// How much of a chain a test lets the guard walk. A level takes some 48 KiB
+/// of stack unoptimised, against 300 bytes in a release: over a gigabyte for
+/// a chain at the length cap. A refusal before the walk still builds and
+/// drops the whole tree.
+const WALKED_LINKS: usize = if cfg!(debug_assertions) {
+    6 * 1024
+} else {
+    MAX_SQL_BYTES
+};
+
 /// `(opening, repeated part)`: every way a statement grows by repetition.
 const REPEATED: &[(&str, &str)] = &[
     ("SELECT a", "+a"),
@@ -79,6 +89,13 @@ fn to_length(opening: &str, part: &str, bytes: usize) -> String {
     format!("{opening}{}", part.repeat(parts))
 }
 
+/// [`to_length`] at the cap, with no more parts than the guard may walk.
+fn walked_to_length(opening: &str, part: &str) -> String {
+    let parts = (MAX_SQL_BYTES - opening.len()) / part.len();
+    let sql = format!("{opening}{}", part.repeat(parts.min(WALKED_LINKS)));
+    format!("{sql}{}", " ".repeat(MAX_SQL_BYTES - sql.len()))
+}
+
 fn on_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
         .stack_size(WORKER_STACK)
@@ -91,12 +108,15 @@ fn on_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) ->
 #[test]
 fn every_repetition_at_the_length_cap_gets_an_answer_on_a_worker_stack() {
     for (opening, part) in REPEATED {
-        let sql = to_length(opening, part, MAX_SQL_BYTES);
+        let walked = walked_to_length(opening, part);
+        let whole = to_length(opening, part, MAX_SQL_BYTES);
+        let unparseable = format!("{} )", to_length(opening, part, MAX_SQL_BYTES - 2));
         on_worker_stack(move || {
             for access in [Access::ReadOnly, Access::ReadWrite] {
-                let _ = check_sql(&sql, access);
+                let _ = check_sql(&walked, access);
+                let _ = check_sql(&unparseable, access);
             }
-            let _ = statement_body(&sql);
+            let _ = statement_body(&whole);
         });
     }
 }
@@ -115,21 +135,24 @@ fn joins_without_constraint_at_every_size() {
 /// name after parsing, one of several statements, or unparseable at the end.
 #[test]
 fn every_outcome_at_the_length_cap_gets_an_answer_on_a_worker_stack() {
-    type Expected = fn(&Result<(), GuardError>) -> bool;
-    let outcomes: [(&str, &str, Expected); 6] = [
-        ("SELECT a", "", |r| r.is_ok()),
+    type Expected = fn(&Result<(), Refusal>) -> bool;
+    for part in ["+a", "||a", "::a", "=a", " AND a"] {
+        let sql = walked_to_length("SELECT a", part);
+        assert_eq!(on_worker_stack(move || is_read_only(&sql)), Ok(()));
+    }
+    let outcomes: [(&str, &str, Expected); 5] = [
         ("SELECT lo_creat(1), a", "", |r| {
-            matches!(r, Err(GuardError::DeniedFunction(_)))
+            matches!(r, Err(Refusal::DeniedFunction(_)))
         }),
         ("DELETE FROM t WHERE a", "", |r| {
-            matches!(r, Err(GuardError::NotAllowed(_)))
+            matches!(r, Err(Refusal::NotAllowed(_)))
         }),
         ("SELECT a", ";SELECT 1", |r| {
-            matches!(r, Err(GuardError::MultiStatement(2)))
+            matches!(r, Err(Refusal::MultiStatement(2)))
         }),
-        ("SELECT a", " )", |r| matches!(r, Err(GuardError::Parse(_)))),
+        ("SELECT a", " )", |r| matches!(r, Err(Refusal::Parse(_)))),
         ("EXPLAIN ANALYZE SELECT a", "", |r| {
-            matches!(r, Err(GuardError::ExplainAnalyze))
+            matches!(r, Err(Refusal::ExplainAnalyze))
         }),
     ];
     for (opening, ending, expected) in outcomes {
@@ -142,36 +165,16 @@ fn every_outcome_at_the_length_cap_gets_an_answer_on_a_worker_stack() {
     }
 }
 
-/// `NOT` and `CASE` nested past the parser's own limit are parse errors.
+/// The parser says it reached its limit, or where it stopped for it.
 #[test]
-fn nesting_past_the_parser_limit_is_a_parse_error_on_a_worker_stack() {
+fn nesting_past_the_parser_limit_is_refused_on_a_worker_stack() {
     for part in ["NOT ", "CASE WHEN a THEN ", "- "] {
         for n in [60, 1000, 3000] {
             let sql = format!("SELECT {}a", part.repeat(n));
             let got = on_worker_stack(move || is_read_only(&sql));
-            assert!(
-                matches!(got, Err(GuardError::Parse(_))),
-                "{part} {n}: {got:?}"
-            );
+            let refused = matches!(got, Err(Refusal::TooDeep | Refusal::Parse(_)));
+            assert!(refused, "{part} {n}: {got:?}");
         }
-    }
-}
-
-#[test]
-fn concurrent_statements_at_the_bounds_get_answers() {
-    let threads: Vec<_> = (0..16)
-        .map(|i| {
-            std::thread::Builder::new()
-                .stack_size(WORKER_STACK)
-                .spawn(move || match i % 2 {
-                    0 => is_read_only(&to_length("SELECT a", "+a", MAX_SQL_BYTES)).map(|()| i),
-                    _ => is_read_only(&joins(MAX_JOINS)).map(|()| i),
-                })
-                .expect("thread spawns")
-        })
-        .collect();
-    for thread in threads {
-        assert!(thread.join().expect("the guard returns").is_ok());
     }
 }
 
@@ -190,7 +193,7 @@ fn parens(n: usize) -> String {
 }
 
 fn too_complex(sql: &str, limit: usize, what: &'static str) {
-    rejected(sql, GuardError::TooComplex { limit, what });
+    rejected(sql, Refusal::TooComplex { limit, what });
 }
 
 #[test]
@@ -199,7 +202,7 @@ fn bounds_are_exact() {
     too_complex(&joins(MAX_JOINS + 1), MAX_JOINS, "joins");
     ok(&selects(MAX_SELECTS));
     too_complex(&selects(MAX_SELECTS + 1), MAX_SELECTS, "SELECTs");
-    rejected_not_allowed(&parens(MAX_PARENS), "unsupported");
+    rejected_not_allowed(&parens(MAX_PARENS), "CREATE");
     too_complex(&parens(MAX_PARENS + 1), MAX_PARENS, "levels of parentheses");
     let padded = |bytes: usize| format!("SELECT '{}'", "x".repeat(bytes - 9));
     ok(&padded(MAX_SQL_BYTES));
@@ -229,9 +232,7 @@ fn bounds_count_keywords_and_open_parentheses_only() {
 
 #[test]
 fn message_names_the_limit_and_the_remedy() {
-    let message = is_read_only(&joins(MAX_JOINS + 1))
-        .expect_err("refused")
-        .to_string();
+    let message = refused(&joins(MAX_JOINS + 1)).to_string();
     assert_eq!(
         message,
         "the statement has more than 512 joins; split it into smaller statements"

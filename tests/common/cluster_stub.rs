@@ -142,6 +142,28 @@ async fn respond(request: Request, log: &Mutex<Vec<Seen>>, answer: &Answer) -> R
     response
 }
 
+/// `log` as a kubelet gives it for the query of `seen` (k8s 1.34 on
+/// containerd, `tests/it_k8s/read.rs`): it goes back `tailLines` from the end,
+/// where a line of more than 16 KiB counts once for each 16 KiB, and writes
+/// from there on until `limitBytes`, so the byte limit drops the end.
+pub fn container_log(seen: &Seen, log: &str) -> (u16, Value) {
+    const PART_BYTES: usize = 16 * 1024;
+    let param = |name: &str| -> Option<usize> {
+        let mut pairs = url::form_urlencoded::parse(seen.query.as_bytes());
+        let (_, value) = pairs.find(|(key, _)| key == name)?;
+        Some(value.parse().expect("a number"))
+    };
+    let mut parts = Vec::new();
+    for line in log.split_inclusive('\n') {
+        let bytes = line.as_bytes().chunks(PART_BYTES);
+        parts.extend(bytes.map(|part| std::str::from_utf8(part).expect("ASCII")));
+    }
+    let tail = param("tailLines").unwrap_or(parts.len());
+    let mut text = parts[parts.len().saturating_sub(tail)..].concat();
+    text.truncate(param("limitBytes").unwrap_or(text.len()));
+    (200, text.into())
+}
+
 fn discovery(path: &str) -> Option<Value> {
     let resources = match path {
         "/api/v1" => json!([

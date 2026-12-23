@@ -12,18 +12,14 @@ use tempfile::TempDir;
 
 use crate::common::env::mysql_dsn;
 use crate::db_tls_support::{
-    Ca, Front, HOST, KEY_KINDS, Leaf, REFUSED, Trusted, mysql_front, refusal, rendered,
+    Ca, Front, HOST, KEY_KINDS, Leaf, REFUSED, Trusted, holds_password_of, mysql_front, refusal,
+    rendered,
 };
 
 fn upstream() -> (String, u16) {
     let dsn = url::Url::parse(&mysql_dsn()).expect("MySQL DSN");
     let host = dsn.host_str().expect("host").to_owned();
     (host, dsn.port().unwrap_or(3306))
-}
-
-fn password() -> String {
-    let dsn = url::Url::parse(&mysql_dsn()).expect("MySQL DSN");
-    dsn.password().expect("the dev store has one").to_owned()
 }
 
 /// The permissions store's DSN through `front`, with `mode` and `ca`.
@@ -68,7 +64,7 @@ async fn the_store_is_verified_against_the_dsns_ca() {
             .expect_err("the certificate must be refused");
         let text = rendered(&err);
         assert!(
-            !text.contains(&password()),
+            !holds_password_of(&text, &mysql_dsn()),
             "{reason:?}: the error holds the password"
         );
         let StateDbError::Connect(source) = err else {

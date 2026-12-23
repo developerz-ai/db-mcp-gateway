@@ -5,6 +5,7 @@
 //! is nothing here to decode wrongly.
 
 use super::GuardError;
+use super::error::Fault;
 
 pub(super) const COMMENT_IN_OPERATOR: &str =
     "a comment starts directly after an operator; put a space between them";
@@ -59,7 +60,7 @@ pub(super) fn scan(sql: &str) -> Result<Vec<Lexeme>, GuardError> {
     let mut after_string = false;
     let mut line_break = false;
     while let Some(&c) = b.get(i) {
-        let next = b.get(i + 1).copied();
+        let refused = |fault: Fault| fault.at_byte(sql, i);
         match c {
             b'\n' | b'\r' => {
                 line_break = true;
@@ -71,55 +72,58 @@ pub(super) fn scan(sql: &str) -> Result<Vec<Lexeme>, GuardError> {
                 continue;
             }
             _ if opens_comment(b, i) => {
-                i = comment_end(b, i)?;
+                i = comment_end(b, i).map_err(refused)?;
                 continue;
+            }
+            b'\'' if after_string && line_break => {
+                return Err(refused(Fault::Ambiguous(SPLIT_STRING)));
             }
             _ => {}
         }
-        let start = i;
-        let (kind, end, string) = match c {
-            b'\'' => {
-                if after_string && line_break {
-                    return Err(GuardError::AmbiguousTokens(SPLIT_STRING));
-                }
-                (Kind::Str, quoted_end(b, i, b'\'', false)?, true)
-            }
-            b'"' => (Kind::QuotedIdent, quoted_end(b, i, b'"', false)?, false),
-            b'$' if next.is_some_and(|n| n.is_ascii_digit()) => {
-                (Kind::Param, i + 1 + digits(b, i + 1), false)
-            }
-            b'$' => match dollar_quoted_end(sql, i)? {
-                Some(end) => (Kind::Str, end, false),
-                None => (Kind::Symbols, i + 1, false),
-            },
-            b'e' | b'E' if next == Some(b'\'') => {
-                (Kind::Str, quoted_end(b, i + 1, b'\'', true)?, true)
-            }
-            b'b' | b'B' | b'x' | b'X' | b'n' | b'N' if next == Some(b'\'') => {
-                (Kind::Str, quoted_end(b, i + 1, b'\'', false)?, true)
-            }
-            b'u' | b'U' if next == Some(b'&') && b.get(i + 2) == Some(&b'\'') => {
-                (Kind::Str, quoted_end(b, i + 2, b'\'', false)?, true)
-            }
-            b'u' | b'U' if next == Some(b'&') && b.get(i + 2) == Some(&b'"') => {
-                (Kind::QuotedIdent, quoted_end(b, i + 2, b'"', false)?, false)
-            }
-            _ if is_ident_start(c) => {
-                let len = b[i..].iter().take_while(|&&c| is_ident_part(c)).count();
-                (Kind::Word, i + len, false)
-            }
-            _ if c.is_ascii_digit() || (c == b'.' && next.is_some_and(|n| n.is_ascii_digit())) => {
-                (Kind::Number, number_end(b, i), false)
-            }
-            _ if is_operator_char(c) => (Kind::Symbols, operator_end(b, i)?, false),
-            _ => (Kind::Symbols, i + 1, false),
-        };
-        push(&mut out, kind, start, end);
+        let (kind, end, string) = lexeme_at(sql, i, c).map_err(refused)?;
+        push(&mut out, kind, i, end);
         after_string = string;
         line_break = false;
         i = end;
     }
     Ok(out)
+}
+
+/// The lexeme that opens with the byte `c` at `i`: its kind, its end, and
+/// whether it is a quote-delimited string.
+fn lexeme_at(sql: &str, i: usize, c: u8) -> Result<(Kind, usize, bool), Fault> {
+    let b = sql.as_bytes();
+    let next = b.get(i + 1).copied();
+    Ok(match c {
+        b'\'' => (Kind::Str, quoted_end(b, i, b'\'', false)?, true),
+        b'"' => (Kind::QuotedIdent, quoted_end(b, i, b'"', false)?, false),
+        b'$' if next.is_some_and(|n| n.is_ascii_digit()) => {
+            (Kind::Param, i + 1 + digits(b, i + 1), false)
+        }
+        b'$' => match dollar_quoted_end(sql, i)? {
+            Some(end) => (Kind::Str, end, false),
+            None => (Kind::Symbols, i + 1, false),
+        },
+        b'e' | b'E' if next == Some(b'\'') => (Kind::Str, quoted_end(b, i + 1, b'\'', true)?, true),
+        b'b' | b'B' | b'x' | b'X' | b'n' | b'N' if next == Some(b'\'') => {
+            (Kind::Str, quoted_end(b, i + 1, b'\'', false)?, true)
+        }
+        b'u' | b'U' if next == Some(b'&') && b.get(i + 2) == Some(&b'\'') => {
+            (Kind::Str, quoted_end(b, i + 2, b'\'', false)?, true)
+        }
+        b'u' | b'U' if next == Some(b'&') && b.get(i + 2) == Some(&b'"') => {
+            (Kind::QuotedIdent, quoted_end(b, i + 2, b'"', false)?, false)
+        }
+        _ if is_ident_start(c) => {
+            let len = b[i..].iter().take_while(|&&c| is_ident_part(c)).count();
+            (Kind::Word, i + len, false)
+        }
+        _ if c.is_ascii_digit() || (c == b'.' && next.is_some_and(|n| n.is_ascii_digit())) => {
+            (Kind::Number, number_end(b, i), false)
+        }
+        _ if is_operator_char(c) => (Kind::Symbols, operator_end(b, i)?, false),
+        _ => (Kind::Symbols, i + 1, false),
+    })
 }
 
 fn opens_comment(b: &[u8], i: usize) -> bool {
@@ -131,7 +135,7 @@ fn opens_comment(b: &[u8], i: usize) -> bool {
 
 /// End of the comment opening at `i`: a `--` comment stops before its line
 /// break (`\n` or `\r`), a `/* */` comment nests.
-fn comment_end(b: &[u8], i: usize) -> Result<usize, GuardError> {
+fn comment_end(b: &[u8], i: usize) -> Result<usize, Fault> {
     if b[i] == b'-' {
         let len = b[i..]
             .iter()
@@ -157,13 +161,13 @@ fn comment_end(b: &[u8], i: usize) -> Result<usize, GuardError> {
             _ => j += 1,
         }
     }
-    Err(GuardError::Parse(None))
+    Err(Fault::Unclosed)
 }
 
 /// End of the quoted run whose opening quote is at `open`. A doubled quote
 /// is the quote itself; a backslash escapes the next byte only in an
 /// `E'…'` string.
-fn quoted_end(b: &[u8], open: usize, quote: u8, backslash: bool) -> Result<usize, GuardError> {
+fn quoted_end(b: &[u8], open: usize, quote: u8, backslash: bool) -> Result<usize, Fault> {
     let mut j = open + 1;
     while let Some(&c) = b.get(j) {
         if c == b'\\' && backslash {
@@ -176,12 +180,12 @@ fn quoted_end(b: &[u8], open: usize, quote: u8, backslash: bool) -> Result<usize
             return Ok(j + 1);
         }
     }
-    Err(GuardError::Parse(None))
+    Err(Fault::Unclosed)
 }
 
 /// End of the dollar-quoted string opening at `i` (`$$…$$`, `$tag$…$tag$`),
 /// or `None` when the `$` opens no delimiter.
-fn dollar_quoted_end(sql: &str, i: usize) -> Result<Option<usize>, GuardError> {
+fn dollar_quoted_end(sql: &str, i: usize) -> Result<Option<usize>, Fault> {
     let b = sql.as_bytes();
     let tag_len = match b.get(i + 1) {
         Some(&c) if is_ident_start(c) => b[i + 1..]
@@ -197,7 +201,7 @@ fn dollar_quoted_end(sql: &str, i: usize) -> Result<Option<usize>, GuardError> {
     let delimiter = &sql[i..body];
     match sql[body..].find(delimiter) {
         Some(at) => Ok(Some(body + at + delimiter.len())),
-        None => Err(GuardError::Parse(None)),
+        None => Err(Fault::Unclosed),
     }
 }
 
@@ -243,11 +247,11 @@ fn digits(b: &[u8], i: usize) -> usize {
 
 /// End of the operator at `i`. Postgres ends an operator where a comment
 /// opens, so a comment opening inside the run is refused.
-fn operator_end(b: &[u8], i: usize) -> Result<usize, GuardError> {
+fn operator_end(b: &[u8], i: usize) -> Result<usize, Fault> {
     let mut j = i + 1;
     while b.get(j).is_some_and(|&c| is_operator_char(c)) {
         if opens_comment(b, j) {
-            return Err(GuardError::AmbiguousTokens(COMMENT_IN_OPERATOR));
+            return Err(Fault::Ambiguous(COMMENT_IN_OPERATOR));
         }
         j += 1;
     }

@@ -55,8 +55,17 @@ impl O10 {
 
     /// [`Self::spawn`] on a state pool the caller sized.
     pub async fn spawn_with(pool: PgPool) -> Self {
+        Self::spawn_config(pool, YAML).await
+    }
+
+    /// [`Self::spawn_with`] for another config than [`YAML`].
+    pub async fn spawn_config(pool: PgPool, yaml: &str) -> Self {
+        Self::spawn_builder(pool, GatewayBuilder::new(yaml)).await
+    }
+
+    pub async fn spawn_builder(pool: PgPool, builder: GatewayBuilder) -> Self {
         let repo = Arc::new(PgPermissionsRepo::new(pool.clone()));
-        let gw = GatewayBuilder::new(YAML)
+        let gw = builder
             .admin(ADMIN_GROUP, true)
             .repo(repo.clone())
             .spawn(pool)

@@ -121,6 +121,42 @@ fn rejector_matrix() {
             r#"{"aggregate":"users","pipeline":[{"$group":{"_id":null,"x":{"$accumulator":{"init":"function(){return 0}","accumulate":"function(s){return s}","accumulateArgs":[],"merge":"function(a,b){return a}","lang":"js"}}}}],"cursor":{}}"#,
             Err(RejectReason::DisallowedOperator("$accumulator")),
         ),
+        (
+            "$_internalJsEmit (JS under plain `find`) denied",
+            r#"{"aggregate":"users","pipeline":[{"$project":{"x":{"$_internalJsEmit":{"this":"$$ROOT","eval":"function(){emit(1,1)}"}}}}],"cursor":{}}"#,
+            Err(RejectReason::InternalOperator),
+        ),
+        (
+            "$_internalJsReduce in a $facet branch denied",
+            r#"{"aggregate":"users","pipeline":[{"$facet":{"a":[{"$group":{"_id":null,"x":{"$_internalJsReduce":{"data":{"k":"$k","v":"$k"},"eval":"function(k,v){return 1}"}}}}]}}],"cursor":{}}"#,
+            Err(RejectReason::InternalOperator),
+        ),
+        (
+            "$expr with an internal operator in a find filter denied",
+            r#"{"find":"users","filter":{"$expr":{"$_internalJsEmit":{}}}}"#,
+            Err(RejectReason::InternalOperator),
+        ),
+        // --- the collection must be a plain name ---------------------------
+        (
+            "a collection named by UUID denied",
+            r#"{"find":{"$uuid":"1f6ad244-4a4c-40ed-a591-d44b3ed9b717"}}"#,
+            Err(RejectReason::CollectionName("find")),
+        ),
+        (
+            "a collection named by a BSON symbol denied",
+            r#"{"count":{"$symbol":"system.profile"}}"#,
+            Err(RejectReason::CollectionName("count")),
+        ),
+        (
+            "aggregate: 1 with $documents allowed",
+            r#"{"aggregate":1,"pipeline":[{"$documents":[{"a":1}]}],"cursor":{}}"#,
+            Ok(()),
+        ),
+        (
+            "aggregate: 2 denied",
+            r#"{"aggregate":2,"pipeline":[],"cursor":{}}"#,
+            Err(RejectReason::CollectionName("aggregate")),
+        ),
         // --- top-level fields outside the command's allow-list -------------
         (
             "$db re-targeting another database denied",

@@ -18,39 +18,10 @@ use std::fmt;
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-use crate::exec::budget::ResultBudget;
+pub(in crate::exec::pg) use crate::exec::budget::RowWeight;
+use crate::exec::weight::to_measure;
 
 use super::numeral::{Numerals, quote_out_of_range, same_number};
-
-/// Decoded bytes one row's JSON cells have claimed, against what the result
-/// budget has left. Weighed the way [`ResultBudget::admit`] weighs the
-/// finished row, so a row that parses to the end is one `admit` can judge.
-#[derive(Debug)]
-pub(in crate::exec::pg) struct RowWeight<'b> {
-    budget: &'b ResultBudget,
-    used: usize,
-}
-
-impl<'b> RowWeight<'b> {
-    pub(in crate::exec::pg) fn new(budget: &'b ResultBudget) -> Self {
-        Self { budget, used: 0 }
-    }
-
-    /// Claim `bytes` more; `false` once the row no longer fits.
-    pub(super) fn charge(&mut self, bytes: usize) -> bool {
-        self.used = self.used.saturating_add(bytes);
-        self.fits()
-    }
-
-    /// Give back what a value that was dropped again had claimed.
-    fn refund(&mut self, bytes: usize) {
-        self.used = self.used.saturating_sub(bytes);
-    }
-
-    fn fits(&self) -> bool {
-        self.budget.fits_wire(self.used)
-    }
-}
 
 /// How one JSON cell parsed.
 #[derive(Debug, PartialEq)]
@@ -74,7 +45,7 @@ pub(super) fn parse(text: &[u8], weight: &mut RowWeight<'_>) -> JsonCell {
     .and_then(|value| de.end().map(|()| value));
     match parsed {
         Ok(value) => JsonCell::Value(value),
-        Err(_) if !weight.fits() => JsonCell::OverBudget,
+        Err(_) if weight.over => JsonCell::OverBudget,
         Err(_) => JsonCell::Invalid,
     }
 }
@@ -173,6 +144,7 @@ impl<'de> Visitor<'de> for Budgeted<'_, '_, '_> {
         while let Some(item) = seq.next_element_seed(self.nested())? {
             items.push(item);
         }
+        items.shrink_to_fit();
         Ok(Value::Array(items))
     }
 
@@ -186,7 +158,7 @@ impl<'de> Visitor<'de> for Budgeted<'_, '_, '_> {
             // so the two are never charged at once.
             if let Some(slot) = map.get_mut(&key) {
                 let replaced = std::mem::take(slot);
-                self.weight.refund(claimed_by(&replaced));
+                self.weight.refund(&replaced);
                 drop(replaced);
                 *slot = entries.next_value_seed(self.nested())?;
                 continue;
@@ -195,23 +167,7 @@ impl<'de> Visitor<'de> for Budgeted<'_, '_, '_> {
             let value = entries.next_value_seed(self.nested())?;
             map.insert(key, value);
         }
-        Ok(Value::Object(map))
-    }
-}
-
-/// What parsing `value` claimed: the weights [`Budgeted`] charges, summed.
-fn claimed_by(value: &Value) -> usize {
-    let node = size_of::<Value>();
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => node,
-        Value::String(text) => node + text.len(),
-        Value::Array(items) => node + items.iter().map(claimed_by).sum::<usize>(),
-        Value::Object(map) => {
-            let entries = map
-                .iter()
-                .map(|(key, value)| size_of::<String>() + key.len() + claimed_by(value));
-            node + entries.sum::<usize>()
-        }
+        Ok(Value::Object(to_measure(map)))
     }
 }
 
