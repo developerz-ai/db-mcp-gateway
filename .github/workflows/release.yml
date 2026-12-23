@@ -15,7 +15,7 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  # DOCR mirror — the in-cluster source the ArgoCD Image Updater tracks. The
+  # DOCR mirror — the in-cluster source, pulled there by release tag. The
   # release re-tags ci.yml's tested `sha-<7>` multi-arch index in BOTH
   # registries; `DOCR_TOKEN` authenticates the DOCR probe and re-tag.
   DOCR_REGISTRY: registry.digitalocean.com
@@ -91,7 +91,7 @@ jobs:
   # The release tag lands on a commit `main` CI already built and tested (the
   # tag is pushed seconds after the `chore(release)` merge), so the release
   # only re-tags ci.yml's `sha-<7>` manifest: the per-arch images (and their
-  # digests) are exactly the ones CI tested and Image Updater deployed; only
+  # digests) are exactly the ones CI tested; only
   # the index differs, because the release adds its own annotations to it.
   #
   # Nothing else ships. No ci.yml push run for the commit, a red
@@ -387,9 +387,8 @@ jobs:
             registry.digitalocean.com/developerz-ai/db-mcp-gateway:${{ steps.ver.outputs.version }}
             ```
 
-            GHCR is the public artifact; DOCR is the in-cluster source the
-            ArgoCD Image Updater tracks. See `website/docs/deployment/quickstart.md`
-            for setup.
+            GHCR is the public artifact; DOCR mirrors it for the project's own
+            deployment. See `website/docs/deployment/quickstart.md` for setup.
 
             The Helm chart (`website/docs/deployment/kubernetes.md`):
 
