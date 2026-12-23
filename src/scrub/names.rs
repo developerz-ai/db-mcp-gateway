@@ -32,9 +32,11 @@ pub(super) const NO_PASS: &str = r"\b(?:by|com|sur|tres)pass(?:[^\w\\]|_|\z)";
 
 /// One of the names in a text with all that is written on to it, or `pass` with
 /// what is set off from it: `USER_PASS`, `passHash` and `pass1`, not `passed`.
-pub(super) fn pattern() -> String {
+/// `word` is what a name goes on with, beside `.` and `-`.
+pub(super) fn pattern(word: &str) -> String {
     let names = any_spelling_of(NAMES);
-    format!(r"(?:(?:{names})[\w.-]*|pass(?:[_.\d-][\w.-]*)?|(?-i:[pP]ass[A-Z][\w.-]*))")
+    let rest = format!("[{word}.-]*");
+    format!(r"(?:(?:{names}){rest}|pass(?:[_.\d-]{rest})?|(?-i:[pP]ass[A-Z]{rest}))")
 }
 
 pub(super) fn db_url_pattern() -> String {

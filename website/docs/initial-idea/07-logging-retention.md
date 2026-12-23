@@ -289,7 +289,7 @@ Scrubber contract:
 | Non-matching text is preserved byte-for-byte | An event that carries no secret ships exactly as the SDK built it. |
 | A whole field collapsing to `***REDACTED***` is a failure, not a scrub | It destroys the event and fingerprints every distinct error into one issue. |
 | Patterns compile once, at boot | A pattern that does not compile **aborts the process** — a scrubber that cannot scrub is a build defect, and the gateway must not open an event stream it cannot clean. |
-| The `regex` features the patterns use are named explicitly | `unicode-case` for `(?i)`, `unicode-perl` for `\w` / `\s` / `\b`. |
+| The `regex` features the patterns use are named explicitly | `unicode-case` for `(?i)`, `unicode-perl` for `\w` / `\s` / `\b`; `perf-dfa` and `perf-backtrack` for speed and memory. |
 | `bin/check-scrub-features` asserts those features in the **no-dev-dependency** graph | That is the graph the release image builds; dev-dependencies mask a missing feature from `cargo test`. |
 
 ### Runtime injection

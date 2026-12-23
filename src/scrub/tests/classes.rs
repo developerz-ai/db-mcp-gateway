@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::secret;
+use regex::RegexBuilder;
+
 use crate::scrub::names::{DB_URLS, NAMES};
-use crate::scrub::{REDACTED, shared};
+use crate::scrub::{REDACTED, patterns, shared};
 
 /// `name`, whose words an underscore parts, in the ways it is written.
 fn spellings(name: &str) -> Vec<String> {
@@ -187,5 +189,44 @@ fn a_text_written_to_be_slow_is_masked_soon() {
         let started = Instant::now();
         scrubber.scrub_str(&text);
         assert!(started.elapsed() < SOON, "{part}: {:?}", started.elapsed());
+    }
+}
+
+/// Past this size `regex` leaves its fast engines aside, and the one that is
+/// left keeps a table for each thread that is many times larger.
+#[test]
+fn the_marker_is_small_enough_for_the_fast_engines() {
+    const MIB: usize = 1024 * 1024;
+    let marker = RegexBuilder::new(&patterns::marker())
+        .size_limit(MIB)
+        .build();
+    assert!(marker.is_ok(), "{marker:?}");
+}
+
+/// Letters of any script are part of a name, and a space of any kind ends it.
+#[test]
+fn names_and_spaces_past_ascii() {
+    let scrubber = shared().expect("patterns compile");
+    let s = secret();
+    for text in [
+        format!("password_año={s}"),
+        format!("contraseña_password: {s}"),
+        format!("token名 = '{s}'"),
+        format!("run --password\u{a0}{s} -h db"),
+        format!("run --token\u{3000}{s} -h db"),
+        format!("PASSWORD\u{2003}'{s}'"),
+        format!("password[٣]={s}"),
+        format!("pass٣={s}"),
+    ] {
+        let masked = scrubber.scrub_str(&text);
+        assert!(!masked.contains(&s), "{text} -> {masked}");
+    }
+    for text in [
+        "le mot de passe a expiré : réessayez",
+        "Пароль: token просрочен",
+        "“bypass”: 是",
+        "é token_file: /run/token",
+    ] {
+        assert_eq!(scrubber.scrub_str(text), text);
     }
 }

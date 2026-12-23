@@ -12,6 +12,15 @@ use super::names;
 /// `\x3d`. A URL may be escaped twice.
 const CODE: &str = r"(?:%(?:25)*|\\+(?:u00|x))";
 
+/// What a word is made of, as the inside of a class: `\w`, and with it all else
+/// past ASCII that is no space. `\w` itself is a table of 800 ranges. With 52 of
+/// them the marker's expression was too large for the fast engines of `regex`,
+/// and a search took 15 MiB in each thread that masks.
+const WORD: &str = r"0-9A-Za-z_[^\x00-\x7f\s]";
+
+/// Its ASCII part, where a match leaves text standing.
+const ASCII: &str = "0-9A-Za-z_";
+
 /// Where a comment begins that stands between a keyword and its literal.
 const COMMENT: &str = r"(?:--|#|/\*)";
 
@@ -19,12 +28,13 @@ const COMMENT: &str = r"(?:--|#|/\*)";
 /// in it; an alternative without a group is no marker. The leftmost match
 /// counts, and of several there the first alternative.
 pub(super) fn marker() -> String {
-    let name = names::pattern();
+    let name = names::pattern(WORD);
+    let harmless = names::pattern(ASCII);
     let db_url = names::db_url_pattern();
     // Line breaks that a string spells out, a line that goes on behind a
     // backslash, the `+` of a form and the colours of a terminal count as space.
     let space = format!(
-        r"(?:[\s\x00+]|\\+[nrt0\s]|{CODE}(?:20|0[09ad])|(?:\x1b|{CODE}1b|\\+u\{{1b\}})\[[\d;]*m)"
+        r"(?:[\s\x00+]|\\+[nrt0\s]|{CODE}(?:20|0[09ad])|(?:\x1b|{CODE}1b|\\+u\{{1b\}})\[[0-9;]*m)"
     );
     let quote = format!(r#"(?:\\*["']|{CODE}2[27]|&(?:quot|apos|#3[49]);)"#);
     // Of `:=` and `==` the second half counts as value.
@@ -36,9 +46,9 @@ pub(super) fn marker() -> String {
     // `password[0]:`, `password +=`.
     let around = format!(r"(?:{space}|{quote}|[`\])}}!<>~+?*]|\[\d*|{CODE}5[bd]\d*)*");
     // A string or number of SQL, or a comment before it.
-    let literal = format!(r"(?:(?:[enbxr]|u&|_\w+)?{quote}|`|\$|0x|{COMMENT})");
+    let literal = format!(r"(?:(?:[enbxr]|u&|_[{WORD}]+)?{quote}|`|\$|0x|{COMMENT})");
     let where_or_how = concat!(
-        r"[\w.-]*?(?:[_-](?:file|path|endpoint|method|type)",
+        "(?:[_-](?:file|path|endpoint|method|type)",
         "|(?-i:File|Path|Endpoint|Method|Type))",
     );
 
@@ -46,48 +56,48 @@ pub(super) fn marker() -> String {
         // No markers: a key of the config, as the gateway quotes one.
         r"`tokens?:`(?: or |,| \(|\)| must )".to_owned(),
         // `token_file: /run/token`, `--token-file /run/token`
-        format!(r"[\w.-]*{name}{where_or_how}(?:{quoted}\s*{sign}|\s)"),
+        format!(r"[{ASCII}.-]*{harmless}{where_or_how}(?:{quoted}\s*{sign}|\s)"),
         // Why a reference to a secret does not resolve (`config::SecretError`).
         concat!(
-            r"(?:\w*password \((?:read|write) tier\)|tokens\[\d+\]): ",
+            r"(?:[0-9A-Za-z_]*password \((?:read|write) tier\)|\btokens\[[0-9]+\]): ",
             "(?:env var |secret (?:file|backend) |malformed secret reference)",
         )
         .into(),
         names::NO_PASS.into(),
         // A stack frame of the gateway, up to its last part, which may be the
         // target of a log line: `db_mcp_gateway::auth::token: …`.
-        r"\bdb_mcp_gateway::(?:\w+::)*".into(),
+        format!(r"\bdb_mcp_gateway::(?:[{ASCII}]+::)*"),
         // Markers: `password=`, `"password": `, `password%3D`, `password (new):`
-        format!(r"(\w*{name}){around}{sign}"),
-        format!(r"(\w*{name}){space}*\([^()]*\){space}*{sign}"),
+        format!(r"([{ASCII}]*{name}){around}{sign}"),
+        format!(r"([{ASCII}]*{name}){space}*\([^()]*\){space}*{sign}"),
         // `Token("x")`, `Token { raw: "x" }`, `tokens["x"]`; not `token(s)`
-        format!(r"(\w*{name})(?:{space}*\{{|\((?:[^)s]|s[^)])|\[(?:[^\]\d]|\d+[^\]\d]))"),
+        format!(r"([{ASCII}]*{name})(?:{space}*\{{|\((?:[^)s]|s[^)])|\[(?:[^\]\d]|\d+[^\]\d]))"),
         // `("password", "x")`, `["password" "x"]`
-        format!(r"(\w*{name}|{start}{db_url}){quote}(?:{space}|,)+(?:{quote}|[(\[{{])"),
+        format!(r"([{ASCII}]*{name}|{start}{db_url}){quote}(?:{space}|,)+(?:{quote}|[(\[{{])"),
         // `name: DB_PASSWORD`, then `value: x`
         format!(
-            r"(\w*{name}|{start}{db_url}){quoted}(?:{space}|[,;])+{quoted}value{quoted}{space}*{sign}"
+            r"([{ASCII}]*{name}|{start}{db_url}){quoted}(?:{space}|[,;])+{quoted}value{quoted}{space}*{sign}"
         ),
         // `<password>x`, `<password type="y">x`
-        format!(r"((?:<|{CODE}3c|&lt;)[\w:.-]*{name})(?:{space}|>|{CODE}3e|&gt;)"),
+        format!(r"((?:<|{CODE}3c|&lt;)[{WORD}:.-]*{name})(?:{space}|>|{CODE}3e|&gt;)"),
         // `--password x`, also in a list of arguments
-        format!(r"((?:--|(?:\B|\\[nrt])-)[\w.-]*{name}){quoted}(?:{space}|,)+"),
+        format!(r"((?:--|(?:\B|\\[nrt])-)[{WORD}.-]*{name}){quoted}(?:{space}|,)+"),
         // `PASSWORD 'x'`, `PASSWORD'x'`, `PASSWORD('x')`, `PASSWORD /* … */ 'x'`
-        format!(r"(\w*{name}){space}+\(?{space}*{literal}"),
-        format!(r"(\w*password\w*)(?:{quote}|\({space}*{literal}|{COMMENT})"),
+        format!(r"([{ASCII}]*{name}){space}+\(?{space}*{literal}"),
+        format!(r"([{ASCII}]*password[{WORD}]*)(?:{quote}|\({space}*{literal}|{COMMENT})"),
         // `token"x"`; not `the token's`
-        format!(r#"(\w*{name})\\*""#),
+        format!(r#"([{ASCII}]*{name})\\*""#),
         // `PASSWORD FOR 'u'@'h' = 'x'`
         format!(r"(password{space}+for)\b"),
         // `IDENTIFIED WITH p BY 'x'`; not `identified by its host`
-        format!(r"(identified)(?:{space}+`?\w+`?){{0,6}}{space}*{literal}"),
+        format!(r"(identified)(?:{space}+`?[{WORD}]+`?){{0,6}}{space}*{literal}"),
         // Redis' command; in lower case, where the word is common, only as an
         // argument, `"auth", "x"`, or a call, `auth("x")`
         format!(r"({start}(?-i:AUTH)){quoted}(?:{space}|[,:=])+"),
         format!(r"(auth)(?:{quote}(?:{space}|,)+|\({space}*){quote}"),
         format!(r"(bearer|basic){quoted}(?:{space}|[,:=])+"),
         format!(r"(authorization|cookie){space}+[^\s=]+="),
-        r"(-----BEGIN[\w %+]*PRIVATE[\d %+]*KEY[\w %+]*-----)".into(),
+        format!("(-----BEGIN[{WORD} %+]*PRIVATE[0-9 %+]*KEY[{WORD} %+]*-----)"),
         // Not `MY_STATE_DB_URL`, which is somebody else's
         format!(r"({start}{db_url}){around}{sign}"),
     ];
