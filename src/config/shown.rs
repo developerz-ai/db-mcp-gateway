@@ -85,7 +85,7 @@ mod tests {
             assert_eq!(shown(name), name);
             assert_eq!(Name(name).to_string(), format!("`{name}`"));
         }
-        for secret in [
+        for (index, secret) in [
             format!("dbmcp_svc_{hex}"),
             format!(" Bearer dbmcp_svc_{hex}"),
             "dbmcp_svc_cut-short".to_string(),
@@ -94,9 +94,17 @@ mod tests {
             hex[..HEX_RUN].to_string(),
             "postgres://app:hunter2@db/app".to_string(),
             "host=db password=hunter2".to_string(),
-        ] {
-            for text in [shown(&secret).to_string(), Name(&secret).to_string()] {
-                assert_eq!(text, HELD_BACK, "{secret}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (path, text) in [
+                ("shown", shown(&secret).to_string()),
+                ("Name", Name(&secret).to_string()),
+            ] {
+                // assert_eq! would print both the fixture and the rendered
+                // value into a CI log if masking regressed. Name the case only.
+                assert!(text == HELD_BACK, "case {index}, path {path}");
             }
         }
         assert_eq!(shown(&hex[..HEX_RUN - 1]), &hex[..HEX_RUN - 1]);
