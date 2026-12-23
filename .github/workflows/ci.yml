@@ -21,8 +21,8 @@ on:
 
 concurrency:
   # PRs: one group per ref, superseded runs cancelled. Pushes to main: one
-  # group per SHA — Argo Image Updater pins the short SHA (see the `build`
-  # job), and a shared group still cancels a *pending* run when a third merge
+  # group per SHA — release.yml re-tags the tagged commit's own `sha-<7>` (see
+  # `build`), and a shared group still cancels a *pending* run when a third merge
   # queues behind it (GitHub keeps one pending run per group), leaving that
   # commit with no image at its tag.
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -873,16 +873,16 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
 
   # Publish a multi-arch image on push to main when `changes` says `publish`,
-  # tagged with the short SHA (Argo Image Updater pins it, #17) + a moving `main`.
+  # tagged with the short SHA (release.yml re-tags it) + a moving `main`. It
+  # deploys nothing: the project's deployment follows the release tags.
   # Release tags (semver + :latest + GitHub release) live in release.yml.
   #
   # The gate sits on `merge`, not here: `build` starts with the quality jobs
   # instead of after them, taking `test` (~190 s) off the main-push critical
   # path. A red commit still never gets an image at a tag anything consumes:
-  # only its per-arch `linux-<arch>-<sha>` refs exist, Image Updater matches
-  # `^sha-[0-9a-f]{7}$` alone, and `sha-*`/`main` are written by `merge`,
-  # which needs `gate` green. release.yml reuses `sha-*` the same
-  # way, so it inherits the gate.
+  # only its per-arch `linux-<arch>-<sha>` refs exist, and `sha-*`/`main` are
+  # written by `merge`, which needs `gate` green. release.yml reuses `sha-*`,
+  # so it inherits the gate.
   #
   # Built on NATIVE per-arch runners in parallel (amd64 + arm64), each pushed at
   # a per-arch tag, then stitched into one manifest list by `merge`. Native arm64
@@ -892,7 +892,7 @@ jobs:
   # DUAL-PUSH: every per-arch image is also pushed to DOCR
   # (registry.digitalocean.com/developerz-ai/db-mcp-gateway) using the org-level
   # `DOCR_TOKEN` Actions secret. GHCR stays the public artifact; DOCR is the
-  # in-cluster source Image Updater tracks, so the per-arch images must live in
+  # in-cluster source the deployment pulls, so the per-arch images must live in
   # DOCR too — a cross-registry manifest list (per-arch in GHCR, manifest in
   # DOCR) would fail to pull on a reschedule. `merge` then creates the
   # multi-arch manifest list under the same short-SHA + main tags in BOTH
@@ -984,8 +984,8 @@ jobs:
   # publishing waits on; the `if:` is explicit because a filtered job
   # (`audit`, `msrv`) may skip, and a skipped need would skip `merge` with it.
   # DUAL-PUSH: the same multi-arch manifest list is created in BOTH registries
-  # so the short-SHA + main tags are pullable from whichever Image Updater (or
-  # any external client) is configured to read.
+  # so the short-SHA + main tags are pullable from whichever one release.yml or
+  # any other client reads.
   merge:
     needs: [build, gate, changes, fmt, clippy, test, offline-tests, yugabyte, deploy, audit, image-check, k8s, msrv, website, secret-scan, scripts, public-tree]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.gate.result == 'success' }}
@@ -1078,10 +1078,9 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           # Three tags per commit:
-          #   sha-a1b2c3d — what ArgoCD Image Updater tracks. Its allow-tags is
-          #     `regexp:^sha-[0-9a-f]{7}$`, so the `sha-` prefix is load-bearing:
-          #     without it the updater matches nothing and the cluster silently
-          #     never rolls forward.
+          #   sha-a1b2c3d — what release.yml probes for and re-tags, so the
+          #     `sha-` prefix is load-bearing: without it every release is
+          #     blocked on a missing image.
           #   a1b2c3d — bare form, kept for anything already pinning it.
           #   main — moving convenience tag.
           tags: |
@@ -1093,8 +1092,8 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: registry.digitalocean.com/developerz-ai/db-mcp-gateway
-          # Mirror the GHCR tag set exactly. DOCR is the registry Image Updater
-          # actually reads, so `sha-<7>` must exist here above all.
+          # Mirror the GHCR tag set exactly: release.yml needs `sha-<7>` in
+          # both registries, and the deployment pulls from this one.
           tags: |
             type=sha,format=short
             type=sha,prefix=,format=short
