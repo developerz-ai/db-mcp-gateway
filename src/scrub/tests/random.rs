@@ -1,13 +1,17 @@
 //! Values nobody thought of, behind each way to introduce one.
 
+use std::ops::Range;
+use std::sync::LazyLock;
+
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use proptest::prelude::*;
 use proptest::sample::select;
+use regex::Regex;
 
 use super::secret;
-use crate::scrub::names::NAMES;
-use crate::scrub::shared;
+use crate::scrub::names::{DB_URLS, NAMES};
+use crate::scrub::{patterns, shared};
 
 /// `¶` stands for a name, `§` for the value.
 const MARKERS: &[&str] = &[
@@ -63,6 +67,120 @@ fn value() -> impl Strategy<Value = String> {
             .prop_map(str::to_owned),
     ];
     prop::collection::vec(part, 2..10).prop_map(|parts| parts.concat())
+}
+
+/// The marker as the expression itself finds it, without a folded text.
+fn marker_as_written(expression: &Regex, text: &str) -> Option<Range<usize>> {
+    let mut at = 0;
+    while let Some(found) = expression.captures_at(text, at) {
+        let end = found.get(0)?.end();
+        if let Some(name) = found.iter().skip(1).flatten().next() {
+            return Some(name.end()..end);
+        }
+        at = end;
+    }
+    None
+}
+
+/// Text in which any character may have become one past ASCII that looks or
+/// counts like it.
+fn text_past_ascii() -> impl Strategy<Value = String> {
+    const PARTS: &[&str] = &[
+        "pass",
+        "Pass",
+        "Hash",
+        "auth",
+        "AUTH",
+        "bypass",
+        "identified",
+        "with",
+        "by",
+        "value",
+        "bearer ",
+        "for",
+        "_file",
+        "File",
+        "db_mcp_gateway::",
+        " (read tier): ",
+        "tokens[1]: ",
+        "env var ",
+        "-----BEGIN ",
+        "PRIVATE KEY",
+        "&#61;",
+        "&#58;",
+        "&#34;",
+        "&#39;",
+        "%3D",
+        "%22",
+        "%5B1%5D",
+        r"\u003d",
+        r"\x3a",
+        "\u{1b}[31m",
+        "=",
+        ": ",
+        "=>",
+        "\"",
+        "'",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "<",
+        ">",
+        "--",
+        "/*",
+        "_utf8'",
+        "0x1",
+        " ",
+        "\n",
+        r"\n",
+        ",",
+        ";",
+        "-",
+        "x",
+        "7",
+    ];
+    let part = prop_oneof![select(PARTS), select(NAMES), select(DB_URLS)];
+    let past_ascii = |(character, turn, other): (char, u8, char)| match character {
+        _ if turn > 0 => character,
+        's' | 'S' => 'ſ',
+        'k' | 'K' => '\u{212a}',
+        '0'..='9' => '٠',
+        ' ' => '\u{a0}',
+        _ => other,
+    };
+    let other = select(
+        &[
+            'é', '名', '٣', '²', '«', '，', '\u{301}', '\u{200d}', '\u{3000}', '😀',
+        ][..],
+    );
+    prop::collection::vec(part, 1..8)
+        .prop_flat_map(move |parts| {
+            let characters: Vec<char> = parts.concat().chars().collect();
+            let each = prop::collection::vec((0..12_u8, other.clone()), characters.len());
+            (Just(characters), each)
+        })
+        .prop_map(move |(characters, each)| {
+            let turned = characters.into_iter().zip(each);
+            turned
+                .map(|(c, (turn, other))| past_ascii((c, turn, other)))
+                .collect()
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+    /// Without the table of letters the search finds what it finds with it, at
+    /// the same place.
+    #[test]
+    fn a_folded_text_has_the_marker_of_the_text(text in text_past_ascii()) {
+        static AS_WRITTEN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(&patterns::marker()).expect("patterns compile"));
+        let scrubber = shared().expect("patterns compile");
+        prop_assert_eq!(scrubber.first_marker(&text), marker_as_written(&AS_WRITTEN, &text));
+    }
 }
 
 proptest! {

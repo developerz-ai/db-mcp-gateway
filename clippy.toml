@@ -2,3 +2,6 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+# The state of the largest tool call. What is awaited inline is held by every
+# future around it; past this it belongs in a `Box::pin`.
+future-size-threshold = 32768

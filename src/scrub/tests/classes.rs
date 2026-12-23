@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::secret;
+use crate::scrub::folded::LETTER;
 use crate::scrub::names::{DB_URLS, NAMES};
-use crate::scrub::{REDACTED, shared};
+use crate::scrub::{REDACTED, patterns, shared};
 
 /// `name`, whose words an underscore parts, in the ways it is written.
 fn spellings(name: &str) -> Vec<String> {
@@ -187,5 +188,65 @@ fn a_text_written_to_be_slow_is_masked_soon() {
         let started = Instant::now();
         scrubber.scrub_str(&text);
         assert!(started.elapsed() < SOON, "{part}: {:?}", started.elapsed());
+    }
+}
+
+/// `regex` leaves its fast engines aside, without a word, when they are not
+/// compiled in or the expression has become too large for them. This takes 1 ms
+/// with them and 700 without; the best of five, as the machine may be busy.
+#[test]
+fn a_long_text_goes_through_the_fast_engines() {
+    let scrubber = shared().expect("patterns compile");
+    let text = "password ".repeat(7 * 1024);
+    let once = || {
+        let started = Instant::now();
+        scrubber.scrub_str(&text);
+        started.elapsed()
+    };
+    let best = (0..5).map(|_| once()).min().expect("five");
+    assert!(best < Duration::from_millis(100), "{best:?}");
+}
+
+/// What stands for a letter past ASCII must not be part of what is looked for.
+#[test]
+fn the_letter_of_a_folded_text_is_in_no_pattern() {
+    let marker = patterns::marker().to_lowercase();
+    assert!(!marker.contains(LETTER), "{marker}");
+}
+
+/// Letters of any script are part of a name, and a space of any kind ends it.
+#[test]
+fn names_and_spaces_past_ascii() {
+    let scrubber = shared().expect("patterns compile");
+    let s = secret();
+    for text in [
+        format!("password_año={s}"),
+        format!("contraseña_password: {s}"),
+        format!("token名 = '{s}'"),
+        format!("run --password\u{a0}{s} -h db"),
+        format!("run --token\u{3000}{s} -h db"),
+        format!("PASSWORD\u{2003}'{s}'"),
+        format!("password[٣]={s}"),
+        format!("pass٣={s}"),
+        format!("PASSWORD--«{s}»=x"),
+        format!("to\u{212a}en={s}"),
+        format!("passHas\u{212a}={s}"),
+        format!("passHaſh={s}"),
+        format!("password_file\"&#٦1;{s}"),
+    ] {
+        let masked = scrubber.scrub_str(&text);
+        assert!(!masked.contains(&s), "{text} -> {masked}");
+    }
+    for text in [
+        "le mot de passe a expiré : réessayez",
+        "Пароль: token просрочен",
+        "“bypass”: 是",
+        "é token_file: /run/token",
+        "token_保存_file: /run/token",
+        "db_mcp_gateway::token名::worker failed",
+        // Not `passHash`: that name is told by its case, and this `s` has none.
+        "pasſHash=1",
+    ] {
+        assert_eq!(scrubber.scrub_str(text), text);
     }
 }

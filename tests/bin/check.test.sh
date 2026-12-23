@@ -101,7 +101,8 @@ case "$name $*" in
     fi
     [[ $1 != nextest ]] || printf '%s\n' "${NEXTEST_TEST_THREADS-unset}" >> "$CALLS.threads" ;;
   'cargo tree '*)
-    printf 'regex-syntax feature "unicode-case"\nregex-syntax feature "unicode-perl"\n' ;;
+    printf '%s feature "%s"\n' regex-syntax unicode-case regex-syntax unicode-perl \
+      regex-automata hybrid regex-automata nfa-backtrack ;;
   'npm run build')
     # A build that reports success without leaving a build directory must
     # still be refused by the gate's artifact guard.

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use tracing::Subscriber;
-use tracing_appender::non_blocking::{ErrorCounter, WorkerGuard};
+use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{Directive, filter_fn};
 use tracing_subscriber::fmt::MakeWriter;
@@ -27,6 +27,10 @@ const DEFAULT_FILTER: &str = "info,sqlx::query=warn,sqlx_core::pool::inner=off";
 /// silence them.
 const ALWAYS_ON: [&str; 2] = ["audit_stream=info", "boot=error"];
 const DROPPED_LINES_SAMPLE: Duration = Duration::from_secs(15);
+/// Lines that wait for a slow stdout. The queue takes 32 bytes for each from
+/// the start, and the lines on top once they wait: at 1 KiB a line this many
+/// are 32 MiB. The library's own 128,000 would be 4 and 125.
+const QUEUED_LINES: usize = 32 * 1024;
 
 /// Install the global JSON-per-line stdout subscriber for Loki (see
 /// docs/deployment/logging.md for the field contract). `flatten_event` hoists
@@ -42,7 +46,9 @@ const DROPPED_LINES_SAMPLE: Duration = Duration::from_secs(15);
 /// counted — export that count with [`spawn_dropped_lines_exporter`]. The
 /// returned guard MUST outlive `run` so the queue drains on shutdown.
 pub(crate) fn init_logging() -> anyhow::Result<(WorkerGuard, ErrorCounter)> {
-    let (writer, guard) = tracing_appender::non_blocking(std::io::stdout());
+    let (writer, guard) = NonBlockingBuilder::default()
+        .buffered_lines_limit(QUEUED_LINES)
+        .finish(std::io::stdout());
     let dropped = writer.error_counter();
     let filter = env_filter(std::env::var("RUST_LOG").ok().as_deref())?;
     json_subscriber(filter, writer).try_init()?;

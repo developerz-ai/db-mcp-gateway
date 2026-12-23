@@ -3,6 +3,7 @@
 //! the binary). Built once per process by [`shared`]; the boot calls it first
 //! and refuses to start when it cannot be built.
 
+mod folded;
 mod names;
 mod patterns;
 #[cfg(test)]
@@ -13,6 +14,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
+
+use folded::Folded;
 
 /// Sentinel substituted for every detected secret.
 pub const REDACTED: &str = "***REDACTED***";
@@ -36,7 +39,9 @@ pub struct ScrubberError {
 /// branch on at send time.
 #[derive(Debug)]
 pub struct Scrubber {
+    /// For a [`Folded`] text, whose characters `kind` tells apart.
     marker: Regex,
+    kind: Regex,
     /// Each with the secret between its first group and its group `end`.
     logins: [Regex; 4],
     token: Regex,
@@ -49,7 +54,8 @@ impl Scrubber {
     /// dependency defect, surfaced at boot, which calls [`shared`] first.
     pub fn new() -> Result<Self, ScrubberError> {
         Ok(Self {
-            marker: compile("marker", &patterns::marker())?,
+            marker: compile("marker", &folded::expression(&patterns::marker()))?,
+            kind: compile("KIND", folded::KIND)?,
             logins: [
                 compile("URL", patterns::URL)?,
                 compile("CUT_URL", patterns::CUT_URL)?,
@@ -126,11 +132,12 @@ impl Scrubber {
 
     /// The first marker in `text`, from behind the name in it.
     fn first_marker(&self, text: &str) -> Option<Range<usize>> {
+        let text = Folded::new(&self.kind, text);
         let mut at = 0;
-        while let Some(found) = self.marker.captures_at(text, at) {
+        while let Some(found) = self.marker.captures_at(text.text(), at) {
             let end = found.get(0)?.end();
             if let Some(name) = found.iter().skip(1).flatten().next() {
-                return Some(name.end()..end);
+                return Some(text.place(name.end())..text.place(end));
             }
             at = end;
         }
