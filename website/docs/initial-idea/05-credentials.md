@@ -99,18 +99,7 @@ A rotated password needs no restart. When the target rejects the credentials (SQ
 
 The gateway's Redis adapter uses opaque scan cursors for pagination, as documented in [03-mcp-tools](03-mcp-tools.md) §Opaque Redis scan cursors. The cursor format `<from>-<hash>-<next>` is implementation-specific and must be passed back exactly as received from the server. A cursor never points past a row the page left out, so following `next_cursor` through all pages and finally reaching `"0"` retrieves all keys that existed at the start of pagination.
 
-Client-visible adapter error codes for Redis are also documented in [03-mcp-tools](03-mcp-tools.md) §Client-visible adapter error codes:
-
-| Server reply type | Gateway error code | Meaning |
-|---|---|---|
-| `NOPERM` (ACL user lacks the command or key) | `permission_denied` | The ACL user does not have permission for this command or key pattern
-| Any other error reply (`WRONGTYPE`, `ERR …`) | `syntax_error` | Server error carrying the server's code and message, with the ACL username replaced by `<role>`
-| Connection or I/O failure | `unavailable` | The adapter is unreachable or the connection was lost
-| Reply the gateway cannot parse | `internal` | A bug in the gateway; has a request ID that matches a server-side log line
-| Server's state reply (`MOVED`, `ASK`, `TRYAGAIN`, `CLUSTERDOWN`, `MASTERDOWN`, `LOADING`, `BUSY`) | `unavailable` | The dataset is still loading or the server cannot serve; `MOVED`/`ASK` carry another node's address; retry later
-| Connect-time rejection (`WRONGPASS`, `NOAUTH`) | `unavailable` | Marks the adapter stale; the next call reconnects with a freshly resolved password ([05-credentials](05-credentials.md)); connect-time server messages are never passed through
-
-Timeouts are client-side only. Redis has no per-command server timeout, so `statement_timeout_ms` (clamped to the 30 s ceiling) is enforced by the gateway's Tokio deadline alone, at exactly the effective timeout. A connection goes back to the pool only after a complete reply or a server error reply; one whose command was cut off by the deadline or a client disconnect, or that hit an I/O error, is **closed**, never reused. The server finishes the command on its own — Redis cannot cancel one in flight — which the allowlist keeps short: no blocking commands, no scripts, no `KEYS`, clamped `SCAN` counts.
+Client-visible adapter error codes and the client-side timeout rules for Redis are the canonical contract in [03-mcp-tools](03-mcp-tools.md) §Client-visible adapter error codes; in particular a connect-time rejection (`WRONGPASS`, `NOAUTH`) fails `unavailable`, marks the adapter stale, and the next call reconnects with a freshly resolved password, with connect-time server messages never passed through.
 
 Credentials are re-read from their source on `SIGHUP` (config reload). Live connections aren't killed — new connections will use the new credential, old ones drain naturally. A reload that changes where or how a database is reached (host, port, TLS, `connect_name`, a role, a password reference, pool sizes) replaces its pools. For forced rotation, restart the gateway; with two replicas, this is zero-downtime.
 
