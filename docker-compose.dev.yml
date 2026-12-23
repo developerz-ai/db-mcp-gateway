@@ -125,7 +125,7 @@ services:
   target-dragonfly:
     # From GHCR: Dependabot cannot read the vendor's own registry, and one image
     # it cannot read fails its update of the whole file.
-    image: ghcr.io/dragonflydb/dragonfly:v1.39.0@sha256:0fa01a2b929e704c7a9300d23e7f52002ebd39e90996fb8bb63826aed92fa06f
+    image: ghcr.io/dragonflydb/dragonfly:v1.40.2@sha256:18afa43e911f1dff18c7d1eb452361876d9702bb1cdff5c5d75c69617a4065c9
     command: ["dragonfly", "--requirepass=${TARGET_DRAGONFLY_PASSWORD:-dragonfly-dev-only}", "--maxmemory=512mb", "--proactor_threads=2", "--dbfilename="]
     ulimits:
       memlock: -1
