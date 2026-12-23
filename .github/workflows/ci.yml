@@ -67,9 +67,6 @@ jobs:
   #   deploy   the manifests under `deploy/`, the metric catalogue their rules
   #            and dashboard name, or the job's own script changed; every
   #            `main` push runs it.
-  #   publish  `main` pushes: anything that can reach the image changed since
-  #            the last green `main` run, so `build` and `merge` publish and the
-  #            cluster rolls. Decided in its own step below.
   #
   # `week` is not a filter: it is the ISO week the Rust cache keys carry (cache
   # note above `clippy`), looked up once for every job that restores one. Empty
@@ -875,12 +872,11 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
 
-  # Publish a multi-arch image on push to main when something in it changed
-  # (`changes`' `publish`; by hand: dispatch with `publish`), tagged with the short commit
-  # SHA (what Argo Image Updater pins to, #17) + a moving `main` tag.
+  # Publish a multi-arch image on push to main when `changes` says `publish`,
+  # tagged with the short SHA (Argo Image Updater pins it, #17) + a moving `main`.
   # Release tags (semver + :latest + GitHub release) live in release.yml.
   #
-  # The gate sits on `merge`, not here: `build` waits for `changes` alone and starts with the quality jobs
+  # The gate sits on `merge`, not here: `build` starts with the quality jobs
   # instead of after them, taking `test` (~190 s) off the main-push critical
   # path. A red commit still never gets an image at a tag anything consumes:
   # only its per-arch `linux-<arch>-<sha>` refs exist, Image Updater matches
