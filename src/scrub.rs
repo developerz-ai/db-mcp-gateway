@@ -132,18 +132,11 @@ impl Scrubber {
 
     /// The first marker in `text`, from behind the name in it.
     fn first_marker(&self, text: &str) -> Option<Range<usize>> {
-        self.marker_up_to(text, 0)
-    }
-
-    /// The first marker in `text` that does not end before `least`.
-    fn marker_up_to(&self, text: &str, least: usize) -> Option<Range<usize>> {
         let text = Folded::new(&self.kind, text);
         let mut at = 0;
         while let Some(found) = self.marker.captures_at(text.text(), at) {
             let end = found.get(0)?.end();
-            if let Some(name) = found.iter().skip(1).flatten().next()
-                && text.place(end) >= least
-            {
+            if let Some(name) = found.iter().skip(1).flatten().next() {
                 return Some(text.place(name.end())..text.place(end));
             }
             at = end;
@@ -165,8 +158,8 @@ impl Scrubber {
             return false;
         };
         let itself = item.to_string().len();
-        self.marker_up_to(&json!([item, "X1"]).to_string(), itself)
-            .is_some()
+        self.first_marker(&json!([item, "X1"]).to_string())
+            .is_some_and(|marker| marker.end >= itself)
     }
 }
 

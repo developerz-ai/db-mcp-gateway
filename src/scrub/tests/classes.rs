@@ -230,6 +230,8 @@ fn names_and_spaces_past_ascii() {
         format!("pass٣={s}"),
         format!("PASSWORD--«{s}»=x"),
         format!("to\u{212a}en={s}"),
+        format!("passHas\u{212a}={s}"),
+        format!("passHaſh={s}"),
         format!("password_file\"&#٦1;{s}"),
     ] {
         let masked = scrubber.scrub_str(&text);
