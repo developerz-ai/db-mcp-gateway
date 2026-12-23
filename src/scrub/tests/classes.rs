@@ -230,6 +230,7 @@ fn names_and_spaces_past_ascii() {
         format!("pass٣={s}"),
         format!("PASSWORD--«{s}»=x"),
         format!("to\u{212a}en={s}"),
+        format!("password_file\"&#٦1;{s}"),
     ] {
         let masked = scrubber.scrub_str(&text);
         assert!(!masked.contains(&s), "{text} -> {masked}");
@@ -241,6 +242,8 @@ fn names_and_spaces_past_ascii() {
         "é token_file: /run/token",
         "token_保存_file: /run/token",
         "db_mcp_gateway::token名::worker failed",
+        // Not `passHash`: that name is told by its case, and this `s` has none.
+        "pasſHash=1",
     ] {
         assert_eq!(scrubber.scrub_str(text), text);
     }

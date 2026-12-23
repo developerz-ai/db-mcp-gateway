@@ -162,6 +162,7 @@ fn a_credential_in_another_item_is_masked() {
     for mut tree in [
         json!({ "argv": ["psql", "--password", &s, "-h", "db"] }),
         json!({ "argv": ["run", "--secret-key", { "raw": &s }] }),
+        json!(["PGPASSWORD=x psql --password", &s]),
         json!(["AUTH", "app", &s]),
         json!(["auth", "app", &s]),
         json!(["HELLO", "3", "AUTH", "app", &s]),

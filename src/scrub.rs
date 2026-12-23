@@ -12,7 +12,7 @@ mod tests;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use regex::{Regex, bytes};
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use folded::Folded;
@@ -40,7 +40,7 @@ pub struct ScrubberError {
 #[derive(Debug)]
 pub struct Scrubber {
     /// For a [`Folded`] text, whose characters `kind` tells apart.
-    marker: bytes::Regex,
+    marker: Regex,
     kind: Regex,
     /// Each with the secret between its first group and its group `end`.
     logins: [Regex; 4],
@@ -54,13 +54,7 @@ impl Scrubber {
     /// dependency defect, surfaced at boot, which calls [`shared`] first.
     pub fn new() -> Result<Self, ScrubberError> {
         Ok(Self {
-            marker: bytes::RegexBuilder::new(&patterns::marker())
-                .unicode(false)
-                .build()
-                .map_err(|source| ScrubberError {
-                    name: "marker",
-                    source,
-                })?,
+            marker: compile("marker", &folded::expression(&patterns::marker()))?,
             kind: compile("KIND", folded::KIND)?,
             logins: [
                 compile("URL", patterns::URL)?,
@@ -138,11 +132,18 @@ impl Scrubber {
 
     /// The first marker in `text`, from behind the name in it.
     fn first_marker(&self, text: &str) -> Option<Range<usize>> {
+        self.marker_up_to(text, 0)
+    }
+
+    /// The first marker in `text` that does not end before `least`.
+    fn marker_up_to(&self, text: &str, least: usize) -> Option<Range<usize>> {
         let text = Folded::new(&self.kind, text);
         let mut at = 0;
-        while let Some(found) = self.marker.captures_at(text.bytes(), at) {
+        while let Some(found) = self.marker.captures_at(text.text(), at) {
             let end = found.get(0)?.end();
-            if let Some(name) = found.iter().skip(1).flatten().next() {
+            if let Some(name) = found.iter().skip(1).flatten().next()
+                && text.place(end) >= least
+            {
                 return Some(text.place(name.end())..text.place(end));
             }
             at = end;
@@ -164,8 +165,8 @@ impl Scrubber {
             return false;
         };
         let itself = item.to_string().len();
-        self.first_marker(&json!([item, "X1"]).to_string())
-            .is_some_and(|marker| marker.end >= itself)
+        self.marker_up_to(&json!([item, "X1"]).to_string(), itself)
+            .is_some()
     }
 }
 
