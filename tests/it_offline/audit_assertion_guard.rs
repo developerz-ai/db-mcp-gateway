@@ -1,4 +1,4 @@
-//! Regression guard for CLAUDE.md §Testing: every integration test that
+//! Regression guard for CLAUDE.md §Conventions: every integration test that
 //! sends a `tools/call` asserts an audit row through `common::audit` —
 //! `assert_audit_outcome`, or `latest_audit` when the test inspects more of
 //! the row (both fail the test when the row is missing).
@@ -366,7 +366,7 @@ fn every_tools_call_test_asserts_an_audit_row() {
     assert!(
         offenders.is_empty(),
         "these tests send `tools/call` but never assert an audit row via \
-         {ASSERTIONS:?} (CLAUDE.md §Testing): {offenders:?}"
+         {ASSERTIONS:?} (CLAUDE.md §Conventions): {offenders:?}"
     );
 }
 

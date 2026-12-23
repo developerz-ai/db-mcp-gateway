@@ -54,8 +54,7 @@ updates:
           - minor
           - patch
 
-  # Rust deps. CLAUDE.md pins to "latest stable at implementation time", so
-  # these are reviewed bumps, not auto-merges. Security advisories are already
+  # Rust deps: reviewed bumps, not auto-merges. Security advisories are already
   # caught by the `audit` CI job (cargo-audit); this covers the rest.
   - package-ecosystem: cargo
     directory: /
@@ -147,7 +146,7 @@ updates:
       # against: a reviewed PR by hand, not a monthly bump.
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-      # The YugabyteDB version a production deployment runs (CLAUDE.md §CI).
+      # The YugabyteDB version a production deployment runs (.github/CLAUDE.md).
       - dependency-name: "yugabytedb/yugabyte"
     commit-message:
       prefix: "chore(dev-stack)"
