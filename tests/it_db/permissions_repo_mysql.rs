@@ -5,8 +5,11 @@
 //! contract is what's tested — the same assertions pass on either
 //! backend, validating that callers don't need to know which is in use.
 
-use crate::common::env::mysql_pool;
+use std::num::NonZeroU32;
+
+use crate::common::env::{mysql_dsn, mysql_pool};
 use db_mcp_gateway::authz::{LoadError, load_db_grants_for};
+use db_mcp_gateway::state::connect_permissions_mysql;
 use db_mcp_gateway::state::permissions::mysql::MysqlPermissionsRepo;
 use db_mcp_gateway::state::permissions::{
     DbType, GrantAction, GrantTarget, Page, PermissionsRepo, PermissionsSeed,
@@ -108,6 +111,7 @@ async fn cleanup_server(pool: &MySqlPool, server: &str) {
 #[serial_test::parallel(world)]
 async fn upsert_then_get_by_sub_roundtrips() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let sub = unique_sub("mysql-upsert");
     let user = r
         .upsert_user(&sub, "a@example.com", &["engineers".to_string()])
@@ -118,7 +122,8 @@ async fn upsert_then_get_by_sub_roundtrips() {
     assert_eq!(user.groups, vec!["engineers".to_string()]);
 
     let fetched = r.get_user_by_sub(&sub).await.expect("get ok");
-    assert_eq!(fetched.as_ref().map(|u| u.user_sub.clone()), Some(sub));
+    assert_eq!(fetched.map(|u| u.user_sub), Some(sub.clone()));
+    cleanup_user(&pool, &sub).await;
 }
 
 /// Upsert on a live row updates in place (same id). Soft-deleted row +
@@ -127,6 +132,7 @@ async fn upsert_then_get_by_sub_roundtrips() {
 #[serial_test::parallel(world)]
 async fn upsert_on_live_updates_in_place() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let sub = unique_sub("mysql-update");
     let first = r
         .upsert_user(&sub, "a@example.com", &["g1".to_string()])
@@ -143,6 +149,7 @@ async fn upsert_on_live_updates_in_place() {
     assert_eq!(first.id, second.id, "live upsert keeps the same id");
     assert_eq!(second.user_email, "a-changed@example.com");
     assert_eq!(second.groups.len(), 2);
+    cleanup_user(&pool, &sub).await;
 }
 
 /// Soft delete + re-upsert mints a new id (partial-uniqueness emulation).
@@ -150,6 +157,7 @@ async fn upsert_on_live_updates_in_place() {
 #[serial_test::parallel(world)]
 async fn soft_delete_then_reupsert_mints_new_id() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let sub = unique_sub("mysql-reup");
     let first = r
         .upsert_user(&sub, "a@example.com", &[])
@@ -163,6 +171,7 @@ async fn soft_delete_then_reupsert_mints_new_id() {
         .await
         .expect("second upsert");
     assert_ne!(first.id, second.id, "post-delete upsert mints fresh id");
+    cleanup_user(&pool, &sub).await;
 }
 
 /// Create database + create grant for that database + list grants for
@@ -171,6 +180,7 @@ async fn soft_delete_then_reupsert_mints_new_id() {
 #[serial_test::parallel(world)]
 async fn create_grant_then_list_for_user() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let sub = unique_sub("mysql-grant");
     let user = r
         .upsert_user(&sub, "a@example.com", &[])
@@ -203,6 +213,8 @@ async fn create_grant_then_list_for_user() {
         GrantTarget::Specific { database_id } => assert_eq!(*database_id, db.id),
         other => panic!("expected Specific, got {other:?}"),
     }
+    cleanup_user(&pool, &sub).await;
+    cleanup_server(&pool, &db_label).await;
 }
 
 /// Wildcard target round-trip — the XOR check on the storage side AND
@@ -211,6 +223,7 @@ async fn create_grant_then_list_for_user() {
 #[serial_test::parallel(world)]
 async fn create_wildcard_grant_roundtrips() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let sub = unique_sub("mysql-wild");
     let user = r
         .upsert_user(&sub, "a@example.com", &[])
@@ -238,6 +251,7 @@ async fn create_wildcard_grant_roundtrips() {
         GrantTarget::Wildcard { server } => assert_eq!(server, "prod"),
         other => panic!("expected Wildcard, got {other:?}"),
     }
+    cleanup_user(&pool, &sub).await;
 }
 
 /// Revoke a grant; `list_grants_for_user` no longer returns it.
@@ -245,6 +259,7 @@ async fn create_wildcard_grant_roundtrips() {
 #[serial_test::parallel(world)]
 async fn revoke_grant_hides_it_from_user_listing() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let sub = unique_sub("mysql-revoke");
     let user = r
         .upsert_user(&sub, "a@example.com", &[])
@@ -270,6 +285,7 @@ async fn revoke_grant_hides_it_from_user_listing() {
         !live.iter().any(|g| g.id == grant.id),
         "revoked grant must not appear in live listing"
     );
+    cleanup_user(&pool, &sub).await;
 }
 
 /// A revoked grant is invisible to `get_grant` too, not just the listings —
@@ -278,6 +294,7 @@ async fn revoke_grant_hides_it_from_user_listing() {
 #[serial_test::parallel(world)]
 async fn revoke_grant_hides_it_from_get() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let sub = unique_sub("mysql-getrevoke");
     let user = r
         .upsert_user(&sub, "a@example.com", &[])
@@ -301,6 +318,7 @@ async fn revoke_grant_hides_it_from_get() {
         r.get_grant(grant.id).await.expect("get ok").is_none(),
         "revoked grant must not be returned by get_grant"
     );
+    cleanup_user(&pool, &sub).await;
 }
 
 /// `list_grants(_, Some(db))` returns only `Specific` grants on that database:
@@ -310,6 +328,7 @@ async fn revoke_grant_hides_it_from_get() {
 #[serial_test::parallel(world)]
 async fn list_grants_database_filter_excludes_wildcards_and_revoked() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let sub = unique_sub("mysql-listfilter");
     let user = r
         .upsert_user(&sub, "a@example.com", &[])
@@ -365,6 +384,8 @@ async fn list_grants_database_filter_excludes_wildcards_and_revoked() {
         after.is_empty(),
         "revoked grant must not appear in list_grants"
     );
+    cleanup_user(&pool, &sub).await;
+    cleanup_server(&pool, &db_label).await;
 }
 
 /// Parity with pg's `get_user_by_sub_skips_soft_deleted`. Soft delete must
@@ -374,6 +395,7 @@ async fn list_grants_database_filter_excludes_wildcards_and_revoked() {
 #[serial_test::parallel(world)]
 async fn get_user_by_sub_skips_soft_deleted() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let sub = unique_sub("mysql-getsoft");
     let user = r
         .upsert_user(&sub, "x@example.com", &[])
@@ -401,6 +423,7 @@ async fn get_user_by_sub_skips_soft_deleted() {
         !r.soft_delete_user(user.id).await.expect("redelete"),
         "second delete should affect 0 rows"
     );
+    cleanup_user(&pool, &sub).await;
 }
 
 /// Parity with pg's `database_crud_and_list_filters_soft_deleted`. Also the
@@ -410,6 +433,7 @@ async fn get_user_by_sub_skips_soft_deleted() {
 #[serial_test::parallel(world)]
 async fn database_crud_and_list_filters_soft_deleted() {
     let r = repo().await;
+    let pool = mysql_pool().await;
     let server = format!("mysql-dbcrud-{}", Uuid::new_v4().simple());
 
     let pg_db = r
@@ -450,60 +474,44 @@ async fn database_crud_and_list_filters_soft_deleted() {
         !r.soft_delete_database(pg_db.id).await.expect("redel"),
         "second delete should affect 0 rows"
     );
+    cleanup_server(&pool, &server).await;
+}
+
+/// A pool of one connection on which `permissions_users` is an empty table of
+/// its own: a temporary table hides the shared one of the same name.
+async fn pool_with_own_users() -> MySqlPool {
+    let pool = connect_permissions_mysql(&mysql_dsn(), NonZeroU32::MIN)
+        .await
+        .expect("mysql permissions store up (run `bin/dev up`)");
+    for sql in [
+        "CREATE TEMPORARY TABLE own_users LIKE permissions_users",
+        "ALTER TABLE own_users RENAME permissions_users",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect(sql);
+    }
+    pool
 }
 
 /// Parity with pg's `list_users_honours_limit_and_offset`. `Page::new(limit,
-/// offset)` must actually bound and shift the window on the mysql backend too;
-/// asserted against a wide-page baseline so sibling tests in the shared DB
-/// can't make it flaky.
+/// offset)` must actually bound and shift the window on the mysql backend too.
+/// Rows of other tests, coming and going before ours, would move it as well.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn mysql_list_users_honours_limit_and_offset() {
-    let p = mysql_pool().await;
-    let r = MysqlPermissionsRepo::new(p.clone());
-    // Retain the seeded subs for cleanup after assertions.
-    let mut seeded_subs = Vec::with_capacity(3);
-    for _ in 0..3 {
+    let r = MysqlPermissionsRepo::new(pool_with_own_users().await);
+    let mut seeded = Vec::new();
+    for _ in 0..4 {
         let sub = unique_sub("mysql-page");
-        r.upsert_user(&sub, "page@example.com", &[])
-            .await
-            .expect("seed user");
-        seeded_subs.push(sub);
+        let user = r.upsert_user(&sub, "page@example.com", &[]).await;
+        seeded.push(user.expect("seed user").id);
     }
-
-    let wide = Page::new(Some(Page::MAX_LIMIT), None);
-    let baseline = r.list_users(wide).await.expect("baseline");
-    assert!(baseline.len() >= 3, "seeded at least three users");
-
-    let first_two = r
-        .list_users(Page::new(Some(2), None))
-        .await
-        .expect("limited");
-    assert_eq!(first_two.len(), 2, "limit must bound the row count");
-    assert_eq!(
-        first_two.iter().map(|u| u.id).collect::<Vec<_>>(),
-        baseline.iter().take(2).map(|u| u.id).collect::<Vec<_>>(),
-        "first page must be the head of the full ordering"
-    );
-
-    let shifted = r
-        .list_users(Page::new(Some(2), Some(1)))
-        .await
-        .expect("offset");
-    assert_eq!(
-        shifted.iter().map(|u| u.id).collect::<Vec<_>>(),
-        baseline
-            .iter()
-            .skip(1)
-            .take(2)
-            .map(|u| u.id)
-            .collect::<Vec<_>>(),
-        "offset must shift the window by exactly that many rows"
-    );
-
-    for sub in &seeded_subs {
-        cleanup_user(&p, sub).await;
-    }
+    let list = async |page| -> Vec<Uuid> {
+        let users = r.list_users(page).await.expect("list");
+        users.iter().map(|user| user.id).collect()
+    };
+    assert_eq!(list(wide_page()).await, seeded, "oldest first");
+    assert_eq!(list(Page::new(Some(2), None)).await, seeded[..2]);
+    assert_eq!(list(Page::new(Some(2), Some(1))).await, seeded[1..3]);
 }
 
 /// Parity with pg's `paging_covers_every_row_without_duplicates`. Walking the
@@ -812,6 +820,8 @@ async fn raw_insert_with_both_specific_and_wildcard_is_rejected_by_check() {
         msg.contains("permissions_grants_target_xor_wildcard_check"),
         "expected XOR check violation, got: {msg}"
     );
+    cleanup_user(&p, &sub).await;
+    cleanup_server(&p, &server).await;
 }
 
 /// Migration 0004: subjects differing only in case are two identities. Under

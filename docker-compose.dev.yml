@@ -100,12 +100,9 @@ services:
     volumes:
       - target-mongo-data:/data/db
     healthcheck:
-      test:
-        - CMD
-        - mongosh
-        - --quiet
-        - --eval
-        - "db.adminCommand('ping').ok"
+      # At the container's own address: while the entrypoint makes the root
+      # user, a first server answers on 127.0.0.1 only, and then goes away.
+      test: ["CMD-SHELL", "mongosh --quiet --host \"$$HOSTNAME\" --eval \"db.adminCommand('ping').ok\""]
       <<: *check-times
 
   # Redis target (kind: redis). `requirepass` sets the `default` superuser,
