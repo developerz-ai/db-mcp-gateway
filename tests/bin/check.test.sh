@@ -330,9 +330,6 @@ threads=$(<"$work/calls.threads")
 rm "$work/calls.ready" "$work/calls.threads"
 (cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" NEXTEST_TEST_THREADS=3 bash bin/test --test smoke)
 [[ $(<"$work/calls.threads") == 3 ]] || { echo 'FAIL: explicit NEXTEST_TEST_THREADS was overridden'; exit 1; }
-rm "$work/tools/cargo-nextest"
-# The restored ci.yml parity stages: a mutable action ref fails the SHA-pin
-# scan (real code), and the token scanner's hit (exit 1) and tooling failure
 # (exit 2) both fail the gate (#190).
 fixture
 printf 'jobs:\n  fmt:\n    steps:\n      - uses: actions/checkout@v5\n' \

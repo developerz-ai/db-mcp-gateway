@@ -78,7 +78,7 @@ run_tests() {
     # build jobs the same way).
     local budget
     budget=$(memory_budget_kib)
-    echo "Planned test threads: ${NEXTEST_TEST_THREADS:-16}"
+    echo "Planned test threads: ${NEXTEST_TEST_THREADS:-$configured}"
     if [[ -n $budget ]]; then
       echo "Memory budget: $(( budget / 1024 )) MiB"
     fi
