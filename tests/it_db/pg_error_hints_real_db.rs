@@ -106,18 +106,16 @@ impl Table {
     }
 }
 
+/// Column typo: near miss suggests the correct column name when best-effort
+/// lookup succeeds.
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_typo_gets_its_position_hint_and_near_misses() {
+async fn column_typo_suggests_correct_name() {
     let table = Table::create().await;
     let a = adapter().await;
 
     let sql = format!("SELECT emial FROM {}", table.name);
     let column = rejected_with_names(&a, &sql).await;
-    let sql = format!("SELECT id FROM {}", table.typo());
-    let relation = rejected_with_names(&a, &sql).await;
-    let syntax = rejected(&a, "SELECT 1 FORM t").await;
-    let name = table.name.clone();
     table.drop().await;
 
     assert_eq!(column.sqlstate(), "42703");
@@ -128,10 +126,33 @@ async fn a_typo_gets_its_position_hint_and_near_misses() {
     );
     assert!(column.near_misses().len() <= 5, "{column:?}");
     assert_eq!(column.hint(), None, "{column:?}");
+}
+
+/// Table typo: near miss suggests the correct table name when best-effort
+/// lookup succeeds.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn table_typo_suggests_correct_name() {
+    let table = Table::create().await;
+    let a = adapter().await;
+
+    let sql = format!("SELECT id FROM {}", table.typo());
+    let relation = rejected_with_names(&a, &sql).await;
+    let name = table.name.clone();
+    table.drop().await;
 
     assert_eq!(relation.sqlstate(), "42P01");
     assert_eq!(relation.position(), Some(16));
     assert_eq!(relation.near_misses().first(), Some(&name), "{relation:?}");
+}
+
+/// Syntax error: best-effort lookup returns no candidates, preserving original
+/// position and empty near misses.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn syntax_error_empty_near_misses() {
+    let a = adapter().await;
+    let syntax = rejected(&a, "SELECT 1 FORM t").await;
 
     assert_eq!(syntax.sqlstate(), "42601");
     assert_eq!(syntax.position(), Some(15));
@@ -226,7 +247,7 @@ async fn near_misses_are_only_names_the_read_role_can_see() {
 /// grants aside: the server's hint for an undefined column is never passed
 /// on, so a column the read role cannot see is never named, though it is as
 /// close as one that is.
-// Parallel: the grants touch only this test's own schema and table.
+/// Parallel: the grants touch only this test's own schema and table.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn an_undefined_column_hint_never_names_a_hidden_column() {
@@ -300,7 +321,8 @@ permissions:
       - { server: target, database: app, action: query_read }
 "#;
 
-/// Over HTTP the call is still one audited `undefined_object`.
+/// Over HTTP the column typo is audited as `undefined_object`, with the
+/// correct name offered when the best-effort lookup succeeds.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_typo_over_http_is_audited_as_undefined_object() {
@@ -361,4 +383,250 @@ async fn a_typo_over_http_is_audited_as_undefined_object() {
         "{:?}",
         row.error_message
     );
+}
+
+/// Over HTTP a syntax error is one audited `syntax_error` with its position,
+/// no near misses, and no lookup racing a budget: the error position names no
+/// object, so no catalog lookup runs. `SELECT a + FROM t` parses in the
+/// gateway's guard (unlike a misspelled keyword such as `FORM`) and fails in
+/// Postgres at `FROM`, position 12.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_syntax_error_over_http_is_audited_without_near_misses() {
+    let gateway = spawn_logged_in(
+        &config_yaml(YAML),
+        MockUser {
+            sub: format!("hints-{}", Uuid::new_v4().simple()),
+            email: "hints-e2e@example.com".to_string(),
+            groups: vec!["engineers".to_string()],
+        },
+    )
+    .await;
+    let sql = "SELECT a + FROM t";
+    let client = reqwest::Client::builder()
+        .timeout(PATIENCE)
+        .build()
+        .expect("client");
+    let response: Value = client
+        .post(format!("{}/mcp", gateway.url))
+        .bearer_auth(&gateway.bearer)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "run_query",
+                        "arguments": { "server": "target", "database": "app", "sql": sql } }
+        }))
+        .send()
+        .await
+        .expect("gateway answers")
+        .json()
+        .await
+        .expect("JSON-RPC body");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let text = response["result"]["content"][0]["text"].as_str();
+    let body: Value = serde_json::from_str(text.expect("tool error text")).expect("JSON body");
+    assert_eq!(body["position"], 12, "{body}");
+    assert!(body.get("near_misses").is_none(), "{body}");
+    let row = latest_audit(&gateway.state_db, &gateway.user_sub, "run_query", sql).await;
+    assert_eq!(row.outcome, "syntax_error");
+}
+
+/// Over HTTP an undefined column is audited as `undefined_object`: the error
+/// has a position, no near misses, and one completion row. The catalog lookup
+/// is best effort and can fail, so the name used here has no close match.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_typo_over_http_is_audited_as_undefined_object_empty_near_misses() {
+    let table = Table::create().await;
+    let gateway = spawn_logged_in(
+        &config_yaml(YAML),
+        MockUser {
+            sub: format!("hints-{}", Uuid::new_v4().simple()),
+            email: "hints-e2e@example.com".to_string(),
+            groups: vec!["engineers".to_string()],
+        },
+    )
+    .await;
+    let sql = format!("SELECT zzzqqq FROM {}", table.name);
+    let client = reqwest::Client::builder()
+        .timeout(PATIENCE)
+        .build()
+        .expect("client");
+    let response: Value = client
+        .post(format!("{}/mcp", gateway.url))
+        .bearer_auth(&gateway.bearer)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "run_query",
+                        "arguments": { "server": "target", "database": "app", "sql": sql } }
+        }))
+        .send()
+        .await
+        .expect("gateway answers")
+        .json()
+        .await
+        .expect("JSON-RPC body");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let text = response["result"]["content"][0]["text"].as_str();
+    let body: Value = serde_json::from_str(text.expect("tool error text")).expect("JSON body");
+    table.drop().await;
+    assert_eq!(body["position"], 8, "{body}");
+    assert!(body.get("near_misses").is_none(), "{body}");
+    let row = latest_audit(&gateway.state_db, &gateway.user_sub, "run_query", &sql).await;
+    assert_eq!(row.outcome, "undefined_object");
+}
+
+/// Over HTTP the column typo is audited as `undefined_object` with near miss
+/// suggesting the correct column when best-effort lookup succeeds.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_column_typo_over_http_has_a_near_miss() {
+    let table = Table::create().await;
+    let gateway = spawn_logged_in(
+        &config_yaml(YAML),
+        MockUser {
+            sub: format!("hints-{}", Uuid::new_v4().simple()),
+            email: "hints-e2e@example.com".to_string(),
+            groups: vec!["engineers".to_string()],
+        },
+    )
+    .await;
+    let sql = format!("SELECT emial FROM {}", table.name);
+    let client = reqwest::Client::builder()
+        .timeout(PATIENCE)
+        .build()
+        .expect("client");
+    let deadline = Instant::now() + PATIENCE;
+    let body = loop {
+        let response: Value = client
+            .post(format!("{}/mcp", gateway.url))
+            .bearer_auth(&gateway.bearer)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "run_query",
+                            "arguments": { "server": "target", "database": "app", "sql": sql } }
+            }))
+            .send()
+            .await
+            .expect("gateway answers")
+            .json()
+            .await
+            .expect("JSON-RPC body");
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str();
+        let body: Value = serde_json::from_str(text.expect("tool error text")).expect("JSON body");
+        // As in `rejected_with_names`.
+        if body.get("near_misses").is_some() || Instant::now() >= deadline {
+            break body;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    table.drop().await;
+    assert_eq!(body["position"], 8, "{body}");
+    assert!(
+        body["near_misses"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == "email")),
+        "{body}"
+    );
+    let row = latest_audit(&gateway.state_db, &gateway.user_sub, "run_query", &sql).await;
+    assert_eq!(row.outcome, "undefined_object");
+}
+
+/// Over HTTP a relation the read role cannot find leaves no near misses when
+/// the name has no close catalog match: position, audit and one call only.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_unknown_table_over_http_has_no_near_misses() {
+    let gateway = spawn_logged_in(
+        &config_yaml(YAML),
+        MockUser {
+            sub: format!("hints-{}", Uuid::new_v4().simple()),
+            email: "hints-e2e@example.com".to_string(),
+            groups: vec!["engineers".to_string()],
+        },
+    )
+    .await;
+    let sql = "SELECT * FROM zzzqqq_relation";
+    let client = reqwest::Client::builder()
+        .timeout(PATIENCE)
+        .build()
+        .expect("client");
+    let response: Value = client
+        .post(format!("{}/mcp", gateway.url))
+        .bearer_auth(&gateway.bearer)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "run_query",
+                        "arguments": { "server": "target", "database": "app", "sql": sql } }
+        }))
+        .send()
+        .await
+        .expect("gateway answers")
+        .json()
+        .await
+        .expect("JSON-RPC body");
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let text = response["result"]["content"][0]["text"].as_str();
+    let body: Value = serde_json::from_str(text.expect("tool error text")).expect("JSON body");
+    assert_eq!(body["position"], 15, "{body}");
+    assert!(body.get("near_misses").is_none(), "{body}");
+    let row = latest_audit(&gateway.state_db, &gateway.user_sub, "run_query", sql).await;
+    assert_eq!(row.outcome, "undefined_object");
+}
+
+/// Over HTTP the table typo is audited as `undefined_object` with near miss
+/// suggesting the correct table when best-effort lookup succeeds.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_table_typo_over_http_has_a_near_miss() {
+    let table = Table::create().await;
+    let gateway = spawn_logged_in(
+        &config_yaml(YAML),
+        MockUser {
+            sub: format!("hints-{}", Uuid::new_v4().simple()),
+            email: "hints-e2e@example.com".to_string(),
+            groups: vec!["engineers".to_string()],
+        },
+    )
+    .await;
+    let sql = format!("SELECT id FROM {}", table.typo());
+    let name = table.name.clone();
+    let client = reqwest::Client::builder()
+        .timeout(PATIENCE)
+        .build()
+        .expect("client");
+    let deadline = Instant::now() + PATIENCE;
+    let body = loop {
+        let response: Value = client
+            .post(format!("{}/mcp", gateway.url))
+            .bearer_auth(&gateway.bearer)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "run_query",
+                            "arguments": { "server": "target", "database": "app", "sql": sql } }
+            }))
+            .send()
+            .await
+            .expect("gateway answers")
+            .json()
+            .await
+            .expect("JSON-RPC body");
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str();
+        let body: Value = serde_json::from_str(text.expect("tool error text")).expect("JSON body");
+        if body.get("near_misses").is_some() || Instant::now() >= deadline {
+            break body;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    table.drop().await;
+    assert_eq!(body["position"], 16, "{body}");
+    assert!(
+        body["near_misses"]
+            .as_array()
+            .is_some_and(|names| names.contains(&json!(name))),
+        "{body}"
+    );
+    let row = latest_audit(&gateway.state_db, &gateway.user_sub, "run_query", &sql).await;
+    assert_eq!(row.outcome, "undefined_object");
 }
