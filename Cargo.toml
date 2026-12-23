@@ -226,6 +226,7 @@ libc = "0.2"                  # `raise(SIGHUP)` from the integration test (in-pr
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+large_futures = "deny"
 
 # 29 integration-test binaries plus the lib each carried full DWARF: measured
 # 188MB of a 244MB test binary, and a 43GB target/ dir. The linker copies all

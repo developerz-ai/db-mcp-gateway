@@ -81,7 +81,8 @@ fn bearer_token(req: &Request) -> Result<&str, AuthError> {
 
 async fn resolve_identity(auth: &AuthFacade, token: &str) -> Result<Identity, AuthError> {
     let claims = auth.jwt.verify(token)?;
-    lookup(&auth.sessions, SessionId::from(claims.sid)).await
+    // Boxed, or every request holds the state of a lookup, 18 KB and more.
+    Box::pin(lookup(&auth.sessions, SessionId::from(claims.sid))).await
 }
 
 async fn lookup(sessions: &SessionStore, id: SessionId) -> Result<Identity, AuthError> {

@@ -213,7 +213,9 @@ pub async fn dispatch_call(id: Value, ctx: ToolCtx<'_>, params: Option<Value>) -
     // One scope for every tool: each adapter counts the connections taken
     // inside it against this caller's share of the pool.
     let caller = Caller::new(&ctx.identity.user_sub);
-    let dispatch = async move {
+    // Boxed, for it is 30 KB: every layer around it, up to the router, would
+    // hold it twice.
+    let dispatch = Box::pin(async move {
         match call.name.as_str() {
             LIST_SERVERS => list_servers::run(ctx, id).await,
             LIST_DATABASES => list_databases::run(ctx, id, args).await,
@@ -237,7 +239,7 @@ pub async fn dispatch_call(id: Value, ctx: ToolCtx<'_>, params: Option<Value>) -
                 audit_dispatch::reject_arguments(ctx, id, UNKNOWN_TOOL, &message).await
             }
         }
-    };
+    });
     for_caller(caller, dispatch.instrument(span)).await
 }
 
