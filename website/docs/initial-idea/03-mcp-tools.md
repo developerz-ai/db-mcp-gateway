@@ -209,11 +209,45 @@ Everything else is `forbidden_sql` before any network call — ``command rejecte
 
 A precheck and the read are two commands, so a key can grow in between; the client-side timeout is the backstop for that race.
 
-**`SCAN` family options are checked and `COUNT` is clamped.** `MATCH` and `COUNT` are accepted on `SCAN` / `HSCAN` / `SSCAN` / `ZSCAN`; `TYPE` on `SCAN` only. Any other option is `forbidden_sql` (e.g. ``redis command `HSCAN` does not allow option `NOVALUES` `` — `NOVALUES` would drop the values the result shape promises). Every `COUNT` is lowered to at most 1,000, and `COUNT 1000` is appended when absent. Page with the returned `next_cursor` (start at `"0"`; `"0"` again means done). A page is fitted to the row limit and the 32 MiB byte budget: one that would hold more is asked for again from the same cursor with a smaller `COUNT`. A server finishes the bucket it is in and hands a small collection over whole, so a single step can still hold more than a page; it is given out in parts, under a `next_cursor` of the gateway's own (`<from>-<hash>-<next>`: the server's cursor for the step, how far into it the rows got in the order of a hash of their names, and where the step ends). The rule: **a cursor never points past a row the page left out**, so following `next_cursor` to `"0"` finds everything that was there all along. As with Redis itself a row may come twice when the collection is resized in between. Nothing is stored between calls. Pass the cursor back exactly as it came; anything that is not such a cursor goes to the server, which refuses it. A single value whose JSON text is too large for any answer is `forbidden_sql`, not a gap: read the other fields by name, or narrow `MATCH`. With `MATCH` or `TYPE`, a page that matched nothing is followed by the next for up to 1 s (at most half the statement budget), so an empty page means that much searching found no match.
+`SCAN` family options are checked and `COUNT` is clamped.`MATCH` and `COUNT` are accepted on `SCAN` / `HSCAN` / `SSCAN` / `ZSCAN`; `TYPE` on `SCAN` only. Any other option is `forbidden_sql` (e.g. ``redis command `HSCAN` does not allow option `NOVALUES` `` — `NOVALUES` would drop the values the result shape promises). Every `COUNT` is lowered to at most 1,000, and `COUNT 1000` is appended when absent.
 
-**Keys are scoped by the target ACL, not a grant** — same rule as tables on Postgres ([06-permissions](06-permissions.md)). The ACL user the gateway logs in as should hold only `+@read` on the key patterns the agent may see. ACL key patterns do **not** filter `SCAN` or `DBSIZE`: a user limited to `~app:*` still sees other key *names* through `SCAN`. The recipe, including `-scan -dbsize` for when key names are sensitive, is in [config-reference §Redis](../deployment/config-reference.md#redis).
+### Opaque Redis scan cursors
 
-**Result shapes.** Every reply becomes the shared `columns` / `rows` shape (the gateway speaks RESP2):
+Callers use the `SCAN` family of commands with an opaque cursor returned by the server. Pagination works as follows:
+
+1. **Start at `"0"`** — the initial cursor. A call with `sql: ["SCAN", "0", ...]` returns the first page of results along with a `next_cursor` value.
+2. **Follow `next_cursor`** — each subsequent call uses the `next_cursor` returned from the previous call. The cursor is opaque; callers must pass it back exactly as received; anything that is not such a cursor goes to the server, which refuses it.
+3. **Cursor format `<from>-<hash>-<next>`** — the gateway's cursor encodes the server's internal step state: `<from>` is the portion of the bucket already processed, `<hash>` is a hash key determining the step's position, and `<next>` indicates where the step ends. This format is implementation-specific; callers must not interpret or modify its components.
+4. **Cursor never points past a row the page left out** — the key invariant: following `next_cursor` through all pages and finally reaching `"0"` retrieves all keys that existed at the start of pagination. A row may appear twice if the collection is resized between calls. Nothing is stored between calls.
+5. **Termination** — when `next_cursor` is `"0"`, the pagination is complete. A page that matched nothing is followed by the next for up to 1 s (at most half the statement budget), so an empty page means that much searching found no match.
+6. **Budget** — a page is fitted to the row limit and the 32 MiB byte budget. One that would hold more is asked for again from the same cursor with a smaller `COUNT`.
+
+**Important:** A single value whose JSON text is too large for any answer is `forbidden_sql`, not a gap: read the other fields by name, or narrow `MATCH`.
+
+### Client-visible adapter error codes
+
+A Redis server reply maps to one of the shared error codes used by the gateway's tool layer:
+
+| Server reply type | Gateway error code | Meaning
+|---|---|---|
+| `NOPERM` (ACL user lacks the command or key) | `permission_denied` | The ACL user does not have permission for this command or key pattern
+| Any other error reply (`WRONGTYPE`, `ERR …`) | `syntax_error` | Server error carrying the server's code and message, with the ACL username replaced by `<role>`
+| Connection or I/O failure | `unavailable` | The adapter is unreachable or the connection was lost
+| Reply the gateway cannot parse | `internal` | A bug in the gateway; has a request ID that matches a server-side log line
+| Server's state reply (`MOVED`, `ASK`, `TRYAGAIN`, `CLUSTERDOWN`, `MASTERDOWN`, `LOADING`, `BUSY`) | `unavailable` | The dataset is still loading or the server cannot serve; `MOVED`/`ASK` carry another node's address; retry later
+| Connect-time rejection (`WRONGPASS`, `NOAUTH`) | `unavailable` | Marks the adapter stale; the next call reconnects with a freshly resolved password ([05-credentials](05-credentials.md)); connect-time server messages are never passed through
+
+Timeouts are client-side only. Redis has no per-command server timeout, so `statement_timeout_ms` (clamped to the 30 s ceiling) is enforced by the gateway's Tokio deadline alone, at exactly the effective timeout. A connection goes back to the pool only after a complete reply or a server error reply; one whose command was cut off by the deadline or a client disconnect, or that hit an I/O error, is **closed**, never reused. The server finishes the command on its own — Redis cannot cancel one in flight — which the allowlist keeps short: no blocking commands, no scripts, no `KEYS`, clamped `SCAN` counts.
+
+The error table and timeout rules here are the canonical contract; the summary in [05-credentials](05-credentials.md) §Redis scan cursors and adapter errors cross-references this section.
+
+### Keys are scoped by the target ACL
+
+Keys are scoped by the target ACL, not a grant — same rule as tables on Postgres ([06-permissions](06-permissions.md)). The ACL user the gateway logs in as should hold only `+@read` on the key patterns the agent may see. ACL key patterns do **not** filter `SCAN` or `DBSIZE`: a user limited to `~app:*` still sees other key *names* through `SCAN`. The recipe, including `-scan -dbsize` for when key names are sensitive, is in [config-reference §Redis](../deployment/config-reference.md#redis).
+
+### Result shapes
+
+Every reply becomes the shared `columns` / `rows` shape (the gateway speaks RESP2):
 
 | Reply | `columns` | `rows` |
 |---|---|---|
@@ -228,10 +262,6 @@ A precheck and the read are two commands, so a key can grow in between; the clie
 | `XRANGE` / `XREVRANGE` | `["id","fields"]` | one row per entry; `fields` is a JSON object |
 
 A sorted-set `score` is the server's decimal **text** (`"2.5"`, `"inf"`), not a JSON number — the same no-precision-loss rule as Postgres `numeric`. The `SCAN` family repeats `next_cursor` on every row; an empty page is one row with `next_cursor` set and the item column(s) `null`, so the cursor is never lost. A page is never `truncated`: what does not fit is on the next one. The one cut made after the page is the caller's own `max_bytes`: the page is then `truncated`, its `next_cursor` is `null` rather than past the rows left out, and the `hint` says to send the same cursor again, with the `limit` it names or a larger `max_bytes`. When not one row fits, `rows` is empty and only a larger `max_bytes` leads on. `max_cell_bytes` never cuts the cursor. Outside the empty-page row, `null` is Redis' nil reply — a missing key or field. A bulk string that is not valid UTF-8 comes back as `{"base64": "…"}`, never a lossy string; a non-UTF-8 stream field *name* becomes the object key `base64:<encoded>`. `row_limit` and the 32 MiB byte budget apply as on every target, with `truncated: true` when they cut the reply.
-
-**Errors.** A command the server refuses maps to the shared codes: `NOPERM` (the ACL user lacks the command or key) → `permission_denied`; any other error reply (`WRONGTYPE`, `ERR …`) → `syntax_error` carrying the server's code and message with the ACL username replaced by `<role>`; a connection or I/O failure → `unavailable`; a reply the gateway cannot parse → `internal`. Exception: a reply about the server's state (`MOVED`, `ASK`, `TRYAGAIN`, `CLUSTERDOWN`, `MASTERDOWN`, `LOADING` — the dataset is still loading, `BUSY` — a script holds the server) is about where the data lives or whether the server can serve, not about the command — nothing the agent can fix by rewriting it, and `MOVED` / `ASK` carry another node's address. It is `unavailable`, with the server's text dropped; retry later. A pooled connection the server (or a proxy) closed while it sat idle is replaced once and the command run again on the new one — every command the gateway sends is a read; only when the new connection fails too is the call `unavailable`. A connect-time rejection (`WRONGPASS` / `NOAUTH`) is `unavailable` and marks the adapter stale so the next call reconnects with a freshly resolved password ([05-credentials](05-credentials.md)); connect-time server messages are never passed through.
-
-**Timeouts are client-side only.** Redis has no per-command server timeout, so `statement_timeout_ms` (clamped to the 30 s ceiling) is enforced by the gateway's Tokio deadline alone, at exactly the effective timeout. A connection goes back to the pool only after a complete reply or a server error reply; one whose command was cut off by the deadline or a client disconnect, or that hit an I/O error, is **closed**, never reused. The server finishes the command on its own — Redis cannot cancel one in flight — which the allowlist keeps short: no blocking commands, no scripts, no `KEYS`, clamped `SCAN` counts.
 
 ### `explain`
 

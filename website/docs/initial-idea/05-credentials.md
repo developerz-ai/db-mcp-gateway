@@ -95,6 +95,12 @@ Per `(server, database)`:
 
 A rotated password needs no restart. When the target rejects the credentials (SQLSTATE class `28` on Postgres and YugabyteDB, an authentication error on Mongo, `WRONGPASS` / `NOAUTH` at connect on Redis), the adapter for that `(server, database)` is marked stale and the registry replaces it on the next call, resolving the password reference again — so a rewritten `${FILE:…}` mount takes effect on its own. The call that hit the rejection fails `unavailable`; the next one uses the new password. On Postgres the two tiers of a database with a `write_role` go stale apart: the write tier resolves `write_password` when the first call needs it (a write, or a `db_activity` / `cancel_query` reaching another replica's writes) and is replaced on its own when the target refuses it, so a write credential that does not resolve or is rejected fails writes only — reads, and the read tier's pool, are untouched.
 
+## Redis scan cursors and adapter errors
+
+The gateway's Redis adapter uses opaque scan cursors for pagination, as documented in [03-mcp-tools](03-mcp-tools.md) §Opaque Redis scan cursors. The cursor format `<from>-<hash>-<next>` is implementation-specific and must be passed back exactly as received from the server. A cursor never points past a row the page left out, so following `next_cursor` through all pages and finally reaching `"0"` retrieves all keys that existed at the start of pagination.
+
+Client-visible adapter error codes and the client-side timeout rules for Redis are the canonical contract in [03-mcp-tools](03-mcp-tools.md) §Client-visible adapter error codes; in particular a connect-time rejection (`WRONGPASS`, `NOAUTH`) fails `unavailable`, marks the adapter stale, and the next call reconnects with a freshly resolved password, with connect-time server messages never passed through.
+
 Credentials are re-read from their source on `SIGHUP` (config reload). Live connections aren't killed — new connections will use the new credential, old ones drain naturally. A reload that changes where or how a database is reached (host, port, TLS, `connect_name`, a role, a password reference, pool sizes) replaces its pools. For forced rotation, restart the gateway; with two replicas, this is zero-downtime.
 
 ## What this rules out
