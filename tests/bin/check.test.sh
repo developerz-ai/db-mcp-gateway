@@ -317,8 +317,11 @@ printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc"
 chmod +x "$work/tools/nproc"
 (cd "$work/repo" && env -u NEXTEST_TEST_THREADS PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
   CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo" \
-  bash bin/test --test smoke -- --nocapture 'filter with spaces')
+  bash bin/test --test smoke -- --nocapture 'filter with spaces') > "$work/output" 2>&1
 called 'cargo nextest run --all-features --test smoke -- --nocapture filter with spaces'
+# The plan is printed at startup, from the same capped budget that sizes it.
+assert_output 'Planned test threads: 2'
+assert_output 'Memory budget: 2048 MiB'
 # Memory for two tests at a time narrows .config/nextest.toml's width...
 threads=$(<"$work/calls.threads")
 [[ $threads == 2 ]] \
