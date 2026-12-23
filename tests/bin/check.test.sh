@@ -317,8 +317,11 @@ printf '#!/usr/bin/env bash\necho 8\n' > "$work/tools/nproc"
 chmod +x "$work/tools/nproc"
 (cd "$work/repo" && env -u NEXTEST_TEST_THREADS PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
   CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo" \
-  bash bin/test --test smoke -- --nocapture 'filter with spaces')
+  bash bin/test --test smoke -- --nocapture 'filter with spaces') > "$work/output" 2>&1
 called 'cargo nextest run --all-features --test smoke -- --nocapture filter with spaces'
+# The plan is printed at startup, from the same capped budget that sizes it.
+assert_output 'Planned test threads: 2'
+assert_output 'Memory budget: 2048 MiB'
 # Memory for two tests at a time narrows .config/nextest.toml's width...
 threads=$(<"$work/calls.threads")
 [[ $threads == 2 ]] \
@@ -327,9 +330,6 @@ threads=$(<"$work/calls.threads")
 rm "$work/calls.ready" "$work/calls.threads"
 (cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" NEXTEST_TEST_THREADS=3 bash bin/test --test smoke)
 [[ $(<"$work/calls.threads") == 3 ]] || { echo 'FAIL: explicit NEXTEST_TEST_THREADS was overridden'; exit 1; }
-rm "$work/tools/cargo-nextest"
-# The restored ci.yml parity stages: a mutable action ref fails the SHA-pin
-# scan (real code), and the token scanner's hit (exit 1) and tooling failure
 # (exit 2) both fail the gate (#190).
 fixture
 printf 'jobs:\n  fmt:\n    steps:\n      - uses: actions/checkout@v5\n' \
