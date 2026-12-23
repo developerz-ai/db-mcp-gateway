@@ -44,10 +44,10 @@ docker compose run --rm ready   # 打印可直接粘贴的 `claude mcp add` 命�
 
 ## 安装
 
-**v2.10.0 — 稳定版。** 从 1.x 升级请看 [`website/docs/deployment/upgrading-to-2.md`](website/docs/deployment/upgrading-to-2.md)。一个镜像、一个 YAML 文件，再加一个存放网关自身状态的 Postgres：
+**v2.10.1 — 稳定版。** 从 1.x 升级请看 [`website/docs/deployment/upgrading-to-2.md`](website/docs/deployment/upgrading-to-2.md)。一个镜像、一个 YAML 文件，再加一个存放网关自身状态的 Postgres：
 
 ```bash
-docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.10.0
+docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.10.1
 ```
 
 镜像公开发布在 GHCR，拉取无需认证。支持多架构（`linux/amd64`、`linux/arm64`）；发布的就是 CI 构建并测试过的那个镜像，并用 cosign 签名。`:latest` 始终指向最新版本；生产环境请固定版本号。兼容性策略见 [`website/docs/deployment/releasing.md`](website/docs/deployment/releasing.md)，部署见 [`website/docs/deployment/quickstart.md`](website/docs/deployment/quickstart.md)。
