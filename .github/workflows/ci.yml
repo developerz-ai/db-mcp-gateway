@@ -377,6 +377,13 @@ jobs:
           cargo nextest run --profile ci --cargo-profile ci --all-targets --all-features
           --partition slice:${{ matrix.shard }}/${{ strategy.job-total }}
           -E 'not (binary(deploy_catalogue) & test(=promtool_accepts_the_rules))'
+      # A database that went away takes dozens of tests with it, and none of
+      # them can say why.
+      - name: what the stack says
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 40
       - name: upload JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -447,6 +454,11 @@ jobs:
       - run: bin/test-yugabyte --cargo-profile ci --partition slice:${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           NEXTEST_PROFILE: ci-yugabyte
+      - name: what the stack says
+        if: failure()
+        run: |
+          docker compose -f docker-compose.dev.yml --profile yugabyte ps -a
+          docker compose -f docker-compose.dev.yml --profile yugabyte logs --tail 40
       - name: upload JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -556,6 +568,11 @@ jobs:
       - run: bin/test-k8s --cargo-profile ci
         env:
           NEXTEST_PROFILE: ci
+      - name: what the stack says
+        if: failure()
+        run: |
+          docker compose -f docker-compose.dev.yml --profile k8s ps -a
+          docker compose -f docker-compose.dev.yml --profile k8s logs --tail 40
       - name: upload JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

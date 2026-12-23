@@ -160,8 +160,9 @@ fn a_repeated_namespace_is_charged_once() {
     }] });
     let body = body.to_string();
     let read = || serde_json::from_str::<DiffRequest>(&body).expect("room for one");
-    let (read, refused, _) = in_a_call(2 * MIB, read);
+    let (read, refused, most) = in_a_call(2 * MIB, read);
     assert_eq!(refused, None);
+    assert!(most <= 2 * MIB, "a second one was copied: {most}");
     let entries = read.grants.0.expect("right");
     assert!(entry_bytes(&entries[0]) < long.len() + 2 * 1024);
 }
