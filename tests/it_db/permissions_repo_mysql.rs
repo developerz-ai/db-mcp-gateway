@@ -476,8 +476,8 @@ async fn database_crud_and_list_filters_soft_deleted() {
 
 /// Parity with pg's `list_users_honours_limit_and_offset`. `Page::new(limit,
 /// offset)` must actually bound and shift the window on the mysql backend too.
-/// Other tests' rows sit before ours and go away, which moves every page, so
-/// only pages read between two equal full listings are judged.
+/// Other tests' rows come and go before ours, which can move a page between two
+/// reads, so all are read again until they agree. Those of a wrong query never do.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn mysql_list_users_honours_limit_and_offset() {
@@ -497,32 +497,27 @@ async fn mysql_list_users_honours_limit_and_offset() {
         let users = r.list_users(page).await.expect("list");
         users.iter().map(|user| user.id).collect()
     };
-    let mut seen = None;
+    let mut agreed = false;
+    let mut last = Default::default();
     for _ in 0..20 {
         let baseline = list(wide_page()).await;
         let first_two = list(Page::new(Some(2), None)).await;
         let shifted = list(Page::new(Some(2), Some(1))).await;
-        if list(wide_page()).await == baseline {
-            seen = Some((baseline, first_two, shifted));
+        agreed = first_two == baseline[..2] && shifted == baseline[1..3];
+        last = (baseline[..3].to_vec(), first_two, shifted);
+        if agreed {
             break;
         }
     }
-    let (baseline, first_two, shifted) = seen.expect("the listing never held still");
-    assert!(baseline.len() >= 3, "seeded at least three users");
-    assert_eq!(
-        first_two,
-        baseline[..2],
-        "first page must be the head of the full ordering"
-    );
-    assert_eq!(
-        shifted,
-        baseline[1..3],
-        "offset must shift the window by exactly that many rows"
-    );
-
     for sub in &seeded_subs {
         cleanup_user(&p, sub).await;
     }
+    let (baseline, first_two, shifted) = last;
+    assert!(
+        agreed,
+        "`limit` must give the head of the listing and `offset` shift it by one: \
+         {baseline:?}, limit 2 {first_two:?}, offset 1 {shifted:?}"
+    );
 }
 
 /// Parity with pg's `paging_covers_every_row_without_duplicates`. Walking the
