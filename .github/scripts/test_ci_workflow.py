@@ -255,6 +255,16 @@ class Publish(Fixture):
         for green in (None, [], ["0" * 40]):
             self.assertEqual(self.publish(green), "true", green)
 
+    def test_a_publish_by_hand_runs_every_job(self):
+        for publish, image in (("true", "true"), ("false", "false")):
+            result = self.run_step(
+                step("changes", "diff"), GITHUB_EVENT_NAME="workflow_dispatch", PUBLISH=publish, RUNNER_TEMP=self.dir
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            said = self.outputs()
+            self.assertEqual({said[job] for job in ("image", "msrv", "website", "deploy")}, {image}, publish)
+            self.assertEqual({said[job] for job in ("code", "deps")}, {"true"}, publish)
+
     def test_no_path_of_the_build_context_is_on_the_list(self):
         with open(os.path.join(ROOT, ".dockerignore"), encoding="utf-8") as f:
             context = [line[1:].strip() for line in f if line.startswith("!")]
