@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::secret;
-use regex::RegexBuilder;
-
+use crate::scrub::folded::LETTER;
 use crate::scrub::names::{DB_URLS, NAMES};
 use crate::scrub::{REDACTED, patterns, shared};
 
@@ -192,15 +191,27 @@ fn a_text_written_to_be_slow_is_masked_soon() {
     }
 }
 
-/// Past this size `regex` leaves its fast engines aside, and the one that is
-/// left keeps a table for each thread that is many times larger.
+/// `regex` leaves its fast engines aside, without a word, when they are not
+/// compiled in or the expression has become too large for them. This takes 1 ms
+/// with them and 700 without; the best of five, as the machine may be busy.
 #[test]
-fn the_marker_is_small_enough_for_the_fast_engines() {
-    const MIB: usize = 1024 * 1024;
-    let marker = RegexBuilder::new(&patterns::marker())
-        .size_limit(MIB)
-        .build();
-    assert!(marker.is_ok(), "{marker:?}");
+fn a_long_text_goes_through_the_fast_engines() {
+    let scrubber = shared().expect("patterns compile");
+    let text = "password ".repeat(7 * 1024);
+    let once = || {
+        let started = Instant::now();
+        scrubber.scrub_str(&text);
+        started.elapsed()
+    };
+    let best = (0..5).map(|_| once()).min().expect("five");
+    assert!(best < Duration::from_millis(100), "{best:?}");
+}
+
+/// What stands for a letter past ASCII must not be part of what is looked for.
+#[test]
+fn the_letter_of_a_folded_text_is_in_no_pattern() {
+    let marker = patterns::marker().to_lowercase();
+    assert!(!marker.contains(LETTER), "{marker}");
 }
 
 /// Letters of any script are part of a name, and a space of any kind ends it.
@@ -217,6 +228,8 @@ fn names_and_spaces_past_ascii() {
         format!("PASSWORD\u{2003}'{s}'"),
         format!("password[٣]={s}"),
         format!("pass٣={s}"),
+        format!("PASSWORD--«{s}»=x"),
+        format!("to\u{212a}en={s}"),
     ] {
         let masked = scrubber.scrub_str(&text);
         assert!(!masked.contains(&s), "{text} -> {masked}");
@@ -226,6 +239,8 @@ fn names_and_spaces_past_ascii() {
         "Пароль: token просрочен",
         "“bypass”: 是",
         "é token_file: /run/token",
+        "token_保存_file: /run/token",
+        "db_mcp_gateway::token名::worker failed",
     ] {
         assert_eq!(scrubber.scrub_str(text), text);
     }
