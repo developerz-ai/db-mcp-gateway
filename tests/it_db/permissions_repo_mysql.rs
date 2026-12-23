@@ -475,9 +475,9 @@ async fn database_crud_and_list_filters_soft_deleted() {
 }
 
 /// Parity with pg's `list_users_honours_limit_and_offset`. `Page::new(limit,
-/// offset)` must actually bound and shift the window on the mysql backend too;
-/// asserted against a wide-page baseline so sibling tests in the shared DB
-/// can't make it flaky.
+/// offset)` must actually bound and shift the window on the mysql backend too.
+/// Other tests' rows sit before ours and go away, which moves every page, so
+/// only pages read between two equal full listings are judged.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn mysql_list_users_honours_limit_and_offset() {
@@ -493,33 +493,30 @@ async fn mysql_list_users_honours_limit_and_offset() {
         seeded_subs.push(sub);
     }
 
-    let wide = Page::new(Some(Page::MAX_LIMIT), None);
-    let baseline = r.list_users(wide).await.expect("baseline");
+    let list = async |page| -> Vec<Uuid> {
+        let users = r.list_users(page).await.expect("list");
+        users.iter().map(|user| user.id).collect()
+    };
+    let mut seen = None;
+    for _ in 0..20 {
+        let baseline = list(wide_page()).await;
+        let first_two = list(Page::new(Some(2), None)).await;
+        let shifted = list(Page::new(Some(2), Some(1))).await;
+        if list(wide_page()).await == baseline {
+            seen = Some((baseline, first_two, shifted));
+            break;
+        }
+    }
+    let (baseline, first_two, shifted) = seen.expect("the listing never held still");
     assert!(baseline.len() >= 3, "seeded at least three users");
-
-    let first_two = r
-        .list_users(Page::new(Some(2), None))
-        .await
-        .expect("limited");
-    assert_eq!(first_two.len(), 2, "limit must bound the row count");
     assert_eq!(
-        first_two.iter().map(|u| u.id).collect::<Vec<_>>(),
-        baseline.iter().take(2).map(|u| u.id).collect::<Vec<_>>(),
+        first_two,
+        baseline[..2],
         "first page must be the head of the full ordering"
     );
-
-    let shifted = r
-        .list_users(Page::new(Some(2), Some(1)))
-        .await
-        .expect("offset");
     assert_eq!(
-        shifted.iter().map(|u| u.id).collect::<Vec<_>>(),
-        baseline
-            .iter()
-            .skip(1)
-            .take(2)
-            .map(|u| u.id)
-            .collect::<Vec<_>>(),
+        shifted,
+        baseline[1..3],
         "offset must shift the window by exactly that many rows"
     );
 
