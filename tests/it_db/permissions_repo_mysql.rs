@@ -5,8 +5,11 @@
 //! contract is what's tested — the same assertions pass on either
 //! backend, validating that callers don't need to know which is in use.
 
-use crate::common::env::mysql_pool;
+use std::num::NonZeroU32;
+
+use crate::common::env::{mysql_dsn, mysql_pool};
 use db_mcp_gateway::authz::{LoadError, load_db_grants_for};
+use db_mcp_gateway::state::connect_permissions_mysql;
 use db_mcp_gateway::state::permissions::mysql::MysqlPermissionsRepo;
 use db_mcp_gateway::state::permissions::{
     DbType, GrantAction, GrantTarget, Page, PermissionsRepo, PermissionsSeed,
@@ -474,50 +477,41 @@ async fn database_crud_and_list_filters_soft_deleted() {
     cleanup_server(&pool, &server).await;
 }
 
+/// A pool of one connection on which `permissions_users` is an empty table of
+/// its own: a temporary table hides the shared one of the same name.
+async fn pool_with_own_users() -> MySqlPool {
+    let pool = connect_permissions_mysql(&mysql_dsn(), NonZeroU32::MIN)
+        .await
+        .expect("mysql permissions store up (run `bin/dev up`)");
+    for sql in [
+        "CREATE TEMPORARY TABLE own_users LIKE permissions_users",
+        "ALTER TABLE own_users RENAME permissions_users",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect(sql);
+    }
+    pool
+}
+
 /// Parity with pg's `list_users_honours_limit_and_offset`. `Page::new(limit,
 /// offset)` must actually bound and shift the window on the mysql backend too.
-/// Other tests' rows come and go before ours, which can move a page between two
-/// reads, so all are read again until they agree. Those of a wrong query never do.
+/// Rows of other tests, coming and going before ours, would move it as well.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn mysql_list_users_honours_limit_and_offset() {
-    let p = mysql_pool().await;
-    let r = MysqlPermissionsRepo::new(p.clone());
-    // Retain the seeded subs for cleanup after assertions.
-    let mut seeded_subs = Vec::with_capacity(3);
-    for _ in 0..3 {
+    let r = MysqlPermissionsRepo::new(pool_with_own_users().await);
+    let mut seeded = Vec::new();
+    for _ in 0..4 {
         let sub = unique_sub("mysql-page");
-        r.upsert_user(&sub, "page@example.com", &[])
-            .await
-            .expect("seed user");
-        seeded_subs.push(sub);
+        let user = r.upsert_user(&sub, "page@example.com", &[]).await;
+        seeded.push(user.expect("seed user").id);
     }
-
     let list = async |page| -> Vec<Uuid> {
         let users = r.list_users(page).await.expect("list");
         users.iter().map(|user| user.id).collect()
     };
-    let mut agreed = false;
-    let mut last = Default::default();
-    for _ in 0..20 {
-        let baseline = list(wide_page()).await;
-        let first_two = list(Page::new(Some(2), None)).await;
-        let shifted = list(Page::new(Some(2), Some(1))).await;
-        agreed = first_two == baseline[..2] && shifted == baseline[1..3];
-        last = (baseline[..3].to_vec(), first_two, shifted);
-        if agreed {
-            break;
-        }
-    }
-    for sub in &seeded_subs {
-        cleanup_user(&p, sub).await;
-    }
-    let (baseline, first_two, shifted) = last;
-    assert!(
-        agreed,
-        "`limit` must give the head of the listing and `offset` shift it by one: \
-         {baseline:?}, limit 2 {first_two:?}, offset 1 {shifted:?}"
-    );
+    assert_eq!(list(wide_page()).await, seeded, "oldest first");
+    assert_eq!(list(Page::new(Some(2), None)).await, seeded[..2]);
+    assert_eq!(list(Page::new(Some(2), Some(1))).await, seeded[1..3]);
 }
 
 /// Parity with pg's `paging_covers_every_row_without_duplicates`. Walking the
