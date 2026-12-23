@@ -886,9 +886,9 @@ dependencies = [
  "hmac",
  "jsonwebtoken",
  "libc",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
- "metrics-util",
+ "metrics-util 0.21.0",
  "mongodb",
  "proptest",
  "rcgen",
@@ -2101,6 +2101,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2109,8 +2119,8 @@ dependencies = [
  "base64 0.22.1",
  "evmap",
  "indexmap",
- "metrics",
- "metrics-util",
+ "metrics 0.24.6",
+ "metrics-util 0.20.4",
  "quanta",
  "thiserror",
 ]
@@ -2124,12 +2134,23 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "metrics",
+ "metrics 0.24.6",
  "quanta",
  "rand 0.9.4",
  "rand_xoshiro",
  "rapidhash",
  "sketches-ddsketch",
+]
+
+[[package]]
+name = "metrics-util"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d79fb220b4d9d7f17069360c58dfcefa37cc9d1eb455b340de00551d14139d89"
+dependencies = [
+ "loom",
+ "metrics 0.25.1",
+ "rapidhash",
 ]
 
 [[package]]

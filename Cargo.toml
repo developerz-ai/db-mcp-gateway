@@ -169,7 +169,7 @@ tracing-appender = "0.2"
 # metrics — facade + Prometheus exporter for /metrics
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
-metrics-util = { version = "0.20.4", default-features = false }  # MetricKindMask for the recorder idle timeout
+metrics-util = { version = "0.21.0", default-features = false }  # MetricKindMask for the recorder idle timeout
 
 # ids + time
 uuid = { version = "1", features = ["v4", "serde"] }
