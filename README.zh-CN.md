@@ -27,7 +27,7 @@
 ## 拒绝本身就是产品
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/denial-demo.gif" alt="真实运行的网关：query_read 组里的 service:demo-bot 读取 customers，随后同一账号的 INSERT 被判为 forbidden_sql 并拒绝；两次调用都在响应返回之前写入了 audit_calls 记录。" width="720">
+  <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/denial-demo.gif" alt="本地演示：service:demo 读取两位客户，随后同一账号的 INSERT 被判为 forbidden_sql 并拒绝；两次调用都在响应返回之前写入了 audit_calls 记录。" width="720">
 </p>
 
 ## 试用
