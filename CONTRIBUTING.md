@@ -370,7 +370,7 @@ is evidence of validation, not a guarantee of deployment success.
 ## How this project is maintained
 
 db-mcp-gateway is AI-maintained. The [developerz.ai](https://developerz.ai) maintainer agent
-triages issues, reviews and merges pull requests, and lands dependency updates; every comment it
+triages issues, reviews pull requests, and lands dependency updates; every comment it
 posts is marked as coming from a bot. Its policy is [`.dz/maintainer/maintainer.yml`](.dz/maintainer/maintainer.yml).
 What that means for you:
 
@@ -378,8 +378,8 @@ What that means for you:
   them). If the agent asks for one of them and hears nothing, it reminds you and closes the issue
   after 60 days. Answer on the closed issue and it reopens. Issues quiet for 60 days are swept:
   the agent comments before closing, never closes first. Reply to keep your issue open.
-- **Pull requests.** A PR merges when the required checks are green and the review has nothing
-  left open. The `main-protection` ruleset is the single authority for which checks a merge
+- **Pull requests.** A maintainer merges your PR when the required checks are green and the review
+  has nothing left open. The `main-protection` ruleset is the single authority for which checks a merge
   requires; read the live list with `gh api repos/developerz-ai/db-mcp-gateway/rulesets` rather
   than trusting a copy in the docs. When the next move is yours (a red required check, an open
   review thread, a conflict), the agent pings you and closes the PR after 60 days without a move
@@ -389,7 +389,7 @@ What that means for you:
   for a commit not attributed to a GitHub account, so such a PR silently parks instead of merging.
 - **Security-review paths get a mandatory security pass.** A PR touching auth, authz, credential
   loading, the audit write path, MCP tools, SQL execution or the state DB carries the
-  `security review required` label; the agent merges it only once that pass has nothing open.
+  `security review required` label; it merges only once that pass has nothing open.
 - **A "no" comes early and with a reason.** A change the project will not take (the
   Non-negotiables and NEVER list in [`CLAUDE.md`](CLAUDE.md), the `non_goals` in the policy file)
   is closed with the rule it ran into, not left open.
