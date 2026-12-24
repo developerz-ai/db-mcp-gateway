@@ -1,13 +1,7 @@
 {
   "repo": "developerz-ai/db-mcp-gateway",
   "ci": {
-    "requiredChecks": [
-      "clippy",
-      "audit",
-      "fmt",
-      "test",
-      "yugabyte"
-    ]
+    "requiredChecks": ["gate"]
   },
   "merge": {
     "reviewGate": "ci-only",
