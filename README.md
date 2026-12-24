@@ -34,7 +34,7 @@ append-only audit row before any result goes back.
 ## The denial is the product
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/denial-demo.gif" alt="Live gateway: service:demo-bot in the query_read group reads customers, then the same account's INSERT is rejected as forbidden_sql — both calls commit as audit_calls rows before the response returns." width="720">
+  <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/denial-demo.gif" alt="Live demo: service:demo reads two customers, then the same account's INSERT is refused as forbidden_sql. Both calls are saved as audit_calls rows before the reply goes out." width="720">
 </p>
 
 ## Try it
