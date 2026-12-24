@@ -35,6 +35,9 @@ config/*.local.yaml
 # Claude Code per-machine settings (project-shared settings live in .claude/)
 .claude/settings.local.json
 
+# CodeGraph local index (per-developer; indexing is opt-in)
+.codegraph/
+
 # Test / build artifacts
 /coverage
 *.profraw
