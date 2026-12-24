@@ -3,8 +3,9 @@
 #
 # FULLY AI-MAINTAINED, on the same posture as developerz-ai/wurk (owner, 2026-11-14: no human
 # maintenance unless we add new features). For everyone, org members, collaborators and the
-# dependency bots alike, the agent triages, answers, reviews, declines with a reason, merges on green
-# and closes what has stalled on its reporter or author. A human is asked only for the platform's
+# dependency bots alike, the agent triages, answers, reviews, declines with a reason and closes
+# what has stalled on its reporter or author. It merges its own and the dependency bots' PRs; a
+# person with write access merges the rest. A human is asked only for the platform's
 # hardcoded asks (security reports, license, CLA): `escalate` holds no category.
 #
 # CLAUDE.md is the authority and this file never relaxes it. Its five non-negotiables (credentials
@@ -60,10 +61,9 @@ pr:
   required_checks:
     - "gate"
   auto_merge: true
-  # Every author's PR is reviewed, babysat and merged on green, except what `non_goals` declines and
-  # what the platform itself asks a human about. Whether an author is outside is the
-  # platform's read of their real repo permission, never `author_association`.
-  auto_merge_scope: any
+  # The bot merges its own and the dependency bots' pull requests. It reviews everyone else's, and a
+  # person with write access merges those once CI is green and every comment is resolved.
+  auto_merge_scope: own_and_dependency_bots
   require_review: true
   # No `human_merge` (owner, 2026-11-14). CLAUDE.md "Security review required" paths are gated by
   # the review lane instead: `mandatory_passes` includes `security`, and `path_instructions` below
