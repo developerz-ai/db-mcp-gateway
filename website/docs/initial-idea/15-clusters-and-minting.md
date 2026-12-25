@@ -20,7 +20,7 @@ Config keys: [config reference §Kubernetes](../deployment/config-reference.md#k
 | Action | On | Unlocks |
 |---|---|---|
 | `cluster_read` | a `kubernetes` server | `k8s_get`, `k8s_logs`, `k8s_events`, `k8s_top`, `rollout_status`, `logs_query`, `metrics_query` |
-| `cluster_act` | a `kubernetes` server | `job_run` |
+| `cluster_act` | a `kubernetes` server | `job_run`, `k8s_restart` |
 | `mint` | a `kubernetes` server | `mint_kube_token`, `mint_secret` |
 
 - **A wildcard covers none of them.** `server: "*"` with one of these actions is a boot error, and so is one on a database server. The evaluator does not rely on that: a wildcard grant never matches these actions, whatever put it there.
@@ -42,13 +42,13 @@ Every tool runs the same steps, and each failure is audited:
 1. The grant, on the named server and namespace, else `forbidden`. The refusal says what the caller's own grants for that action reach: the namespaces it covers on that server, or, where it holds nothing there, the servers it does hold one on. It is built from the caller's `capabilities`, which `list_servers` and `whoami` already show it. So an unknown server, a server that is no cluster and one without a grant answer alike, and nothing says whether a namespace exists or that others are granted.
 2. For `cluster_act` and `mint`, the run: the call must carry `x-dbmcp-run-id` ([14 §Upstream attribution](14-service-tokens.md#upstream-attribution)), else `invalid_arguments`. Only a service token can claim one, so a signed-in person cannot use these tools.
 3. The reason: always for `cluster_act`, and where the grant requires it otherwise (`reason_required`).
-4. The operator's lists (`job_run`, `mint_service_accounts`), else `forbidden`.
+4. The operator's lists (`job_run`, `mint_service_accounts`), else `forbidden`. `k8s_restart` needs no entry in any list: a named grant is enough.
 5. **The intent row commits.** If it cannot, the call answers `audit_unavailable` and nothing is sent to the cluster.
 6. The call itself, then the completion row, then the answer.
 
 A change whose answer was lost may have happened. The call then answers `write: "unknown"`, the completion row says that the change may have been made, and the hint is to look at the object before sending the call again.
 
-**What is offered is what can be used.** `tools/list` and `capabilities` leave out the act and mint tools for a signed-in person, who could never call one, `logs_query` and `metrics_query` without their backend, and `job_run` and `mint_kube_token` without an entry in their list that the grant reaches. `tools/list` is one list for all servers: a caller with two clusters, one of them without Loki, is offered `logs_query`, and on that one it answers `unsupported_backend` with the names of its servers that have one.
+**What is offered is what can be used.** `tools/list` and `capabilities` leave out the act and mint tools for a signed-in person, who could never call one, `logs_query` and `metrics_query` without their backend, and `job_run` and `mint_kube_token` without an entry in their list that the grant reaches (`k8s_restart` needs no such entry). `tools/list` is one list for all servers: a caller with two clusters, one of them without Loki, is offered `logs_query`, and on that one it answers `unsupported_backend` with the names of its servers that have one.
 
 The audit row of a cluster call holds the server, the namespace in `database_name` (`*` when the call spans the cluster), `db_type` `kubernetes`, and in `sql` what was asked, for example `run cronjob/report as job/report-m0a1b2c3d4 dry_run=false`. A kind stands there by its plural, however the call spelled it: every read of a Secret is `get secrets/<name>`.
 
@@ -105,17 +105,30 @@ An answer of Loki or Prometheus that is not in their format is an error, not an 
 
 ## Acting
 
-There is no tool that applies a manifest, scales, restarts or deletes a pod or runs a command, and none that deletes a PersistentVolumeClaim, a namespace, a database or a backup.
+There is no tool that applies a manifest, scales, runs a command in a pod, or deletes a pod, a PersistentVolumeClaim, a namespace, a database or a backup. `k8s_restart` is the one exception to the old ban on restarts: it annotates a Deployment template and lets that Deployment's own rolling strategy replace pods.
 
 | Tool | Worst case |
 |---|---|
 | `job_run` | Whatever the listed CronJob's own template does, at a time nobody planned. The caller cannot change the template |
+| `k8s_restart` | Every pod of one Deployment is replaced. Refuses whenever claim safety is unproven, so no claim deleted with a pod is lost |
 
 **`job_run` runs code with the CronJob's identity**, so its allowlist is a list of things an agent may cause, not only of names. Whoever can edit the CronJob decides what that is. The gateway names the Job (`<cronjob>-m<10 hex>`) before anything is sent and writes the name into the intent row (`run cronjob/report as job/report-m0a1b2c3d4 dry_run=false`); an answer that was lost still names it, so two runs of one CronJob can each find their own.
 
 **Every Job `job_run` creates carries the label `db-mcp-gateway/job-run: manual`** on its own metadata, over a template label of the same key; the pod template is left as it is. An admission policy can select on it. It is a routing hint, not proof of origin: anyone who can create a Job can set it, and a CronJob template may carry it, so a policy meant for the gateway's Jobs also checks the request's identity, and the label is kept out of CronJob templates ([cluster access](../deployment/kubernetes.md#cluster-access)).
 
 It takes `dry_run: true`: the API server validates and admits the change and stores nothing; the outcome is `dry_run`.
+
+### `k8s_restart`
+
+Sets `kubectl.kubernetes.io/restartedAt` on a Deployment's pod template, as `kubectl rollout restart` does, and lets that Deployment's own strategy replace its pods. It takes a named `cluster_act` grant plus the run header and a reason; there is no operator allowlist.
+
+**Fail closed on claims.** A claim with a Pod owner reference is removed with that pod, including an owner with `controller: false` or no `controller` field: Kubernetes garbage-collects dependents by owner UID, so the field is not a safety proof. That covers an `ephemeral` volume's `volumeClaimTemplate` claim, a plain `persistentVolumeClaim` named by a pod, a claim mounted by a pod of an older ReplicaSet, and one held by an orphan the current ReplicaSet adopts. The tool reads the persistent volume claims the API server holds for the whole namespace, not a scan of pods that could go stale before the patch: any pod-owned claim refuses `unsafe_operation`, and no mutation is sent. A list that cannot be read in full is also a refusal, never an empty result. The claim scan needs only `get` and `list` on `persistentvolumeclaims`; no pod or ReplicaSet read is needed, and the patch needs `get` and `patch` on `deployments`.
+
+**Refusals before the patch.** A target that is not a Deployment, one with a `deletionTimestamp` (a controller starts no rollout for it), a paused one and one scaled to zero all answer `unsafe_operation` without a patch. StatefulSets and DaemonSets are refused for the same reason: a `partition` or an `OnDelete` strategy replaces fewer pods than the tool claims.
+
+**Conflict, not a lost update.** The patch carries the `resourceVersion` of the Deployment that was judged. A concurrent change answers `conflict` with `write: not_applied`. The intent row (`restart deployment/<namespace>/<deployment> dry_run=<bool>`) is committed before the first cluster request, including the reads that judge safety.
+
+`dry_run: true` writes the intent but sends no request that could mutate a pod: no patch, not even a server-side dry run. The outcome is `dry_run`. Real-cluster cases for every trap live in `tests/it_k8s/act.rs`; stub cases for failures a live API server will not produce on demand live in `tests/it_db/cluster_act_e2e.rs`.
 
 ## Minting
 

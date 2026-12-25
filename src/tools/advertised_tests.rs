@@ -101,7 +101,8 @@ fn cluster_tools_are_those_the_caller_can_really_use() {
     ];
     assert_eq!(cluster_tools(IdentityKind::Sso, ""), reads);
     let mut bare = reads.to_vec();
-    bare.extend(["mint_secret"]);
+    // A restart needs only a cluster_act grant, no operator allowlist.
+    bare.extend(["k8s_restart", "mint_secret"]);
     assert_eq!(cluster_tools(IdentityKind::Service, ""), bare);
     // Listed, but for a namespace the grants do not reach.
     let elsewhere = ", job_run: [{ namespace: other, cronjob: report }], \
@@ -110,7 +111,7 @@ fn cluster_tools_are_those_the_caller_can_really_use() {
     let full = ", loki_url: \"http://loki\", prometheus_url: \"http://prom\", \
                 job_run: [{ namespace: web, cronjob: report }], \
                 mint_service_accounts: [{ namespace: web, name: reader }]";
-    assert_eq!(cluster_tools(IdentityKind::Service, full).len(), 10);
+    assert_eq!(cluster_tools(IdentityKind::Service, full).len(), 11);
 }
 
 fn mutating_for(groups: &[&str], kind: IdentityKind) -> bool {

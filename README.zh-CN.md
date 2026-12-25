@@ -89,7 +89,7 @@ claude mcp add --transport http db-gateway --scope project https://db.internal.a
 
 ## 功能
 
-- **MCP 工具集**：`list_servers`、`list_databases`、`describe_schema`、`sample_table`、`run_query`、`advance_fence`、`explain`、`get_query_history`、`table_stats`、`db_activity`、`cancel_query`、`whoami`；集群相关、各自需要单独授权的有 `k8s_get`、`k8s_logs`、`k8s_events`、`k8s_top`、`rollout_status`、`logs_query`、`metrics_query`、`job_run`；用于签发凭据的有 `mint_kube_token`、`mint_secret`（[spec 15](website/docs/initial-idea/15-clusters-and-minting.md)）。`run_query` 在 PostgreSQL 和 YugabyteDB 上接收 SQL，在 MongoDB 上接收 JSON 命令文档，在 Redis 和 Dragonfly 上接收 JSON argv 数组（`["HGETALL","user:1"]`）。
+- **MCP 工具集**：`list_servers`、`list_databases`、`describe_schema`、`sample_table`、`run_query`、`advance_fence`、`explain`、`get_query_history`、`table_stats`、`db_activity`、`cancel_query`、`whoami`；集群相关、各自需要单独授权的有 `k8s_get`、`k8s_logs`、`k8s_events`、`k8s_top`、`rollout_status`、`logs_query`、`metrics_query`、`job_run`、`k8s_restart`；用于签发凭据的有 `mint_kube_token`、`mint_secret`（[spec 15](website/docs/initial-idea/15-clusters-and-minting.md)）。`run_query` 在 PostgreSQL 和 YugabyteDB 上接收 SQL，在 MongoDB 上接收 JSON 命令文档，在 Redis 和 Dragonfly 上接收 JSON argv 数组（`["HGETALL","user:1"]`）。
 - **OIDC SSO**：支持任何符合 OIDC 标准的身份提供商（IdP），例如 Okta、Google Workspace、Entra、Authentik、Keycloak。agent 通过浏览器流程登录。
 - **默认只读，写入按授权单独开启**：每个数据库使用最小权限的角色；`query_write` 授权允许写数据（INSERT/UPDATE/DELETE），但从不允许改 schema。语句超时和行数上限在数据库层*和*网关层同时生效。
 - **权限写在 YAML 里**：按 组 × 服务器 × 数据库 × 操作 配置，每条授权可以带约束（`require_reason`、`row_limit`、`statement_timeout_ms`）。表和 schema 级别的范围限制由目标库的角色负责，不归授权管。权限通过 PR 评审，git 本身就提供完整的变更历史。

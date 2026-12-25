@@ -13,6 +13,7 @@ const RUN: Option<&str> = Some("run-1");
 fn changes() -> Vec<(&'static str, Value)> {
     let mut calls = vec![
         ("job_run", json!({ "cronjob": "report" })),
+        ("k8s_restart", json!({ "deployment": "web" })),
         ("mint_kube_token", json!({ "service_account": "reader" })),
         ("mint_secret", json!({ "secret": "s", "key": "k" })),
     ];
@@ -45,7 +46,7 @@ async fn a_cluster_read_token_is_refused_every_act_and_mint_tool() {
     let grant = "      - { server: k, action: cluster_read, scope: cluster_wide }\n";
     let agent = booted(&stub, grant).await;
     let calls = changes();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     for (tool, args) in calls {
         let (code, body) = agent.call(RUN, tool, args).await;
         assert_eq!(code, "forbidden", "{tool}: {body}");
@@ -309,7 +310,9 @@ async fn a_change_needs_a_run_and_an_act_a_reason() {
                   { require_reason: true } }\n";
     let strict = booted(&stub, strict).await;
     let before = stub.seen().len();
-    for (tool, mut args) in changes().into_iter().skip(1) {
+    // Skip both act tools: this grant is mint-only, so they are forbidden,
+    // not reason-required.
+    for (tool, mut args) in changes().into_iter().skip(2) {
         args["reason"] = Value::Null;
         let (code, body) = strict.call(RUN, tool, args).await;
         assert_eq!(code, "reason_required", "{tool}: {body}");
@@ -378,11 +381,11 @@ async fn capabilities_name_the_tools_the_operator_enabled() {
         tools.map(|c| c["tools"].clone()).collect::<Vec<_>>(),
         [
             json!(read),
-            // No CronJob listed: an act grant there has nothing to run.
-            json!([]),
+            // No CronJob listed, but a restart needs no allowlist.
+            json!(["k8s_restart"]),
             json!(["mint_secret"]),
             json!([&read[..], &["logs_query", "metrics_query"]].concat()),
-            json!(["job_run"]),
+            json!(["job_run", "k8s_restart"]),
             json!(["mint_kube_token", "mint_secret"]),
         ],
         "{body}"

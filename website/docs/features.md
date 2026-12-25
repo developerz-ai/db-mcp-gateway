@@ -63,6 +63,7 @@ What an agent sees depends on the database's kind and on its grants; `list_serve
 | `logs_query` | Loki, held to one namespace | `cluster_read` |
 | `metrics_query` | Prometheus, held to one namespace | `cluster_read` |
 | `job_run` | Starts a CronJob the operator listed | `cluster_act` |
+| `k8s_restart` | Restarts a Deployment's pods, refusing when a claim would be lost | `cluster_act` |
 | `mint_kube_token` | A cluster token that ends by itself within 16 minutes | `mint` |
 | `mint_secret` | Writes a random value into a Secret; the answer is its fingerprint | `mint` |
 

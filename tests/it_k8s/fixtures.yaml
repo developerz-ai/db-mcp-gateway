@@ -13,6 +13,12 @@ apiVersion: v1
 kind: Namespace
 metadata: { name: dbmcp }
 ---
+# Claims traps live apart from `web` so a pod-owned claim there cannot make
+# the safe-restart case in `web` refuse.
+apiVersion: v1
+kind: Namespace
+metadata: { name: claims }
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata: { name: gateway, namespace: dbmcp }
@@ -44,6 +50,8 @@ rules:
   - apiGroups: [batch]
     resources: [jobs]
     verbs: [create]
+  # k8s_restart annotates a Deployment's pod template.
+  - { apiGroups: [apps], resources: [deployments], verbs: [get, patch] }
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -56,6 +64,25 @@ rules:
     resources: [serviceaccounts/token]
     resourceNames: [reader]
     verbs: [create]
+---
+# Fixture setup alone deletes the `deleting` Deployment: its finalizer keeps a
+# server-set deletionTimestamp after the DELETE. The gateway's act role must
+# not hold `delete`, so a different service account sets up the trap.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: fixture, namespace: dbmcp }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: dbmcp-fixture, namespace: web }
+rules:
+  - { apiGroups: [apps], resources: [deployments], resourceNames: [deleting], verbs: [delete] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: dbmcp-fixture, namespace: web }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: dbmcp-fixture }
+subjects: [{ kind: ServiceAccount, name: fixture, namespace: dbmcp }]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -172,3 +199,144 @@ spec:
           image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
           command: [sleep, "86400"]
           readinessProbe: { exec: { command: ["false"] }, periodSeconds: 1 }
+---
+# Trap 1: an ephemeral volume from a volumeClaimTemplate. The API server makes
+# a PVC owned by the pod; deleting that pod deletes its data.
+apiVersion: v1
+kind: Pod
+metadata: { name: ephemeral, namespace: claims }
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: main
+      image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+      command: [sleep, "86400"]
+      volumeMounts: [{ name: scratch, mountPath: /scratch }]
+  volumes:
+    - name: scratch
+      ephemeral:
+        volumeClaimTemplate:
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources: { requests: { storage: 1Mi } }
+---
+# A stateless Deployment in `claims` too: the claim traps must refuse on the
+# claim check, not on a missing Deployment.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: web, namespace: claims }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: claims-web } }
+  template:
+    metadata: { labels: { app: claims-web } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sleep, "86400"]
+---
+# Trap 2: a plain persistentVolumeClaim whose claim is owned by the pod. Garbage
+# collection removes it when the pod goes; checking only `ephemeral` misses it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pod-owned
+  namespace: claims
+  ownerReferences:
+    - apiVersion: v1
+      kind: Pod
+      name: ephemeral
+      uid: 00000000-0000-0000-0000-000000000000
+      controller: true
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Mi } }
+---
+# Trap 6: held in deletion by a finalizer. It accepts a patch but no rollout.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deleting
+  namespace: web
+  finalizers: [example.com/hold]
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: deleting } }
+  template:
+    metadata: { labels: { app: deleting } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sleep, "86400"]
+---
+# Trap 7a: paused. A patch replaces no pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: paused, namespace: web }
+spec:
+  replicas: 1
+  paused: true
+  selector: { matchLabels: { app: paused } }
+  template:
+    metadata: { labels: { app: paused } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sleep, "86400"]
+---
+# Trap 7b: scaled to zero. A patch replaces no pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: scaled-zero, namespace: web }
+spec:
+  replicas: 0
+  selector: { matchLabels: { app: scaled-zero } }
+  template:
+    metadata: { labels: { app: scaled-zero } }
+    spec:
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sleep, "86400"]
+---
+# Trap 8a: a StatefulSet whose partition holds pods back.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: ordered, namespace: web }
+spec:
+  replicas: 2
+  serviceName: ordered
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: { partition: 2 }
+  selector: { matchLabels: { app: ordered } }
+  template:
+    metadata: { labels: { app: ordered } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sleep, "86400"]
+---
+# Trap 8b: a DaemonSet on OnDelete, which replaces no pod on its own.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: nodes, namespace: web }
+spec:
+  updateStrategy: { type: OnDelete }
+  selector: { matchLabels: { app: nodes } }
+  template:
+    metadata: { labels: { app: nodes } }
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: main
+          image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+          command: [sleep, "86400"]
