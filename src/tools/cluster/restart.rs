@@ -119,12 +119,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         .as_str()
         .filter(|version| !version.is_empty())
         .ok_or_else(|| call.unsent(ClusterError::Malformed))?;
-    let stamp = Utc::now().to_rfc3339();
-    let patch = json!({
-        // The precondition ties the patch to the object judged above.
-        "metadata": { "resourceVersion": version },
-        "spec": { "template": { "metadata": { "annotations": { RESTARTED_AT: stamp } } } }
-    });
+    let patch = restart_patch(version, &Utc::now().to_rfc3339());
     // A dry run sends nothing at all: the API server is not asked even for a
     // dryRun=All patch, so no mutation-shaped request leaves the gateway.
     if !args.dry_run {
@@ -139,6 +134,15 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         "dry_run": args.dry_run,
     });
     Ok(call.changed(&payload, args.dry_run))
+}
+
+/// The patch a restart sends. The precondition ties it to the object judged
+/// above; the annotation lets that object's own strategy replace its pods.
+fn restart_patch(version: &str, stamp: &str) -> Value {
+    json!({
+        "metadata": { "resourceVersion": version },
+        "spec": { "template": { "metadata": { "annotations": { RESTARTED_AT: stamp } } } }
+    })
 }
 
 /// Why this Deployment cannot be safely restarted, or `None`. A target of the
@@ -219,15 +223,17 @@ async fn scan_owned_claims(
     }
 }
 
-/// A claim whose controller owner is a Pod is deleted when that pod goes,
-/// whatever volume named it.
+/// A claim with a Pod owner is deleted when that pod goes, whatever volume
+/// named it and whichever owner the API server marked as the controller:
+/// `controller: false` and absent `controller` references are garbage-collected
+/// too when their Pod is deleted (Kubernetes deletes dependents by owner UID).
 fn owned_by_pod(claim: &Value) -> bool {
     claim["metadata"]["ownerReferences"]
         .as_array()
         .is_some_and(|owners| {
-            owners.iter().any(|owner| {
-                owner["kind"].as_str() == Some("Pod") && owner["controller"].as_bool() == Some(true)
-            })
+            owners
+                .iter()
+                .any(|owner| owner["kind"].as_str() == Some("Pod"))
         })
 }
 
@@ -304,8 +310,18 @@ mod tests {
             ] }
         });
         assert!(owned_by_pod(&claim));
+        // False and absent `controller` are still owner references: deleting
+        // the Pod garbage-collects the claim.
+        for owner in [
+            json!({ "kind": "Pod", "controller": false }),
+            json!({ "kind": "Pod" }),
+        ] {
+            assert!(owned_by_pod(
+                &json!({ "metadata": { "ownerReferences": [owner] } })
+            ));
+        }
         let safe = json!({
-            "metadata": { "ownerReferences": [{ "kind": "Pod", "controller": false }] }
+            "metadata": { "ownerReferences": [{ "kind": "ReplicaSet", "controller": true }] }
         });
         assert!(!owned_by_pod(&safe));
         assert!(!owned_by_pod(&json!({ "metadata": {} })));
@@ -314,12 +330,8 @@ mod tests {
 
     #[test]
     fn the_patch_sets_the_annotation_and_the_resource_version() {
-        let version = "12";
         let stamp = "2026-12-17T00:00:00Z";
-        let patch = json!({
-            "metadata": { "resourceVersion": version },
-            "spec": { "template": { "metadata": { "annotations": { RESTARTED_AT: stamp } } } }
-        });
+        let patch = restart_patch("12", stamp);
         assert_eq!(patch["metadata"]["resourceVersion"], "12");
         assert_eq!(
             patch["spec"]["template"]["metadata"]["annotations"][RESTARTED_AT],

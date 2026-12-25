@@ -36,16 +36,66 @@ fn objects(seen: &Seen) -> (u16, Value) {
     // The namespace-wide claim scan. Namespace `unsafe-claims` holds a claim
     // whose controller owner is a Pod; the restart must refuse it.
     if seen.path.ends_with("/persistentvolumeclaims") {
+        if seen.path.contains("/namespaces/unreadable-claims/") {
+            return status(500, "claim list unreadable");
+        }
+        if seen.path.contains("/namespaces/broken-claims/") {
+            return (200, "not a claim list".into());
+        }
         let items = if seen.path.contains("/namespaces/unsafe-claims/") {
             vec![json!({
                 "metadata": { "name": "data", "ownerReferences": [
                     { "kind": "Pod", "controller": true }
                 ] }
             })]
+        } else if seen
+            .path
+            .contains("/namespaces/unsafe-noncontroller-claims/")
+        {
+            vec![json!({
+                "metadata": { "name": "data", "ownerReferences": [
+                    { "kind": "Pod", "controller": false }
+                ] }
+            })]
+        } else if seen
+            .path
+            .contains("/namespaces/unsafe-no-controller-claims/")
+        {
+            vec![json!({
+                "metadata": { "name": "data", "ownerReferences": [
+                    { "kind": "Pod" }
+                ] }
+            })]
         } else {
             Vec::new()
         };
         return (200, json!({ "items": items, "metadata": {} }));
+    }
+    // The fallback judges the workload at its own resource path after the
+    // Deployment GET 404s.
+    if seen.path.contains("/statefulsets/restart-statefulset-web")
+        || seen.path.contains("/statefulsets/restart-statefulset-404")
+    {
+        return (
+            200,
+            json!({
+                "kind": "StatefulSet",
+                "metadata": { "resourceVersion": "12" },
+                "spec": { "replicas": 2 }
+            }),
+        );
+    }
+    if seen.path.contains("/daemonsets/restart-daemonset-web")
+        || seen.path.contains("/daemonsets/restart-daemonset-404")
+    {
+        return (
+            200,
+            json!({
+                "kind": "DaemonSet",
+                "metadata": { "resourceVersion": "12" },
+                "spec": {}
+            }),
+        );
     }
     match seen.path.rsplit_once('/').unwrap_or_default().1 {
         "report" | "lost" | "broken" | "changed" => {
@@ -81,30 +131,26 @@ fn objects(seen: &Seen) -> (u16, Value) {
                 "spec": { "replicas": 2, "paused": false }
             }),
         ),
-        name if name.starts_with("restart-statefulset-") => (
-            200,
-            json!({
-                "kind": "StatefulSet",
-                "metadata": { "resourceVersion": "12" },
-                "spec": { "replicas": 2 }
-            }),
-        ),
-        name if name.starts_with("restart-daemonset-") => (
-            200,
-            json!({
-                "kind": "DaemonSet",
-                "metadata": { "resourceVersion": "12" },
-                "spec": {}
-            }),
-        ),
-        name if name.starts_with("restart-") || name.starts_with("changed-") => (
-            200,
-            json!({
-                "kind": "Deployment",
-                "metadata": { "resourceVersion": "12" },
-                "spec": { "replicas": 2, "paused": false }
-            }),
-        ),
+        // The -404 variants have no Deployment object: the fallback at
+        // restart.rs must find them at their own resource path.
+        // Deliberately no deployment object for a name that names another kind.
+        name if name.starts_with("restart-statefulset-")
+            || name.starts_with("restart-daemonset-") =>
+        {
+            (404, json!({}))
+        }
+        name if (name.starts_with("restart-") && !name.ends_with("-404"))
+            || name.starts_with("changed-") =>
+        {
+            (
+                200,
+                json!({
+                    "kind": "Deployment",
+                    "metadata": { "resourceVersion": "12" },
+                    "spec": { "replicas": 2, "paused": false }
+                }),
+            )
+        }
         _ => (404, json!({})),
     }
 }
@@ -291,28 +337,73 @@ async fn a_restart_refuses_unsafe_deployments_without_patching() {
         "restart-zero-web",
         "restart-deleting-web",
         "restart-statefulset-web",
+        "restart-statefulset-404",
         "restart-daemonset-web",
+        "restart-daemonset-404",
     ] {
-        let before = stub.writes().len();
+        let before = stub.seen().len();
+        let before_writes = stub.writes().len();
         let (code, body) = agent.call(RUN, "k8s_restart", restart(name)).await;
         assert_eq!(code, "unsafe_operation", "{name}: {body}");
         assert_eq!(body["write"], "not_applied", "{name}: {body}");
-        assert_eq!(stub.writes().len(), before, "{name} sent a mutation");
+        assert_eq!(stub.writes().len(), before_writes, "{name} sent a mutation");
+        let seen = stub.seen();
+        if name.ends_with("-404") {
+            // The fallback judged the workload at its own resource path.
+            let kind = if name.contains("statefulset") {
+                "statefulsets"
+            } else {
+                "daemonsets"
+            };
+            assert!(
+                seen[before..]
+                    .iter()
+                    .any(|s| s.path.contains(&format!("/{kind}/{name}"))),
+                "{name}: {seen:?}"
+            );
+        }
     }
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
 /// A pod-owned claim in the namespace makes every restart there unsafe, even
-/// for a Deployment whose own state is fine.
+/// for a Deployment whose own state is fine. `controller: false` and an absent
+/// `controller` are owner references too: the claim is still garbage-collected
+/// when the pod goes.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_pod_owned_claim_refuses_a_restart_without_patching() {
     let (stub, agent) = booted().await;
-    let mut args = restart("restart-web");
-    args["namespace"] = "unsafe-claims".into();
-    let (code, body) = agent.call(RUN, "k8s_restart", args).await;
-    assert_eq!(code, "unsafe_operation", "{body}");
-    assert_eq!(body["write"], "not_applied", "{body}");
+    for namespace in [
+        "unsafe-claims",
+        "unsafe-noncontroller-claims",
+        "unsafe-no-controller-claims",
+    ] {
+        let mut args = restart("restart-web");
+        args["namespace"] = namespace.into();
+        let (code, body) = agent.call(RUN, "k8s_restart", args).await;
+        assert_eq!(code, "unsafe_operation", "{namespace}: {body}");
+        assert_eq!(body["write"], "not_applied", "{namespace}: {body}");
+    }
+    assert!(stub.writes().is_empty(), "{:?}", stub.writes());
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// A claim list the API server cannot answer, or that cannot be parsed, proves
+/// nothing about claim safety: the restart refuses without patching.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_unreadable_claim_list_refuses_a_restart_without_patching() {
+    let (stub, agent) = booted().await;
+    for namespace in ["unreadable-claims", "broken-claims"] {
+        let mut args = restart("restart-web");
+        args["namespace"] = namespace.into();
+        let (code, body) = agent.call(RUN, "k8s_restart", args).await;
+        assert_ne!(code, "ok", "{namespace}: {body}");
+        assert_eq!(body["write"], "not_applied", "{namespace}: {body}");
+        let row = latest_audit(&agent.gw.state_db, &agent.subject, "k8s_restart", namespace).await;
+        assert_ne!(row.outcome, "success", "{namespace}: {body}");
+    }
     assert!(stub.writes().is_empty(), "{:?}", stub.writes());
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
