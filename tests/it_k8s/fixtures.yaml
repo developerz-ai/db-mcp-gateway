@@ -65,6 +65,25 @@ rules:
     resourceNames: [reader]
     verbs: [create]
 ---
+# Fixture setup alone deletes the `deleting` Deployment: its finalizer keeps a
+# server-set deletionTimestamp after the DELETE. The gateway's act role must
+# not hold `delete`, so a different service account sets up the trap.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: fixture, namespace: dbmcp }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: dbmcp-fixture, namespace: web }
+rules:
+  - { apiGroups: [apps], resources: [deployments], resourceNames: [deleting], verbs: [delete] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: dbmcp-fixture, namespace: web }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: dbmcp-fixture }
+subjects: [{ kind: ServiceAccount, name: fixture, namespace: dbmcp }]
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata: { name: dbmcp-gateway-read }

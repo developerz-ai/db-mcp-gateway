@@ -89,7 +89,10 @@ async fn claims_owned_by_pods_refuse_a_restart() {
 #[ignore = "needs a cluster: bin/test-k8s"]
 async fn a_deployment_being_deleted_refuses_a_restart() {
     let ca = std::fs::read(crate::cluster::ca_file()).unwrap();
-    let token = std::fs::read_to_string(crate::cluster::token_file()).unwrap();
+    // Setup-only credential: the gateway's act role has no `delete` verb.
+    let fixture_token_file = std::env::var("TARGET_K8S_FIXTURE_TOKEN_FILE")
+        .unwrap_or_else(|_| panic!("TARGET_K8S_FIXTURE_TOKEN_FILE is unset; run bin/test-k8s"));
+    let token = std::fs::read_to_string(fixture_token_file).unwrap();
     let client = reqwest::Client::builder()
         .tls_certs_only([reqwest::Certificate::from_pem(&ca).unwrap()])
         .build()

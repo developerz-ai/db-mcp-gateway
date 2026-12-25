@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # bin/test-k8s: the cluster and minting tools against a real Kubernetes API.
 # Starts state-db + target-k3s (compose profile `k8s`), waits for health, takes
-# the cluster's CA, a token for the fixture's gateway service account and the
-# key the cluster signs service-account tokens with, then
-# runs tests/it_k8s (its tests are `#[ignore]`d everywhere else). Pass-through
+# the cluster's CA, a token for the fixture's gateway service account, a token
+# scoped to deleting the one finalizer-held fixture Deployment, and the key the
+# cluster signs service-account tokens with, then runs tests/it_k8s (its tests
+# are `#[ignore]`d everywhere else). Pass-through
 # args go to nextest; NEXTEST_PROFILE picks the profile (CI: `ci`). `--verbose`
 # first streams the whole output (bin/lib/report.sh).
 # Exit 75: a prerequisite is unavailable or the stack never became healthy.
@@ -66,7 +67,14 @@ chmod 700 "$access"
 # tested on claims moved in time, not by waiting out TokenRequest's ten-minute
 # floor (tests/it_k8s/mint.rs).
 "${compose[@]}" exec -T target-k3s cat /var/lib/rancher/k3s/server/tls/service.current.key > "$access/sa.key"
+# The finalizer-held `deleting` Deployment needs a DELETE to acquire its
+# deletionTimestamp. The gateway's own token deliberately lacks that verb, so
+# the fixture setup gets a separate, short-lived token scoped to that one
+# object; no broad admin credential reaches the test process.
+"${compose[@]}" exec -T target-k3s kubectl -n dbmcp create token fixture \
+  --duration=2h > "$access/fixture.token"
 
 export TARGET_K8S_CA_FILE="$access/ca.pem" TARGET_K8S_TOKEN_FILE="$access/token" \
+  TARGET_K8S_FIXTURE_TOKEN_FILE="$access/fixture.token" \
   TARGET_K8S_SA_KEY_FILE="$access/sa.key"
 report_run cargo nextest run --all-features --test it_k8s --run-ignored only "$@"
