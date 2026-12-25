@@ -5,13 +5,13 @@ use serde_json::{Value, json};
 use super::REASON_DESCRIPTION;
 use super::cluster::{NAMESPACE, schema};
 use crate::mcp::protocol::{
-    JOB_RUN_TOOL, MINT_KUBE_TOKEN_TOOL, MINT_SECRET_TOOL, Tool, ToolAnnotations,
+    JOB_RUN_TOOL, K8S_RESTART_TOOL, MINT_KUBE_TOKEN_TOOL, MINT_SECRET_TOOL, Tool, ToolAnnotations,
 };
 
 const ACT_REASON: &str = "Why; always required, kept in the audit log.";
 
 pub(super) fn tools() -> Vec<Tool> {
-    vec![job_run(), mint_kube_token(), mint_secret()]
+    vec![job_run(), k8s_restart(), mint_kube_token(), mint_secret()]
 }
 
 fn job_run() -> Tool {
@@ -25,6 +25,29 @@ fn job_run() -> Tool {
             "namespace": { "type": "string", "description": NAMESPACE },
             "cronjob": { "type": "string" },
             "dry_run": dry_run()
+        }),
+    )
+}
+
+fn k8s_restart() -> Tool {
+    act(
+        K8S_RESTART_TOOL,
+        "Restart a Deployment",
+        "Set restartedAt on a Deployment's pod template so its own rolling strategy replaces the \
+         pods, as `kubectl rollout restart` does. Refuses unsafe_operation and sends nothing when \
+         a volume claim in the namespace would be deleted with a pod (ephemeral or pod-owned \
+         claims, including older and adopted pods), when the Deployment is being deleted, paused \
+         or scaled to zero, or when it is not a Deployment. The patch carries the judged \
+         resourceVersion: a concurrent change answers conflict.",
+        &["namespace", "deployment", "reason"],
+        json!({
+            "namespace": { "type": "string", "description": NAMESPACE },
+            "deployment": { "type": "string", "description": "The name of one Deployment in that namespace." },
+            "dry_run": {
+                "type": "boolean",
+                "default": false,
+                "description": "Judge safety and write the audit intent, but send no mutation at all: not even a dryRun patch."
+            }
         }),
     )
 }

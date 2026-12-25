@@ -17,6 +17,8 @@ fn objects(seen: &Seen) -> (u16, Value) {
     if seen.method != "GET" {
         let job = seen.body["metadata"]["name"].as_str().unwrap_or_default();
         return match seen.path.as_str() {
+            // A restart patch answers 409 when the caller asks for a conflict.
+            p if p.contains("/deployments/changed-") => status(409, "changed"),
             _ if job.starts_with("broken-") => status(500, "boom"),
             _ if job.starts_with("changed-") => status(409, "changed"),
             // The create reached the server; its answer did not come back.
@@ -31,12 +33,78 @@ fn objects(seen: &Seen) -> (u16, Value) {
             _ => (200, json!({})),
         };
     }
+    // The namespace-wide claim scan. Namespace `unsafe-claims` holds a claim
+    // whose controller owner is a Pod; the restart must refuse it.
+    if seen.path.ends_with("/persistentvolumeclaims") {
+        let items = if seen.path.contains("/namespaces/unsafe-claims/") {
+            vec![json!({
+                "metadata": { "name": "data", "ownerReferences": [
+                    { "kind": "Pod", "controller": true }
+                ] }
+            })]
+        } else {
+            Vec::new()
+        };
+        return (200, json!({ "items": items, "metadata": {} }));
+    }
     match seen.path.rsplit_once('/').unwrap_or_default().1 {
         "report" | "lost" | "broken" | "changed" => {
             let template = json!({ "spec": { "template": { "a": 1 } } });
             let spec = json!({ "jobTemplate": template });
             (200, json!({ "metadata": { "uid": "u-2" }, "spec": spec }))
         }
+        // Deployment objects selected by name, one per trap.
+        name if name.starts_with("restart-paused-") => (
+            200,
+            json!({
+                "kind": "Deployment",
+                "metadata": { "resourceVersion": "12" },
+                "spec": { "replicas": 2, "paused": true }
+            }),
+        ),
+        name if name.starts_with("restart-zero-") => (
+            200,
+            json!({
+                "kind": "Deployment",
+                "metadata": { "resourceVersion": "12" },
+                "spec": { "replicas": 0, "paused": false }
+            }),
+        ),
+        name if name.starts_with("restart-deleting-") => (
+            200,
+            json!({
+                "kind": "Deployment",
+                "metadata": {
+                    "resourceVersion": "12",
+                    "deletionTimestamp": "2026-01-01T00:00:00Z"
+                },
+                "spec": { "replicas": 2, "paused": false }
+            }),
+        ),
+        name if name.starts_with("restart-statefulset-") => (
+            200,
+            json!({
+                "kind": "StatefulSet",
+                "metadata": { "resourceVersion": "12" },
+                "spec": { "replicas": 2 }
+            }),
+        ),
+        name if name.starts_with("restart-daemonset-") => (
+            200,
+            json!({
+                "kind": "DaemonSet",
+                "metadata": { "resourceVersion": "12" },
+                "spec": {}
+            }),
+        ),
+        name if name.starts_with("restart-") || name.starts_with("changed-") => (
+            200,
+            json!({
+                "kind": "Deployment",
+                "metadata": { "resourceVersion": "12" },
+                "spec": { "replicas": 2, "paused": false }
+            }),
+        ),
         _ => (404, json!({})),
     }
 }
@@ -154,6 +222,116 @@ async fn a_failed_change_says_whether_it_may_have_happened() {
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }
 
+fn restart(name: &str) -> Value {
+    on_web(json!({ "deployment": name }))
+}
+
+/// A safe restart patches the pod template with the judged resourceVersion and
+/// the restartedAt annotation, and dry_run sends no mutation at all.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_restart_patches_the_judged_version_and_dry_run_sends_nothing() {
+    let (stub, agent) = booted().await;
+    let before = stub.writes().len();
+    let (code, body) = agent.call(RUN, "k8s_restart", restart("restart-web")).await;
+    assert_eq!(code, "ok", "{body}");
+    let writes = stub.writes();
+    assert_eq!(writes.len(), before + 1);
+    let sent = writes.last().unwrap();
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        (
+            "PATCH",
+            "/apis/apps/v1/namespaces/web/deployments/restart-web"
+        )
+    );
+    assert_eq!(sent.query, "");
+    assert_eq!(sent.body["metadata"]["resourceVersion"], "12");
+    let annotation = sent.body["spec"]["template"]["metadata"]["annotations"]
+        ["kubectl.kubernetes.io/restartedAt"]
+        .as_str()
+        .unwrap();
+    assert!(!annotation.is_empty());
+    let row = latest_audit(
+        &agent.gw.state_db,
+        &agent.subject,
+        "k8s_restart",
+        "restart deployment/web/restart-web dry_run=false",
+    )
+    .await;
+    assert_eq!(row.outcome, "success");
+
+    let mut dry = restart("restart-web");
+    dry["dry_run"] = true.into();
+    let (code, body) = agent.call(RUN, "k8s_restart", dry).await;
+    // A successful dry run is a tool result: the wire says ok, while its audit
+    // row records that nothing was applied.
+    assert_eq!(code, "ok", "{body}");
+    assert_eq!(body["dry_run"], true, "{body}");
+    let dry_row = latest_audit(
+        &agent.gw.state_db,
+        &agent.subject,
+        "k8s_restart",
+        "restart deployment/web/restart-web dry_run=true",
+    )
+    .await;
+    assert_eq!(dry_row.outcome, "dry_run");
+    assert_eq!(stub.writes().len(), before + 1, "dry_run sent a mutation");
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// Every trap that leaves the Deployment itself unpatchable: it answers
+/// unsafe_operation, and no request after the reads reaches the API server.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_restart_refuses_unsafe_deployments_without_patching() {
+    let (stub, agent) = booted().await;
+    for name in [
+        "restart-paused-web",
+        "restart-zero-web",
+        "restart-deleting-web",
+        "restart-statefulset-web",
+        "restart-daemonset-web",
+    ] {
+        let before = stub.writes().len();
+        let (code, body) = agent.call(RUN, "k8s_restart", restart(name)).await;
+        assert_eq!(code, "unsafe_operation", "{name}: {body}");
+        assert_eq!(body["write"], "not_applied", "{name}: {body}");
+        assert_eq!(stub.writes().len(), before, "{name} sent a mutation");
+    }
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// A pod-owned claim in the namespace makes every restart there unsafe, even
+/// for a Deployment whose own state is fine.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_pod_owned_claim_refuses_a_restart_without_patching() {
+    let (stub, agent) = booted().await;
+    let mut args = restart("restart-web");
+    args["namespace"] = "unsafe-claims".into();
+    let (code, body) = agent.call(RUN, "k8s_restart", args).await;
+    assert_eq!(code, "unsafe_operation", "{body}");
+    assert_eq!(body["write"], "not_applied", "{body}");
+    assert!(stub.writes().is_empty(), "{:?}", stub.writes());
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// A 409 from the API server (a concurrent change to the Deployment) is a
+/// conflict whose patch is known not to have applied.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_restart_conflict_says_the_patch_was_not_applied() {
+    let (stub, agent) = booted().await;
+    let (code, body) = agent.call(RUN, "k8s_restart", restart("changed-web")).await;
+    assert_eq!(code, "conflict", "{body}");
+    assert_eq!(body["write"], "not_applied", "{body}");
+    // The patch was attempted against the judged version, once, and the 409
+    // is all that came back.
+    assert_eq!(stub.writes().len(), 1, "{:?}", stub.writes());
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
 /// A gateway with every act and mint tool, and one good call for each.
 async fn able() -> (ClusterStub, AgentGateway, Vec<(&'static str, Value)>) {
     let stub = ClusterStub::spawn(objects).await;
@@ -167,6 +345,7 @@ async fn able() -> (ClusterStub, AgentGateway, Vec<(&'static str, Value)>) {
     let account = json!({ "service_account": "reader" });
     let calls = vec![
         ("job_run", cronjob("report")),
+        ("k8s_restart", restart("restart-web")),
         ("mint_kube_token", on_web(account)),
         ("mint_secret", on_web(json!({ "secret": "s", "key": "k" }))),
     ];
@@ -231,7 +410,7 @@ async fn a_change_made_but_not_recorded_says_so() {
         assert!(hint.contains("do not resend"), "{hint}");
         assert!(!text.contains("token\":"), "{text}");
     }
-    assert_eq!((answers.len(), stub.writes().len()), (3, 3));
+    assert_eq!((answers.len(), stub.writes().len()), (4, 4));
     delete_audit_calls(pool, &agent.subject).await;
 }
 

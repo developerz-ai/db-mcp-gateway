@@ -11,7 +11,7 @@
 - `query_write`: writes through `run_query`, `advance_fence`
 - `history_read`: `get_query_history`
 - `cluster_read`: `k8s_get`, `k8s_logs`, `k8s_events`, `k8s_top`, `rollout_status`, `logs_query`, `metrics_query`
-- `cluster_act`: `job_run`
+- `cluster_act`: `job_run`, `k8s_restart`
 - `mint`: `mint_kube_token`, `mint_secret`
 
 If you are an agent using the gateway: call `list_servers` first, use only the names and tools it returns, call `describe_schema` before the first query on a table, and send a failed call again only when its `retryable` is true. The `sql` argument of `run_query` is SQL for `postgres`, a JSON command document for `mongo` and a JSON array such as `["HGETALL","user:1"]` for `redis`.

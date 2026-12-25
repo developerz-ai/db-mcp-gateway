@@ -177,6 +177,11 @@ fn calls() -> Vec<(&'static str, Value, FirstWait)> {
             AuditOfARefusal,
         ),
         (
+            "k8s_restart",
+            cluster(json!({ "deployment": "web" })),
+            AuditOfARefusal,
+        ),
+        (
             "mint_kube_token",
             cluster(json!({ "service_account": "s" })),
             AuditOfARefusal,
