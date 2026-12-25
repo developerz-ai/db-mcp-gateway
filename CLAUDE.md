@@ -39,6 +39,10 @@ The last `bin/…:` line of output is the verdict (`heavy` may add its own after
 - Never `bin/dev up`/`down`/`reset` or `docker compose up` the dev stack while others use it: `up` under different env recreates containers. Stop `target-yugabyte` only with `docker stop -t 120`; a SIGKILL wedges its tablets.
 - Never `git stash`, `git reset --hard` or discard the whole tree: other agents' uncommitted work is in it.
 
+## Finding code: ulsp
+
+Ask the `ulsp` MCP server before a grep and read loop: `explore` for where something is and how it works, `relations` for who calls it. Before you change a symbol run `impact`, and fix the cause its callers share. Grep stays right for strings, comments and config.
+
 ## Commands
 
 | Task | Command |
