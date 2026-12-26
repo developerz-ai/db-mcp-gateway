@@ -117,6 +117,7 @@ const config: Config = {
               href: `${GH_URL}/pkgs/container/db-mcp-gateway`,
             },
             {label: 'llms.txt', href: 'pathname:///llms.txt'},
+            {label: 'Made by developerz.ai', href: 'https://www.developerz.ai'},
           ],
         },
       ],
