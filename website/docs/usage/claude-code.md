@@ -76,6 +76,19 @@ The agent calls `list_servers` (each server inlines its databases, with the acti
 
 For a full first-query walkthrough — including reading your own audit row — see [first-query.md](first-query.md).
 
+## Make every agent in a project use the gateway
+
+An agent that has the gateway may still reach for `psql`, `kubectl exec` or a DSN. The `db-gateway` plugin teaches Claude Code to use the gateway first, and what to do on each error. From the project's root:
+
+```bash
+claude plugin marketplace add developerz-ai/db-mcp-gateway --scope project --sparse .claude-plugin plugins
+claude plugin install db-gateway@db-mcp-gateway --scope project
+```
+
+Commit the `.claude/settings.json` this writes, beside the `.mcp.json` with your gateway's address: the plugin does not hold it. In the project's `CLAUDE.md` keep only its own facts: which server and database are its own, and who grants access.
+
+The reasons, other clients, and how to see whether it works: [Make every agent use the gateway](prefer-the-gateway.md).
+
 ## Daily use
 
 You don't invoke gateway tools directly. You talk to the agent in natural language and it picks the right tool:
@@ -111,7 +124,7 @@ Quick reference. The deeper explanations + corporate-proxy / popup-blocker / `re
 |---|---|
 | [`401` on every call, login loops](first-query.md#the-browser-popup-blocker-ate-the-sso-redirect) | Browser callback got blocked, or your session was revoked. `/mcp` → *Authenticate* again. |
 | `forbidden` on a query that used to work | You were removed from a group, or the group's grant was changed. Permissions are reviewed in git — check the gateway's config repo. |
-| [`timeout` on `run_query`](first-query.md#timeout-on-run_query) | Query was slow. Ask the agent to `explain` first, or narrow it. Operator-set; not bypassable. |
+| [`timeout` on `run_query`](first-query.md#timeout-on-run_query) | Query was slow. Ask the agent to `explain` first, or narrow it. The error may name the table and its indexes. |
 | [`truncated: true`](first-query.md#truncated-true-in-the-response) | Result was clipped. Add a tighter `WHERE`/`LIMIT`, or aggregate. |
 | Gateway tools missing from `/mcp` | The URL is wrong (most often: missing the `/mcp` path — the bare origin is a `404`), the gateway is down, or your token expired. Check the URL, then `/mcp` → *Reconnect*. |
 | `500`/`503` instead of `401` | Gateway-side failure (often its state DB). Not a sign-in problem — retry; tell the operator if it persists. |
@@ -139,6 +152,7 @@ claude mcp add --transport http \
 
 - [First-query walkthrough](first-query.md) — 5-minute happy path + the full gotchas list
 - [Other MCP-aware agents](other-agents.md) — Cursor, VS Code, Codex, etc.
+- [Make every agent use the gateway](prefer-the-gateway.md) — for a team with several projects
 - [Headless agents](headless-agents.md) — service tokens, run attribution, read/write tiers
 - [Permissions model](../initial-idea/06-permissions.md) — what `forbidden` actually means
 - [MCP tool surface](../initial-idea/03-mcp-tools.md) — every tool the gateway exposes

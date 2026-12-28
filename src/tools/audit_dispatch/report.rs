@@ -4,7 +4,7 @@
 use crate::auth::Identity;
 
 use super::metric_names::CallLabels;
-use super::{AuditHeader, Outcome, OutcomeCode, RequestContext};
+use super::{AuditHeader, Later, Outcome, OutcomeCode, Reply, RequestContext};
 
 pub(super) struct Dispatched<'a> {
     pub(super) identity: &'a Identity,
@@ -37,5 +37,17 @@ impl Dispatched<'_> {
             upstream_actor = request_ctx.upstream.actor(),
             "tool dispatched"
         );
+        if let Reply::Later(Later::ShareInUse { share, waited }) = outcome.reply {
+            tracing::warn!(
+                request_id = %request_ctx.request_id,
+                user_sub = %self.identity.user_sub,
+                server = header.server.unwrap_or(""),
+                db = header.database.unwrap_or(""),
+                share,
+                waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                "call refused: its caller's own calls hold the caller's whole share of the pool; \
+                 if that is its usual load, raise pool.max_connections of this database"
+            );
+        }
     }
 }

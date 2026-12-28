@@ -6,20 +6,19 @@ allowed-tools: Write, Read, Glob, Grep, Task, Bash
 
 # /planx
 
-Produce a concise plan another AI can execute with zero extra context. Plan only — no implementation, no code execution, no edits outside the plan dir.
+A plan another AI can execute with zero extra context. Plan only: no implementation, no edit outside the plan dir.
 
 ## Goal
 $ARGUMENTS
 
 ## Steps
 
-1. **Resolve path.** Run `date +%Y`, `date +%m`, `date +%d`. Dir = `docs/plans/<YYYY>/<MM>/<DD>/`. `Glob docs/plans/<YYYY>/<MM>/<DD>/1*` → next number = highest existing `1NN-*` + 1, else `101`. Slug = kebab-case title, max 5 words. Final plan dir: `docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/`.
+1. **Path.** `docs/plans/$(date +%Y/%m/%d)/<1NN>-<slug>/`: the number is the highest `1NN-*` there plus 1, else `101`; the slug is the title in kebab-case, at most 5 words.
+2. **Explore**, unless the ask is trivial: at most 4 read-only `Task` agents at once, spawned only by you. Find the files to touch and the pattern to follow (`file:line`), the layer (`src/CLAUDE.md`), its typed errors and their client codes (`website/docs/initial-idea/03-mcp-tools.md`), the spec page, the tests, the gotchas.
+3. **Write `overview.md`** plus one `<NN>-<aspect>.md` per separable area, never one big file.
+4. **Write `status.yml`**, the tracker. The `.md` files are reference maps: no checkboxes.
 
-2. **Explore.** At most 4 `Task` agents at once, spawned only by you; tell each it may not spawn its own (no `fork`). More ground to cover → fatter briefs or a second wave, never a fifth agent. `Task` (subagent_type=Explore, thoroughness="very thorough"): existing patterns + files to touch (`file:line`), the right layer(s) under `src/*` (transport / auth / authz / tools / exec / audit / config / state — one reason to change per layer, don't blur), the typed errors for that layer (`src/*/error{,s}.rs`, or the enum beside its layer — there is no central `src/errors.rs`) + stable client codes (`website/docs/initial-idea/03-mcp-tools.md`), the canonical spec in `website/docs/initial-idea/`, tests (unit = pure logic no DB / integration = booted against real Postgres), gotchas. Skip only for trivial asks.
-
-3. **Write the plan as multiple files** in the plan dir — never one big `plan.md`. Always produce an `overview.md` index plus one `<NN>-<aspect>.md` per separable area (e.g. `01-authz-grant.md`, `02-tool.md`, `03-exec.md`, `04-audit.md`, `05-state-migration.md`, `06-tests.md`). Split by layer/area so each file is independently executable and stays short. Match the house style in `website/docs/initial-idea/` — terse fragments, `file:line` refs, tables.
-
-   **`overview.md`** — the map. Sections:
+**`overview.md`**
 
 ```markdown
 # <Title>
@@ -28,81 +27,66 @@ $ARGUMENTS
 1-2 sentences: what + why.
 
 ## Context
-- Stack facts the executor needs (Rust toolchain from `rust-toolchain.toml`, tokio, axum, sqlx — Postgres targets (YugabyteDB YSQL included) and the MySQL permissions store (MySQL is not a query target) — mongodb + redis drivers for those targets, hand-rolled JSON-RPC over POST-only Streamable HTTP, serde-saphyr YAML config validated at boot, Postgres state store, `pg` or `mysql` permissions store — only what's relevant).
-- Which of the CLAUDE.md Non-negotiables this touches (credentials never leave the gateway / SSO identity → audit row / read-only by default / synchronous audit / permissions in YAML-by-PR or SSO admin API).
-- Reference patterns: `src/<layer>/<thing>.rs:12` — follow this for Z.
-- `security review required` label needed? (touching `src/auth/`, `src/authz/`, credential loading, audit write path, any new MCP tool, or SQL execution).
+- Stack facts the executor needs, only what is relevant.
+- Non-negotiables at risk, by number.
+- Pattern to follow: `src/<layer>/<thing>.rs:12`.
+- `security review required` label: yes/no, which paths, what reviewers look for.
 
 ## Plan files (execute in order)
 1. [`01-<aspect>.md`](01-<aspect>.md) — one line: what it covers.
-2. [`02-<aspect>.md`](02-<aspect>.md) — ...
 
 ## Done when
-- Verifiable acceptance criteria spanning the whole feature. Includes: `bin/lint` clean, `bin/check` green, audit rows asserted for every tool path (incl. `outcome: forbidden` on failed authz).
+- Verifiable criteria for the whole. Includes `bin/check` green and an audit row asserted on every tool path, `forbidden` too.
 
 ## Risks / open questions
-- Anything the executor must decide or watch (authz constraint-merge edges, timeout/row-cap/cancellation, credential leakage in errors/logs).
+- What the executor must decide or watch (constraint-merge edges, timeout, row cap, cancellation, credentials in errors or logs).
 ```
 
-   **Each `<NN>-<aspect>.md`** — one slice of work. Sections:
+**`<NN>-<aspect>.md`**
 
 ```markdown
 # <NN> — <Aspect>
 
-> Part of [`overview.md`](overview.md). Depends on: <NN-prior or "none">.
+> Part of [`overview.md`](overview.md). Depends on: <NN or "none">.
 
 ## Files to change
 - `path:line` — what changes, why.
 
 ## Steps
-1. Ordered, concrete actions. Reference `Type::method` / `file:line`, don't restate.
+1. Ordered, concrete. Cite `Type::method` / `file:line`, don't restate.
 
 ## Tests
-- What to add/run. Tests written with the code. Unit = pure logic (no real DB); integration = real DBs from the dev stack, NEVER mock the target DB; property tests (`proptest`) for authz constraint-merge. Commands: `CLAUDE.md`'s loop (`bin/snapshot-check` in the executor's slot), plus `bin/test-yugabyte` for Postgres exec-path changes. New `tests/it_db/` tests declare `#[serial_test::serial(world)]` or `#[serial_test::parallel(world)]`.
+- What to add, the failing case first. Commands: `CLAUDE.md`'s loop, plus `bin/test-yugabyte` for the Postgres exec path.
 
 ## Done when
-- Verifiable acceptance criteria for this slice.
+- Verifiable criteria for this slice.
 ```
 
-4. **Write a `status.yml`** in the plan dir (alongside `overview.md`) — the live tracker for this plan. New plans start `not_started` / `0%`. Get `created_by` + `owner` from `git config user.name` (the person running /planx). Leave `worked_by` empty — the executor sets it to their own `git config user.name` when they pick the plan up, so a plan written by one person can be worked by another. Shape:
+**`status.yml`**
 
 ```yaml
 plan: <1NN>-<slug>
-title: <human title from overview.md>
+title: <title from overview.md>
 status: not_started        # not_started | in_progress | blocked | complete | superseded
-created_by: <git config user.name>   # who authored the plan
-worked_by: ""              # who is executing it; empty = unclaimed; executor fills with their git user.name
+created_by: <git config user.name>
+worked_by: ""              # empty = unclaimed; the executor fills in their own git user.name
 owner: <git config user.name>
-percent: 0                 # 0–100, overall completion
-current_focus: ""          # where it's at right now / next slice to pick up
-slices:                    # one row per <NN>-<aspect>.md slice
-  - file: 01-<aspect>.md
-    status: not_started      # not_started | in_progress | complete
-    percent: 0
-evidence: []               # commits/PRs proving progress, e.g. ["#42", "abc1234"]
+percent: 0
+current_focus: ""          # the next slice to pick up
+slices:
+  - {file: 01-<aspect>.md, status: not_started, percent: 0}   # not_started | in_progress | complete
+evidence: []               # PRs, commits, tags
 notes: ""
 last_updated: <YYYY-MM-DD>
 ```
 
-   Keep `status.yml` machine-readable (valid YAML, the enums above). It's the one file in the plan dir that IS a tracker — the `.md` slices stay reference maps (no checkboxes there).
-
 ## Rules
-- Compact English. Fragments over sentences. `file:line` and `Type::method` symbol refs over prose. Tables for structured data.
-- Reference-only: point at code, don't paste it or re-explain it ("follow `x.rs` but ...").
-- No checkboxes (`[ ]`). Plain bullets. The plan is a reference map, not a tracker.
-- Multiple files always: `overview.md` + `<NN>-<aspect>.md` slices. Never a single `plan.md`.
-- Self-contained: executor reads only `overview.md`, the slice it's on, and the files those cite.
-- **Public tree.** This repository is public: a slice here changes this repository only. Measuring or changing a running deployment (resources, database grants and roles, accounts, network policy, who can reach it) or the platform is a slice in that repository, written there; this plan names it in one line, no detail. See `docs/plans/README.md`.
-- `CLAUDE.md` (Non-negotiables, NEVER, the loop) and `src/CLAUDE.md` bind the executor and load by themselves: cite the rule a slice is at risk of breaking, never restate them.
-- A slice on a `CLAUDE.md` security-review path names the `security review required` label and what reviewers look for there.
-- State-DB changes → one `<NN>-<aspect>.md` covering the new file under `migrations/` (or `migrations-mysql/`) and its ordering vs the code in `src/state/` that reads it.
-- Parallel execution in the plan obeys the same cap: any slice that splits work across agents names **≤4 agents per wave**, each with a disjoint file set (one checkout, no worktrees — the file set is the lock). `/plan-exec` runs the plan.
-- Big work → multiple waves and multiple PRs, executed **one PR at a time** (build → PR → merged → pull → clean tree → next). Size each PR ≤100 changed files; when a slice is bigger, the slice lists its PR sequence (shared piece first). Never split a compile unit.
+- Compact English: fragments, tables, `file:line`. Point at code, don't paste or re-explain it.
+- Self-contained: the executor reads `overview.md`, its slice and the files those cite. `CLAUDE.md` and `src/CLAUDE.md` load by themselves: name the rule a slice is at risk of breaking, never restate them.
+- **Public tree.** A slice here changes this repository only. Measuring or changing a running deployment or the platform is a slice in that repository; this plan names it in one line, no detail (`docs/plans/README.md`).
+- A state-DB change is a slice of its own: the new file under `migrations/` or `migrations-mysql/`, and its order against the code that reads it.
+- Work split across agents: at most 4 a wave, disjoint file sets.
+- Several waves are several PRs, one at a time, ≤100 changed files each; a bigger slice lists its PR sequence, the shared piece first. Never split a compile unit.
 
 ## Output
-```
-✓ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/overview.md
-  + 01-<aspect>.md, 02-<aspect>.md, … (one per area)
-  + status.yml (tracker — status/owner/percent/current_focus)
-Next: run an executor on overview.md.
-```
+The files written, then: `Next: /plan-exec <plan dir>`.

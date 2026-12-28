@@ -6,6 +6,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# A tag brings no code that its commit's own push did not: nothing to compile.
+# git hands over one line per ref; a run by hand hands over none.
+refs=''
+[[ -t 0 ]] || refs=$(cat)
+if [[ -n $refs ]] && ! grep -qv '^refs/tags/' <<< "$refs"; then exit 0; fi
+
 # shellcheck source=bin/lib/queue.sh
 . bin/lib/queue.sh
 # shellcheck source=bin/lib/report.sh

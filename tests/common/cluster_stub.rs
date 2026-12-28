@@ -26,8 +26,14 @@ pub struct Seen {
     pub path: String,
     pub query: String,
     pub authorization: Option<String>,
+    /// `X-Scope-OrgID`, as Loki and Mimir read it.
+    pub tenant: Option<String>,
+    pub accept: String,
     pub body: Value,
 }
+
+/// The status of an answer that never comes.
+pub const SILENCE: u16 = 0;
 
 type Answer = dyn Fn(&Seen) -> (u16, Value) + Send + Sync;
 
@@ -112,14 +118,17 @@ impl ClusterStub {
 async fn respond(request: Request, log: &Mutex<Vec<Seen>>, answer: &Answer) -> Response {
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, 1024 * 1024).await.expect("stub body");
+    let header = |name: &str| {
+        let value = parts.headers.get(name)?;
+        Some(value.to_str().expect("ASCII header").to_owned())
+    };
     let seen = Seen {
         method: parts.method.to_string(),
         path: parts.uri.path().to_owned(),
         query: parts.uri.query().unwrap_or_default().to_owned(),
-        authorization: parts
-            .headers
-            .get("authorization")
-            .map(|v| v.to_str().unwrap().to_owned()),
+        authorization: header("authorization"),
+        tenant: header("x-scope-orgid"),
+        accept: header("accept").unwrap_or_default(),
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     };
     let (mut status, mut value) = answer(&seen);
@@ -129,6 +138,9 @@ async fn respond(request: Request, log: &Mutex<Vec<Seen>>, answer: &Answer) -> R
         (status, value) = (200, found);
     }
     log.lock().unwrap().push(seen);
+    if status == SILENCE {
+        std::future::pending::<()>().await;
+    }
     // A string is a raw body (a container log, or garbage).
     let text = value
         .as_str()

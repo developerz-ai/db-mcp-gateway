@@ -1,6 +1,6 @@
 # Upgrading to 2.0
 
-2.0 is the hardening + agent-power release (plan 101). Every break below fails
+2.0 is the hardening + agent-power release. Every break below fails
 **at boot** with the variable or key named — a misconfigured 2.0 never serves
 traffic half-configured. Check each item before you roll.
 

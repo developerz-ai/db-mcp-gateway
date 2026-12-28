@@ -195,7 +195,7 @@ pub(super) fn budget(constraints: &Constraints) -> Duration {
 
 /// The smallest of what the caller asked for (or the default), what the grant
 /// allows (`row_limit`) and the tool's own ceiling.
-fn cap(asked: Option<u32>, default: u32, grant: &Constraints, ceiling: u32) -> u32 {
+pub(super) fn cap(asked: Option<u32>, default: u32, grant: &Constraints, ceiling: u32) -> u32 {
     asked
         .unwrap_or(default)
         .min(grant.row_limit.unwrap_or(ceiling))

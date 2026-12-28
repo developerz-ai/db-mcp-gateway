@@ -137,8 +137,8 @@ def size_note(path, root):
 def version_note(path):
     if path == "Cargo.toml":
         return (
-            "If this moves `version`: that is the release PR, alone, titled `chore(release): <next>` with "
-            "Cargo.lock and README.md; the v* tag goes on the merge commit after it lands (.dz/schedules/release-due.md)."
+            "If this moves `version`: use `bin/release prepare <next>`, which moves every pin with it, commit it as "
+            "`chore(release): <next>`, and after the merge run `bin/release tag` (.dz/schedules/release-due.md)."
         )
     return None
 

@@ -28,15 +28,22 @@ pub struct KubernetesTarget {
     /// Loki base URL behind `logs_query`; absent → the tool is not offered.
     #[serde(default)]
     pub loki_url: Option<Url>,
+    /// Whose logs a Loki with tenants is asked for, sent with every request.
+    /// The operator's alone: no argument of a call reaches it.
+    #[serde(default)]
+    pub loki_tenant: Option<String>,
     /// The stream label that sets this cluster's logs apart in a Loki that
     /// others write to as well. Every query of this server carries it, and
     /// free LogQL, which could not be held to it, is refused. Required when
-    /// another server shares `loki_url`.
+    /// another server shares `loki_url`, tenant or not.
     #[serde(default)]
     pub loki_selector: Option<ClusterSelector>,
     /// Prometheus base URL behind `metrics_query`.
     #[serde(default)]
     pub prometheus_url: Option<Url>,
+    /// [`Self::loki_tenant`], for a Prometheus API with tenants (Mimir, Cortex).
+    #[serde(default)]
+    pub prometheus_tenant: Option<String>,
     /// [`Self::loki_selector`], for a Prometheus others write to as well.
     #[serde(default)]
     pub prometheus_selector: Option<ClusterSelector>,

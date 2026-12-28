@@ -8,7 +8,7 @@ fn read(sql: &str) -> String {
         Kind::Name(name) if name.quoted => format!("[{}]", name.text),
         Kind::Name(name) => name.text.clone(),
         Kind::Literal => "'".to_owned(),
-        Kind::Param => "$n".to_owned(),
+        Kind::Param(number) => format!("${number}"),
         Kind::Symbol(symbol) => symbol.to_string(),
     };
     tokens(sql).iter().map(shown).collect::<Vec<_>>().join(" ")
@@ -32,7 +32,7 @@ fn names_are_told_from_strings_comments_and_numbers() {
             "'it''s from' e'\\' from' $$ from x $$ $t$ $$ $t$ x",
             "' ' ' ' x",
         ),
-        ("$1 = 1.5e3 $ é_É", "$n = ' $ é_É"),
+        ("$1 = 1.5e3 $ é_É", "$1 = ' $ é_É"),
         ("a::uuid", "a : : uuid"),
         (
             r#"U&"ord\0065rs" . u&'d\0061t' U&"a""b" u & "c" u"#,

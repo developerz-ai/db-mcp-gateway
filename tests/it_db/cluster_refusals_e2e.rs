@@ -121,6 +121,9 @@ async fn a_backend_only_the_operator_can_mend_is_not_called_transient() {
             body["hint"].as_str().unwrap().contains("operator"),
             "{body}"
         );
+        // What a Loki with tenants answers a request that names none.
+        let names_the_key = body["message"].as_str().unwrap().contains("`loki_tenant`");
+        assert_eq!(names_the_key, server == "locked", "{body}");
     }
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }

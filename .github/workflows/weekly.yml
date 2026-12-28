@@ -20,7 +20,7 @@ env:
 
 jobs:
   # Report only: what `cargo update` would move. Applying it is a reviewed PR
-  # (Dependabot, or by hand narrowly — CLAUDE.md §Dependency graph; sqlx stays
+  # (Dependabot, or by hand narrowly — third_party/CLAUDE.md; sqlx stays
   # pinned with its sqlx-sqlite stub).
   outdated:
     runs-on: ubuntu-latest
@@ -54,6 +54,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # Trivy itself exits 1 when it cannot scan (its database or the registry
+      # does not answer), so a finding gets a status of its own: a scan that did
+      # not run is tried again, and never reads as a vulnerable image.
       - name: trivy image scan (ghcr :latest, ${{ matrix.platform }})
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -64,13 +67,22 @@ jobs:
             echo "## trivy: $image ($PLATFORM)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          rc=0
-          docker run --rm \
-            aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c \
-            image --no-progress --platform "$PLATFORM" --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1 "$image" \
-            | tee -a "$GITHUB_STEP_SUMMARY" || rc=$?
+          for attempt in 1 2 3; do
+            rc=0
+            docker run --rm \
+              aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c \
+              image --no-progress --platform "$PLATFORM" --ignore-unfixed --severity HIGH,CRITICAL --exit-code 3 "$image" \
+              | tee -a "$GITHUB_STEP_SUMMARY" || rc=$?
+            if [ "$rc" = 0 ] || [ "$rc" = 3 ] || [ "$attempt" = 3 ]; then break; fi
+            echo "::warning::the scan did not run (exit $rc), attempt $attempt of 3"
+            sleep 30
+          done
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
+          case $rc in
+            0) ;;
+            3) echo "::error::$image ($PLATFORM) ships packages with a fixed HIGH or CRITICAL finding; the next release has to carry the fix"; exit 1 ;;
+            *) echo "::error::the scan did not run (exit $rc), so nothing is known about $image ($PLATFORM); re-run this job"; exit 1 ;;
+          esac
 
   # Advisory line coverage of the full suite (unit + integration against the
   # dev stack), as a report: no threshold, nothing gates on it. The number is

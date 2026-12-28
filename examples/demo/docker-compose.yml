@@ -25,7 +25,7 @@ services:
   gateway:
     image: ${GATEWAY_IMAGE:-ghcr.io/developerz-ai/db-mcp-gateway:2.10.1}
     environment:
-      DB_MCP_GATEWAY_CONFIG: /etc/gateway/config.yml
+      DB_MCP_GATEWAY_CONFIG: /run/demo-config/gateway.yaml
       STATE_DB_URL: postgres://gateway:demo-state-only@state-db:5432/gateway
       DEMO_RO_PASSWORD: demo-ro-only
       # Published on 127.0.0.1 only (ports below), so plain HTTP never leaves the box.
@@ -53,8 +53,10 @@ services:
         exec /usr/local/bin/db-mcp-gateway
     ports:
       - "127.0.0.1:${DEMO_PORT:-8443}:8443"
+    # A database on this machine is `host.docker.internal`, on Linux too.
+    extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
-      - ./gateway.yaml:/etc/gateway/config.yml:ro
+      - demo-config:/run/demo-config:ro
       - demo-secrets:/run/demo-secrets:ro
     depends_on:
       state-db:
@@ -94,10 +96,19 @@ services:
       POSTGRES_PASSWORD: demo-owner-only
       POSTGRES_DB: shop
       DEMO_RO_PASSWORD: demo-ro-only
+    # Copied as root, not mounted in place: the init script runs as `postgres`,
+    # which cannot read a checkout made under a strict umask (077).
+    entrypoint:
+      - sh
+      - -euc
+      - |
+        install -m 0755 /from/init-target.sh /docker-entrypoint-initdb.d/init-target.sh
+        install -D -m 0644 /from/seed.sql /demo/seed.sql
+        exec docker-entrypoint.sh postgres
     volumes:
       - target-db-data:/var/lib/postgresql/data
-      - ./init-target.sh:/docker-entrypoint-initdb.d/init-target.sh:ro
-      - ./seed.sql:/demo/seed.sql:ro
+      - ./init-target.sh:/from/init-target.sh:ro
+      - ./seed.sql:/from/seed.sql:ro
     healthcheck:
       # Ready once the init script has created the gateway's role, asked over
       # TCP: the temporary init server listens on the unix socket only.
@@ -108,11 +119,16 @@ services:
 
   # Mints the dev-only service token (same shape as bin/mint-service-token) and
   # the session signing key once, into a volume only the gateway and `ready`
-  # mount, plus the busybox the gateway's entrypoint runs.
+  # mount, plus the busybox the gateway's entrypoint runs. On every `up` it also
+  # copies the two config files to where the gateway and Dex may read them:
+  # neither runs as root, and a strict umask leaves the checkout to you alone.
   mint-token:
     image: busybox:1.38.0-musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6
     volumes:
       - demo-secrets:/run/demo-secrets
+      - demo-config:/run/demo-config
+      - ./gateway.yaml:/from/gateway.yaml:ro
+      - ../../config/dex.yaml:/from/dex.yaml:ro
     command:
       - sh
       - -euc
@@ -136,6 +152,10 @@ services:
         chown 65532:65532 service-token session-signing-key   # the image's nonroot user
         chmod 0400 service-token session-signing-key
         cp /bin/busybox busybox.new && chmod 0555 busybox.new && mv -f busybox.new busybox
+        cd /run/demo-config
+        for file in gateway.yaml dex.yaml; do
+          cp "/from/$$file" "$$file.new" && chmod 0444 "$$file.new" && mv -f "$$file.new" "$$file"
+        done
 
   # Prints the one line to paste: `docker compose run --rm ready`. A one-shot
   # under its own profile, so `up --wait` never races its exit.
@@ -163,9 +183,9 @@ services:
     image: ghcr.io/dexidp/dex:v2.45.1
     profiles: ["sso"]
     network_mode: "service:gateway"
-    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    command: ["dex", "serve", "/run/demo-config/dex.yaml"]
     volumes:
-      - ../../config/dex.yaml:/etc/dex/config.yaml:ro
+      - demo-config:/run/demo-config:ro
 
   # Publishes Dex to the browser at the same http://localhost:5556. Dex lives
   # in the gateway's namespace, whose ports exist in every profile; this relay
@@ -186,3 +206,4 @@ volumes:
   state-db-data:
   target-db-data:
   demo-secrets:
+  demo-config:

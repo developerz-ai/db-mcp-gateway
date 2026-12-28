@@ -13,7 +13,10 @@
 //!   directory it means (`migrations/` or `migrations-mysql/`; either one when
 //!   the claim does not say);
 //! - no agent doc re-declares the required-check list (`.github/CLAUDE.md`
-//!   §Rules: GitHub's live rulesets are the only authority).
+//!   §Rules: GitHub's live rulesets are the only authority);
+//! - the skill this repository ships to other projects (`plugins/`) names only
+//!   tools, arguments, outcome codes and answer fields the gateway has, stays
+//!   small, and is where the marketplace says it is.
 
 // CLAUDE.md §Conventions: tests may panic; `[lints.clippy]` denies it for shipped code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -22,9 +25,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use db_mcp_gateway::audit::OutcomeCode;
+use db_mcp_gateway::mcp::protocol::{CLUSTER_TOOLS_LIST, TOOLS_LIST};
 use regex::Regex;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde_json::Value;
 
 /// Root `CLAUDE.md` budget: it loads into every session.
 const ROOT_BUDGET_BYTES: usize = 10_000;
@@ -48,6 +54,51 @@ const OTHER_DOCS: &[&str] = &[
     "bin/setup",
     "bin/test",
 ];
+
+/// The skill for projects served by a gateway, and the page it points to.
+const GATEWAY_SKILL: &str = "plugins/db-gateway/skills/db-gateway/SKILL.md";
+const GATEWAY_SKILL_REFERENCE: &str = "plugins/db-gateway/skills/db-gateway/reference.md";
+
+/// `SKILL.md` budget: it loads whenever an agent looks at live data.
+const SKILL_BUDGET_BYTES: usize = 5_000;
+
+/// Claude Code cuts a skill's description here in the list it chooses from.
+const SKILL_DESCRIPTION_CHARS: usize = 1_536;
+
+/// Words of the gateway's answers and grants that the skill names, beside tool
+/// names, their arguments and outcome codes. Each must still be in `src/`.
+const ANSWER_WORDS: &[&str] = &[
+    "applied",
+    "capabilities",
+    "code",
+    "full",
+    "hint",
+    "history_read",
+    "kind",
+    "kubernetes",
+    "mongo",
+    "names",
+    "near_misses",
+    "position",
+    "postgres",
+    "query_read",
+    "redis",
+    "require_reason",
+    "retry_after_s",
+    "retryable",
+    "row_limit",
+    "rows_affected",
+    "schema_read",
+    "statement_timeout_ms",
+    "truncated",
+    "truncated_by",
+    "unknown",
+    "write",
+    "writes",
+];
+
+/// Words the skill names that are not the gateway's.
+const FOREIGN_WORDS: &[&str] = &["count", "kubectl", "pg_stat_activity", "psql"];
 
 #[derive(Debug, Deserialize)]
 struct Compose {
@@ -654,5 +705,117 @@ fn required_check_lists_are_detected() {
         "| Job | Does |\n|---|---|\n| `fmt` | a required check |\n| `test` | nextest |\n",
     ] {
         assert!(required_check_lists(text, &jobs).is_empty(), "{text}");
+    }
+}
+
+/// The lowercase words `text` puts in backticks: how the skill writes a tool,
+/// an argument, a code or a field.
+fn ticked_words(text: &str) -> BTreeSet<String> {
+    let word = Regex::new(r"`([a-z][a-z0-9_]*)`").expect("regex compiles");
+    word.captures_iter(text).map(|c| c[1].to_owned()).collect()
+}
+
+/// Every advertised tool name, and every argument of those tools.
+fn tools_and_arguments() -> (BTreeSet<String>, BTreeSet<String>) {
+    let tools = || TOOLS_LIST.tools.iter().chain(&CLUSTER_TOOLS_LIST.tools);
+    let arguments = tools()
+        .filter_map(|tool| tool.input_schema["properties"].as_object())
+        .flat_map(|properties| properties.keys().cloned())
+        .collect();
+    (tools().map(|t| t.name.to_owned()).collect(), arguments)
+}
+
+#[test]
+fn the_shipped_skill_names_only_what_the_gateway_has() {
+    let (tools, arguments) = tools_and_arguments();
+    let known = |word: &str| {
+        tools.contains(word)
+            || arguments.contains(word)
+            || OutcomeCode::parse(word).is_some()
+            || ANSWER_WORDS.contains(&word)
+            || FOREIGN_WORDS.contains(&word)
+    };
+    let mut named = BTreeSet::new();
+    for doc in [GATEWAY_SKILL, GATEWAY_SKILL_REFERENCE] {
+        let words = ticked_words(&read(Path::new(doc)));
+        let unknown: Vec<_> = words.iter().filter(|word| !known(word)).collect();
+        assert!(
+            unknown.is_empty(),
+            "{doc} names {unknown:?}: no tool, argument or outcome code; if it is a field of an answer, add it to ANSWER_WORDS"
+        );
+        named.extend(words);
+    }
+    let unnamed: Vec<_> = ANSWER_WORDS
+        .iter()
+        .chain(FOREIGN_WORDS)
+        .filter(|word| !named.contains(**word))
+        .collect();
+    assert!(unnamed.is_empty(), "the skill no longer names {unnamed:?}");
+}
+
+#[test]
+fn the_answer_words_the_shipped_skill_names_are_in_the_source() {
+    fn source(dir: &Path, out: &mut String) {
+        for entry in fs::read_dir(dir).expect("src/ is readable").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                source(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push_str(&fs::read_to_string(&path).expect("source is UTF-8"));
+            }
+        }
+    }
+    let mut src = String::new();
+    source(&root().join("src"), &mut src);
+    let gone: Vec<_> = ANSWER_WORDS
+        .iter()
+        .filter(|word| {
+            let whole = Regex::new(&format!(r"\b{word}\b")).expect("regex compiles");
+            !whole.is_match(&src)
+        })
+        .collect();
+    assert!(
+        gone.is_empty(),
+        "{GATEWAY_SKILL} names {gone:?}, which src/ does not"
+    );
+}
+
+#[test]
+fn the_shipped_skill_fits_its_budget() {
+    let skill = read(Path::new(GATEWAY_SKILL));
+    assert!(
+        skill.len() < SKILL_BUDGET_BYTES,
+        "{GATEWAY_SKILL} is {} bytes; keep it under {SKILL_BUDGET_BYTES}, detail goes in reference.md",
+        skill.len()
+    );
+    let description = skill
+        .lines()
+        .find_map(|line| line.strip_prefix("description: "))
+        .expect("the skill has a description");
+    let chars = description.chars().count();
+    assert!(
+        chars <= SKILL_DESCRIPTION_CHARS,
+        "description: {chars} characters"
+    );
+}
+
+/// What `claude plugin validate` checks of the marketplace, for CI, which has
+/// no `claude`: each entry is a directory whose manifest has the same name.
+#[test]
+fn the_marketplace_lists_plugins_that_exist() {
+    let json = |path: &str| -> Value {
+        serde_json::from_str(&read(Path::new(path))).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let marketplace = json(".claude-plugin/marketplace.json");
+    let plugins = marketplace["plugins"].as_array().expect("plugins");
+    assert!(!plugins.is_empty(), "the marketplace lists no plugin");
+    for plugin in plugins {
+        let source = plugin["source"].as_str().expect("a relative source");
+        assert!(
+            source.starts_with("./"),
+            "{source} is not relative to the root"
+        );
+        let manifest = json(&format!("{source}/.claude-plugin/plugin.json"));
+        assert_eq!(manifest["name"], plugin["name"], "{source}: two names");
     }
 }

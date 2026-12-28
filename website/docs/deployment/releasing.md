@@ -32,25 +32,20 @@ The tagged commit must be on `main` (preflight refuses any other). So a `v1.6.1`
 `main` takes changes through pull requests only — no direct pushes.
 
 ```bash
-# 1. Bump the version on a branch and open a PR
+# 1. The version, on a branch, and a PR
+bin/release next                 # the commits since the last tag, and the version they call for
 git switch -c release/X.Y.Z
-old=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-sed -i '0,/^version = .*/s//version = "X.Y.Z"/' Cargo.toml
-cargo update -w
-# Every pin of the old version: both READMEs, examples/, the quickstart, deploy/.
-git grep -lF "$old" -- README.md README.zh-CN.md examples deploy website/docs/deployment/quickstart.md \
-  | xargs sed -i "s/${old//./\\.}/X.Y.Z/g"
-bin/test --test doc_drift --test deploy_catalogue   # fails on a pin left behind
+bin/release prepare X.Y.Z        # Cargo.toml, Cargo.lock and every pinned image tag, then the tests that compare them
 git commit -am "chore(release): X.Y.Z"
 gh pr create --fill
 
-# 2. After the PR is merged, tag the merge commit on main and push the tag
-git switch main && git pull
-git tag -a vX.Y.Z -m "vX.Y.Z"
-git push origin vX.Y.Z
+# 2. After the PR is merged
+bin/release tag                  # which commit gets the tag, and whether main's CI is green on it
+bin/release tag --apply          # creates the annotated tag and pushes it: this publishes
+bin/release watch                # follows release.yml and release-smoke.yml to one verdict
 ```
 
-Watch the workflow at `https://github.com/developerz-ai/db-mcp-gateway/actions`. When it finishes:
+A pull request with other changes may carry the version too: run `bin/release prepare` on its branch. `bin/release --help` has the details. When `watch` says `PASSED`:
 
 - `ghcr.io/developerz-ai/db-mcp-gateway:X.Y.Z` is pullable.
 - `ghcr.io/developerz-ai/db-mcp-gateway:latest` points at it, if it is the highest release.

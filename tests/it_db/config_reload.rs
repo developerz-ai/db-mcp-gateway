@@ -1,7 +1,7 @@
-//! Config hot reload (plan 101 slice 10 step 1): `config::reload::reload` swaps
+//! Config hot reload: `config::reload::reload` swaps
 //! the live config, service tokens and sinks atomically — or, on any error,
 //! leaves all of them as they were. The SIGHUP wiring around it is unit-tested
-//! in `src/startup/reload_tests.rs`.
+//! in `src/startup/sighup_tests.rs`.
 //!
 //! The grant-removal case writes audit rows to the real state DB; run under
 //! the shared DB lock.

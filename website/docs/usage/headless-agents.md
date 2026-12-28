@@ -56,10 +56,14 @@ Databases and clusters are reached through the db-gateway MCP server.
 4. Before the first query on a table, call describe_schema with `table` or `search`
    and copy the names from the answer. On Postgres, double-quote any name with a
    capital letter: "createdAt".
-5. When a call fails, read `code`, `message` and `hint` (and `near_misses`,
+5. Give every call a `reason`: the ticket or task it is for. Some grants refuse a call
+   without one.
+6. When a call fails, read `code`, `message` and `hint` (and `near_misses`,
    `position`, `db_hint` when present), then change the call. Send the same call
-   again only if `retryable` is true. After two failures with the same code, stop
-   and report the code and the request_id.
+   again only if `retryable` is true, after `retry_after_s` seconds if it is there.
+   After two failures with the same code, stop and report the code and the request_id.
+7. If the gateway is down or does not list the database, stop and say so. Do not
+   connect to it any other way.
 ```
 
 ### From the list to the first query
@@ -108,8 +112,9 @@ It lists `customers`, and `orders` for its `customer_id`, each with every column
 | `unsupported_backend` | The tool is not offered on this server | A tool from this server's own list |
 | `invalid_arguments` (JSON-RPC `-32602`) | An argument is unknown, missing or of the wrong type; the message names it | Fix that argument |
 | `reason_required` | The grant wants a reason | The same call with `reason`: the ticket or task it is for |
-| `timeout` | The statement hit its time budget and would again | `explain` it, then filter on an indexed column or a shorter range |
-| `unavailable`, `audit_unavailable`, `cancelled` | Transient, if `retryable` is true | The same call after a backoff. If `write` is `unknown` or `applied`, read the row first |
+| `timeout` | The statement hit its time budget and would again. For a Postgres read the message can name the table that took the time and its indexes | Filter on one of those, or on a shorter range; else `explain` it |
+| `not_found` | The cluster has no such object | A name from `near_misses`, else the `k8s_get` list |
+| `unavailable`, `audit_unavailable`, `cancelled` | Transient, if `retryable` is true. The message says so when it was your own calls that held the connections | The same call after `retry_after_s`, or a backoff without it. If `write` is `unknown` or `applied`, read the row first |
 
 Every code: [spec 03 §Errors](../initial-idea/03-mcp-tools.md#errors).
 
@@ -144,7 +149,7 @@ Your token's group decides the tier. Both tiers use the same server and database
 
 A read-tier token cannot write even if the SQL guard had a bug: its statements never reach a role that holds write privileges.
 
-`tools/list` says so too, to a token and to a signed-in person whom no grant could let write: a caller that cannot write to any database gets `run_query` and `explain` annotated `readOnlyHint: true`, so a client that holds or refuses non-read-only tools when nobody is there to approve can let its queries through. A token with a usable `query_write` grant gets `run_query` as `destructiveHint: true`. The hints describe the caller's grants at the time of the call; list the tools again after a config change, and never reuse one token's list for another ([spec 03](../initial-idea/03-mcp-tools.md#handshake-and-tool-metadata)).
+`tools/list` says so too, to a token and to a signed-in person whom no grant could let write: a caller that cannot write to any database gets `run_query` and `explain` annotated `readOnlyHint: true`, so a client that holds or refuses non-read-only tools when nobody is there to approve can let its queries through. A token with a usable `query_write` grant gets `run_query` as `destructiveHint: true`. Where every grant of the caller demands a `reason`, the tool lists `reason` as required, too (from 2.11.0). Both describe the caller's grants at the time of the call; list the tools again after a config change, and never reuse one token's list for another ([spec 03](../initial-idea/03-mcp-tools.md#handshake-and-tool-metadata)).
 
 ## Write semantics
 
@@ -210,7 +215,7 @@ With `x-dbmcp-run-id` both cover only that run. Without it they cover every run 
     "function": "rate", "aggregate": "sum", "by": ["pod"], "since_seconds": 3600}}
   ```
 
-  What goes wrong most: `matchers`, `contains`, `excludes` and `by` are lists, also for one entry. The namespace is the `namespace` argument, never a matcher. `metric` is a bare name; `rate(…[5m])` is `function` and `window_seconds: 300`. `by` needs an `aggregate`, `window_seconds` a `function`, `step_seconds` a `since_seconds`. Times are whole seconds in `since_seconds`: at most 86400 for logs, 604800 for metrics. A label is spelled as Loki or Prometheus stores it, usually `app_kubernetes_io_name` for `app.kubernetes.io/name`.
+  What goes wrong most: `matchers`, `contains`, `excludes` and `by` are lists, also for one entry. Put the namespace in `namespace`, not in a matcher. `metric` is a bare name; `rate(…[5m])` is `function` and `window_seconds: 300`. `by` needs an `aggregate`, `window_seconds` a `function`, `step_seconds` a `since_seconds`. Times are whole seconds in `since_seconds`: at most 86400 for logs, 604800 for metrics. A label is spelled as Loki or Prometheus stores it, usually `app_kubernetes_io_name` for `app.kubernetes.io/name`.
 
 - **Mint late.** `mint_kube_token` shows the token once and never again, and it ends by itself at `expires_at`, 11 to 16 minutes later (the life asked for plus the API server's minute of leeway). The gateway cannot revoke one token: deleting its service account ends it sooner, with every other token of that account. Keep it out of logs and commits, and mint another when the work outlives it.
 - **`write: "unknown"` means look first.** The answer was lost, not necessarily the change: read the object before you send the call again. A `job_run` failure names the Job it may have made.
@@ -223,6 +228,7 @@ Every tool and argument: [spec 03](../initial-idea/03-mcp-tools.md#cluster-and-m
 
 ## See also
 
+- [Make every agent use the gateway](prefer-the-gateway.md) — no DSN in the runner's environment, and the rest
 - [Other MCP-aware agents](other-agents.md) — client config shapes
 - [MCP tool surface](../initial-idea/03-mcp-tools.md) — every tool, argument and error code
 - [Service tokens](../initial-idea/14-service-tokens.md) — design and operator runbook

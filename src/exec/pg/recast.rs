@@ -41,9 +41,9 @@
 use sqlx::postgres::types::Oid;
 use sqlx::{Column, Executor, Postgres, SqlSafeStr, Transaction};
 
-use super::super::query::{ExecQuery, QueryParam};
+use super::super::query::ExecQuery;
 use super::super::sql_guard::statement_body;
-use super::stream::{bound_query, bound_types};
+use super::params::{Param, bound_query, bound_types};
 
 /// `query`'s statement with every one of `columns` (name and type OID, in
 /// order) the driver cannot take cast to text, or `None` when there is no
@@ -51,7 +51,7 @@ use super::stream::{bound_query, bound_types};
 pub(super) async fn text_cast_sql(
     tx: &mut Transaction<'_, Postgres>,
     query: &ExecQuery<'_>,
-    params: &[QueryParam],
+    params: &[Param<'_>],
     columns: &[(String, u32)],
 ) -> Result<Option<String>, sqlx::Error> {
     let Some(body) = statement_body(query.sql) else {
@@ -78,7 +78,7 @@ pub(super) async fn text_cast_sql(
 pub(super) async fn row_description(
     tx: &mut Transaction<'_, Postgres>,
     query: &ExecQuery<'_>,
-    params: &[QueryParam],
+    params: &[Param<'_>],
 ) -> Result<Vec<(String, u32)>, sqlx::Error> {
     let Some(body) = statement_body(query.sql) else {
         return Ok(Vec::new());
@@ -119,7 +119,7 @@ async fn prove_single_statement(
     tx: &mut Transaction<'_, Postgres>,
     body: &str,
     binds: &[&str],
-    params: &[QueryParam],
+    params: &[Param<'_>],
 ) -> Result<(), sqlx::Error> {
     let cursor = format!("DECLARE dbmcp_recast NO SCROLL CURSOR FOR\n{body}");
     let types = bound_types(binds, params);

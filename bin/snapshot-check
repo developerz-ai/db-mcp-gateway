@@ -30,28 +30,24 @@ set -euo pipefail
 # Relative paths name files from where you ran it, like any other tool.
 prefix=$(git rev-parse --show-prefix)
 cd "$(dirname "$0")/.."
+# shellcheck source=bin/lib/help.sh
+. bin/lib/help.sh
 root=$PWD
 
 usage() { echo 'usage: bin/snapshot-check [--verbose] [--slot NAME] [--lib] <path>... [-- <command>...]' >&2; exit 2; }
 
-if [[ ${1:-} == --verbose ]]; then
-  export DBMCP_VERBOSE=1
-  shift
-fi
-slot=default
-if [[ ${1:-} == --slot ]]; then
-  [[ ${2:-} =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] || usage
-  slot=$2
-  shift 2
-fi
-lib_only=false
-if [[ ${1:-} == --lib ]]; then
-  lib_only=true
-  shift
-fi
-files=()
+slot=default lib_only=false files=()
 while (( $# > 0 )) && [[ $1 != -- ]]; do
-  files+=("$1")
+  case $1 in
+    --verbose) export DBMCP_VERBOSE=1 ;;
+    --lib) lib_only=true ;;
+    --slot)
+      [[ ${2:-} =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] || usage
+      slot=$2
+      shift ;;
+    -*) usage ;;
+    *) files+=("$1") ;;
+  esac
   shift
 done
 (( ${#files[@]} > 0 )) || usage
@@ -72,6 +68,11 @@ for i in "${!files[@]}"; do
   fi
   if [[ -z $file || $file == /* || /$file/ == */../* ]]; then
     echo "snapshot-check: '${files[$i]}' is not a path inside $root" >&2
+    exit 2
+  fi
+  # A typo is refused here, before it has waited for a slot and for the ledger.
+  if ! [[ -e $file || -L $file ]] && ! git cat-file -e "HEAD:${file%/}" 2>/dev/null; then
+    echo "snapshot-check: '${files[$i]}' is neither in the working tree nor in HEAD" >&2
     exit 2
   fi
   files[i]=$file
@@ -280,7 +281,7 @@ default_checks() {
     esac
     case $path in
       *.rs) compiled=true ;;
-      *.md | website/* | docs/* | bin/* | tests/bin/* | .github/* | .claude/* | .githooks/* | .dz/* | deploy/* | examples/*) ;;
+      *.md | website/* | docs/* | bin/* | tests/bin/* | .github/* | .claude/* | .claude-plugin/* | plugins/* | .githooks/* | .dz/* | deploy/* | examples/*) ;;
       *) compiled=true ;;
     esac
   done

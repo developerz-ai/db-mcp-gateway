@@ -359,7 +359,7 @@ async fn logout_is_a_noop_for_service_tokens() {
     assert_eq!(row.groups, vec!["svc-ci".to_string()]);
 }
 
-/// AC (spec 14, plan 101 slice 07): a service token's authority is exactly
+/// Spec 14: a service token's authority is exactly
 /// its YAML group. A DB grant seeded for `service:<name>` — which the admin
 /// API refuses to create, so only direct DB access can plant one — is
 /// inert: the call is still `forbidden` and audited as such.

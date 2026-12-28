@@ -25,6 +25,7 @@ use super::args;
 use super::call::{Answer, Call, RESULT_MAX_BYTES, audited, fit, header};
 use super::grant::{EVERY_NAMESPACE, NO_NAMESPACE};
 use super::list::list;
+use super::near::Named;
 
 const TOOL: &str = crate::mcp::protocol::K8S_GET_TOOL;
 const DEFAULT_ITEMS: u32 = 100;
@@ -131,7 +132,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     let path = resource
         .path(args.namespace.as_deref(), args.name.as_deref())
         .map_err(|err| call.failed(err))?;
-    if args.name.is_some() {
+    if let Some(name) = args.name.as_deref() {
         // Dropped in silence they would mislead; passed on they would tell which
         // labels a Secret has, whose values are not shown.
         for (argument, given) in [
@@ -146,7 +147,18 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
             }
         }
         let client = call.open(&cluster, Access::ReadOnly).await?;
-        let object = client.get(&path).await.map_err(|err| call.failed(err))?;
+        let object = match client.get(&path).await {
+            Ok(object) => object,
+            Err(err) => {
+                let named = Named {
+                    resource,
+                    namespace: args.namespace.as_deref(),
+                    name,
+                };
+                let refused = call.failed_to("get", resource.plural, err);
+                return Err(call.or_near(refused, &client, grant, named).await);
+            }
+        };
         let object = scrub(resource.kind, object);
         if object.to_string().len() > RESULT_MAX_BYTES {
             return Err(call.failed(ClusterError::TooLarge));
@@ -166,7 +178,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
              `field_selector`, which knows few fields of a kind, e.g. \"status.phase=Running\" of \
              pods or \"metadata.name=web\", and `continue`, which goes back unchanged",
         ),
-        err => call.failed(err),
+        err => call.failed_to("list", resource.plural, err),
     };
     let before = Checkpoint::here();
     let mut listed = list(&client, target, &selectors, from, want, |item| item)

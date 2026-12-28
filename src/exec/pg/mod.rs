@@ -31,8 +31,10 @@
 //! it runs in, `ending` how that ends,
 //! `stream` owns row collection against the result budget, `describe` owns
 //! what a read returns, asked before it runs, `recast` owns the text cast of
-//! columns the driver cannot take, `advice` owns what a refused statement is
-//! told about the catalog: near names, signatures, types.
+//! columns the driver cannot take, `params` owns how the caller's are bound,
+//! `wording`, `redact` and `given` own what a refused statement is told, `advice` what
+//! it is told of the catalog: near names, signatures, types. `slow` owns what
+//! a read that ran out of its time is told, from the `plan` it has.
 //! `catalog`, `sample`, `explain` and `introspect` build the Postgres SQL
 //! behind the matching `DbAdapter` methods.
 
@@ -48,17 +50,22 @@ mod describe;
 mod ending;
 mod error;
 mod explain;
+mod given;
 mod introspect;
 mod methods;
+mod params;
+pub(crate) mod plan;
 pub(crate) mod pool_metrics;
 mod recast;
 mod redact;
 mod release;
 mod run;
 mod sample;
+mod slow;
 mod stream;
 mod tier;
 mod truncate;
+mod wording;
 
 use std::sync::Arc;
 use std::time::Duration;

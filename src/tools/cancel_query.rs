@@ -24,8 +24,8 @@ use super::ToolCtx;
 use super::args::parse_arguments;
 use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, ToolErrorMessages, audit_outcome, elapsed_ms_since,
-    error_outcome, invalid_arguments, outcome_from_exec_error, reject_arguments, run_audited,
-    success_outcome,
+    error_outcome, invalid_arguments, outcome_from_exec_error, own_store_failed, reject_arguments,
+    run_audited, success_outcome,
 };
 use super::target::{
     Target, ensure_reason, ensure_run_scoped, record_intent, refuse_target, resolve_target,
@@ -170,10 +170,7 @@ async fn ensure_owned(
             class = %crate::state::connect_error_class(&err),
             "cancel ownership lookup failed"
         );
-        Box::new(error_outcome(
-            OutcomeCode::Internal,
-            "cancel ownership lookup failed",
-        ))
+        Box::new(own_store_failed(&err, "cancel ownership lookup failed"))
     })?;
     if owned.is_empty() {
         return Err(Box::new(error_outcome(

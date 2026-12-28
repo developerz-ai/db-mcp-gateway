@@ -1,6 +1,6 @@
 # db-mcp-gateway
 
-> A self-hosted MCP gateway that gives AI agents audited, SSO-gated database access without handing out a database URL. A team deploys it once: one container, one YAML file, one Postgres for its own state. People sign in through their OIDC provider, unattended agents use a service token. Every call is checked against a grant (group × server × database × action) and committed to an audit log before its answer leaves. Read-only by default; a `query_write` grant plus a separate write role allows single INSERT, UPDATE or DELETE statements on Postgres, never schema changes. Targets: PostgreSQL, YugabyteDB, and read-only MongoDB and Redis-protocol servers (Redis, Dragonfly, Valkey, KeyDB). Kubernetes reads, a listed CronJob and short-lived cluster tokens under grants of their own. Rust, MIT, multi-arch image `ghcr.io/developerz-ai/db-mcp-gateway`.
+> A self-hosted MCP gateway that gives AI agents audited, SSO-gated database access without handing out a database URL. A team deploys it once: one container, one YAML file, one Postgres for its own state. People sign in through their OIDC provider, unattended agents use a service token. Every call is checked against a grant (group × server × database × action) and committed to an audit log before its answer leaves. Read-only by default; a `query_write` grant plus a separate write role allows single INSERT, UPDATE or DELETE statements on Postgres, never schema changes. Targets: PostgreSQL, YugabyteDB, and read-only MongoDB and Redis-protocol servers (Redis, Dragonfly, Valkey, KeyDB). Kubernetes reads, a listed CronJob, a Deployment restart and short-lived cluster tokens under grants of their own. Rust, MIT, multi-arch image `ghcr.io/developerz-ai/db-mcp-gateway`.
 
 ## MCP tools
 
@@ -14,12 +14,13 @@
 - `cluster_act`: `job_run`, `k8s_restart`
 - `mint`: `mint_kube_token`, `mint_secret`
 
-If you are an agent using the gateway: call `list_servers` first, use only the names and tools it returns, call `describe_schema` before the first query on a table, and send a failed call again only when its `retryable` is true. The `sql` argument of `run_query` is SQL for `postgres`, a JSON command document for `mongo` and a JSON array such as `["HGETALL","user:1"]` for `redis`.
+If you are an agent using the gateway: call `list_servers` first, use only the names and tools it returns, call `describe_schema` before the first query on a table, give every call a `reason`, and send a failed call again only when its `retryable` is true. The `sql` argument of `run_query` is SQL for `postgres`, a JSON command document for `mongo` and a JSON array such as `["HGETALL","user:1"]` for `redis`.
 
 ## Use it
 
 - [First query](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/first-query.md): from `claude mcp add` to a result and its audit row
 - [Headless agents](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/headless-agents.md): service tokens, rules for the agent's prompt, error codes and what to do next, write semantics, cluster tools
+- [Make every agent use the gateway](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/prefer-the-gateway.md): the rule, the Claude Code plugin, lines for `CLAUDE.md` or `AGENTS.md`, and how to check
 - [Claude Code](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/claude-code.md): client reference
 - [Other clients](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/other-agents.md): Cursor, VS Code, Codex, Continue, Claude Desktop
 - [Multi-DB targets](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/usage/multi-db.md): what differs on YugabyteDB, MongoDB and Redis
@@ -27,7 +28,7 @@ If you are an agent using the gateway: call `list_servers` first, use only the n
 
 ## Deploy it
 
-- [Quickstart](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/quickstart.md): one-command demo, environment variables, production setup, metrics
+- [Quickstart](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/quickstart.md): one-command demo, team deployment, environment variables, metrics
 - [Config reference](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/config-reference.md): every YAML key
 - [Config JSON Schema](https://developerz-ai.github.io/db-mcp-gateway/config.schema.json): for editors and generators
 - [Target roles](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/target-roles.md): the SQL for least-privilege database roles
@@ -38,7 +39,7 @@ If you are an agent using the gateway: call `list_servers` first, use only the n
 - [Zitadel](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/idp/zitadel.md): identity provider setup
 - [Kubernetes](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/kubernetes.md): Helm chart, kustomize base, alerts, cluster access
 - [Operations](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/operations.md): backup, restore, upgrade, rollback
-- [Operator CLI](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/cli.md): `--check`, `roles`, `doctor`, admin commands
+- [Operator CLI](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/cli.md): `--check`, `roles`, `doctor`, `report`, admin commands
 - [Admin API](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/admin-api.md): audited dynamic grants, session revocation
 - [Logging](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/logging.md): log fields, audit streams
 - [Pooler contract](https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/docs/deployment/pooler-contract.md): running behind PgBouncer, pgcat and others

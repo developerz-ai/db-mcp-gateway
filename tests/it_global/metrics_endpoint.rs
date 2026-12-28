@@ -1,4 +1,4 @@
-//! `/metrics` exposure (plan 101 slice 11 step 5): the scrape endpoint lives
+//! `/metrics` exposure: the scrape endpoint lives
 //! on its own `METRICS_BIND` listener (src/startup/metrics.rs, unit-tested
 //! there with its buckets), so the public router must not serve it — and no
 //! series emitted on the request path may carry an identity or SQL label.

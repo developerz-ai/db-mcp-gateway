@@ -304,6 +304,7 @@ fn a_function_is_answered_by_its_signatures_and_the_types_it_was_given() {
     let arguments = Operands {
         names: vec![vec![typed("o"), typed("total")]],
         param: false,
+        given: None,
     };
     let call = |name: &str| Trouble::NoFunction {
         name: name.to_owned(),
@@ -330,6 +331,7 @@ fn a_mismatch_names_the_types_and_that_a_param_is_cast() {
             .map(|name| name.split('.').map(typed).collect())
             .collect(),
         param: true,
+        given: None,
     };
     let cast = "a string in `params` is bound as text: cast its placeholder to the type the \
                 other side needs, as in $1::<type>";
@@ -345,6 +347,7 @@ fn a_bad_enum_value_is_answered_by_the_labels() {
     let operands = |name: &str| Operands {
         names: vec![vec![typed(name)]],
         param: false,
+        given: None,
     };
     let mut found = joined();
     found.push(enum_column(0, "status", "'new', 'paid'"));
@@ -407,6 +410,7 @@ fn a_long_answer_is_cut_between_names_and_says_so() {
     let trouble = Trouble::BadLiteral(Operands {
         names: vec![vec![typed("status")]],
         param: false,
+        given: None,
     });
     let (_, hint) = told(&trouble, "SELECT @1 FROM t", &found);
     assert!(hint.ends_with("'l39' and more"), "{hint}");

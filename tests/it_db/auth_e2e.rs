@@ -415,7 +415,7 @@ async fn hs256_id_token_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 08 steps 1-3: a state-DB failure is the gateway's 5xx, never a 401
+// A state-DB failure is the gateway's 5xx, never a 401
 // that signs a working user out; logout ends every session of the subject.
 // ---------------------------------------------------------------------------
 

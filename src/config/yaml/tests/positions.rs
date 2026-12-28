@@ -178,6 +178,33 @@ fn a_shared_backend_points_at_its_first_server() {
     assert_failures(&yaml, &[(":3:5:", "`a`, `b` share one `loki_url`")]);
 }
 
+/// A tenant the backend would refuse, or that would read several clusters, is
+/// told at its server.
+#[test]
+fn a_bad_tenant_points_at_its_server() {
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let cluster = |name: &str, more: &str| {
+        format!(
+            "  - name: {name}\n    kind: kubernetes\n    host: k8s\n    kubernetes: {{ ca_file: \
+             {ca}, token_file: /t, {more} }}\n"
+        )
+    };
+    let yaml = format!(
+        "servers:\n{}{}{}",
+        cluster("a", "loki_url: \"http://a\", loki_tenant: \"x|y\""),
+        cluster("b", "prometheus_url: \"http://b\", prometheus_tenant: x/y"),
+        cluster("c", "loki_tenant: x"),
+    );
+    assert_failures(
+        &yaml,
+        &[
+            (":2:5:", "`loki_tenant` must name one tenant"),
+            (":6:5:", "`prometheus_tenant` must be"),
+            (":10:5:", "`loki_tenant` needs a `loki_url`"),
+        ],
+    );
+}
+
 /// A config that is refused lists what 3.0 will refuse too, at its own key, and
 /// one mistake is still one line: a production literal is not also a broken
 /// reference.

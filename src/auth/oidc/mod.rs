@@ -268,7 +268,8 @@ mod tests {
         })
         .expect("client");
 
-        let logins = (0..8).map(|_| client.authorize_url("state", "nonce", "challenge"));
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let logins = (0..8).map(|_| client.authorize_url("state", &nonce, "challenge"));
         for answer in futures::future::join_all(logins).await {
             assert!(matches!(answer, Err(AuthError::Discovery)));
         }

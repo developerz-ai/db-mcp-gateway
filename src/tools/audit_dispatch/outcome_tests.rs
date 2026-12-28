@@ -1,6 +1,7 @@
 //! Unit tests for the spec 03 outcome mapping.
 
 use super::*;
+use crate::exec::DbRejection;
 
 #[test]
 fn tool_success_payload_shape() {

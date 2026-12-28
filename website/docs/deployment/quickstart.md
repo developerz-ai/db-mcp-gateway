@@ -1,12 +1,17 @@
-# Deployment quickstart
+# Quickstart
 
-From nothing to a first audited query on your own machine in about a minute, then to a gateway your team can use. The second part assumes you know Docker and Postgres and can create a database role and an OIDC application.
+From nothing to a first audited query on your own machine, in about a minute. It needs Docker with Compose v2 and nothing else.
 
-For the *why* behind these choices, see [../initial-idea/09-deployment.md](../initial-idea/09-deployment.md). What is still planned is in the [roadmap](../initial-idea/11-roadmap.md); two things a config may lead you to expect are not there yet: `vault:` / `aws-sm:` / `gcp-sm:` secret references abort boot (use `${ENV:…}` or `${FILE:…}`), and listener, state DB, TLS and OIDC settings are environment variables, not YAML keys.
+| You want to | Go to |
+|---|---|
+| Try it on your machine | [Run it locally](#run-it-locally), right below |
+| Connect to a gateway your team already runs | [Your first query](../usage/first-query.md) |
+| Deploy it for a team | [Deploy it for a team](#deploy-it-for-a-team), or [Kubernetes](kubernetes.md) |
+| Look up a variable, a probe or a metric | [Settings](#settings), [Probes & metrics](#probes--metrics) |
 
 ## Run it locally
 
-`examples/demo/` is a gateway, its state DB, a seeded Postgres to query and a service token of its own. It needs Docker with Compose v2 and nothing else, and listens on `127.0.0.1` only.
+`examples/demo/` is a gateway, its state DB, a small shop database to query and a service token of its own. It listens on `127.0.0.1` only.
 
 ```bash
 git clone https://github.com/developerz-ai/db-mcp-gateway && cd db-mcp-gateway/examples/demo
@@ -16,7 +21,7 @@ docker compose run --rm ready   # prints a `claude mcp add …` line with the de
 
 Port 8443 taken? `export DEMO_PORT=18443` first.
 
-**Ask through Claude Code.** Paste the printed line, start `claude` and ask: *list the servers you can see, then the 5 latest orders*.
+**Ask through Claude Code.** Paste the printed line, start `claude` in the same directory and ask: *list the servers you can see, then the 5 latest orders*.
 
 **Or without any client:**
 
@@ -36,27 +41,29 @@ docker compose exec state-db psql -U gateway -d gateway \
   -c "select occurred_at, user_email, tool, outcome, sql from audit_calls order by occurred_at desc limit 5"
 ```
 
-**With a browser login instead of the token**, from a local [Dex](https://dexidp.io) (ports 8443 and 5556 must be free):
+That is the whole path: a call, an answer, a row. To remove it all: `docker compose --profile sso down -v`.
+
+### Sign in with a browser
+
+People do not use a token, they sign in. The demo brings a local identity provider, [Dex](https://dexidp.io), for that (ports 8443 and 5556 must be free):
 
 ```bash
 docker compose --profile sso up -d --wait
 claude mcp add --transport http demo-sso http://localhost:8443/mcp
 ```
 
-In Claude Code, `/mcp` → *Authenticate*, and sign in as `dev@example.com` / `dev-only-password`. Now the audit rows carry that person.
-
-Tear down: `docker compose --profile sso down -v`.
+In Claude Code, `/mcp` → `demo-sso` → *Authenticate*, and sign in as `dev@example.com` / `dev-only-password`. Now the audit rows carry that person.
 
 ### Point the demo at your own database
 
-The quickest look at real data, still on your machine only. In `examples/demo/gateway.yaml` add a server, and a grant for it under `svc-demo`:
+Real data, still on your machine only. In `examples/demo/gateway.yaml` add a server, and a grant for it under `svc-demo`:
 
 ```yaml
 servers:
   # … the demo server stays …
   - name: mine
     kind: postgres
-    host: db.example.internal   # a name the container can reach; for Docker Desktop's host: host.docker.internal
+    host: db.example.internal   # a name the container can reach; this machine is host.docker.internal
     port: 5432
     tls: required               # or insecure, if the server has no TLS
     databases:
@@ -71,14 +78,16 @@ permissions:
       # … the demo grants stay …
 ```
 
+A Postgres on a Linux machine itself must also listen on Docker's bridge address, not only on `localhost`.
+
 The gateway prints the SQL for that role and never runs it. `app_owner` is the role that owns the tables; run the output as an admin, then give the role its password with `\password mine_ro`:
 
 ```bash
-docker run --rm -v "$PWD/gateway.yaml:/etc/gateway/config.yml:ro" \
+docker run --rm --user "$(id -u)" -v "$PWD/gateway.yaml:/etc/gateway/config.yml:ro" \
   ghcr.io/developerz-ai/db-mcp-gateway:2.10.1 roles --server mine --owner app_owner
 ```
 
-Hand the password to the container and restart it:
+Hand the password to the container and restart it, with the same line after each later edit of `gateway.yaml`:
 
 ```bash
 cat > docker-compose.override.yml <<'YAML'
@@ -98,6 +107,8 @@ A config error stops the gateway at boot and is in `docker compose logs gateway`
 For work on the gateway itself: `bin/setup` once (Rust toolchain, dependencies, dev databases), then `bin/run`, then `bin/mcp-call run_query '{"server":"local","database":"shop","sql":"SELECT count(*) FROM orders"}'` in a second terminal. See [CONTRIBUTING](https://github.com/developerz-ai/db-mcp-gateway/blob/main/CONTRIBUTING.md).
 
 ## Deploy it for a team
+
+This part assumes that you know Docker and Postgres and can create a database role and an OIDC application. The *why* behind the choices is in [spec 09](../initial-idea/09-deployment.md). Two things a config may lead you to expect are not there yet ([roadmap](../initial-idea/11-roadmap.md)): `vault:`, `aws-sm:` and `gcp-sm:` secret references abort boot (use `${ENV:…}` or `${FILE:…}`), and listener, state DB, TLS and OIDC settings are environment variables, not YAML keys.
 
 What you'll end up with:
 
@@ -119,7 +130,7 @@ What you'll end up with:
        └──────┘
 ```
 
-## Prerequisites
+### Prerequisites
 
 | You need | Why |
 |---|---|
@@ -131,7 +142,7 @@ What you'll end up with:
 | A secret manager | Recommended. It fills the environment variables or files the config refers to |
 | A DNS name + TLS cert for the gateway | Devs hit it over HTTPS |
 
-## 1. Provision read-only roles on each target DB
+### 1. Provision read-only roles on each target DB
 
 Run this once **per database** the gateway will access (Postgres example; MongoDB, Redis and YugabyteDB recipes are in [target-roles.md](target-roles.md)). `app_owner` stands for the role that owns your tables — the one your migrations run as:
 
@@ -152,7 +163,7 @@ alter role mcp_gateway_prod_app_ro set idle_in_transaction_session_timeout = '60
 
 Store the password in your secret manager. Never paste it into config.
 
-### Optional: a write role for `query_write`
+#### Optional: a write role for `query_write`
 
 Writes are opt-in, and the gateway never provisions them (MUST #3). For a
 database where some group should be able to `INSERT`/`UPDATE`/`DELETE`,
@@ -190,7 +201,7 @@ nothing extra — `table_stats` only lists tables the read role can `SELECT`,
 and `db_activity` / `cancel_query` see and cancel only the gateway's own
 roles' backends, which a role may always do for itself.
 
-## 2. Register an OIDC application
+### 2. Register an OIDC application
 
 In your IdP, create an OIDC app for the gateway:
 
@@ -228,7 +239,7 @@ Note the `client_id` and `client_secret`. The gateway requests `openid email pro
 > [../initial-idea/04-auth-sso.md](../initial-idea/04-auth-sso.md) for the full
 > OAuth bridge spec.
 
-## 3. Configure the gateway
+### 3. Configure the gateway
 
 `config.yml` holds servers and permissions. Start from [`examples/gateway.yaml`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/examples/gateway.yaml), which is commented, or from this. An unknown key aborts boot with a `line:column` pointer (on a `kind: stdout` sink it only [warns until 3.0](../initial-idea/08-config.md#refused-from-30)). A `password` is `${ENV:NAME}` or `${FILE:/path}`, resolved at boot.
 
@@ -264,28 +275,13 @@ permissions:
           row_limit: 1000
 ```
 
-Check it before you deploy it: `docker run --rm -v "$PWD/config.yml:/etc/gateway/config.yml:ro" ghcr.io/developerz-ai/db-mcp-gateway:2.10.1 --check --no-secrets`. Every key: [config reference](config-reference.md).
+Check it before you deploy it: `docker run --rm --user "$(id -u)" -v "$PWD/config.yml:/etc/gateway/config.yml:ro" ghcr.io/developerz-ai/db-mcp-gateway:2.10.1 --check --no-secrets`. Every key: [config reference](config-reference.md).
 
-### Permissions in a nutshell
+#### Permissions in a nutshell
 
-Every grant is `group × server × database × action`, with optional per-grant `constraints`. Actions are hierarchical (`query_write` ⊇ `query_read` ⊇ `schema_read`; `history_read` is separate), and `"*"` matches any server or database.
+Every grant is `group × server × database × action`, with optional constraints. `group` is a group from the ID token, and `"*"` matches any server or database. Actions build on each other: `query_write` holds `query_read`, and `query_read` holds `schema_read`. `history_read` stands alone. Where several grants match, the strictest value of each constraint wins ([permissions](../initial-idea/06-permissions.md)).
 
-```yaml
-permissions:
-  - group: data-analysts        # matches an SSO group from the IdP groups claim
-    grants:
-      - server: prod
-        database: "*"           # every database on the prod server
-        action: query_read      # SELECT + schema reads; never writes
-        constraints:
-          require_reason: true  # agent must supply a reason → audit log
-          row_limit: 1000       # gateway truncates beyond this
-          statement_timeout_ms: 5000
-```
-
-Most restrictive value wins when multiple grants match. See [../initial-idea/06-permissions.md](../initial-idea/06-permissions.md).
-
-## 4. Bring it up with docker-compose
+### 4. Bring it up with docker-compose
 
 A fuller version, with comments, is [`examples/docker-compose.yml`](https://github.com/developerz-ai/db-mcp-gateway/blob/main/examples/docker-compose.yml). Every variable below is one the gateway refuses to boot without (or, for `OIDC_REDIRECT_URL` and `OIDC_CLIENT_SECRET`, one the login breaks without). The gateway terminates TLS itself here; behind a TLS-terminating proxy, drop the two cert variables and the volume, and set `TLS_DISABLED=true` only if the proxy-to-gateway hop never leaves a trusted network.
 
@@ -355,7 +351,7 @@ PROD_APP_RO_PASSWORD=...
 
 Don't commit `.env`. In real deploys, inject the values from your orchestrator's secret store, or mount them as files and use `${FILE:/run/secrets/prod-app-ro}`. `SESSION_SIGNING_KEY` signs every session JWT: rotating it signs everyone out.
 
-The `tls/` directory holds the PEM cert (with intermediates) and key for the gateway's DNS name. The container runs as uid `65532`, and most tools write a key only its owner can read, which stops the boot with `failed to read from file … Permission denied`: `sudo chown 65532 tls/tls.key`.
+The `tls/` directory holds the PEM cert (with intermediates) and key for the gateway's DNS name. The container runs as uid `65532` and must be able to read what you mount. Most tools write a key only its owner can read, which stops the boot with `failed to read from file … Permission denied`: `sudo chown 65532 tls/tls.key`. Under a strict umask (`077`) it cannot read `config.yml` and the certificate either; neither is a secret: `chmod 755 tls && chmod 644 config.yml tls/tls.crt`.
 
 ```bash
 docker compose up -d --wait      # returns once /healthz answers
@@ -364,7 +360,7 @@ docker compose logs gateway
 
 You should see `config loaded; all secret refs resolved`, `state DB connected, migrations applied` and `db-mcp-gateway listening (TLS)`. The gateway does not contact the IdP or the target databases at boot: OIDC discovery runs at the first login, and each target pool opens on its first query. A bad IdP setting shows up as a `502` from the login; a bad target credential as `unavailable` on the first tool call.
 
-## 5. Smoke test
+### 5. Smoke test
 
 The gateway's MCP endpoint is bearer-gated, so an unauthenticated POST returning `401` confirms it's up and the auth gate is live:
 
@@ -377,7 +373,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST https://db.internal.acme.com/mc
 
 Then add the gateway to your own Claude Code and try a query — start with the 5-minute [first-query walkthrough](../usage/first-query.md), or jump to the full [Claude Code reference](../usage/claude-code.md). For monitoring, see [Probes & metrics](#probes--metrics).
 
-## 6. Hand it to the team
+### 6. Hand it to the team
 
 Tell your engineers:
 
@@ -388,6 +384,20 @@ claude mcp add --transport http db-gateway --scope project https://db.internal.a
 The URL is the gateway origin **plus `/mcp`** (your `MCP_PATH`); the bare origin answers `404`. Commit the resulting `.mcp.json` to whichever repo they should have access from. First call triggers SSO.
 
 Point them at [../usage/first-query.md](../usage/first-query.md) — 5-minute happy path that takes them from `mcp add` to a real query against a real DB with their own audit row.
+
+### Production hardening checklist
+
+- [ ] All DB passwords sourced from secret manager, not env literals.
+- [ ] A unique `SESSION_SIGNING_KEY` (≥ 32 bytes); `ALLOW_INSECURE_SIGNING_KEY` unset.
+- [ ] Postgres targets on `tls: verify_full` — `required` encrypts but does not verify the server certificate.
+- [ ] `gateway: { env: production }` in config — inline literal secrets abort boot.
+- [ ] TLS terminating on the gateway or fronting proxy; never plain HTTP from devs.
+- [ ] State DB on its own volume, backed up ([operations.md](operations.md#backup)).
+- [ ] Two replicas behind a load balancer for HA — no sticky routing for any route: login state lives in the state DB. Give every replica the same `SESSION_SIGNING_KEY` and `OIDC_REDIRECT_URL`. See [../initial-idea/02-architecture.md](../initial-idea/02-architecture.md#ha).
+
+### Helm / Kubernetes
+
+The Helm chart (`deploy/helm/db-mcp-gateway`, published as `oci://ghcr.io/developerz-ai/db-mcp-gateway/charts/db-mcp-gateway`) and a kustomize base ship in this repository, with Prometheus alerts, a Grafana dashboard and a runbook: see [Kubernetes](kubernetes.md).
 
 ## Day-2
 
@@ -415,20 +425,6 @@ commit;
 ```
 
 The lock comes first: it waits for a login or refresh of that user that is being stored, whose new session the statements after it would otherwise not see. At a stricter isolation level they would not see it even so. The last two tables hold logins in progress, which would sign the user in again.
-
-## Production hardening checklist
-
-- [ ] All DB passwords sourced from secret manager, not env literals.
-- [ ] A unique `SESSION_SIGNING_KEY` (≥ 32 bytes); `ALLOW_INSECURE_SIGNING_KEY` unset.
-- [ ] Postgres targets on `tls: verify_full` — `required` encrypts but does not verify the server certificate.
-- [ ] `gateway: { env: production }` in config — inline literal secrets abort boot.
-- [ ] TLS terminating on the gateway or fronting proxy; never plain HTTP from devs.
-- [ ] State DB on its own volume, backed up ([operations.md](operations.md#backup)).
-- [ ] Two replicas behind a load balancer for HA — no sticky routing for any route: login state lives in the state DB. Give every replica the same `SESSION_SIGNING_KEY` and `OIDC_REDIRECT_URL`. See [../initial-idea/02-architecture.md](../initial-idea/02-architecture.md#ha).
-
-## Helm / Kubernetes
-
-The Helm chart (`deploy/helm/db-mcp-gateway`, published as `oci://ghcr.io/developerz-ai/db-mcp-gateway/charts/db-mcp-gateway`) and a kustomize base ship in this repository, with Prometheus alerts, a Grafana dashboard and a runbook: see [Kubernetes](kubernetes.md).
 
 ## Settings
 

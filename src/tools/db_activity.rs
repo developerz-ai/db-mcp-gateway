@@ -24,7 +24,7 @@ use super::ToolCtx;
 use super::args::parse_arguments;
 use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, ToolErrorMessages, audit_outcome, error_outcome,
-    invalid_arguments, outcome_from_exec_error, reject_arguments, run_audited,
+    invalid_arguments, outcome_from_exec_error, own_store_failed, reject_arguments, run_audited,
 };
 use super::tabular::tabular_outcome;
 use super::target::{
@@ -161,10 +161,7 @@ async fn own_rows(
             class = %crate::state::connect_error_class(&err),
             "activity ownership lookup failed"
         );
-        Box::new(error_outcome(
-            OutcomeCode::Internal,
-            "activity ownership lookup failed",
-        ))
+        Box::new(own_store_failed(&err, "activity ownership lookup failed"))
     })?;
     let owned: HashSet<String> = owned.into_iter().collect();
     Ok(result

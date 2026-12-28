@@ -41,6 +41,7 @@ pub use pg::PgAdapter;
 pub use pool_sizing::{
     DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_CONNECTIONS, InvalidPoolSizing, PoolSizing,
 };
+pub(crate) use pool_sizing::{SHARE_WAIT, patient_until};
 pub use query::{
     ActivityQuery, ExecQuery, ExplainQuery, QueryParam, SampleQuery, SchemaDetail, SchemaQuery,
     TableStatsQuery,

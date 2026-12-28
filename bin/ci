@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The local quality gate: the CI jobs every change needs, not all of them. The
-# ones it leaves out are named in `left_out` below and before the verdict.
+# bin/ci [--verbose]: the local quality gate, the CI jobs every change needs, not
+# all of them. It names the ones it leaves out before the verdict (`left_out`).
 # Never installs or publishes artifacts.
 #
 # Exit codes:
@@ -30,6 +30,8 @@
 # The jobs that take long run under report_spawn: stopping the gate stops them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=bin/lib/help.sh
+. bin/lib/help.sh
 
 # shellcheck source=bin/lib/queue.sh
 . bin/lib/queue.sh
@@ -39,6 +41,7 @@ if [[ ${1:-} == --verbose ]]; then
   export DBMCP_VERBOSE=1
   shift
 fi
+(( $# == 0 )) || { echo 'usage: bin/ci [--verbose]' >&2; exit 2; }
 queue_heavy_reexec bin/ci "$@"
 report_begin bin/ci
 queue_lock heavy "bin/ci"

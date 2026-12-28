@@ -1,11 +1,11 @@
-//! Concurrency budgets (sec qa 2026-06-29 T1; plan 101 slice 09).
+//! Concurrency budgets (sec qa 2026-06-29 T1).
 //!
 //! - The bearer-gated budget (`/mcp`, `/auth/logout`, `/admin/v1/*`) has a
 //!   process-wide cap that sheds with `503 service_overloaded` and, after
 //!   authentication, a per-identity cap that returns `429 rate_limited` so one
 //!   noisy caller can't starve the rest (CLAUDE.md: "One noisy user must not
 //!   starve others."). A service account may set its own cap
-//!   (`service_accounts[].max_concurrent_requests`, plan 101 slice 12).
+//!   (`service_accounts[].max_concurrent_requests`).
 //! - The unauthenticated OAuth routes get their own, smaller budget. They carry
 //!   no session identity, so sharing the gated budget would let anonymous
 //!   traffic (stalled bodies, an `/authorize` flood) take `/mcp` down.

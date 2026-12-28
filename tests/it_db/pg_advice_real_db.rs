@@ -118,6 +118,30 @@ impl Shop {
         self.refused(template, &[], Access::ReadOnly, wanted).await
     }
 
+    /// The rows of a read, each as one line.
+    async fn rows(&self, template: &str, params: &[QueryParam]) -> Vec<String> {
+        let sql = self.sql(template);
+        let query = ExecQuery {
+            sql: &sql,
+            binds: &[],
+            statement_timeout_ms: None,
+            row_limit: 10,
+            access: Access::ReadOnly,
+            dry_run: false,
+            request_id: Uuid::new_v4(),
+        };
+        let read = self.adapter.execute_with_params(query, params).await;
+        let read = read.unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        let line = |row: &Vec<Value>| {
+            let cells = row.iter().map(|cell| match cell {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            });
+            cells.collect::<Vec<_>>().join("|")
+        };
+        read.rows.iter().map(line).collect()
+    }
+
     async fn close(self) {
         self.exec("DROP SCHEMA $s CASCADE").await;
     }
@@ -520,17 +544,29 @@ async fn a_type_mistake_is_answered_with_the_types() {
         "{rounded:?}"
     );
     assert!(
-        rounded.hint.ends_with("o.total is double precision"),
+        rounded.hint.ends_with(
+            "o.total is double precision; it was given (double precision, integer); \
+             cast argument 1 to numeric: o.total::numeric"
+        ),
         "{rounded:?}"
     );
     assert_eq!(
         bound.message,
         "42883 operator does not exist for these types: ="
     );
-    assert!(bound.hint.contains("user_id is uuid"), "{bound:?}");
-    assert!(bound.hint.ends_with("as in $1::<type>"), "{bound:?}");
-    // No column's type is a clue there, and none is made up.
-    assert!(sum.hint.ends_with("as in $1::<type>"), "{sum:?}");
+    assert!(
+        bound.hint.ends_with(
+            "user_id is uuid; the types are uuid = text; \
+             cast one side: $1::uuid, or user_id::text"
+        ),
+        "{bound:?}"
+    );
+    // No column is a clue there; the server's word is.
+    assert!(
+        sum.hint
+            .ends_with("the types are integer + text; cast the text: $1::numeric"),
+        "{sum:?}"
+    );
     assert_eq!(label.message, "22P02 not a value of the enum type");
     assert_eq!(label.hint, "status takes 'new', 'paid', 'shipped'");
     assert_eq!(not_label.hint, label.hint);
@@ -542,6 +578,330 @@ async fn a_type_mistake_is_answered_with_the_types() {
     assert_eq!(number.message, "22P02 invalid input syntax for an integer");
     assert_eq!(number.hint, "id is bigint");
     assert!(aggregate.message.contains("HAVING"), "{aggregate:?}");
+}
+
+/// The expression `hint` gives in place of a column, for `column`: what stands
+/// from `start` to the first `end`.
+fn expression(hint: &str, start: &str, end: &str, column: &str) -> String {
+    let from = hint
+        .find(start)
+        .unwrap_or_else(|| panic!("{start}: {hint}"));
+    let to = hint[from..].find(end).expect("its end") + from + end.len();
+    let expression = hint[from..to].replace("col::text", &format!("{column}::text"));
+    format!("({})", expression.replace(" col ", &format!(" {column} ")))
+}
+
+/// SQLSTATE `22P05` of a JSON value with a `\u0000` in it, which no encoding
+/// can be blamed for. What is told instead is run, where Postgres may choose
+/// what to evaluate first: a condition beside the read does not protect it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_json_value_text_cannot_hold_is_told_a_way_to_read_it() {
+    let shop = Shop::open().await;
+    shop.exec(
+        r#"CREATE TABLE $s.docs (id int, payload json, note text);
+           INSERT INTO $s.docs SELECT g,
+             CASE WHEN g % 10 = 0 THEN '{"a":"x\u0000y","b":1}' ELSE '{"a":"ok","b":1}' END::json,
+             CASE WHEN g % 10 = 0 THEN '["\u0000"]' ELSE '["ok"]' END
+           FROM generate_series(1, 100) g;
+           GRANT SELECT ON $s.docs TO $r"#,
+    )
+    .await;
+    let mut told = Vec::new();
+    // Over all rows: a cap could end the read before the first of these.
+    for sql in [
+        "SELECT max(payload ->> 'a') FROM $s.docs",
+        // Whichever key is read.
+        "SELECT count(payload -> 'b') FROM $s.docs",
+        "SELECT count(payload::jsonb) FROM $s.docs",
+        "SELECT count(note::jsonb) FROM $s.docs",
+        "SELECT max(e.value) FROM $s.docs, json_each_text(payload) e",
+        // A condition beside it, that reads as if it came first.
+        "SELECT count(*) FROM $s.docs WHERE strpos(payload::text, '\\u0000') = 0 \
+         AND payload ->> 'a' = 'ok'",
+        r#"SELECT '{"a":"\u0000"}'::jsonb"#,
+    ] {
+        told.push((sql, shop.read(sql, |_| true).await));
+    }
+    let encoding = "SELECT convert_to('\u{20ac}', 'LATIN1')";
+    let encoding = shop.read(encoding, |_| true).await;
+    let hint = told[0].1.hint.clone();
+    let mut answers = Vec::new();
+    for (column, of_all, of_the_rest) in [("payload", 100, 90), ("note", 100, 90)] {
+        let kept = expression(&hint, "replace(", "::json", column);
+        let skipped = expression(&hint, "CASE ", " END", column);
+        for (value, rows) in [(kept, of_all), (skipped, of_the_rest)] {
+            for sql in [
+                format!("SELECT count({value}::json -> 0), count({value}::jsonb) FROM $s.docs"),
+                format!(
+                    "SELECT count(*) FILTER (WHERE {value}::jsonb::text LIKE '%ok%'), \
+                       count({value}::json) FROM $s.docs"
+                ),
+            ] {
+                let answer = shop.rows(&sql, &[]).await;
+                answers.push((sql, answer, rows));
+            }
+        }
+    }
+    let kept = expression(&hint, "replace(", "::json", "payload");
+    let filtered = format!("SELECT count(*) FROM $s.docs WHERE {kept} ->> 'a' = 'ok'");
+    let filtered = shop.rows(&filtered, &[]).await;
+    let skipped = expression(&hint, "CASE ", " END", "payload");
+    let each = format!("SELECT count(*) FROM $s.docs, json_each_text({skipped}) e");
+    let each = shop.rows(&each, &[]).await;
+    let replaced = format!("SELECT {kept} ->> 'a' FROM $s.docs WHERE id = 10");
+    let replaced = shop.rows(&replaced, &[]).await;
+    shop.close().await;
+
+    for (sql, told) in told {
+        assert_eq!(
+            told.message, "22P05 a JSON value holds an escape that text cannot store (\\u0000)",
+            "{sql}"
+        );
+        assert_eq!(told.hint, hint, "{sql}");
+    }
+    assert_eq!(
+        encoding.message,
+        "22P05 character cannot be converted between encodings"
+    );
+    for (sql, answer, rows) in answers {
+        let read = answer[0].rsplit('|').next().map(str::to_owned);
+        assert_eq!(read, Some(rows.to_string()), "{sql}: {answer:?}");
+    }
+    assert_eq!(filtered, ["90"]);
+    assert_eq!(each, ["180"]);
+    assert_eq!(replaced, ["x\u{fffd}y"]);
+}
+
+/// SQLSTATE `22023` says "invalid parameter value" of these all, and none has
+/// a parameter in it. The way round is run where it is told to stand.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_json_value_of_another_shape_is_told_how_to_pass_it_by() {
+    let shop = Shop::open().await;
+    shop.exec(
+        r#"CREATE TABLE $s.mixed (id int, col jsonb); INSERT INTO $s.mixed VALUES
+             (1, '["a", "b"]'), (2, '{"key": "5"}'), (3, '7'), (4, 'null'), (5, NULL);
+           GRANT SELECT ON $s.mixed TO $r"#,
+    )
+    .await;
+    let mut told = Vec::new();
+    for (sql, message, mended, answer) in [
+        (
+            "SELECT jsonb_array_elements_text(col) FROM $s.mixed",
+            "22023 a JSON value that is not an array was read as one",
+            "SELECT jsonb_array_elements_text($value) FROM $s.mixed",
+            vec!["a", "b"],
+        ),
+        (
+            "SELECT id FROM $s.mixed WHERE jsonb_array_length(col) > 1",
+            "22023 a JSON value that is not an array was read as one",
+            "SELECT id FROM $s.mixed WHERE jsonb_array_length($value) > 1",
+            vec!["1"],
+        ),
+        (
+            "SELECT k FROM $s.mixed, jsonb_object_keys(col) k",
+            "22023 a JSON value that is not an object was read as one",
+            "SELECT k FROM $s.mixed, jsonb_object_keys($value) k",
+            vec!["key"],
+        ),
+        (
+            "SELECT (col -> 'key')::int FROM $s.mixed WHERE id = 2",
+            "22023 a JSON value of another type was cast to a number or boolean",
+            "SELECT (col ->> 'key')::numeric FROM $s.mixed WHERE id = 2",
+            vec!["5"],
+        ),
+        (
+            "SELECT now() AT TIME ZONE 'Europe/Atlantis'",
+            "22023 time zone name not recognized",
+            "SELECT count(*) FROM pg_timezone_names WHERE name IN ('UTC', 'Europe/Paris')",
+            vec!["2"],
+        ),
+    ] {
+        let refused = shop.read(sql, |_| true).await;
+        let value = refused.hint.contains("CASE ");
+        let value = value.then(|| expression(&refused.hint, "CASE ", " END", "col"));
+        let mended = mended.replace("$value", &value.unwrap_or_default());
+        let rows = shop.rows(&mended, &[]).await;
+        told.push((sql, refused, message, rows, answer));
+    }
+    shop.close().await;
+    for (sql, refused, message, rows, answer) in told {
+        assert_eq!(refused.message, message, "{sql}");
+        assert!(!refused.hint.is_empty(), "{sql}: {refused:?}");
+        assert_eq!(rows, answer, "{sql}: {refused:?}");
+    }
+}
+
+/// The mistakes agents make most, each with the cast it was told and that cast
+/// run: the server says only that there is no such operator or function.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_mismatch_is_told_the_cast_that_mends_it() {
+    let shop = Shop::open().await;
+    shop.exec(
+        r#"CREATE TABLE $s.mix (code varchar(20), id uuid, f float8, n int, doc json, docb jsonb,
+             raw text, status $s.order_status, at timestamptz);
+           INSERT INTO $s.mix VALUES ('2026', '0b9c0000-0000-0000-0000-000000000001', 1.236, 1,
+             '{"a": 1}', '{"a": 1, "ids": [1, 2]}', '{"a": {"b": 2}}', 'new', now());
+           GRANT SELECT ON $s.mix TO $r"#,
+    )
+    .await;
+    let mut told = Vec::new();
+    for (sql, cast, mended) in [
+        (
+            "SELECT 1 FROM $s.mix WHERE code = 20261215190000",
+            "put the number in quotes, or cast the text: code::numeric",
+            "SELECT 1 FROM $s.mix WHERE code <> '20261215190000' AND code::numeric = 2026",
+        ),
+        (
+            "SELECT 1 FROM $s.mix m WHERE m.id = m.raw",
+            "cast one side: m.raw::uuid, or m.id::text",
+            "SELECT 1 FROM $s.mix m WHERE m.id::text <> m.raw",
+        ),
+        (
+            "SELECT left(id, 8) FROM $s.mix",
+            "cast argument 1 to text: id::text",
+            "SELECT left(id::text, 8) FROM $s.mix",
+        ),
+        (
+            "SELECT round(avg(f), 2) FROM $s.mix",
+            "cast argument 1 to numeric: (...)::numeric",
+            "SELECT round(avg(f)::numeric, 2) FROM $s.mix",
+        ),
+        (
+            "SELECT min(id) FROM $s.mix",
+            "cast argument 1 to text: id::text",
+            "SELECT min(id::text) FROM $s.mix",
+        ),
+        (
+            "SELECT sum(docb ->> 'a') FROM $s.mix",
+            "cast argument 1 to numeric: (...)::numeric",
+            "SELECT sum((docb ->> 'a')::numeric) FROM $s.mix",
+        ),
+        (
+            "SELECT 1 FROM $s.mix WHERE doc @> '{}'",
+            "jsonb has more operators than json: doc::jsonb",
+            "SELECT 1 FROM $s.mix WHERE doc::jsonb @> '{}'",
+        ),
+        (
+            "SELECT raw ->> 'a' FROM $s.mix",
+            "only JSON is read so: raw::jsonb",
+            "SELECT raw::jsonb ->> 'a' FROM $s.mix",
+        ),
+        (
+            "SELECT docb ->> 'a' ->> 'b' FROM $s.mix",
+            "write -> for each step but the last",
+            "SELECT docb -> 'a' ->> 'b' FROM $s.mix",
+        ),
+        (
+            "SELECT 1 FROM $s.mix WHERE docb -> 'a' = 1",
+            "take the value as text and cast that: (doc ->> 'key')::integer",
+            "SELECT 1 FROM $s.mix WHERE (docb ->> 'a')::integer = 1",
+        ),
+        (
+            "SELECT 1 FROM $s.mix WHERE id LIKE '0b9c%'",
+            "a pattern matches text: id::text",
+            "SELECT 1 FROM $s.mix WHERE id::text LIKE '0b9c%'",
+        ),
+        (
+            "SELECT 1 FROM $s.mix m WHERE m.status NOT ILIKE 'x%'",
+            "a pattern matches text: m.status::text",
+            "SELECT 1 FROM $s.mix m WHERE m.status::text NOT ILIKE 'x%'",
+        ),
+        (
+            "SELECT jsonb_array_elements(doc) FROM $s.mix",
+            "cast argument 1 to jsonb: doc::jsonb",
+            "SELECT jsonb_typeof(doc::jsonb) FROM $s.mix",
+        ),
+        (
+            "SELECT date_trunc(at, 'day') FROM $s.mix",
+            "swap the arguments: date_trunc(",
+            "SELECT date_trunc('day', at) FROM $s.mix",
+        ),
+        (
+            "SELECT 1 FROM $s.mix WHERE at > now() - 7",
+            "a time is moved by an interval, as in - interval '7 days'",
+            "SELECT 1 FROM $s.mix WHERE at > now() - interval '7 days'",
+        ),
+        // SQLSTATE 42804.
+        (
+            "SELECT coalesce(n, raw) FROM $s.mix",
+            "the types are integer and text; cast one to the other's type, or both to text",
+            "SELECT coalesce(n::text, raw) FROM $s.mix",
+        ),
+        (
+            "SELECT 1 FROM $s.mix WHERE n",
+            "a condition has to stand here, and this is integer; compare it with something",
+            "SELECT 1 FROM $s.mix WHERE n <> 0",
+        ),
+        // Of a set operation the tables are not told apart, nor so the types.
+        (
+            "SELECT n FROM $s.mix UNION SELECT raw FROM $s.mix",
+            "cast one to the other's type, or both to text",
+            "SELECT count(*) FROM (SELECT n::text FROM $s.mix UNION SELECT raw FROM $s.mix) u",
+        ),
+        (
+            "SELECT count(DISTINCT doc) FROM $s.mix",
+            "cast json to jsonb, any other type to text",
+            "SELECT count(DISTINCT doc::jsonb) FROM $s.mix",
+        ),
+        // SQLSTATE 42846.
+        (
+            "SELECT 1 FROM $s.mix WHERE n = ANY ((docb -> 'ids')::int[])",
+            "jsonb has no cast to integer[]; a JSON array is read element by element: \
+             ARRAY(SELECT jsonb_array_elements_text(x)::integer)",
+            "SELECT 1 FROM $s.mix \
+             WHERE n = ANY (ARRAY(SELECT jsonb_array_elements_text(docb -> 'ids')::integer))",
+        ),
+        (
+            "SELECT at::bigint FROM $s.mix",
+            "take the seconds: extract(epoch FROM at)",
+            "SELECT extract(epoch FROM at)::bigint > 0 FROM $s.mix",
+        ),
+    ] {
+        let refused = shop.read(sql, |told| told.hint.contains(cast)).await;
+        let rows = shop.rows(mended, &[]).await;
+        told.push((sql, refused, cast, rows));
+    }
+    shop.close().await;
+    for (sql, refused, cast, rows) in told {
+        assert!(refused.hint.contains(cast), "{sql}: {refused:?}");
+        assert_eq!(rows.len(), 1, "{sql}");
+    }
+}
+
+/// The type of a column the role may not see is the server's to say to whoever
+/// asks it, and not passed on.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn the_type_of_a_hidden_column_is_not_told() {
+    let shop = Shop::open().await;
+    let mut told = Vec::new();
+    for (sql, seen) in [
+        (
+            "SELECT id FROM $s.orders WHERE margin_secret LIKE total",
+            false,
+        ),
+        ("SELECT upper(o.margin_secret) FROM $s.orders o", false),
+        (
+            "SELECT id FROM $s.orders WHERE margin_secret = status",
+            false,
+        ),
+        ("SELECT upper(o.id) FROM $s.orders o", true),
+    ] {
+        let looked_up = |told: &Told| !told.near.is_empty() || told.hint.contains(" is ");
+        told.push((sql, shop.read(sql, looked_up).await, seen));
+    }
+    shop.close().await;
+    for (sql, answer, seen) in told {
+        let said = answer.hint.contains("given (") || answer.hint.contains("the types are");
+        assert_eq!(said, seen, "{sql}: {answer:?}");
+        assert!(
+            seen || !answer.hint.contains("integer"),
+            "{sql}: {answer:?}"
+        );
+    }
 }
 
 /// Nothing told, for any mistake here, names the column the read role holds
@@ -644,6 +1004,185 @@ async fn explain_is_answered_as_the_statement_would_be() {
     shop.close().await;
     assert_eq!(rejection.near_misses(), ["u.email"]);
     assert_eq!(rejection.position(), Some(8));
+}
+
+/// `sql` as a read that has just run out of its time.
+fn slow(sql: &str) -> ExecQuery<'_> {
+    ExecQuery {
+        sql,
+        binds: &[],
+        statement_timeout_ms: None,
+        row_limit: 10,
+        access: Access::ReadOnly,
+        dry_run: false,
+        request_id: Uuid::new_v4(),
+    }
+}
+
+/// What took a read its time: the table most of the plan's work is on, all of
+/// its partitions together, by the names the role may see.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_slow_read_is_told_the_table_its_time_went_to() {
+    let database = OwnDatabase::open(&[
+        "CREATE TABLE events (id bigint PRIMARY KEY, account_id int, day date, note text, \
+           secret int); \
+         INSERT INTO events SELECT g, g % 100, '2026-01-01'::date + g % 60, 'n' || g, g \
+           FROM generate_series(1, 30000) g; \
+         CREATE INDEX ON events (account_id, day) WHERE account_id > 5; \
+         CREATE INDEX ON events (secret); CREATE INDEX ON events (lower(note)); \
+         CREATE TABLE few (id int, note text); \
+         INSERT INTO few SELECT g, 'n' || g FROM generate_series(1, 300) g; \
+         CREATE TABLE parts (id int, day date) PARTITION BY RANGE (day); \
+         CREATE TABLE parts_1 PARTITION OF parts FOR VALUES FROM ('2026-01-01') TO ('2026-02-01'); \
+         CREATE TABLE parts_2 PARTITION OF parts FOR VALUES FROM ('2026-02-01') TO ('2026-04-01'); \
+         INSERT INTO parts SELECT g, '2026-01-01'::date + g % 60 FROM generate_series(1, 30000) g; \
+         CREATE TABLE hidden AS SELECT g AS id FROM generate_series(1, 30000) g; \
+         CREATE VIEW shown AS SELECT id FROM hidden; \
+         REVOKE SELECT ON hidden, events FROM $r; \
+         GRANT SELECT (id, account_id, day, note) ON events TO $r",
+        "ANALYZE",
+    ])
+    .await;
+    let param = [QueryParam::Json(json!([1, 2]))];
+    let mut told = Vec::new();
+    for (sql, params, wanted) in [
+        // Not the index on a column the role may not see.
+        (
+            "SELECT count(*) FROM events WHERE note LIKE '%x%'",
+            &[][..],
+            "it reads all of public.events (about 30 thousand rows); filter on an indexed column, \
+             the first of any of these: (id), (account_id, day) WHERE (account_id > 5), \
+             (lower(note))",
+        ),
+        // Once for each row of the table it is written around.
+        (
+            "SELECT id, (SELECT count(*) FROM events e WHERE e.note = f.note) FROM few f",
+            &[],
+            "it reads all of public.events (about 30 thousand rows) about 300 times; ",
+        ),
+        (
+            "SELECT count(*) FROM parts WHERE id % 7 = 0 AND id <> ALL ($1::int[])",
+            &param,
+            "it reads all of public.parts (about 30 thousand rows); there is no index on it for \
+             a filter to use",
+        ),
+        // Too few to be why, and none that may be named.
+        ("SELECT pg_sleep(1) FROM few", &[], ""),
+        ("SELECT pg_sleep(60)", &[], ""),
+        ("SELECT max(id) FROM shown", &[], ""),
+        // No plan to be had.
+        ("SHOW server_version", &[], ""),
+    ] {
+        let mut answer = None;
+        // It gives up after a second, which a busy box can need.
+        for _ in 0..20 {
+            answer = database.adapter.why_slow(&slow(sql), params).await;
+            if answer.is_some() || wanted.is_empty() {
+                break;
+            }
+        }
+        // YugabyteDB says how it spreads an index.
+        let answer = answer.unwrap_or_default();
+        let answer = answer.replace(" HASH", "").replace(" ASC", "");
+        told.push((sql, answer, wanted));
+    }
+    let write = ExecQuery {
+        access: Access::ReadWrite,
+        ..slow("DELETE FROM events")
+    };
+    let write = database.adapter.why_slow(&write, &[]).await;
+    database.close().await;
+
+    assert_eq!(write, None);
+    for (sql, told, wanted) in told {
+        assert!(
+            told.starts_with(wanted) && told.is_empty() == wanted.is_empty(),
+            "{sql}: {told:?}"
+        );
+    }
+}
+
+/// A plan that does not come is waited for a second, and no longer; a caller
+/// that is gone, or `cancel_query`, stops it at once.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_plan_that_does_not_come_is_given_up_on_and_can_be_cancelled() {
+    // YugabyteDB takes no such lock.
+    if is_yugabyte() {
+        return;
+    }
+    let database = OwnDatabase::open(&["CREATE TABLE events (id int)"]).await;
+    let mut locked = database.owner.begin().await.expect("a transaction");
+    sqlx::raw_sql("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .expect("the lock");
+    // Of the backends that wait for that lock, the one tagged with `request`.
+    let waits = async |request: Uuid, wanted: bool| {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                 AND query LIKE 'EXPLAIN %' AND position($1 in application_name) > 0)",
+            )
+            .bind(request.simple().to_string())
+            .fetch_one(&database.server)
+            .await
+            .expect("activity");
+            if waits == wanted {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+
+    let started = Instant::now();
+    let sql = "SELECT * FROM events";
+    let given_up = database.adapter.why_slow(&slow(sql), &[]).await;
+    let took = started.elapsed();
+
+    let mut dropped = Vec::new();
+    let mut cancelled = Vec::new();
+    // Each has 800 ms to be seen waiting in, so it is tried again.
+    for _ in 0..10 {
+        let query = slow(sql);
+        let seen = tokio::select! {
+            _ = database.adapter.why_slow(&query, &[]) => false,
+            seen = waits(query.request_id, true) => seen,
+        };
+        if seen {
+            let since = Instant::now();
+            assert!(
+                waits(query.request_id, false).await,
+                "still waits for its lock"
+            );
+            dropped.push(since.elapsed());
+        }
+        let query = slow(sql);
+        let cancel = async {
+            waits(query.request_id, true).await;
+            database.adapter.cancel_request(query.request_id).await
+        };
+        let (told, signalled) = tokio::join!(database.adapter.why_slow(&query, &[]), cancel);
+        assert_eq!(told, None);
+        cancelled.extend(signalled.ok().filter(|signalled| *signalled));
+        if !dropped.is_empty() && !cancelled.is_empty() {
+            break;
+        }
+    }
+    locked.rollback().await.expect("the lock given back");
+    database.close().await;
+
+    assert_eq!(given_up, None);
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    assert!(
+        !dropped.is_empty() && !cancelled.is_empty(),
+        "never seen to wait"
+    );
 }
 
 const YAML: &str = r#"

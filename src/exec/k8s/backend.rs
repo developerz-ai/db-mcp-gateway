@@ -10,7 +10,7 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{ACCEPT, HeaderValue};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use serde_json::Value;
 use url::Url;
 
@@ -21,6 +21,8 @@ use super::body::{read_capped, read_json};
 use super::client::plain_builder;
 use crate::exec::answer_memory::AnswerMemory;
 
+/// Whose data a request is for, to a Loki or a Prometheus API with tenants.
+const TENANT_HEADER: &str = "x-scope-orgid";
 /// Of a refusal, as much as [`fault_of`] needs: it says why at the start.
 const REFUSAL_MAX_BYTES: usize = 4 * 1024;
 
@@ -81,15 +83,17 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// Every request of the call shares `budget`.
+    /// Every request of the call shares `budget`, and is for `tenant` where
+    /// the operator set one.
     pub async fn open(
         target: &KubernetesTarget,
         base: &Url,
+        tenant: Option<&str>,
         budget: Duration,
     ) -> Result<Self, ClusterError> {
         let deadline = Instant::now() + budget;
         Ok(Self {
-            http: client(target, base).await?,
+            http: client(target, base, tenant).await?,
             base: base.clone(),
             deadline,
         })
@@ -149,16 +153,27 @@ fn is_query_timeout(refusal: &[u8]) -> bool {
 
 /// The system roots are files, read anew for each client: off the async
 /// workers, and not at all for a URL without TLS, from which no redirect leads
-/// to one with it.
-async fn client(target: &KubernetesTarget, base: &Url) -> Result<reqwest::Client, ClusterError> {
+/// to one with it. The client itself carries the tenant, so no request can be
+/// sent without it.
+async fn client(
+    target: &KubernetesTarget,
+    base: &Url,
+    tenant: Option<&str>,
+) -> Result<reqwest::Client, ClusterError> {
+    let mut headers = HeaderMap::new();
+    if let Some(tenant) = tenant {
+        let tenant = HeaderValue::from_str(tenant).map_err(|_| ClusterError::Config("tenant"))?;
+        headers.insert(TENANT_HEADER, tenant);
+    }
+    let builder = plain_builder().default_headers(headers);
     let unusable = ClusterError::Config("ca_file");
     let ca = target.ca.clone();
     let built = if base.scheme() == "https" {
-        tokio::task::spawn_blocking(move || plain_builder().tls_certs_merge(ca).build())
+        tokio::task::spawn_blocking(move || builder.tls_certs_merge(ca).build())
             .await
             .map_err(|_| unusable)?
     } else {
-        plain_builder().tls_certs_only(ca).build()
+        builder.tls_certs_only(ca).build()
     };
     built.map_err(|_| unusable)
 }

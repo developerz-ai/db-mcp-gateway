@@ -18,11 +18,11 @@ use sqlx::postgres::{PgStatement, PgTypeInfo};
 use sqlx::{Column, Executor, Postgres, SqlSafeStr, Statement, Transaction, TypeInfo};
 
 use super::super::adapter::ExecError;
-use super::super::query::{ExecQuery, QueryParam};
+use super::super::query::ExecQuery;
 use super::decode::ColumnDecoder;
 use super::error::{Origin, classify};
+use super::params::{Param, bound_types};
 use super::recast;
-use super::stream::bound_types;
 
 /// What is known of a read's columns before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub(super) struct Described {
 pub(super) async fn describe_read(
     tx: &mut Transaction<'_, Postgres>,
     query: &ExecQuery<'_>,
-    params: &[QueryParam],
+    params: &[Param<'_>],
     origin: &Origin<'_>,
 ) -> Result<Described, ExecError> {
     let types = bound_types(query.binds, params);
@@ -109,7 +109,7 @@ pub(super) async fn describe_read(
 async fn fallback_wrapper(
     tx: &mut Transaction<'_, Postgres>,
     query: &ExecQuery<'_>,
-    params: &[QueryParam],
+    params: &[Param<'_>],
 ) -> Result<Option<String>, sqlx::Error> {
     let columns = recast::row_description(tx, query, params).await?;
     recast::text_cast_sql(tx, query, params, &columns).await

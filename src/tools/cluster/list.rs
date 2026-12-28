@@ -1,9 +1,12 @@
 //! Lists, page by page: as far as asked, never without a bound, and saying
 //! when the cluster holds more than was read.
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::exec::answer_memory::{AnswerMemory, Checkpoint};
+use crate::exec::k8s::name::is_object_name;
+use crate::exec::k8s::resource::Resource;
 use crate::exec::k8s::{
     BODY_MAX_BYTES, ClusterClient, ClusterError, PAGE_OBJECTS_MAX, Page, kept_if_read, scrub, tree,
 };
@@ -142,4 +145,59 @@ async fn read<T: Kept>(
         more: next.is_some(),
         next,
     })
+}
+
+/// The names of the first [`PAGE_ITEMS`] objects of a kind, from one request.
+/// None for a kind whose names no list shows: a Secret is never listed, and
+/// whoever writes an event names it.
+pub(super) async fn names(
+    client: &ClusterClient,
+    resource: &Resource,
+    namespace: Option<&str>,
+) -> Result<Vec<String>, ClusterError> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Object {
+        metadata: Metadata,
+    }
+    if !shows_names(resource.kind) {
+        return Ok(Vec::new());
+    }
+    let path = resource.path(namespace, None)?;
+    let limit = PAGE_ITEMS.to_string();
+    let query = [("limit", limit.as_str())];
+    let text = client
+        .get_metadata_page(&path, &query, BODY_MAX_BYTES)
+        .await?;
+    let objects = Page::of(&text)?.items.into_iter();
+    let names = objects.filter_map(|object| {
+        let object: Object = serde_json::from_str(object.get()).ok()?;
+        Some(object.metadata.name).filter(|name| is_object_name(name))
+    });
+    Ok(names.collect())
+}
+
+fn shows_names(kind: &str) -> bool {
+    let shown = scrub(kind, json!({ "metadata": { "name": "a" } }));
+    kind != "Secret" && shown["metadata"]["name"].is_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::k8s::resource::SERVED;
+
+    #[test]
+    fn every_kind_but_a_secret_and_an_event_shows_its_names() {
+        let hidden: Vec<_> = SERVED
+            .iter()
+            .filter(|resource| !shows_names(resource.kind))
+            .map(|resource| resource.kind)
+            .collect();
+        assert_eq!(hidden, ["Secret", "Event"]);
+        assert!(!shows_names("Widget"));
+    }
 }

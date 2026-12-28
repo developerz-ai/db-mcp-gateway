@@ -1,5 +1,5 @@
-//! Per-service-account concurrency cap through the real router (plan 101
-//! slice 12 step 3, spec 14): `service_accounts[].max_concurrent_requests`
+//! Per-service-account concurrency cap through the real router (spec 14):
+//! `service_accounts[].max_concurrent_requests`
 //! replaces the per-identity default for that token in both directions — a
 //! fleet may run more than the default, a tight account fewer — and one
 //! account at its cap never sheds another identity.

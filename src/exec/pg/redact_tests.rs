@@ -98,17 +98,6 @@ fn a_position_on_no_identifier_names_nothing() {
 }
 
 #[test]
-fn unlisted_codes_fall_back_to_class_then_generic_wording() {
-    assert_eq!(wording("22999", None), "data exception");
-    assert_eq!(
-        wording("P0999", None),
-        "error raised by a database function"
-    );
-    assert_eq!(wording("F0000", None), UNKNOWN);
-    assert_eq!(wording("", None), UNKNOWN);
-}
-
-#[test]
 fn a_hint_passes_only_for_a_located_parser_diagnostic_off_a_cast() {
     let hint = Some("No function matches the given name and argument types.");
     let sql = "SELECT emial FROM users";

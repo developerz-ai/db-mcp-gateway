@@ -274,3 +274,92 @@ fn a_shared_backend_is_checked_as_one_group() {
         ConfigFile::from_yaml_str(&distinct).unwrap_or_else(|err| panic!("{backend}: {err}"));
     }
 }
+
+/// Servers on one backend, `k` and `k1`, each with the keys of `extras` beside
+/// its URL.
+fn sharing(backend: &str, extras: &[&str]) -> String {
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test_ca.pem");
+    let mut yaml = String::from("servers:\n");
+    for (at, extra) in extras.iter().enumerate() {
+        // `k` first: the grant names it.
+        let name = ["k", "k1"][at];
+        yaml.push_str(&format!(
+            "  - name: {name}\n    kind: kubernetes\n    host: k8s.internal\n    kubernetes: \
+             {{ ca_file: {ca}, token_file: /run/token, {backend}_url: \"http://shared:3100\"\
+             {extra} }}\n"
+        ));
+    }
+    yaml + &format!("permissions:\n  - group: agents\n    grants:\n      - {{ {READ} }}\n")
+}
+
+/// The rules of Loki and Mimir, so that a refusal comes at the start and not
+/// from the backend with every query.
+#[test]
+fn a_tenant_is_one_id_the_backend_takes() {
+    let longest = "a".repeat(150);
+    for backend in ["loki", "prometheus"] {
+        let with = |tenant: &str| sharing(backend, &[&format!(", {backend}_tenant: {tenant}")]);
+        for good in ["eu-1", "42", "\"A!-_.*'()z\"", "...", longest.as_str()] {
+            ConfigFile::from_yaml_str(&with(good)).unwrap_or_else(|err| panic!("{good}: {err}"));
+        }
+        let too_long = "a".repeat(151);
+        for bad in ["", ".", "..", "a b", "a/b", "a:b", "a\\nb", "é", &too_long] {
+            let message = refused(&with(&format!("\"{bad}\"")));
+            assert!(
+                message.contains(&format!("`{backend}_tenant`")) && message.contains("1 to 150"),
+                "{bad}: {message}"
+            );
+        }
+        // Loki would read both, on a grant that names one cluster.
+        let message = refused(&with("\"hunter2|b\""));
+        assert!(
+            message.contains("`|`") && message.contains("one server is one cluster"),
+            "{message}"
+        );
+        assert!(!message.contains("hunter2"), "{message}");
+        let message = refused(&yaml(&format!(", {backend}_tenant: eu"), READ));
+        assert!(
+            message.contains(&format!("needs a `{backend}_url`")),
+            "{message}"
+        );
+    }
+}
+
+/// A Loki without tenants and a plain Prometheus ignore the header, and nothing
+/// here can tell that they do: on tenants alone, two clusters would read each
+/// other's data there. A tenant may stand beside a selector.
+#[test]
+fn a_tenant_does_not_replace_the_selector_of_a_shared_backend() {
+    for backend in ["loki", "prometheus"] {
+        let tenant = |id: &str| format!(", {backend}_tenant: {id}");
+        let label =
+            |value: &str| format!(", {backend}_selector: {{ label: cluster, value: {value} }}");
+        let both = |id: &str, value: &str| tenant(id) + &label(value);
+        for refusal in [
+            [tenant("a"), tenant("b")],
+            [tenant("a"), tenant("a")],
+            [tenant("a"), String::new()],
+            [tenant("a"), label("eu")],
+            [both("a", "eu"), tenant("b")],
+            [both("a", "eu"), both("b", "eu")],
+        ] {
+            let message = refused(&sharing(backend, &[&refusal[0], &refusal[1]]));
+            for said in [
+                format!("`k`, `k1` share one `{backend}_url`"),
+                format!("give each a `{backend}_selector`"),
+                format!("a `{backend}_tenant` does not replace it"),
+                "ignores the header".to_owned(),
+            ] {
+                assert!(message.contains(&said), "{refusal:?}: {message}");
+            }
+        }
+        for apart in [
+            [both("a", "eu"), both("a", "us")],
+            [both("a", "eu"), both("b", "us")],
+            [both("a", "eu"), label("us")],
+        ] {
+            ConfigFile::from_yaml_str(&sharing(backend, &[&apart[0], &apart[1]]))
+                .unwrap_or_else(|err| panic!("{apart:?}: {err}"));
+        }
+    }
+}

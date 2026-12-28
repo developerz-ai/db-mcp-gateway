@@ -1,5 +1,5 @@
-//! `GET /admin/v1/permissions/export` + `POST /admin/v1/permissions/diff`
-//! (plan 101 O10 e). The export is the whole store, and parallel tests
+//! `GET /admin/v1/permissions/export` + `POST /admin/v1/permissions/diff`.
+//! The export is the whole store, and parallel tests
 //! change it between our export and our diff, so diff assertions look only at
 //! this test's own subjects.
 

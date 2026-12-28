@@ -57,7 +57,7 @@ function Feature({icon, title, description}: FeatureItem): ReactNode {
         <span className={styles.featureIcon} aria-hidden="true">
           {icon}
         </span>
-        <Heading as="h3">{title}</Heading>
+        <Heading as="h2">{title}</Heading>
         <p>{description}</p>
       </div>
     </div>

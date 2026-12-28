@@ -1,4 +1,4 @@
-//! `GET /admin/v1/audit/calls` NDJSON (plan 101 O10 f): filters, the SQL
+//! `GET /admin/v1/audit/calls` NDJSON: filters, the SQL
 //! opt-in, the limit, and the `admin.audit_calls` row the read itself writes.
 
 use db_mcp_gateway::audit::{self, AuditRow, OutcomeCode};

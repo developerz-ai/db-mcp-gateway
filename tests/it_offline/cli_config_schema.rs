@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use db_mcp_gateway::config::ConfigFile;
+use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::json_schema::accepts;
@@ -140,5 +141,42 @@ fn the_schema_and_the_parser_agree_on_what_a_grant_needs() {
             valid,
             "schema, {grant}"
         );
+    }
+}
+
+/// A tenant the editor calls valid boots, and one it marks does not.
+#[test]
+fn the_schema_and_the_parser_agree_on_what_a_tenant_is() {
+    let schema: Value = serde_json::from_str(&std::fs::read_to_string(SCHEMA).unwrap()).unwrap();
+    let full: Value = serde_saphyr::from_str(&std::fs::read_to_string(FULL).unwrap()).unwrap();
+    let rule = &schema["$defs"]["backend_tenant"];
+    let pattern = Regex::new(rule["pattern"].as_str().unwrap()).unwrap();
+    let excluded = rule["not"]["enum"].as_array().unwrap();
+    let (longest, too_long) = ("a".repeat(150), "a".repeat(151));
+    for (tenant, valid) in [
+        ("prod-eu.1", true),
+        ("A!-_.*'()z", true),
+        ("...", true),
+        (longest.as_str(), true),
+        (too_long.as_str(), false),
+        ("", false),
+        (".", false),
+        ("..", false),
+        ("a|b", false),
+        ("a:b", false),
+        ("a/b", false),
+        ("a b", false),
+        ("é", false),
+    ] {
+        let in_schema = pattern.is_match(tenant) && !excluded.contains(&json!(tenant));
+        assert_eq!(in_schema, valid, "schema, {tenant:?}");
+        for key in ["loki_tenant", "prometheus_tenant"] {
+            let mut config = full.clone();
+            let cluster = config["servers"].as_array_mut().unwrap().iter_mut();
+            let mut cluster = cluster.filter(|server| server["kind"] == "kubernetes");
+            cluster.next().unwrap()["kubernetes"][key] = json!(tenant);
+            let parsed = ConfigFile::from_yaml_str(&config.to_string());
+            assert_eq!(parsed.is_ok(), valid, "{key}: {tenant:?}: {parsed:?}");
+        }
     }
 }

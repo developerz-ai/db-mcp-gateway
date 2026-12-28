@@ -30,7 +30,10 @@ lint || fail 'plain bin/lint failed'
 [[ $(wc -l < "$work/calls") == 4 && $(tail -1 "$work/calls") == check-scrub-features ]] \
   || fail "plain bin/lint is not the full sequence: $(<"$work/calls")"
 
-rc=0; lint --bogus || rc=$?
-[[ $rc == 2 && ! -s $work/calls ]] || fail "unknown flag exited $rc or ran cargo"
+for args in --bogus '--lib --verbose'; do
+  # shellcheck disable=SC2086
+  rc=0; lint $args || rc=$?
+  [[ $rc == 2 && ! -s $work/calls ]] || fail "'$args' exited $rc or ran cargo"
+done
 
 echo 'ok: bin/lint --lib'

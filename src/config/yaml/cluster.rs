@@ -14,6 +14,9 @@ use crate::exec::k8s::name::{is_label, is_subdomain};
 use super::ConfigFileError;
 use super::faults::{Faults, Place};
 
+/// The longest tenant id Loki and Mimir take.
+const TENANT_MAX_BYTES: usize = 150;
+
 pub(super) fn validate_kubernetes(server: &Server) -> Result<(), ConfigFileError> {
     let Some(target) = &server.kubernetes else {
         return Ok(());
@@ -38,7 +41,7 @@ pub(super) fn validate_kubernetes(server: &Server) -> Result<(), ConfigFileError
             ));
         }
     }
-    if let Some(what) = bad_reference(target) {
+    if let Some(what) = bad_tenant(target).or_else(|| bad_reference(target)) {
         return fail(what);
     }
     for (field, url, selector) in backends(target) {
@@ -84,7 +87,8 @@ fn backends(
 /// Servers that share a Loki or a Prometheus are judged together: each needs
 /// a selector there, all on one label, each with a value of its own. A
 /// namespace alone would read every cluster's pods of that name, and two equal
-/// values would read each other's.
+/// values would read each other's. A tenant does not stand in for one: a Loki
+/// without them and a plain Prometheus ignore it, which nobody can see here.
 pub(super) fn validate_shared_backends(servers: &[Server], faults: &mut Faults) {
     let mut groups: BTreeMap<(&'static str, String), Vec<Member<'_>>> = BTreeMap::new();
     for (index, server) in servers.iter().enumerate() {
@@ -112,7 +116,8 @@ pub(super) fn validate_shared_backends(servers: &[Server], faults: &mut Faults) 
             .collect();
         let shared = invalid(format!(
             "kubernetes servers {} share one `{field}_url`: {what}; give each a \
-             `{field}_selector` on one common label with a value of its own",
+             `{field}_selector` on one common label with a value of its own; a `{field}_tenant` does \
+             not replace it, since a backend that keeps no tenants apart ignores the header",
             names.join(", ")
         ));
         faults.add(Place::Server(*first), shared);
@@ -154,6 +159,37 @@ fn is_plain_base(url: &url::Url) -> bool {
         && url.password().is_none()
         && url.query().is_none()
         && url.fragment().is_none()
+}
+
+/// What is wrong with a tenant, by the rules Loki and Mimir share. The value is
+/// not echoed: nobody can tell what was pasted there.
+fn bad_tenant(target: &KubernetesTarget) -> Option<String> {
+    let tenants = [
+        ("loki", &target.loki_url, &target.loki_tenant),
+        (
+            "prometheus",
+            &target.prometheus_url,
+            &target.prometheus_tenant,
+        ),
+    ];
+    tenants.into_iter().find_map(|(field, url, tenant)| {
+        let tenant = tenant.as_deref()?;
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"!-_.*'()".contains(&b);
+        let is_id = (1..=TENANT_MAX_BYTES).contains(&tenant.len())
+            && tenant.bytes().all(allowed)
+            && !matches!(tenant, "." | "..");
+        let why = if url.is_none() {
+            return Some(format!("`{field}_tenant` needs a `{field}_url`"));
+        } else if tenant.contains('|') {
+            "must name one tenant: `|` reads several at once, and one server is one cluster, so a \
+             grant on it would reach the others' data"
+        } else if !is_id {
+            "must be 1 to 150 letters, digits and `!-_.*'()`, and not `.` or `..`"
+        } else {
+            return None;
+        };
+        Some(format!("`{field}_tenant` {why}"))
+    })
 }
 
 /// The first `job_run` or `mint_service_accounts` name that no object could

@@ -41,12 +41,13 @@ pub enum RejectionKind {
 /// Which diagnostic raised the error, where one SQLSTATE covers several and
 /// the caller needs a different answer to each. Told by the server function's
 /// name: the message is localised, the function is not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum RaisedBy {
     /// `42P01`: a name qualified by something `FROM` does not list.
     MissingFromEntry,
     /// `42883`: a function call, not an operator.
     FunctionCall,
+    #[default]
     Other,
 }
 
@@ -60,6 +61,28 @@ impl RaisedBy {
     }
 }
 
+/// The types a refused statement gave, by the names the server has for them:
+/// what a mismatch is about, and names no schema column would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Given {
+    /// `text ->> unknown`; without a `left` it stands before its operand.
+    Operator {
+        left: Option<String>,
+        symbol: String,
+        right: String,
+    },
+    /// A function's arguments. One that is a bare string is `unknown`.
+    Arguments(Vec<String>),
+    /// Two that had to be of one type, as the branches of a `CASE` do.
+    Unlike(String, String),
+    /// A condition that is none.
+    Condition(String),
+    /// A value written to a column of another type.
+    Assigned { column: String, value: String },
+    /// A cast there is none for.
+    Cast { from: String, to: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbRejection {
     /// A Postgres SQLSTATE, a Redis error code, or a Mongo error code.
@@ -68,7 +91,15 @@ pub struct DbRejection {
     position: Option<usize>,
     hint: Option<String>,
     near_misses: Vec<String>,
+    /// Boxed: with it inline a `Result` of the exec layer is a large one.
+    diagnosis: Box<Diagnosis>,
+}
+
+/// What the advice is worked out from, and no answer holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Diagnosis {
     raised_by: RaisedBy,
+    given: Option<Given>,
 }
 
 impl DbRejection {
@@ -82,7 +113,7 @@ impl DbRejection {
             position: None,
             hint: None,
             near_misses: Vec::new(),
-            raised_by: RaisedBy::Other,
+            diagnosis: Box::default(),
         }
     }
 
@@ -126,12 +157,21 @@ impl DbRejection {
 
     /// `routine` is the server function that raised the error, never shown.
     pub(crate) fn with_raised_by(mut self, routine: Option<&str>) -> Self {
-        self.raised_by = RaisedBy::routine(routine);
+        self.diagnosis.raised_by = RaisedBy::routine(routine);
         self
     }
 
     pub(crate) fn raised_by(&self) -> RaisedBy {
-        self.raised_by
+        self.diagnosis.raised_by
+    }
+
+    pub(crate) fn with_given(mut self, given: Option<Given>) -> Self {
+        self.diagnosis.given = given;
+        self
+    }
+
+    pub(crate) fn given(&self) -> Option<&Given> {
+        self.diagnosis.given.as_ref()
     }
 
     /// Move [`Self::position`] back by `chars`: the statement the target saw
@@ -159,11 +199,12 @@ impl DbRejection {
         self.position
     }
 
-    /// The server's hint, only when it is a parser or catalog hint (SQLSTATE
-    /// class `42`, raised at a position in the caller's statement), and after
-    /// it what the catalog says of the names around that position: a table's
-    /// columns, a column's type, an enum's labels. The role redacted; never
-    /// `DETAIL`, never a value from a row.
+    /// What the gateway knows to help against every such error, else the
+    /// server's hint, only when it is a parser or catalog hint (SQLSTATE class
+    /// `42`, raised at a position in the caller's statement); and after it what
+    /// the catalog says of the names around that position: a table's columns,
+    /// a column's type and the cast it needs, an enum's labels. The role
+    /// redacted; never `DETAIL`, never a value from a row.
     pub fn hint(&self) -> Option<&str> {
         self.hint.as_deref()
     }
@@ -212,74 +253,5 @@ impl fmt::Display for DbRejection {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kind_follows_sqlstate() {
-        let kind = |code| DbRejection::new(code, "m", "app").kind();
-        assert_eq!(kind("42501"), RejectionKind::PermissionDenied);
-        assert_eq!(kind("25006"), RejectionKind::PermissionDenied);
-        assert_eq!(kind("42P01"), RejectionKind::UndefinedObject);
-        assert_eq!(kind("42703"), RejectionKind::UndefinedObject);
-        assert_eq!(kind("42601"), RejectionKind::Other);
-        assert_eq!(kind("NOPERM"), RejectionKind::PermissionDenied);
-        assert_eq!(kind("WRONGTYPE"), RejectionKind::Other);
-    }
-
-    #[test]
-    fn redacts_the_quoted_role_name_only() {
-        let r = DbRejection::new(
-            "42501",
-            r#"permission denied to set role "app" for application"#,
-            "app",
-        );
-        assert_eq!(
-            r.message(),
-            r#"permission denied to set role "<role>" for application"#
-        );
-        assert_eq!(r.to_string(), format!("42501 {}", r.message()));
-    }
-
-    #[test]
-    fn redacts_quoted_role_occurrences_that_share_a_quote() {
-        let r = DbRejection::new("42501", r#"role "app"app" and "app""app""#, "app");
-        assert!(!r.message().contains(r#""app""#), "{}", r.message());
-        assert_eq!(r.message(), r#"role "<role>"<role>" and "<role>""<role>""#);
-    }
-
-    #[test]
-    fn hint_is_role_redacted_and_position_shifts_behind_a_prefix() {
-        let r = DbRejection::new("42501", "m", "app")
-            .with_position(Some(30))
-            .with_hint(Some(r#"grant it to "app""#), "app")
-            .behind_prefix(22);
-        assert_eq!(r.hint(), Some(r#"grant it to "<role>""#));
-        assert_eq!(r.position(), Some(8));
-        assert_eq!(r.behind_prefix(9).position(), None);
-    }
-
-    #[test]
-    fn advice_follows_the_servers_hint_with_the_role_redacted() {
-        let told = |advice: &[&str]| {
-            let advice: Vec<String> = advice.iter().map(|text| (*text).to_owned()).collect();
-            let r = DbRejection::new("42883", "m", "app").with_hint(Some("Cast it."), "app");
-            r.with_advice(&advice, "app").hint().map(str::to_owned)
-        };
-        assert_eq!(told(&[]).as_deref(), Some("Cast it."));
-        assert_eq!(
-            told(&[r#"a "app""#, "x is uuid"]).as_deref(),
-            Some(r#"Cast it. a "<role>"; x is uuid"#)
-        );
-        // Too long, it is left out and not cut, which could be in a name.
-        let long = "customer_id, ".repeat(MAX_ADVICE / 10);
-        assert_eq!(told(&["a", &long, "b"]).as_deref(), Some("Cast it. a; b"));
-    }
-
-    #[test]
-    fn caps_message_length() {
-        let long = "x".repeat(MAX_MESSAGE_CHARS * 2);
-        let r = DbRejection::new("22P02", &long, "app");
-        assert_eq!(r.message().chars().count(), MAX_MESSAGE_CHARS);
-    }
-}
+#[path = "rejection_tests.rs"]
+mod tests;

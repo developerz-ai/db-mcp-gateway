@@ -14,10 +14,11 @@ trap 'rm -rf "$work"' EXIT
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
 values=deploy/helm/db-mcp-gateway/values.yaml
-mkdir -p "$work/repo/bin" "$work/repo/${values%/*}" "$work/tools"
+mkdir -p "$work/repo/bin/lib" "$work/repo/${values%/*}" "$work/tools"
 cp bin/check-deploy "$work/repo/bin/"
+cp bin/lib/{help,report}.sh "$work/repo/bin/lib/"
 printf '%s\n' 'image:' '  tag: ""' '# note:' 'configCheck:' '  enabled: false' 'tolerations: []' > "$work/repo/$values"
-for tool in bash dirname mktemp rm grep cat tr; do
+for tool in bash dirname mktemp mkdir find rm grep cat tr id; do
   ln -s "$(command -v "$tool")" "$work/tools/$tool"
 done
 cat > "$work/tools/docker" <<'STUB'
@@ -47,10 +48,12 @@ check() {
 }
 
 check || fail "bin/check-deploy failed: $(<"$work/out")"
+[[ $(tail -1 "$work/out") == 'bin/check-deploy: PASSED in '* ]] || fail "no verdict: $(<"$work/out")"
 [[ $(wc -l < "$work/calls") == 27 ]] || fail "expected 27 docker runs: $(<"$work/calls")"
 while IFS= read -r call; do
   [[ $call =~ \ [^\ ]+:[^\ ]+@sha256:[0-9a-f]{64}( |$) ]] || fail "image not pinned by digest: $call"
-  [[ $call == *kubeconform* || $call == *'/deploy:ro '* ]] || fail "deploy/ not mounted read-only: $call"
+  [[ $call == *kubeconform* || $call == *" --user $(id -u):$(id -g) "*'/deploy:ro '* ]] \
+    || fail "deploy/ not mounted read-only, or read as another user: $call"
 done < "$work/calls"
 for stage in 'promtool prom/prometheus' '-w /deploy/prometheus --entrypoint promtool prom/prometheus:v2' \
   '-w /deploy/prometheus --entrypoint promtool prom/prometheus:v3' 'test rules rules.test.yaml' \
@@ -81,6 +84,6 @@ rc=0; FAIL_ON='--set tolerations=null' check || rc=$?
 
 rm "$work/tools/docker"
 rc=0; check || rc=$?
-[[ $rc == 75 ]] || fail "no docker exited $rc, want 75"
+[[ $rc == 75 && $(tail -1 "$work/out") == 'bin/check-deploy: NOT RUN (exit 75) '* ]] || fail "no docker exited $rc, want 75 and a verdict: $(<"$work/out")"
 
 echo 'ok: bin/check-deploy'

@@ -27,7 +27,7 @@ fixture() {
   rm -rf "$work/repo" "$work/tools"
   mkdir -p "$work/repo/bin/lib" "$work/repo/config" "$work/tools"
   cp bin/run "$work/repo/bin/"
-  cp bin/lib/dotenv.sh bin/lib/ports.sh bin/lib/port.sh "$work/repo/bin/lib/"
+  cp bin/lib/dotenv.sh bin/lib/help.sh bin/lib/ports.sh bin/lib/port.sh "$work/repo/bin/lib/"
   cp config/dev.yaml "$work/repo/config/"
   for tool in bash dirname grep sed mkdir cat mktemp mv rm seq cut head stat chmod diff python3; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"

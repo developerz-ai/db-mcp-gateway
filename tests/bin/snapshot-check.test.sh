@@ -90,6 +90,10 @@ snap --slot n README.md || fail "doc run failed: $(<"$work/out")"
 guarded='cargo test --lib --bins --test it_offline --test deploy_catalogue --test doc_drift --all-features -- --skip promtool'
 [[ $(ran) == "$guarded" ]] || fail "docs only: $(ran)"
 ! tail -1 "$work/out" | grep -qF 'NOT RUN' || fail "nothing was left out: $(tail -1 "$work/out")"
+mkdir -p "$repo/plugins"; echo '{}' > "$repo/plugins/plugin.json"
+snap --slot n plugins/plugin.json || fail "plugin run failed: $(<"$work/out")"
+[[ $(ran) == "$guarded" ]] || fail "the plugin is not compiled: $(ran)"
+rm -r "$repo/plugins"
 # The drift guards hold the docs against the code: a change to a guard, or to
 # either side of one, runs them all.
 for wide in tests/doc_drift.rs 'tests/it_db/a.rs tests/common/env.rs' 'tests/it_db/a.rs README.md' 'README.md src/new.rs' src; do
@@ -339,6 +343,10 @@ for bad in '../outside.rs' '/etc/passwd' 'src/../../x.rs' src/typo.rs secret.key
   rc=0; snap "$bad" || rc=$?
   [[ $rc == 2 && ! -s $work/calls ]] || fail "'$bad' exited $rc or ran cargo"
 done
+# A typo is refused at once: not after a turn in the queue, so without a slot.
+snap --slot typo src/typo.rs || true
+grep -qF "'src/typo.rs' is neither in the working tree nor in HEAD" "$work/out" && [[ ! -e $repo/target/snapshot/typo ]] \
+  || fail "a typo waited for a slot: $(<"$work/out")"
 # A symlinked directory would carry a listed path outside the repository: a
 # link committed in HEAD, and one only in the working tree.
 mkdir -p "$work/outside"
@@ -362,7 +370,11 @@ rm "$repo/src/link.rs" && echo mine > "$repo/src/link.rs"
 snap --slot c src/link.rs -- true || fail "overlaying a committed link failed: $(<"$work/out")"
 [[ $(<"$work/outside/x.rs") == victim && ! -e $work/outside/new.rs ]] || fail 'a link carried a write outside the snapshot'
 
-for usage in '' '-- cargo check' '--slot' '--slot a/b x.rs' '--slot .. x.rs' 'x.rs --'; do
+# The options in any order, before or after the paths.
+snap --lib src/mine.rs --slot order || fail "options after a path failed: $(<"$work/out")"
+[[ $(ran) == 'cargo clippy --lib --bins --all-features -- -D warnings' && -d $repo/target/snapshot/order/tree ]] || fail "an option was not read: $(ran)"
+
+for usage in '' '-- cargo check' '--slot' '--slot a/b x.rs' '--slot .. x.rs' 'x.rs --' '--bogus x.rs'; do
   rc=0
   # shellcheck disable=SC2086
   snap $usage || rc=$?

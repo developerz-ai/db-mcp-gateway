@@ -1,4 +1,4 @@
-//! The read and write tiers of one database (plan 101 slice 12 steps 1, 4):
+//! The read and write tiers of one database:
 //! a write-tier caller's reads run as the read `role`, its writes as
 //! `write_role`; a write reports `rows_affected` in the response and the audit
 //! row; `dry_run` executes, reports and rolls back, audited `dry_run`.

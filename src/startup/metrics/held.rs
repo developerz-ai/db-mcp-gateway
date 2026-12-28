@@ -1,7 +1,7 @@
 //! Gauges set on a rare event (boot, a reload, an hourly prune) and re-set on
 //! a timer. The recorder drops a gauge untouched for its idle timeout, so a
 //! value set once would vanish from the scrape an hour later while still
-//! true (plan 101 O3).
+//! true.
 
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;

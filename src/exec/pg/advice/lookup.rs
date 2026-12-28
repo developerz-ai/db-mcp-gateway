@@ -20,7 +20,7 @@ use super::super::cancel::BackendTag;
 use super::names::{MAX_LISTED, MAX_NEAR_MISSES};
 use super::nearby::Object;
 use super::scan::Name;
-use super::statement::Source;
+use super::statement::{Chain, Source};
 
 /// Each query's budget on the target.
 const LOOKUP_TIMEOUT_MS: u32 = 400;
@@ -73,6 +73,8 @@ pub(super) enum Entry {
     /// `round(numeric,integer)`.
     Signature(String),
     Column(Column),
+    /// The answer to [`all_seen`].
+    AllSeen,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +166,33 @@ pub(super) fn columns(sources: &[Source]) -> Option<String> {
     })
 }
 
+/// Whether the role may see every column of `sources` that one of `names` can
+/// mean: a row if so. The server names the types of columns whoever asks, and
+/// of one that is hidden from `describe_schema` that is not passed on. `None`
+/// when there is no such column, or that cannot be asked.
+pub(super) fn all_seen(sources: &[Source], names: &[Chain]) -> Option<String> {
+    let relations = sources.iter().filter_map(|source| source.relation.as_ref());
+    let relations: Option<Vec<String>> = relations
+        .map(|relation| Some(format!("({})", resolved(relation)?)))
+        .collect();
+    let names: Option<Vec<String>> = names
+        .iter()
+        .map(|chain| literal(&chain.last()?.text))
+        .collect();
+    let (relations, names) = (relations?, names?);
+    (!relations.is_empty() && !names.is_empty()).then(|| {
+        format!(
+            "SELECT 'seen', '', '', '', '', NULL::text WHERE NOT EXISTS (SELECT 1 \
+               FROM (VALUES {}) AS s(relation) LEFT JOIN pg_attribute a \
+                 ON a.attrelid = s.relation AND a.attnum > 0 AND a.attname IN ({}) \
+               WHERE s.relation IS NULL OR NOT has_column_privilege( \
+                 a.attrelid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES'))",
+            relations.join(", "),
+            names.join(", ")
+        )
+    })
+}
+
 /// Ask `queries` in one message, for `found`. Several statements in one simple
 /// query run as one transaction of their own, which ends with it whatever
 /// happens in it: nothing is left for the connection's next user.
@@ -206,6 +235,7 @@ fn entry(row: &PgRow) -> Result<Entry, sqlx::Error> {
     Ok(match text(0)?.as_str() {
         "listed" => Entry::Listed(text(2)?),
         "signature" => Entry::Signature(text(2)?),
+        "seen" => Entry::AllSeen,
         "column" => Entry::Column(Column {
             source: text(1)?.parse().unwrap_or(usize::MAX),
             spelled: text(2)?,
@@ -246,7 +276,7 @@ fn resolved(relation: &[Name]) -> Option<String> {
 
 /// `text` as an SQL string, unless it holds a character a string could end
 /// or change its meaning by.
-pub(super) fn literal(text: &str) -> Option<String> {
+pub(in super::super) fn literal(text: &str) -> Option<String> {
     let plain = !text
         .chars()
         .any(|c| matches!(c, '\'' | '\\') || c.is_control());

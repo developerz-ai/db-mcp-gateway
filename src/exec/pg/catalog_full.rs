@@ -13,6 +13,22 @@
 //! `default` — for a generated column, its generation expression — is left
 //! out when it reads a hidden column.
 
+/// The condition that the role sees every column the index `i` of the table `c`
+/// touches. A macro, for `concat!` takes nothing but literals.
+macro_rules! index_is_seen {
+    () => {
+        "(pg_has_role(c.relowner, 'USAGE') OR NOT EXISTS ( \
+           SELECT 1 FROM unnest(i.indkey::int2[]) h(attnum) WHERE h.attnum > 0 \
+             AND NOT has_column_privilege(c.oid, h.attnum, 'SELECT, INSERT, UPDATE, REFERENCES') \
+           UNION ALL SELECT 1 FROM pg_depend d \
+           WHERE d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid \
+             AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid AND d.refobjsubid > 0 \
+             AND NOT has_column_privilege(c.oid, d.refobjsubid::int2, \
+               'SELECT, INSERT, UPDATE, REFERENCES')))"
+    };
+}
+pub(super) use index_is_seen;
+
 /// `[schema, table, kind, comment, row_estimate, columns, primary_key,
 /// foreign_keys, indexes]`. `row_estimate` is `reltuples`, `NULL` for a view
 /// or a table never analysed; `columns` is
@@ -23,7 +39,8 @@
 /// `[{name, columns, references: {schema, table, columns}}]`; `indexes`
 /// `[{name, columns, unique, primary, definition}]`, an expression key
 /// column `null`.
-pub(super) const FULL_SELECT: &str = "SELECT n.nspname::text AS schema, c.relname::text AS table, \
+pub(super) const FULL_SELECT: &str = concat!(
+    "SELECT n.nspname::text AS schema, c.relname::text AS table, \
      CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned_table' \
        WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized_view' \
        WHEN 'f' THEN 'foreign_table' END AS kind, \
@@ -89,11 +106,7 @@ pub(super) const FULL_SELECT: &str = "SELECT n.nspname::text AS schema, c.relnam
        ) ORDER BY ic.relname) \
        FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
        WHERE i.indrelid = c.oid \
-       AND (pg_has_role(c.relowner, 'USAGE') OR NOT EXISTS ( \
-         SELECT 1 FROM unnest(i.indkey::int2[]) h(attnum) WHERE h.attnum > 0 \
-           AND NOT has_column_privilege(c.oid, h.attnum, 'SELECT, INSERT, UPDATE, REFERENCES') \
-         UNION ALL SELECT 1 FROM pg_depend d \
-         WHERE d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid \
-           AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid AND d.refobjsubid > 0 \
-           AND NOT has_column_privilege(c.oid, d.refobjsubid::int2, \
-             'SELECT, INSERT, UPDATE, REFERENCES')))), '[]'::json) AS indexes";
+       AND ",
+    index_is_seen!(),
+    "), '[]'::json) AS indexes"
+);

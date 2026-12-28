@@ -15,6 +15,10 @@ const NAMESPACE_OR_ALL: &str = "One namespace your grant covers: see `capabiliti
                                 list_servers. Without it the call spans the cluster, which \
                                 needs a cluster_wide grant.";
 
+/// What a `query` replaces and needs, around the name of its backend.
+const FREE_QUERY: &str = "instead of `namespace` and its parts; needs a cluster_wide grant and a";
+const OWN_BACKEND: &str = "this cluster does not share with others.";
+
 pub(super) fn tools() -> Vec<Tool> {
     vec![
         k8s_get(),
@@ -126,7 +130,9 @@ fn k8s_events() -> Tool {
         &[],
         json!({
             "namespace": { "type": "string", "description": NAMESPACE_OR_ALL },
-            "object":    { "type": "string", "description": "Only events about this name." },
+            "object":    { "type": "string",
+                           "description": "Only events about this object: its bare name, web-1, \
+                                           not pod/web-1." },
             "warnings_only": { "type": "boolean", "default": false },
             "limit":     { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
         }),
@@ -203,9 +209,7 @@ fn logs_query() -> Tool {
         LOGS_QUERY_TOOL,
         "Query logs (Loki)",
         "Log lines of a namespace, newest first: `matchers` pick the streams, `contains` and \
-         `excludes` filter the lines. Or free LogQL in `query` and none of these, which needs a \
-         cluster_wide grant and a Loki this cluster does not share with others. Range at most \
-         24 h. Needs cluster_read.",
+         `excludes` filter the lines. Range at most 24 h. Needs cluster_read.",
         &[],
         json!({
             "namespace": { "type": "string", "description": NAMESPACE },
@@ -215,7 +219,8 @@ fn logs_query() -> Tool {
                                            text, no regular expression)." },
             "excludes":  { "type": "array", "items": { "type": "string" },
                            "description": "Drop lines holding any of these texts." },
-            "query":     { "type": "string", "description": "LogQL; cluster_wide grants only." },
+            "query":     { "type": "string",
+                           "description": format!("Free LogQL {FREE_QUERY} Loki {OWN_BACKEND}") },
             "since_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600,
                                "description": "Range back from now; at most 24 h." },
             "limit":     { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100 }
@@ -228,16 +233,17 @@ fn metrics_query() -> Tool {
     let tool = read(
         METRICS_QUERY_TOOL,
         "Query metrics (Prometheus)",
-        "One metric of a namespace, now or over `since_seconds`: \
-         `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Or free \
-         PromQL in `query` and none of these, which needs a cluster_wide grant and a \
-         Prometheus this cluster does not share with others. Range at most 7 days, 500 points \
-         a series. Needs cluster_read.",
+        "One metric of a namespace, now or over `since_seconds`. Pass the parts, the gateway \
+         writes `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Range at \
+         most 7 days, 500 points a series. Needs cluster_read.",
         &[],
         json!({
             "namespace": { "type": "string", "description": NAMESPACE },
             "metric":    { "type": "string",
-                           "description": "One metric name, no braces or functions." },
+                           "description": "One bare name, e.g. \
+                                           container_memory_working_set_bytes, never an \
+                                           expression: rate(...) is `function`, {...} is \
+                                           `matchers`." },
             "matchers":  matchers(),
             "function":  { "type": "string",
                            "enum": ["rate", "increase", "avg_over_time", "max_over_time",
@@ -250,7 +256,8 @@ fn metrics_query() -> Tool {
             "aggregate": { "type": "string", "enum": ["sum", "avg", "max", "min", "count"] },
             "by":        { "type": "array", "items": { "type": "string" },
                            "description": "Labels to group by; needs `aggregate`." },
-            "query":     { "type": "string", "description": "PromQL; cluster_wide grants only." },
+            "query":     { "type": "string",
+                           "description": format!("Free PromQL {FREE_QUERY} Prometheus {OWN_BACKEND}") },
             "since_seconds": { "type": "integer", "minimum": 1, "maximum": 604800 },
             "step_seconds":  { "type": "integer", "minimum": 1,
                                "description": "Needs `since_seconds`: between the points of \

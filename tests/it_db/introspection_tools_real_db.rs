@@ -1,4 +1,4 @@
-//! `table_stats`, `db_activity`, `cancel_query` (plan 101 slice 12 step 6)
+//! `table_stats`, `db_activity`, `cancel_query`
 //! against the real target Postgres: each is audited on success, forbidden
 //! and invalid arguments; activity and cancellation are own-identity only;
 //! a cancel leaves the victim's own `cancelled` row.

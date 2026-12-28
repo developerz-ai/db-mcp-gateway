@@ -67,7 +67,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -119,7 +119,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -151,7 +151,7 @@
           },
           "object": {
             "type": "string",
-            "description": "Only events about this name."
+            "description": "Only events about this object: its bare name, web-1, not pod/web-1."
           },
           "warnings_only": {
             "type": "boolean",
@@ -165,7 +165,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -208,7 +208,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -241,7 +241,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -259,7 +259,7 @@
     {
       "name": "logs_query",
       "title": "Query logs (Loki)",
-      "description": "Log lines of a namespace, newest first: `matchers` pick the streams, `contains` and `excludes` filter the lines. Or free LogQL in `query` and none of these, which needs a cluster_wide grant and a Loki this cluster does not share with others. Range at most 24 h. Needs cluster_read.",
+      "description": "Log lines of a namespace, newest first: `matchers` pick the streams, `contains` and `excludes` filter the lines. Range at most 24 h. Needs cluster_read.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -318,7 +318,7 @@
           },
           "query": {
             "type": "string",
-            "description": "LogQL; cluster_wide grants only."
+            "description": "Free LogQL instead of `namespace` and its parts; needs a cluster_wide grant and a Loki this cluster does not share with others."
           },
           "since_seconds": {
             "type": "integer",
@@ -335,7 +335,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -369,7 +369,7 @@
     {
       "name": "metrics_query",
       "title": "Query metrics (Prometheus)",
-      "description": "One metric of a namespace, now or over `since_seconds`: `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Or free PromQL in `query` and none of these, which needs a cluster_wide grant and a Prometheus this cluster does not share with others. Range at most 7 days, 500 points a series. Needs cluster_read.",
+      "description": "One metric of a namespace, now or over `since_seconds`. Pass the parts, the gateway writes `aggregate by (by) (function(metric{matchers}[window_seconds]))`. Range at most 7 days, 500 points a series. Needs cluster_read.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -383,7 +383,7 @@
           },
           "metric": {
             "type": "string",
-            "description": "One metric name, no braces or functions."
+            "description": "One bare name, e.g. container_memory_working_set_bytes, never an expression: rate(...) is `function`, {...} is `matchers`."
           },
           "matchers": {
             "type": "array",
@@ -451,7 +451,7 @@
           },
           "query": {
             "type": "string",
-            "description": "PromQL; cluster_wide grants only."
+            "description": "Free PromQL instead of `namespace` and its parts; needs a cluster_wide grant and a Prometheus this cluster does not share with others."
           },
           "since_seconds": {
             "type": "integer",
@@ -472,7 +472,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -618,7 +618,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -657,7 +657,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [

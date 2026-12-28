@@ -16,6 +16,7 @@ mod doctor;
 mod error;
 mod healthcheck;
 mod mint;
+mod report;
 mod roles;
 
 use std::path::PathBuf;
@@ -89,6 +90,9 @@ pub enum Command {
     /// Connect as each configured role and report privilege drift. Read-only
     /// queries; never grants anything.
     Doctor(doctor::DoctorArgs),
+    /// Read the audit log and say what to look at: refusals that led nowhere,
+    /// slow and abandoned calls, grants nobody used. Read-only.
+    Report(report::ReportArgs),
 }
 
 /// `--config`, for the subcommands that read the gateway YAML.
@@ -175,6 +179,7 @@ fn run_command(command: Command) -> Result<u8, CliError> {
         Command::MintServiceToken(args) => mint::run(&args),
         Command::Roles(args) => roles::run(&args),
         Command::Doctor(args) => block_on(doctor::run(args)),
+        Command::Report(args) => block_on(report::run(args)),
     }
 }
 

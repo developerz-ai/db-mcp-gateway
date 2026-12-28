@@ -104,6 +104,8 @@ If your client runs unattended — a CI job, an agent runner, another service �
 
 How a client reads the variable differs: `${VAR}` is Claude Code's form, Cursor's is `${env:VAR}`.
 
+An agent that has the gateway may still reach for `psql`. The five lines that stop it, for `AGENTS.md`: [Make every agent use the gateway](prefer-the-gateway.md#4-five-lines-in-claudemd-or-agentsmd).
+
 Send `x-dbmcp-run-id` and `x-dbmcp-on-behalf-of` with every call so the audit log can tell your runs apart, and give the agent the short [rules](headless-agents.md#rules-to-give-the-agent) that prevent most failed calls — see [Headless agents](headless-agents.md).
 
 Operators: the mint/rotate/revoke runbook is [spec 14](../initial-idea/14-service-tokens.md) (`bin/mint-service-token`).

@@ -1,5 +1,5 @@
-//! Decision-level safety properties of `evaluate_effective` (plan 101
-//! slice 13 step 6): grant order is irrelevant, joining a group never
+//! Decision-level safety properties of `evaluate_effective`: grant
+//! order is irrelevant, joining a group never
 //! revokes, the read cap binds write grants too, and read grants never
 //! authorize writes.
 

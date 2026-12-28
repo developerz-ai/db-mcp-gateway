@@ -9,20 +9,20 @@ const NAME_BYTES: usize = 63;
 
 /// One token and where in the statement it starts, in bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Token {
-    pub(super) kind: Kind,
-    pub(super) at: usize,
+pub(in super::super) struct Token {
+    pub(in super::super) kind: Kind,
+    pub(in super::super) at: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(in super::super) enum Kind {
     /// An identifier or a keyword.
     Name(Name),
     /// A string or a number: nothing of it is kept. Also a name in Unicode
     /// escapes (`U&"…"`): what it spells is not known here.
     Literal,
-    /// `$1`.
-    Param,
+    /// `$1`, by its number; one past any there can be is 0, as none is.
+    Param(usize),
     /// Any other character, one at a time.
     Symbol(char),
 }
@@ -30,15 +30,15 @@ pub(super) enum Kind {
 /// A name as Postgres resolves it: a bare one in lower case, a quoted one as
 /// written, `""` undone; cut at [`NAME_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Name {
-    pub(super) text: String,
-    pub(super) quoted: bool,
+pub(in super::super) struct Name {
+    pub(in super::super) text: String,
+    pub(in super::super) quoted: bool,
 }
 
 impl Name {
     /// As the statement spells it. It stands for a name there, so it does in
     /// an answer: no list of reserved words is needed to know.
-    pub(super) fn spelled(&self) -> String {
+    pub(in super::super) fn spelled(&self) -> String {
         if self.quoted {
             format!("\"{}\"", self.text.replace('"', "\"\""))
         } else {
@@ -49,7 +49,7 @@ impl Name {
 
 impl Token {
     /// The name, quoted or not.
-    pub(super) fn name(&self) -> Option<&Name> {
+    pub(in super::super) fn name(&self) -> Option<&Name> {
         match &self.kind {
             Kind::Name(name) => Some(name),
             _ => None,
@@ -57,16 +57,16 @@ impl Token {
     }
 
     /// Whether this is the bare word `keyword`, given in lower case.
-    pub(super) fn is(&self, keyword: &str) -> bool {
+    pub(in super::super) fn is(&self, keyword: &str) -> bool {
         matches!(&self.kind, Kind::Name(name) if !name.quoted && name.text == keyword)
     }
 
-    pub(super) fn is_symbol(&self, symbol: char) -> bool {
+    pub(in super::super) fn is_symbol(&self, symbol: char) -> bool {
         self.kind == Kind::Symbol(symbol)
     }
 }
 
-pub(super) fn tokens(sql: &str) -> Vec<Token> {
+pub(in super::super) fn tokens(sql: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut at = 0;
     while let Some(first) = sql[at..].chars().next() {
@@ -146,7 +146,8 @@ fn cut(name: &str) -> &str {
 fn dollar(rest: &str) -> (Option<Kind>, usize) {
     let digits = prefix_len(&rest[1..], |c| c.is_ascii_digit());
     if digits > 0 {
-        return (Some(Kind::Param), 1 + digits);
+        let number = rest[1..=digits].parse().unwrap_or(0);
+        return (Some(Kind::Param(number)), 1 + digits);
     }
     let tag = 1 + prefix_len(&rest[1..], |c| c.is_alphanumeric() || c == '_');
     if !rest[tag..].starts_with('$') {

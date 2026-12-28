@@ -1,4 +1,4 @@
-//! Discovery in one call (plan 101 slice 06, M9–M11): `list_servers` inlines
+//! Discovery in one call: `list_servers` inlines
 //! databases, `list_databases` without `server` spans every visible server,
 //! each database reports what the caller may do there, and `whoami` reports
 //! the caller's own identity and grants (`whoami_e2e`, which shares this
@@ -281,4 +281,41 @@ async fn list_servers_inlines_visible_databases() {
         "inline",
     )
     .await;
+}
+
+/// An agent told to always say why it calls must not be refused for it here:
+/// every tool takes `reason`, and the audit row keeps it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn discovery_tools_take_a_reason_and_record_it() {
+    let gw = boot().await;
+    for (tool, arguments) in [
+        ("list_servers", json!({})),
+        ("list_databases", json!({})),
+        ("list_databases", json!({ "server": "prod" })),
+        ("whoami", json!({})),
+    ] {
+        for reason in [None, Some("TICKET-7: where is the orders table")] {
+            let mut arguments = arguments.clone();
+            if let Some(reason) = reason {
+                arguments["reason"] = json!(reason);
+            }
+            payload(&call(&gw, &gw.bearer, tool, Some(arguments.clone())).await);
+            let row = latest_audit(&gw.state_db, &gw.user_sub, tool, "with a reason").await;
+            assert_eq!(row.outcome, "success", "{tool} {arguments}");
+            assert_eq!(row.reason.as_deref(), reason, "{tool} {arguments}");
+        }
+    }
+}
+
+/// A `reason` that is no text is refused like in every other tool, not dropped.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_reason_that_is_no_text_is_refused() {
+    let gw = boot().await;
+    for tool in ["list_servers", "list_databases", "whoami"] {
+        let envelope = call(&gw, &gw.bearer, tool, Some(json!({ "reason": 7 }))).await;
+        assert_eq!(envelope["error"]["code"], -32602, "{tool}: {envelope}");
+        assert_audit_outcome(&gw.state_db, &gw.user_sub, tool, "invalid_arguments", tool).await;
+    }
 }

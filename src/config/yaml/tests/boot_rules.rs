@@ -1,4 +1,4 @@
-//! Plan 101 slice 10 step 5: unknown keys, zero/blank values and production
+//! Unknown keys, zero/blank values and production
 //! literals each fail boot — one row per rejected form, plus the forms that
 //! must still pass.
 

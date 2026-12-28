@@ -5,7 +5,8 @@
 
 use serde_json::json;
 
-use crate::agent_walk_support::{Agent, GRANT_TIMEOUT_MS};
+use crate::agent_walk_support::{Agent, Fixture, GRANT_TIMEOUT_MS};
+use crate::common::pg_target::owner_url;
 
 #[tokio::test]
 #[serial_test::parallel(world)]
@@ -39,6 +40,54 @@ async fn timeout_body_names_the_budget_and_points_at_explain() {
         Some(message),
         "the audit row keeps the text sent"
     );
+}
+
+/// The next statement is written from what took this one its time: the table
+/// it read from end to end, and what a filter there could use.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_timed_out_read_is_told_which_table_took_its_time() {
+    let agent = Agent::boot().await;
+    let fixture = Fixture::create(20_000).await;
+    let table = format!("\"{}\".items", fixture.schema);
+    let owner = sqlx::PgPool::connect(&owner_url()).await.unwrap();
+    let index = format!("CREATE INDEX ON {table} (label, id); ANALYZE {table}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(index))
+        .execute(&owner)
+        .await
+        .unwrap();
+    // A row takes a millisecond, and there are 20 000.
+    let sql = format!("SELECT count(*) FROM {table} WHERE pg_sleep(0.001) IS NOT NULL AND id > $1");
+    let args = json!({"server": "target", "database": "app", "sql": sql, "params": [0]});
+    let wanted = format!(
+        "it reads all of {}.items (about 20 thousand rows); filter on an indexed column, the \
+         first of any of these: (id), (label, id)",
+        fixture.schema
+    );
+    // The plan has a second to come, which a busy box can need.
+    let mut called = agent.call("run_query", args.clone()).await;
+    for _ in 0..10 {
+        if called.payload["hint"] == wanted.as_str() {
+            break;
+        }
+        called = agent.call("run_query", args.clone()).await;
+    }
+    fixture.drop_schema().await;
+
+    let body = &called.payload;
+    assert_eq!(body["code"], "timeout", "{body}");
+    assert_eq!(body["hint"], wanted.as_str(), "{body}");
+    // All else is what it is without the plan.
+    assert_eq!(
+        body["limit"],
+        json!({"name": "statement_timeout_ms", "value": GRANT_TIMEOUT_MS})
+    );
+    assert_eq!(body["retryable"], false);
+    let message = body["message"].as_str().unwrap();
+    let (outcome, audited) = agent.audit_of(&called).await;
+    assert_eq!(outcome, "timeout");
+    assert_eq!(audited.as_deref(), Some(message));
+    assert!(!message.contains("items"), "{message}");
 }
 
 /// An unknown server, an unknown database and a denied one answer the same

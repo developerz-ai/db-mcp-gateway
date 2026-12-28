@@ -89,7 +89,7 @@ The config parser knows `kind: mysql` and `kind: mssql`, but boot validation rej
 - Mandatory reason capture — available per grant (`require_reason`), not forced for writes.
 - Optional pre-write review step — **not planned**: an in-band approval UI conflicts with MUST #5 ([10](10-non-goals.md)).
 
-## Phase 10 — Agent power (plan 101, slice 12) ✅
+## Phase 10 — Agent power ✅
 
 - Upstream attribution for service tokens: `x-dbmcp-run-id` / `x-dbmcp-on-behalf-of` → `audit_calls.upstream_run_id` / `upstream_actor` (claimed, unverified); `require_upstream` per account ([14](14-service-tokens.md)).
 - Per-account `max_concurrent_requests`; `get_query_history` filtered by run id for service identities.

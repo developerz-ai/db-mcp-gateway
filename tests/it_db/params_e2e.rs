@@ -162,6 +162,107 @@ async fn each_json_type_binds_and_the_audit_row_stores_the_params() {
     assert_eq!(stored, None);
 }
 
+/// A JSON array is an SQL one where the statement can take nothing else, and
+/// `jsonb` everywhere else: `= ANY ($1::uuid[])` with a list of ids is how an
+/// agent asks for several rows. A string in Postgres' own form works as well.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_json_array_binds_as_an_sql_array_where_one_is_asked_for() {
+    let gw = boot().await;
+    let (one, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let ids = format!("FROM (VALUES ('{one}'::uuid), ('{other}')) AS t(id)");
+    for (sql, params, want) in [
+        (
+            format!("SELECT id::text {ids} WHERE id = ANY ($1::uuid[])"),
+            json!([[one, uuid::Uuid::new_v4()]]),
+            json!([[one]]),
+        ),
+        (
+            format!("SELECT id::text {ids} WHERE id <> all(CAST($1 AS uuid[]))"),
+            json!([[one]]),
+            json!([[other]]),
+        ),
+        (
+            format!("SELECT count(*) {ids} WHERE id = any($1::uuid[])"),
+            json!([format!("{{{one},{other}}}")]),
+            json!([[2]]),
+        ),
+        (
+            "SELECT t FROM unnest(ARRAY['a','b','c,\"d']) t WHERE t = any($1)".to_owned(),
+            json!([["a", "c,\"d"]]),
+            json!([["a"], ["c,\"d"]]),
+        ),
+        (
+            "SELECT g FROM generate_series(1, 9) g WHERE g = any($1) AND g = any($2::int[]) \
+             AND g::text = any($1::text[])"
+                .to_owned(),
+            json!([[2, 3, 12], [3, null, 4]]),
+            json!([[3]]),
+        ),
+        (
+            "SELECT $1::text[] IS NULL, cardinality($2::text[]), $3::numeric[]::text, \
+             $4::jsonb[]::text, $5::bool[]::text"
+                .to_owned(),
+            json!([null, [], [1, 2.5], [{"a": 1}], [true, false]]),
+            json!([[true, 0, "{1,2.5}", "{\"{\\\"a\\\": 1}\"}", "{t,f}"]]),
+        ),
+        // Both in one statement, each as it stands there.
+        (
+            "SELECT jsonb_array_length($1), $2::jsonb -> 0, cardinality($3::int[])".to_owned(),
+            json!([["a", "b"], [7], [1, 2, 3]]),
+            json!([[2, 7, 3]]),
+        ),
+    ] {
+        let resp = run_query(&gw, &sql, params.clone()).await;
+        let answered = resp.response["result"]["isError"] == false;
+        assert!(answered, "{sql}: {}", resp.response);
+        assert_eq!(payload(&resp)["rows"], want, "{sql}");
+        let (outcome, stored, _) = audit_of(&gw, &resp).await;
+        assert_eq!(outcome, "success");
+        assert_eq!(stored, Some(params), "the row keeps what was sent");
+    }
+
+    let explained = call_tool(
+        &gw,
+        "explain",
+        json!({ "server": "target", "database": "app", "params": [[1, 2]],
+                "sql": "SELECT relname FROM pg_class WHERE oid = any($1::oid[])" }),
+    )
+    .await;
+    let answered = explained.response["result"]["isError"] == false;
+    assert!(answered, "{}", explained.response);
+    assert_eq!(audit_of(&gw, &explained).await.0, "success");
+}
+
+/// One that is no array where one has to stand is told so.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_param_that_is_no_array_is_told_how_to_be_one() {
+    let gw = boot().await;
+    let sql = "SELECT relname FROM pg_class WHERE relname = any($1)";
+    let resp = run_query(&gw, sql, json!(["pg_class"])).await;
+    let body = payload(&resp);
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("42809 ANY and ALL need an array on their right"),
+        "{body}"
+    );
+    let hint = body["db_hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("ANY($1::text[])"), "{body}");
+    assert_eq!(audit_of(&gw, &resp).await.0, "syntax_error");
+
+    // Nor is a list of values one value.
+    let sql = "SELECT t FROM unnest(ARRAY['a']) t WHERE t IN ($1)";
+    let resp = run_query(&gw, sql, json!([["a", "b"]])).await;
+    let body = payload(&resp);
+    let hint = body["db_hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("a list to = ANY ($1), not to IN ($1)"),
+        "{body}"
+    );
+    assert_eq!(audit_of(&gw, &resp).await.0, "syntax_error");
+}
+
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_param_is_a_value_never_sql() {

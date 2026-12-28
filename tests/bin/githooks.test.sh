@@ -159,7 +159,12 @@ echo "bin/test $*" >> "$CALLS"
 STUB
 chmod +x "$repo/bin/test"
 mkdir -p "$repo/bin/lib" && cp "$root/bin/lib/"{queue,report}.sh "$repo/bin/lib/"
-hook pre-push || fail "pre-push failed: $(<"$work/output")"
+hook pre-push <<< 'refs/tags/v1.0.0 1 refs/tags/v1.0.0 0' || fail "a tag push was refused: $(<"$work/output")"
+[[ ! -s $work/calls ]] || fail "a tag push compiled: $(<"$work/calls")"
+printf '%s\n' 'refs/tags/v1.0.0 1 refs/tags/v1.0.0 0' 'refs/heads/main 1 refs/heads/main 0' > "$work/refs"
+hook pre-push < "$work/refs" || fail "pre-push failed: $(<"$work/output")"
+[[ -s $work/calls ]] || fail 'a branch pushed beside a tag was not checked'
+hook pre-push < /dev/null || fail "pre-push failed: $(<"$work/output")"
 [[ $(tail -1 "$work/output") == 'pre-push: PASSED in '* ]] || fail "no verdict: $(<"$work/output")"
 [[ $(<"$work/calls") == $'cargo clippy --all-targets --all-features -- -D warnings\nbin/test --unit' ]] \
   || fail "unexpected pre-push calls: $(<"$work/calls")"

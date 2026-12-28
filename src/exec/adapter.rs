@@ -142,6 +142,15 @@ pub trait DbAdapter: Send + Sync + std::fmt::Debug {
         self.execute(query).await
     }
 
+    /// What a `query` that just ended in [`ExecError::Timeout`] spent its time
+    /// on and what would spare it that, for the caller's next one. `sql` has
+    /// passed the guard, as for [`Self::execute`]. Runs none of it again;
+    /// bounded by the adapter to about a second. `None` when there is nothing
+    /// to tell: a write, a backend without plans, a target too busy to say.
+    async fn why_slow(&self, _query: &ExecQuery<'_>, _params: &[QueryParam]) -> Option<String> {
+        None
+    }
+
     /// The catalog at `query.detail` (row shapes on
     /// [`SchemaDetail`](super::query::SchemaDetail)), over `query.schema`
     /// (every schema the read role may use when `None`; Mongo has none),

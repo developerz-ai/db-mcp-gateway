@@ -21,6 +21,7 @@ const sidebars: SidebarsConfig = {
         'usage/claude-code',
         'usage/other-agents',
         'usage/headless-agents',
+        'usage/prefer-the-gateway',
       ],
     },
     {

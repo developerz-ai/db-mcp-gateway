@@ -3,9 +3,14 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::time::Duration;
 
 use futures::FutureExt;
 use sqlx::PgPool;
+
+use crate::exec::{SHARE_WAIT, patient_until};
+use crate::mcp::protocol::DB_ACTIVITY_TOOL;
+use crate::mcp::request_clock;
 
 use super::cancel_guard::access_note;
 use super::metric_names::HANDLER_PANICS;
@@ -30,6 +35,13 @@ pub(super) async fn run_work<Fut>(
 where
     Fut: Future<Output = Outcome>,
 {
+    // A listing of what runs is asked for when the share is full. It says so
+    // soon, rather than queue behind the calls it is to show.
+    let patience = match tool {
+        DB_ACTIVITY_TOOL => Duration::ZERO,
+        _ => SHARE_WAIT,
+    };
+    let work = patient_until(request_clock::began() + patience, work);
     match AssertUnwindSafe(work).catch_unwind().await {
         Ok(outcome) => outcome,
         Err(_) => {

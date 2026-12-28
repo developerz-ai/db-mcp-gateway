@@ -22,8 +22,8 @@ const MAX_CELL_BYTES_DESCRIPTION: &str = "Replace any cell whose JSON is longer 
 const PARAMS_DESCRIPTION: &str = "Postgres only: values bound to $1..$n, in order — never \
                                   parsed as SQL. JSON null, boolean, integer, number, string, \
                                   array/object bind as an untyped NULL, bool, int8, float8, \
-                                  text, jsonb; cast in the SQL for any other type \
-                                  ($1::date). At most 100, each at most 64 KiB of JSON.";
+                                  text, jsonb; an array is an SQL array in = ANY ($1::uuid[]). \
+                                  Cast in the SQL for any other type ($1::date). At most 100, each at most 64 KiB of JSON.";
 
 /// The `params` property `run_query` and `explain` share.
 fn params_schema() -> serde_json::Value {
@@ -51,9 +51,7 @@ fn fence_schema() -> serde_json::Value {
                        "description": format!(
                            "1 to {FENCE_KEY_MAX_BYTES} bytes of UTF-8 (not characters); no \
                             control characters." ) },
-            "epoch": { "type": "integer", "minimum": 0, "maximum": FENCE_EPOCH_MAX,
-                       "description": "At most 2^53 - 1, the largest integer a JSON \
-                                       double keeps exact." }
+            "epoch": { "type": "integer", "minimum": 0, "maximum": FENCE_EPOCH_MAX }
         },
         "required": ["key", "epoch"],
         "additionalProperties": false,
@@ -140,9 +138,9 @@ pub(super) fn run_query() -> Tool {
         name: RUN_QUERY_TOOL,
         title: "Run query",
         description: format!(
-            "Run one statement under your grants. `sql` depends on the server \
-             kind (see its description). Take table and column names from \
-             describe_schema, never from memory. Returns columns, rows, truncated, row_limit, \
+            "Run one statement under your grants. Call describe_schema before the first \
+             query on a table: a guessed column name is the usual failed call. Returns \
+             columns, rows, truncated, row_limit, \
              elapsed_ms and, for a write, rows_affected. Rows: default {}, `limit` \
              up to {}, a grant may lower both; a result stops at {}. When `truncated`, \
              `truncated_by` says which cap hit and `hint` what to do next. \

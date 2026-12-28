@@ -1,5 +1,5 @@
 //! The state-DB role split documented in `deployment/operations.md`
-//! §"State DB roles" (plan 101 U8), run for real: a fresh database owned by
+//! §"State DB roles", run for real: a fresh database owned by
 //! one role and migrated by it, the doc's grant block applied, then the
 //! gateway's runtime role boots, writes and prunes audit rows, and is refused
 //! an `UPDATE` or `TRUNCATE` on `audit_calls`. The SQL is read from the doc,

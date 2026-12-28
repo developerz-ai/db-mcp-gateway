@@ -8,13 +8,13 @@ One reason to change per layer. Don't blur.
 
 | Layer | Owns | Module |
 |---|---|---|
-| Boot | entry, signals, graceful shutdown (`main.rs`); library root the integration tests drive (`lib.rs`); boot helpers (tracing, state DB, app state, serve) + background tasks | `src/main.rs`, `src/lib.rs`, `src/startup/` |
+| Boot | entry, signals, graceful shutdown (`main.rs`); library root the integration tests drive (`lib.rs`); boot helpers (tracing, state DB, app state, serve) + background tasks; the operator CLI | `src/main.rs`, `src/lib.rs`, `src/startup/`, `src/cli/` |
 | Transport | HTTP routes, request id, budgets/timeouts, OAuth handlers, admin API; JSON-RPC envelope, MCP payloads + tool names (shared by transport and tools) | `src/transport/`, `src/mcp/` |
 | Auth | OIDC, JWT, session cache, service tokens, OAuth state (`src/auth/oauth/`) | `src/auth/` |
 | Authz | (user, groups, server, db, action) → allow + constraints; per-replica cache, admin commits reach other replicas via LISTEN/NOTIFY, SIGHUP reloads YAML | `src/authz/` |
 | Tools | MCP tool dispatch | `src/tools/` |
 | Exec | Per-DB pool, statement timeout, row cap, cancellation (`pg/`, `mongo/`, `redis/`); one cluster's HTTPS API, Secret redaction, confined queries (`k8s/`) | `src/exec/` |
-| Audit | Append-only writes, retention, archive, sinks | `src/audit/` |
+| Audit | Append-only writes, retention, stream sinks | `src/audit/` |
 | Config | YAML parse + validate + secrets resolve + hot reload | `src/config/` |
 | State DB | Sessions, audit log, denylist, permissions store (`state/permissions/pg.rs`, `state/permissions/mysql/`). No central `errors.rs` — each layer owns its typed error | `src/state/` |
 | Scrubbing | the one credential masker (`src/scrub.rs`); GlitchTip events pass it | `src/scrub.rs`, `src/sentry_scrub/` |
@@ -36,5 +36,5 @@ The bar: idiomatic, boring, readable Rust. No spaghetti, no premature abstractio
 | Per-DB pools | Sized by config (`pool:` on server/database). Lazy (min 0, idle 5 min), replaced on credential rejection or reload. Two pools per `(server, database)` when `write_role` is set (read tier runs as `role` in a read-only transaction, write tier as `write_role`). Never one global pool. Never share a pool across `(server, database)`. |
 | Async end-to-end | No `std::sync::Mutex` on the request path — use `tokio::sync`. No `block_on`, no blocking I/O in async fns (offload with `spawn_blocking`). Never hold a `std::sync` guard across `.await`. A slow query on DB A must never block DB B. One noisy user must not starve others. |
 | Cancellation safety | Agent disconnect → tokio task dropped → `pg_cancel_backend` → audit row `outcome: cancelled`. Test it; easy to write code that holds the conn until the query finishes anyway. |
-| Size | Files under `src/` ≤300 LOC — split by responsibility. `tests/` and `benchmarks/` are exempt (one file per scenario reads better); keep each test fn focused. No backwards-compat shims pre-v1. |
+| Size | Files under `src/` ≤300 LOC — split by responsibility. `tests/` and `benchmarks/` are exempt (one file per scenario reads better); keep each test fn focused. |
 | Comments | Comment the non-obvious *why*, never the *what*. Rename until code doesn't need the *what*. `///` on public items whose contract isn't obvious from the signature. Architecture decisions go in `website/docs/initial-idea/`, not code comments. |

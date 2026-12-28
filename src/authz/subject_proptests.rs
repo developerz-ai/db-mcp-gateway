@@ -1,4 +1,4 @@
-//! `user:` subjects (plan 101 O13) join the same per-action most-restrictive
+//! `user:` subjects join the same per-action most-restrictive
 //! merge as group blocks: a user grant can add access the user's groups lack,
 //! but where both match the same action the merged constraints are the
 //! tightest of the two, and a user block never reaches another subject or a

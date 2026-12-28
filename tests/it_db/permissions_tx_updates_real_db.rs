@@ -1,5 +1,5 @@
 //! Direct tests for the pg permissions store's partial-update writes,
-//! `tx_update_user` and `tx_update_grant` (plan 101 slice 13 step 11). The
+//! `tx_update_user` and `tx_update_grant`. The
 //! admin e2e suites reach them only through HTTP; these pin the SQL
 //! contract itself: `None` leaves a column, a soft-deleted / revoked row is
 //! never resurrected, and a rolled-back transaction leaves nothing.

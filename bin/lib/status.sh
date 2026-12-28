@@ -26,7 +26,8 @@ status_missing() {
   cargo clippy --version >/dev/null 2>&1 || absent 'clippy: bin/lint. rustup component add clippy rustfmt'
   command -v cargo-nextest >/dev/null 2>&1 || absent 'cargo-nextest: bin/test falls back to cargo test, bin/test-yugabyte and bin/test-k8s stop. bin/setup'
   command -v cargo-audit >/dev/null 2>&1 || absent "cargo-audit: bin/check reports the audit NOT RUN. bin/setup"
-  command -v python3 >/dev/null 2>&1 || absent 'python3: the Claude Code hooks, bin/mcp-call, bin/regen-serial. Install it'
+  command -v python3 >/dev/null 2>&1 || absent 'python3: the Claude Code hooks, bin/regen-serial, bin/release. Install it'
+  command -v jq >/dev/null 2>&1 || absent 'jq: bin/mcp-call, benchmarks/load_gate.sh. Install it'
   command -v flock >/dev/null 2>&1 || absent 'flock: runs do not queue and share the dev databases. Install util-linux'
   command -v shellcheck >/dev/null 2>&1 || absent 'shellcheck: bin/ edits are not linted. Install it'
   [[ -x website/node_modules/.bin/docusaurus ]] || absent 'website dependencies: bin/check reports the Pages job NOT RUN. cd website && npm ci'
@@ -139,7 +140,7 @@ plan_checks() {
       examples/demo/*) guards=true; first+=('bash tests/bin/demo.test.sh') ;;
       benchmarks/*.sh) first+=("shellcheck -x -S warning $path" 'bash benchmarks/load_gate.test.sh') ;;
       website/*) guards=true; first+=('bash tests/bin/doc-anchors.test.sh' '(cd website && npm run typecheck && npm run build)') ;;
-      *.md | .claude/* | .dz/* | docs/* | .env.example) guards=true ;;
+      *.md | .claude/* | .claude-plugin/* | plugins/* | .dz/* | docs/* | .env.example) guards=true ;;
       *) unknown+=" $path" ;;
     esac
   done

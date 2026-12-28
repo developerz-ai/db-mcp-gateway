@@ -954,7 +954,7 @@ fn location(resp: &reqwest::Response) -> String {
         .to_string()
 }
 
-/// Slice 08 step 4: a refresh rotates in one transaction that also revokes the
+/// A refresh rotates in one transaction that also revokes the
 /// session the old refresh token was paired with — the pre-rotation access
 /// token stops working.
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! Entry points that hand a tool's work the caller's DB grants.
 //!
 //! Loading them can wait on the permissions store, so it is part of the
-//! audited work and never comes before it: a failed load leaves an `internal`
+//! audited work and never comes before it: a failed load leaves its own
 //! row, and a caller that hangs up while the store stalls a `cancelled` one.
 //! Only a tool's own work calls [`load_grants`] again, after a wait long
 //! enough for a grant to end.
@@ -11,10 +11,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::authz::LoadError;
 use crate::config::Grant;
 use crate::mcp::jsonrpc::Response;
+use crate::state::permissions::RepoError;
 use crate::tools::ToolCtx;
 
+use super::later::own_store_failed;
 use super::{AuditHeader, LateRead, Outcome, OutcomeCode, dispatch_in, error_outcome};
 
 /// Run `work` through the chokepoint with the caller's DB grants.
@@ -86,11 +89,16 @@ pub(in crate::tools) async fn load_grants(
         .await
         .map_err(|err| {
             tracing::error!(%err, "permissions cache load failed");
-            Box::new(error_outcome(
-                OutcomeCode::Internal,
-                "permissions_cache_load_failed",
-            ))
+            Box::new(load_failed(&err))
         })
+}
+
+fn load_failed(err: &LoadError) -> Outcome {
+    const FAULT: &str = "permissions_cache_load_failed";
+    match err {
+        LoadError::Repo(RepoError::Sqlx(err)) => own_store_failed(err, FAULT),
+        _ => error_outcome(OutcomeCode::Internal, FAULT),
+    }
 }
 
 /// Run `work` audited with `grants` that needed no load: none, for a tool

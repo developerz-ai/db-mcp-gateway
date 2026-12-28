@@ -13,7 +13,7 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 mkdir -p "$work/repo/bin/lib" "$work/repo/.config" "$work/tools"
 cp bin/test "$work/repo/bin/"
 cp .config/nextest.toml "$work/repo/.config/"
-cp bin/lib/{dotenv,published,queue,report,resources}.sh "$work/repo/bin/lib/"
+cp bin/lib/{dotenv,help,published,queue,report,resources}.sh "$work/repo/bin/lib/"
 for tool in bash dirname awk grep nproc sed head mkdir find rm tee; do
   ln -s "$(command -v "$tool")" "$work/tools/$tool"
 done

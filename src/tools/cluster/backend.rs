@@ -20,8 +20,9 @@ pub(super) const ANSWER_MAX_BYTES: usize = 4 * RESULT_MAX_BYTES;
 #[derive(Debug)]
 pub(super) struct Kind {
     name: &'static str,
-    /// The config key of its URL.
+    /// The config key of its URL, and that of its tenant.
     field: &'static str,
+    tenant: &'static str,
     tool: &'static str,
     /// Next steps: without the backend, and after an answer that never came
     /// or was too large. The second holds for free `query` text as for its
@@ -33,6 +34,7 @@ pub(super) struct Kind {
 pub(super) const LOKI: Kind = Kind {
     name: "Loki",
     field: "loki_url",
+    tenant: "loki_tenant",
     tool: LOGS_QUERY_TOOL,
     without: "read one pod's log with k8s_logs on this server",
     narrow: "shorten `since_seconds` (3600 when left out), or read fewer streams: match more \
@@ -41,6 +43,7 @@ pub(super) const LOKI: Kind = Kind {
 pub(super) const PROMETHEUS: Kind = Kind {
     name: "Prometheus",
     field: "prometheus_url",
+    tenant: "prometheus_tenant",
     tool: METRICS_QUERY_TOOL,
     without: "current CPU and memory on this server are in k8s_top",
     narrow: "read fewer series: match more labels, or aggregate; a range also gets smaller with a \
@@ -53,8 +56,9 @@ impl Call<'_> {
         kind: &Kind,
         cluster: &Cluster<'_>,
         base: &url::Url,
+        tenant: Option<&str>,
     ) -> Result<Backend, Refused> {
-        Backend::open(cluster.target, base, budget(&cluster.constraints))
+        Backend::open(cluster.target, base, tenant, budget(&cluster.constraints))
             .await
             .map_err(|err| self.query_failed(kind, err.into()))
     }
@@ -111,7 +115,11 @@ impl Call<'_> {
             ),
             ClusterError::Unauthenticated => (
                 OutcomeCode::PermissionDenied,
-                format!("{name} asks for credentials, and the gateway sends it none"),
+                format!(
+                    "{name} asks for credentials, which the gateway never sends it, or for a \
+                     tenant, which the operator sets as `{}`",
+                    kind.tenant
+                ),
                 HINT_OPERATOR,
             ),
             _ => (

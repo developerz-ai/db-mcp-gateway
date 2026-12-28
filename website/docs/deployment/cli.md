@@ -1,6 +1,6 @@
 # Operator CLI
 
-The gateway binary is also its operator tool. Without a subcommand it serves; everything below runs, prints, and exits without booting the gateway — no state DB connection, no listener, no Sentry stream. The same commands ship in the image:
+The gateway binary is also its operator tool. Without a subcommand it serves; everything below runs, prints, and exits without booting the gateway — no listener, no Sentry stream, and no state DB connection but the one [`report`](#report-what-to-look-at-next) reads through. The same commands ship in the image:
 
 ```bash
 docker run --rm -v "$PWD/config.yml:/etc/gateway/config.yml:ro" \
@@ -13,7 +13,7 @@ None of them prints a credential: errors name the field, server, database and ti
 
 | Code | Meaning |
 |---|---|
-| `0` | Success: config valid, gateway healthy, no doctor findings, admin call accepted |
+| `0` | Success: config valid, gateway healthy, no doctor findings, admin call accepted, a report made (whatever it found) |
 | `1` | A negative answer: config invalid, unhealthy, doctor findings, an admin call the gateway refused |
 | `2` | Usage error (unknown flag, missing argument, invalid service name) |
 | `3` | The command could not run: I/O, network, a database it could not reach |
@@ -188,3 +188,84 @@ Connects to each configured Postgres database (its `connect_name`, when set) as 
 - the read role has no `USAGE` on an in-scope schema or cannot `SELECT` an in-scope relation (`--schema`, default `public`).
 
 It notes a read role without `default_transaction_read_only = on`, and prints the target's `max_connections` beside this config's per-replica budget for the server. Exit `0` with no findings, `1` with any, `3` when a database cannot be reached. Doctor runs catalog queries only, in a `READ ONLY` transaction it rolls back, as unnamed statements, so it also works through a transaction-mode pooler; it never grants or revokes anything — the fix is yours, e.g. from `roles`. Mongo and Redis targets are skipped.
+
+## `report`: what to look at next
+
+```bash
+db-mcp-gateway report --config config.yml [--since 14d] [--json]
+kubectl exec deploy/db-mcp-gateway -- /usr/local/bin/db-mcp-gateway report --json
+```
+
+Reads the audit log and holds it against the grants: which calls fail and whether the caller recovered, who calls, which grants nobody used, what was abandoned and what was slow. `--since` takes whole days or hours (`14d`, `36h`; default `14d`), counted back on the state DB's clock.
+
+It connects to `STATE_DB_URL` as boot reads it. In the gateway's pod the environment and the config path are already set, and the image needs no shell for it. Anywhere else pass `STATE_DB_URL`, the config the gateway runs, `AUDIT_RETENTION_DAYS` if you set it there, and `PERMISSIONS_DB_DSN` with `permissions_store.driver: mysql`. No other secret is resolved. Use the build the gateway runs: another one's schema may differ, and the report says so and stops.
+
+```text
+report: 2026-11-02T08:00:00Z to 2026-11-16T08:00:00Z (14d; the log keeps 90 days)
+
+calls by tool and outcome (ms):
+     calls       p50       p95       max  tool / outcome
+      4120        14       210      8804  run_query / success
+       310        22        95       640  describe_schema / success
+        96         -         -         -  run_query / forbidden_sql
+
+refusals and errors, and what the same caller did next:
+  96x forbidden_sql: SQL rejected by gateway: function … is not allowed at line N, column N
+      4 caller(s); next call mostly run_query, worked 12.5%, none 5.2%
+  81x undefined_object: 42P01 relation … does not exist
+      9 caller(s); next call mostly run_query, worked 86.4%, none 2.5%
+
+callers:
+     calls    errors  last call             user_sub
+      3977      4.2%  2026-11-16T07:58:12Z  service:report-bot
+       549      1.8%  2026-11-13T16:20:44Z  okta|00u1alice
+
+abandoned calls (no completion recorded):
+  2026-11-09T03:12:40Z  0f6b2c7e-6f0a-4b8e-9d53-2f6f0a1c9b11  run_query on shop/orders (access: write)
+
+slowest calls that worked:
+      8804 ms  7c1d5a90-1c55-4b0e-8a52-90f3f7f5b1aa  run_query on shop/orders
+
+grants nobody needed:
+  unused: group analysts, query_read on shop/billing (permissions[1].grants[0])
+  used for query_read only: group bots, query_write on shop/orders (permissions[2].grants[0])
+
+service accounts without a call:
+  service:old-importer
+```
+
+### Reading it
+
+- **Refusals and errors** are grouped by outcome and message, with quoted names shown as `…` and numbers as `N`; the code of a target's error stays. A caller is a `user_sub` and the run it claims (`x-dbmcp-run-id`), so agents that share a service account are followed apart. "Next call" is that caller's next call, whatever its tool. A refusal whose next call rarely works leads nowhere: its message, a grant or the agent's instructions need work. `abandoned` calls are listed on their own.
+- **Grants nobody needed** is the least-privilege review. A call that worked (`success` or `dry_run`) needs one action: `schema_read` for `describe_schema`, `table_stats` and `db_activity`; `query_read` for `run_query`, `explain`, `sample_table` and `cancel_query`; `query_write` for a `run_query` or `explain` of a write and for `advance_fence`; `history_read` for `get_query_history`; for the cluster tools the action that unlocks them. It is credited to every live grant that covers it, by the evaluation that allowed it: `query_read` covers a `describe_schema`, and `database: "*"` covers every database but its `except:`. Two grants that cover the same call were both needed.
+  - `unused`: no call that worked fell under the grant.
+  - `used for X only`: a grant of `X` would have done.
+- Both come from the YAML and from the permissions store (`permissions[0].grants[2]`, or the store grant's id). A group grant is matched by the groups each call was recorded with. A grant is judged as it reads now, and one added during the window had less time to be used: look at its age before you remove it.
+- When the window is longer than `AUDIT_RETENTION_DAYS`, no grant and no service account is judged, and the report says so. When the log itself starts inside the window, a note says from when.
+- The lists are cut at 50 refusals, 50 callers, 100 grants, 20 abandoned calls and 10 slow ones, and say how many there are.
+
+### What it costs, and what it shows
+
+One connection: a read of the store's grants, then one read-only transaction over the audit log, with no parallel workers, 30 s for each query and a minute for all of it, so that it does not keep a new release's migration waiting. The grouping happens in Postgres, so the command itself stays small. Fourteen days of a log of a million rows take a few seconds; a window that holds a million rows takes about twenty, so run that one at a quiet hour. A role with `SELECT` on `audit_calls`, `audit_call_intents`, `permissions_users`, `permissions_databases` and `permissions_grants` is enough.
+
+It never prints a statement, a `reason`, a param or an email address. `user_sub` is shown as the [admin API](admin-api.md) shows it. For a person that is personal data: keep the report where you keep the audit log.
+
+### `--json`
+
+One object. Keys may be added, never renamed.
+
+| Key | Holds |
+|---|---|
+| `since`, `from`, `to` | The window as asked for, and its two ends |
+| `log_starts` | The oldest call in the log, `null` when it is empty |
+| `retention_days` | `AUDIT_RETENTION_DAYS` |
+| `calls` | List of `tool`, `outcome`, `calls`, `p50_ms`, `p95_ms`, `max_ms` (`null` when no call of the group got as far as doing work) |
+| `refusals` | List of `outcome`, `message`, `calls`, `callers`, `next_succeeded` and `next_none` (counts out of `calls`), `next_tool` |
+| `callers` | List of `user_sub`, `calls`, `errors`, `last_call` |
+| `abandoned` | List of `occurred_at`, `request_id`, `tool`, `server`, `database`, `access` |
+| `slowest` | Plain array of `occurred_at`, `request_id`, `tool`, `server`, `database`, `elapsed_ms` |
+| `grants.not_judged` | Why no grant was judged, else `null` |
+| `grants.unneeded` | List of `grant`, `group` or `user` (the other is `null`), `server`, `database`, `except`, `scope`, `action`, `expires_at`, `used_for` (`null`: unused) |
+| `grants.silent_service_accounts` | Plain array of `service:<name>` |
+
+A "list" is `{ "total": 75, "cut": true, "items": [ … ] }`; `cut` says that `items` is not all of it. Exit `0` whatever it found, `1` for a config or a setting it cannot use, `3` when a database did not answer or refused a read.

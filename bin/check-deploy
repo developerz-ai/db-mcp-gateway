@@ -8,6 +8,10 @@
 # catalogue and invariant checks are Rust tests (tests/deploy_catalogue.rs).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=bin/lib/help.sh
+. bin/lib/help.sh
+# shellcheck source=bin/lib/report.sh
+. bin/lib/report.sh
 
 PROMTOOL=prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3
 # Its range windows are open on the left: a sample fewer than version 2 has.
@@ -20,13 +24,15 @@ CRDS=https://raw.githubusercontent.com/datreeio/CRDs-catalog/04af58d740718c4dc71
 KUBERNETES_VERSION=1.31.0
 CHART=/deploy/helm/db-mcp-gateway
 
+report_begin bin/check-deploy
 command -v docker >/dev/null 2>&1 || { echo 'Required prerequisite unavailable: Docker CLI' >&2; exit 75; }
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rc=$?; rm -rf "$work"; report_verdict "$rc"' EXIT
 
-# deploy/ read-only and no network, except kubeconform's schema fetch.
-tool() { docker run --rm --network=none -v "$PWD/deploy:/deploy:ro" "$@"; }
+# deploy/ read-only and no network, except kubeconform's schema fetch. As the
+# caller: under umask 077 no other user can read a checkout's files.
+tool() { docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD/deploy:/deploy:ro" "$@"; }
 
 # What the chart must refuse: each `--set` on top of full-values.yaml has to
 # fail in the chart's own `fail`/`required` or its values.schema.json, by the

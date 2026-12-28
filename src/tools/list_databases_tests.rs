@@ -69,6 +69,7 @@ fn load() -> ConfigFile {
 fn compute_for(groups: &[&str], server: Option<&str>) -> Outcome {
     let args = Arguments {
         server: server.map(str::to_string),
+        reason: None,
     };
     compute_outcome(Value::from(1), &identity(groups), &load(), &[], &args)
 }

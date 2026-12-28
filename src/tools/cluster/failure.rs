@@ -2,6 +2,7 @@
 //! step, and, for a change, whether it may have happened.
 
 use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
+use crate::authz::CLUSTER_WIDE_TARGET;
 use crate::exec::k8s::ClusterError;
 use crate::tools::audit_dispatch::{
     OutcomeCode, Reply, WriteEffect, WriteState, elapsed_ms_since, error_outcome, no_memory,
@@ -12,12 +13,13 @@ use super::call::{Call, Refused};
 /// Names no tool: not every caller may use k8s_get, and it lists no Secret.
 const HINT_NOT_FOUND: &str = "check the name; nothing by it exists there";
 const HINT_CONFLICT: &str = "read the object again, then decide whether the change is still wanted";
-const HINT_DENIED: &str = "the gateway's service account lacks this RBAC verb; tell the operator";
+const HINT_DENIED: &str = "the gateway's service account lacks this RBAC verb: tell the operator, \
+                           and do not retry, since every call that needs it is refused";
 const HINT_TIMEOUT: &str =
     "the cluster is slow to answer: ask for less of it, where the call can, or try later";
 pub(super) const HINT_OPERATOR: &str =
     "a gateway or cluster fault: report the request_id to the operator";
-pub(super) const HINT_TRANSIENT: &str = "transient: call again after a short backoff";
+pub(super) const HINT_TRANSIENT: &str = "transient: wait `retry_after_s` seconds, then call again";
 const HINT_UNSAFE: &str = "the gateway never does this; make the change through its own review";
 
 pub(super) fn refused(code: OutcomeCode, message: &str, hint: &'static str) -> Refused {
@@ -63,6 +65,26 @@ impl Call<'_> {
         };
         let mut outcome = refused(code, &err.to_string(), hint);
         outcome.elapsed_ms = Some(elapsed_ms_since(self.started));
+        outcome
+    }
+
+    /// [`Self::failed`], of a read that takes `verb` on `resource` in the
+    /// cluster's RBAC. A refusal names both: that rule is what an operator adds,
+    /// and that kind what a caller stops asking for.
+    pub fn failed_to(&self, verb: &str, resource: &str, err: ClusterError) -> Refused {
+        let mut outcome = self.failed(err);
+        if err == ClusterError::Denied {
+            let place = match self.header.database {
+                Some(namespace) if namespace != CLUSTER_WIDE_TARGET => {
+                    format!("in namespace `{namespace}`")
+                }
+                _ => "cluster-wide".to_owned(),
+            };
+            outcome.error_message = Some(format!(
+                "the cluster's RBAC does not let the gateway's service account `{verb}` \
+                 `{resource}` {place}"
+            ));
+        }
         outcome
     }
 

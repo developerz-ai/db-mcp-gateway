@@ -40,6 +40,8 @@ const TOOL_NAME: &str = "list_databases";
 pub struct Arguments {
     #[serde(default)]
     pub server: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// Credential-free database view returned over the wire — no role, no
@@ -93,7 +95,7 @@ pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Respo
         server: args.server.as_deref(),
         database: None,
         sql: None,
-        reason: None,
+        reason: args.reason.as_deref(),
         db_type: args
             .server
             .as_deref()
@@ -252,7 +254,7 @@ fn action_limits(kind: ServerKind, held: &HeldAction) -> ActionLimits {
 
 /// The tools `action` unlocks on `kind`: each tool's authz action, minus
 /// those the engine answers `unsupported_backend`.
-fn tools_for(kind: ServerKind, action: Action) -> &'static [&'static str] {
+pub(super) fn tools_for(kind: ServerKind, action: Action) -> &'static [&'static str] {
     use super::{
         CANCEL_QUERY, DB_ACTIVITY, DESCRIBE_SCHEMA, EXPLAIN, GET_QUERY_HISTORY, RUN_QUERY,
         SAMPLE_TABLE, TABLE_STATS,

@@ -92,8 +92,10 @@ servers:
       ca_file: /run/secrets/cluster/ca.crt
       token_file: /run/secrets/cluster/token
       loki_url: http://loki.example.internal:3100
+      loki_tenant: prod                                # Loki with auth_enabled: true
       loki_selector: { label: cluster, value: prod }   # Loki shared with other clusters
       prometheus_url: http://prometheus.example.internal:9090
+      prometheus_tenant: prod                          # Mimir or Cortex
       prometheus_selector: { label: cluster, value: prod }   # Prometheus shared with other clusters
       job_run:
         - { namespace: web, cronjob: nightly-report }
@@ -106,8 +108,10 @@ servers:
 | `ca_file` | path | **yes** | | PEM bundle the API server's certificate must chain to; system roots are not used. Read once, when the config is loaded, and not again: a missing file, one that is not a regular file, one over 1 MiB, or one without a usable certificate is a boot error. A new CA takes a reload. |
 | `token_file` | path | **yes** | | The gateway's service-account token. Read again for every call, so a rotated token needs no reload. Missing or empty is a boot error. |
 | `loki_url` | URL | no | none | Behind `logs_query`; without it the tool answers `unsupported_backend`. http(s), no credentials, query or fragment. Never receives the cluster token. |
+| `loki_tenant` | string | when Loki runs with `auth_enabled: true` | none | The one tenant whose logs are this cluster's. Sent as `X-Scope-OrgID` with every request to `loki_url`; no argument of a call reaches it. 1 to 150 letters, digits and `!-_.*'()`, not `.` or `..`; needs `loki_url`. `\|`, which reads several tenants at once, fails boot: one server is one cluster. It does not replace `loki_selector` where servers share a URL: a Loki with `auth_enabled: false` ignores the header, and the gateway cannot tell. |
 | `loki_selector` | `{ label, value }` | when another server has the same `loki_url` | none | The stream label that is this cluster's in a shared Loki. Every `logs_query` of the server carries it, a caller's matcher on it may only repeat it, and free LogQL is refused. `label` is a label name other than `namespace`; `value` is not empty; needs `loki_url`. All servers with the same `loki_url` are checked as one group: each needs one, all on the same `label`, each with a `value` no other has, or boot fails. |
 | `prometheus_url` | URL | no | none | Behind `metrics_query`, same rules. |
+| `prometheus_tenant` | string | when it is a Mimir or Cortex with tenants | none | As `loki_tenant`. A plain Prometheus has no tenants and ignores the header. |
 | `prometheus_selector` | `{ label, value }` | when another server has the same `prometheus_url` | none | As `loki_selector`, for `metrics_query` and free PromQL. `label` may not be `namespace` or `exported_namespace`. |
 | `job_run` | list of `{ namespace, cronjob }` | no | `[]` | The CronJobs `job_run` may start. |
 | `mint_service_accounts` | list of `{ namespace, name }` | no | `[]` | The service accounts `mint_kube_token` may issue a token for. |

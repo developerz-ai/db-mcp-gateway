@@ -1,6 +1,6 @@
 //! `POST /admin/v1/users/{id}/revoke-sessions` — operator kill switch for one
 //! subject: every live session, refresh chain and login in progress, in one
-//! audited transaction (plan 101 slice 08 step 2).
+//! audited transaction.
 //!
 //! Audited as an `update` of the user row: the `permissions_audit` CHECKs
 //! admit only create/update/delete, and the change *is* to that subject's

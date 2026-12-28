@@ -100,7 +100,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
                 refused.reply = Reply::Hinted(HINT_NO_METRICS_API);
                 refused
             }
-            err => call.failed(err),
+            err => call.failed_to("list", &format!("{plural}.metrics.k8s.io"), err),
         })?;
     let mut usage = listed.items;
     let too_large = fit(&mut usage);

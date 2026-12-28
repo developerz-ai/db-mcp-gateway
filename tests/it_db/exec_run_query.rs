@@ -509,7 +509,7 @@ async fn zero_row_bound_query_still_reports_column_names() {
 }
 
 // ---------------------------------------------------------------------------
-// Exec safety (plan 101 slice 05)
+// Exec safety
 // ---------------------------------------------------------------------------
 
 /// A fresh table owned by this test, created and dropped through the probe
@@ -806,7 +806,7 @@ fn rand_key() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Decoder coverage (plan 101 slice 06)
+// Decoder coverage
 // ---------------------------------------------------------------------------
 
 /// JSON has no NaN or infinity; they must not collapse into SQL-NULL `null`.
@@ -876,7 +876,7 @@ async fn enum_values_decode_as_their_label() {
 }
 
 // ---------------------------------------------------------------------------
-// Agent power (plan 101 slice 12): write tier, dry run, explain, introspection
+// Write tier, dry run, explain, introspection
 // ---------------------------------------------------------------------------
 
 fn current_user(result: &db_mcp_gateway::exec::ExecResult) -> &str {

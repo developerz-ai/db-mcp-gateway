@@ -1,7 +1,7 @@
 //! What a rejection says is wrong with the statement, in the terms the
 //! catalog can be asked in.
 
-use super::super::super::rejection::{DbRejection, RaisedBy};
+use super::super::super::rejection::{DbRejection, Given, RaisedBy};
 use super::super::redact::name_at;
 use super::lookup;
 use super::scan::Name;
@@ -13,6 +13,8 @@ use super::statement::{Chain, Statement};
 pub(super) struct Operands {
     pub(super) names: Vec<Chain>,
     pub(super) param: bool,
+    /// The types the server names for them.
+    pub(super) given: Option<Given>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +32,8 @@ pub(super) enum Trouble {
     Ambiguous { name: String },
     /// No function of this name takes these arguments.
     NoFunction { name: String, arguments: Operands },
-    /// The operator has no form for these types, or they do not match.
+    /// The operator has no form for these types, they do not match, or there
+    /// is no cast from the one to the other.
     Mismatch(Operands),
     /// A literal its type does not read.
     BadLiteral(Operands),
@@ -44,9 +47,13 @@ impl Trouble {
     pub(super) fn of(rejection: &DbRejection, statement: &Statement, sql: &str) -> Option<Self> {
         let (position, at) = (rejection.position()?, statement.refused?);
         let (sqlstate, raised_by) = (rejection.sqlstate(), rejection.raised_by());
-        let operands = |(names, param)| Operands { names, param };
+        let operands = |(names, param)| Operands {
+            names,
+            param,
+            given: rejection.given().cloned(),
+        };
         match sqlstate {
-            "42883" | "42804" if raised_by != RaisedBy::FunctionCall => {
+            "42883" | "42804" | "42846" if raised_by != RaisedBy::FunctionCall => {
                 return Some(Self::Mismatch(operands(statement.operands(at))));
             }
             "22P02" | "22007" | "22008" => {
@@ -88,13 +95,21 @@ impl Trouble {
             // The answers most likely to be of use come first.
             Self::NoFunction { name, arguments } => [
                 lookup::signatures(name),
+                lookup::all_seen(&statement.sources, &arguments.names),
                 columns().filter(|_| !arguments.names.is_empty()),
                 lookup::functions(name),
             ]
             .into_iter()
             .flatten()
             .collect(),
-            Self::Mismatch(operands) | Self::BadLiteral(operands) => {
+            Self::Mismatch(operands) => [
+                lookup::all_seen(&statement.sources, &operands.names),
+                columns().filter(|_| !operands.names.is_empty()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            Self::BadLiteral(operands) => {
                 let asked = columns().filter(|_| !operands.names.is_empty());
                 asked.into_iter().collect()
             }

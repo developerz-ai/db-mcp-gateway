@@ -2,7 +2,7 @@
 
 pub(super) const MAX_NEAR_MISSES: usize = 5;
 /// Names listed when they are all the answer there is.
-pub(super) const MAX_LISTED: usize = 40;
+pub(in super::super) const MAX_LISTED: usize = 40;
 
 /// The first few of `near` by key, then name, each once.
 pub(super) fn nearest<K: Ord>(mut near: Vec<(K, String)>) -> Vec<String> {
@@ -22,7 +22,7 @@ const ROOM: usize = 1_600;
 /// `names`, as many as one of `lists` has room for. It says when there are
 /// more: a list that looks complete tells the caller what is not in it is
 /// wrong.
-pub(super) fn list<'a>(names: impl IntoIterator<Item = &'a str>, lists: usize) -> String {
+pub(in super::super) fn list<'a>(names: impl IntoIterator<Item = &'a str>, lists: usize) -> String {
     let room = ROOM / lists.max(1);
     let mut listed = String::new();
     for (at, name) in names.into_iter().enumerate() {

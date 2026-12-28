@@ -9,6 +9,9 @@ use crate::mcp::protocol::{
     LIST_SERVERS_TOOL, TABLE_STATS_TOOL, Tool, ToolAnnotations, ToolMeta, WHOAMI_TOOL,
 };
 
+/// `reason` where no grant can demand one.
+const NOTED_REASON: &str = "Why you call; optional.";
+
 /// The longest `describe_schema` answer worth showing the model whole rather
 /// than as a file it must open: some 1,500 columns, about 25,000 tokens.
 const SCHEMA_INLINE_CHARS: u32 = 100_000;
@@ -17,15 +20,17 @@ pub(super) fn list_servers() -> Tool {
     Tool {
         name: LIST_SERVERS_TOOL,
         title: "List servers",
-        description: "List the servers you may use: logical name, kind (postgres, mongo, \
-                      redis, kubernetes), description and `databases` — each with the \
-                      actions, tools and limits your grants give you there. A kubernetes \
-                      server has no databases but `capabilities`: the cluster tools you may \
-                      call and the namespaces you may name. No connection info. Start here."
+        description: "Start here. The servers you may use: logical name, kind (postgres, \
+                      mongo, redis, kubernetes), description and `databases`, each with your \
+                      actions, whether writes can succeed, the tools that work there and the \
+                      row, timeout and reason limits. A kubernetes server has `capabilities` \
+                      instead: the cluster tools you may call and the namespaces you may name."
             .to_owned(),
         input_schema: json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "reason": { "type": "string", "description": NOTED_REASON }
+            },
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),
@@ -37,19 +42,17 @@ pub(super) fn list_databases() -> Tool {
     Tool {
         name: LIST_DATABASES_TOOL,
         title: "List databases",
-        description: "List the databases you may use on `server`, or on every \
-                      server you can see when `server` is omitted: logical name, \
-                      description, kind, your actions, whether writes can succeed, \
-                      the tools that work there and the row/timeout/reason limits \
-                      your grants enforce. A kubernetes server has none: see its \
-                      `capabilities` in list_servers. No connection info."
+        description: "The databases you may use, on one `server` or on all: the `databases` \
+                      of list_servers alone, so nothing new after that call. A kubernetes \
+                      server has none."
             .to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "server": { "type": "string",
                             "description": "Logical server name from \
-                                            list_servers; omit for all." }
+                                            list_servers; omit for all." },
+                "reason": { "type": "string", "description": NOTED_REASON }
             },
             "additionalProperties": false
         }),
@@ -201,7 +204,9 @@ pub(super) fn whoami() -> Tool {
             .to_owned(),
         input_schema: json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "reason": { "type": "string", "description": NOTED_REASON }
+            },
             "additionalProperties": false
         }),
         annotations: ToolAnnotations::read_only(),

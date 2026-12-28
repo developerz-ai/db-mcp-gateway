@@ -1,5 +1,4 @@
-//! One row per credential form `scrub_str` must catch (plan 101 slice 11
-//! step 1), and one per benign form it must leave alone.
+//! One row per credential form `scrub_str` must catch, and one per benign form it must leave alone.
 
 use super::scrubber;
 

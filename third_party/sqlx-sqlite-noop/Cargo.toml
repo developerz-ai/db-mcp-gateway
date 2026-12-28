@@ -1,5 +1,5 @@
 # No-op stand-in for sqlx's optional SQLite driver. See the root `Cargo.toml`
-# `[patch.crates-io]` and CLAUDE.md §"Dependency graph" for why this exists:
+# `[patch.crates-io]` and third_party/CLAUDE.md for why this exists:
 # sqlx materialises `sqlx-sqlite` in `Cargo.lock` as soon as an enabled
 # feature references it (even weakly, via `dep?/feat`), which pulled in
 # `libsqlite3-sys` 0.30.1 (RUSTSEC-2026-0459) despite the `sqlite` feature

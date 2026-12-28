@@ -123,13 +123,15 @@ async fn local(budget: Duration) -> (TcpListener, Backend) {
         ca: Vec::new(),
         token_file: "/token".into(),
         loki_url: None,
+        loki_tenant: None,
         loki_selector: None,
         prometheus_url: None,
+        prometheus_tenant: None,
         prometheus_selector: None,
         job_run: Vec::new(),
         mint_service_accounts: Vec::new(),
     };
-    let backend = Backend::open(&target, &base.parse().unwrap(), budget).await;
+    let backend = Backend::open(&target, &base.parse().unwrap(), None, budget).await;
     (listener, backend.unwrap())
 }
 

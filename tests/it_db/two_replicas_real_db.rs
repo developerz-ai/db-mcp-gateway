@@ -1,4 +1,4 @@
-//! Two gateway replicas on one state DB (plan 101 slice 13 step 8). Each
+//! Two gateway replicas on one state DB. Each
 //! replica is a separately booted router with its own permissions cache,
 //! session cache and refresh-token handle — what they share is only the
 //! state DB, exactly as in a multi-replica deployment.

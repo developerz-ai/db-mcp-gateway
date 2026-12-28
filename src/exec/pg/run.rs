@@ -17,12 +17,13 @@ use tokio::time::timeout_at;
 use crate::audit::drain::DetachedTasks;
 
 use super::super::adapter::{ExecError, ExecResult, effective_timeout_ms};
-use super::super::query::{ExecQuery, QueryParam};
+use super::super::query::ExecQuery;
 use super::super::sql_guard::Access;
 use super::cancel::{BackendTag, CancelOnDrop};
 use super::describe::{Described, Shape, describe_read};
 use super::ending::Ending;
 use super::error::{Origin, classify};
+use super::params::Param;
 use super::stream::stream_rows;
 
 /// Postgres' own fallback for a locale that does not say.
@@ -33,7 +34,7 @@ const DEFAULT_MONEY_DIGITS: u8 = 2;
 #[derive(Clone, Copy)]
 pub(super) struct Call<'a> {
     pub(super) query: &'a ExecQuery<'a>,
-    pub(super) params: &'a [QueryParam],
+    pub(super) params: &'a [Param<'a>],
     pub(super) shape: Shape,
 }
 

@@ -6,13 +6,13 @@ use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
 use crate::exec::adapter::effective_timeout_ms;
 use crate::exec::answer_memory::{AnswerMemory, Full};
 use crate::exec::sql_guard::GuardError;
-use crate::exec::{DbRejection, ExecError, ExecResult, RejectionKind};
+use crate::exec::{ExecError, ExecResult, RejectionKind};
 use crate::mcp::answer::AnswerText;
 use crate::mcp::jsonrpc::{ErrorObject, INVALID_PARAMS, Response};
 
-use super::next_step::{after_guard, after_rejection};
-use super::types::RejectionDetail;
-use super::{HitLimit, Outcome, OutcomeCode, Reply, WriteState};
+use super::later::share_in_use;
+use super::next_step::{after_guard, rejection_detail};
+use super::{HitLimit, Later, Outcome, OutcomeCode, Reply, WriteState};
 
 /// Build a successful tool result from its JSON text.
 pub fn tool_success(id: Value, text: impl Into<AnswerText>) -> Response {
@@ -91,9 +91,9 @@ pub fn outcome_from_exec_error(
     started: Instant,
     messages: &ToolErrorMessages,
 ) -> Outcome {
-    let detail = match &err {
-        ExecError::Rejected(rejection) => Some(rejection_detail(rejection)),
-        _ => None,
+    let reply = match &err {
+        ExecError::Rejected(rejection) => Reply::Rejected(Box::new(rejection_detail(rejection))),
+        err => Later::of(err).map_or(Reply::ToolError, Reply::Later),
     };
     let owned;
     let (code, message): (OutcomeCode, &str) = match err {
@@ -103,6 +103,10 @@ pub fn outcome_from_exec_error(
         ExecError::Cancelled => (OutcomeCode::Cancelled, "query was cancelled on the server"),
         ExecError::Connection | ExecError::Unavailable => {
             (OutcomeCode::Unavailable, "target database is unreachable")
+        }
+        ExecError::ShareInUse { share, .. } => {
+            owned = share_in_use(share);
+            (OutcomeCode::Unavailable, owned.as_str())
         }
         // Only a write's commit yields this, so the write note always applies.
         ExecError::CommitIndeterminate => {
@@ -158,19 +162,8 @@ pub fn outcome_from_exec_error(
     };
     let mut outcome = error_outcome(code, message);
     outcome.elapsed_ms = Some(elapsed_ms_since(started));
-    if let Some(detail) = detail {
-        outcome.reply = Reply::Rejected(Box::new(detail));
-    }
+    outcome.reply = reply;
     outcome
-}
-
-fn rejection_detail(rejection: &DbRejection) -> RejectionDetail {
-    RejectionDetail {
-        position: rejection.position(),
-        db_hint: rejection.hint().map(str::to_owned),
-        near_misses: rejection.near_misses().to_vec(),
-        next_step: after_rejection(rejection),
-    }
 }
 
 /// A statement the SQL guard refused: `forbidden_sql`, with the body's
@@ -206,10 +199,11 @@ pub(in crate::tools) fn note_timeout_limit(outcome: &mut Outcome, grant_timeout_
             message.push_str("; narrow the query, or on Postgres check its plan with explain");
         }
     }
-    outcome.reply = Reply::LimitHit(HitLimit {
+    let limit = HitLimit {
         name: "statement_timeout_ms",
         value: u64::from(budget_ms),
-    });
+    };
+    outcome.reply = Reply::LimitHit(limit, None);
 }
 
 /// Milliseconds since `started`, as the audit row's `elapsed_ms` stores them.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Pin the weekly image-scan contract: advisory job, blocking Trivy verdict.
 # The scan step is extracted from the real workflow and executed against stub
-# fixtures, so weakening --exit-code 1 or swallowing rc fails this test.
+# fixtures, so weakening --exit-code or swallowing rc fails this test, and so
+# does taking a scan that did not run (Trivy's own exit 1) for a finding.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -44,9 +45,8 @@ check_contract() {
   assert_has "$label" "$file" '--platform "$PLATFORM"'
   assert_has "$label" "$file" '--ignore-unfixed'
   assert_has "$label" "$file" '--severity HIGH,CRITICAL'
-  assert_has "$label" "$file" '--exit-code 1'
+  assert_has "$label" "$file" '--exit-code 3'
   assert_has "$label" "$file" '| tee -a "$GITHUB_STEP_SUMMARY" || rc=$?'
-  assert_has "$label" "$file" 'exit "$rc"'
 }
 
 # Extract the scan step's `run:` block from the YAML, not from a copy kept here:
@@ -89,7 +89,7 @@ make_stubs() {
 expected=(run --rm
   'aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c'
   image --no-progress --platform "$EXPECTED_PLATFORM" --ignore-unfixed
-  --severity HIGH,CRITICAL --exit-code 1
+  --severity HIGH,CRITICAL --exit-code 3
   'ghcr.io/developerz-ai/db-mcp-gateway:latest')
 actual=("$@")
 printf '%s\n' "$@" > "$SCAN_ARGV"
@@ -104,9 +104,12 @@ for ((i = 0; i < ${#expected[@]}; i++)); do
   fi
 done
 printf '%s\n' "$SCAN_OUTPUT"
+echo x >> "$SCAN_ARGV.attempts"
+(( $(wc -l < "$SCAN_ARGV.attempts") <= ${SCAN_FAILS:-0} )) && exit 1
 exit "$SCAN_RC"
 STUB
-  chmod +x "$bin/docker"
+  printf '#!/usr/bin/env bash\n' > "$bin/sleep"
+  chmod +x "$bin/docker" "$bin/sleep"
 }
 
 # Run the extracted step with fixture environment; return its rc.
@@ -133,7 +136,7 @@ exercise_workflow() {
   local label=$1 source=$2 expected=$3 platform rc
   extract_scan_step "$source" "$work/scan.sh"
   for platform in linux/amd64 linux/arm64; do
-    rc=$(run_scan "$label-$platform" "$platform" 'HIGH: CVE-2026-84782' 1)
+    rc=$(run_scan "$label-$platform" "$platform" 'HIGH: CVE-2026-84782' 3)
     if [[ $rc == "$expected" ]]; then ok; else bad "$label $platform: expected exit $expected, got $rc"; fi
   done
   # Clean Trivy result must not be turned into a failure by the tee wrapper.
@@ -160,6 +163,16 @@ for platform in linux/amd64 linux/arm64; do
 done
 exercise_workflow 'workflow' "$workflow" 1
 
+# A scan that cannot run is tried again; one that never ran is red, and says so
+# instead of naming the image.
+rc=$(SCAN_FAILS=2 run_scan retried linux/amd64 'no database' 0)
+if [[ $rc == 0 && $(wc -l < "$work/retried.argv.attempts") == 3 ]]; then ok; else bad "two failed attempts, then a clean scan: got $rc"; fi
+rc=$(SCAN_FAILS=9 run_scan never linux/amd64 'no database' 0)
+if [[ $rc == 1 && $(wc -l < "$work/never.argv.attempts") == 3 ]]; then ok; else bad "a scan that never ran: expected exit 1 after 3 attempts, got $rc"; fi
+assert_has 'never ran' "$work/never.output" 'the scan did not run'
+assert_lacks 'never ran' "$work/never.output" 'the next release has to carry the fix'
+assert_has 'finding' "$work/workflow-linux-amd64.output" 'the next release has to carry the fix'
+
 # Mutation fixture: the scan rc is swallowed. Static assertions alone would
 # not notice, so the fail-open verdict is pinned by executing the mutant too.
 cp "$workflow" "$work/fail-open.yml"
@@ -169,8 +182,8 @@ import sys
 
 path = Path(sys.argv[1])
 source = path.read_text()
-old = '            | tee -a "$GITHUB_STEP_SUMMARY" || rc=$?\n'
-new = '            | tee -a "$GITHUB_STEP_SUMMARY" || true\n'
+old = '              | tee -a "$GITHUB_STEP_SUMMARY" || rc=$?\n'
+new = '              | tee -a "$GITHUB_STEP_SUMMARY" || true\n'
 if old not in source:
     raise SystemExit('could not mutate the trivy exit-code propagation')
 path.write_text(source.replace(old, new, 1))
@@ -185,16 +198,16 @@ import sys
 
 source = Path(sys.argv[1]).read_text()
 old, new = {
-    'exit-code': ('--exit-code 1 ', '--exit-code 10 '),
-    'platform': ('          docker run --rm', '          PLATFORM=linux/amd64\n          docker run --rm'),
+    'exit-code': ('--exit-code 3 ', '--exit-code 30 '),
+    'platform': ('            docker run --rm', '            PLATFORM=linux/amd64\n            docker run --rm'),
 }[sys.argv[3]]
 if old not in source:
     raise SystemExit(f'could not mutate {sys.argv[3]}')
 Path(sys.argv[2]).write_text(source.replace(old, new, 1))
 PY
   extract_scan_step "$work/$mutation.yml" "$work/scan.sh"
-  rc=$(run_scan "mutation-$mutation" linux/arm64 'finding' 1)
-  if [[ $rc == 97 ]]; then ok; else bad "$mutation mutation: expected rejection 97, got $rc"; fi
+  rc=$(run_scan "mutation-$mutation" linux/arm64 'finding' 3)
+  if [[ $rc == 1 ]] && grep -qF 'did not run (exit 97)' "$work/mutation-$mutation.output"; then ok; else bad "$mutation mutation: expected rejection 97, got $rc"; fi
 done
 
 printf 'weekly image-scan contract: %s passed, %s failed\n' "$pass" "$failed"

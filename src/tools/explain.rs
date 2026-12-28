@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{Action, Grant, ServerKind};
+use crate::exec::pg::plan::{PlanSummary, summarize};
 use crate::exec::sql_guard::GuardError;
 use crate::exec::{Access, ExplainQuery, GuardedSql, QueryParam};
 use crate::mcp::jsonrpc::Response;
@@ -272,10 +273,6 @@ fn extract_plan(result: &crate::exec::ExecResult) -> Result<Value, ()> {
 #[path = "explain_prefix.rs"]
 mod prefix;
 use prefix::strip_explain;
-
-#[path = "explain_summary.rs"]
-mod summary;
-use summary::{PlanSummary, summarize};
 
 #[cfg(test)]
 #[path = "explain_tests.rs"]

@@ -287,6 +287,37 @@ async fn a_question_of_the_gateways_own_costs_one_less() {
     assert_eq!(cost, 5, "table_stats of nothing");
 }
 
+/// A read that runs out of its time costs what it did, and what it is told of
+/// that is paid for by asking: open, parse, run, and one question of the
+/// catalog. Nothing of it is part of a call that ends in time.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn what_took_a_slow_read_its_time_is_asked_in_four_round_trips() {
+    let relay = Relay::start().await;
+    let a = relay.adapter().await;
+    let sleeps = || ExecQuery {
+        statement_timeout_ms: Some(100),
+        ..query(
+            "SELECT pg_sleep(5), relname FROM pg_class",
+            Access::ReadOnly,
+        )
+    };
+    let (timed_out, cost) = relay.cost(|| a.execute(sleeps())).await;
+    assert!(
+        matches!(timed_out, Err(ExecError::Timeout)),
+        "{timed_out:?}"
+    );
+    // Open, describe, parse, run. The two of a release may be counted with
+    // them, as they may below.
+    assert!((4..=6).contains(&cost), "the read cost {cost}");
+    let before = relay.settled().await;
+    let slow = sleeps();
+    // Of too few rows to be told: asked for, and answered by nothing.
+    assert_eq!(a.why_slow(&slow, &[]).await, None);
+    let asked = relay.trips.load(Ordering::SeqCst) - before;
+    assert!((4..=6).contains(&asked), "the plan cost {asked}");
+}
+
 /// `sample` asks for one row past its cap and no more, so when these few small
 /// rows are cut there its statement has ended. One cut at the byte cap can have
 /// more left than is worth the wait, and is then cancelled like any read.
