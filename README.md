@@ -15,7 +15,6 @@
 [![Rust](https://img.shields.io/badge/rust-%E2%89%A5%201.94.1-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![GitHub stars](https://img.shields.io/github/stars/developerz-ai/db-mcp-gateway?style=flat&logo=github)](https://github.com/developerz-ai/db-mcp-gateway/stargazers)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![db-mcp-gateway on Glama](https://glama.ai/mcp/servers/developerz-ai/db-mcp-gateway/badge)](https://glama.ai/mcp/servers/developerz-ai/db-mcp-gateway)
 
 </div>
 
@@ -218,3 +217,5 @@ Scheduled checkups, briefs in [`.dz/schedules/`](.dz/schedules/): weekly `releas
 ## License
 
 MIT. See [`LICENSE`](LICENSE).
+
+[![db-mcp-gateway on Glama](https://glama.ai/mcp/servers/developerz-ai/db-mcp-gateway/badges/score.svg)](https://glama.ai/mcp/servers/developerz-ai/db-mcp-gateway)
