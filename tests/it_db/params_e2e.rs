@@ -476,6 +476,26 @@ async fn an_empty_list_of_no_type_that_fits_is_told_the_cast() {
     }
 }
 
+/// The two empty lists of a statement are not told apart: `$2`, cast to one type
+/// and compared with another, makes both text. The refusal names the cast that
+/// `$1` lacks, and with it the statement runs.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_list_of_two_types_makes_the_other_one_say_its_type() {
+    let gw = boot().await;
+    let sql = "SELECT $1::int[], 1 = ANY($1), $2::uuid[], 'x'::text = ANY($2)";
+    let resp = run_query(&gw, sql, json!([[], []])).await;
+    let body = payload(&resp);
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.contains("42883 operator does not exist"), "{body}");
+    assert_eq!(body["position"], 21, "{body}");
+
+    let cast = sql.replacen("ANY($1)", "ANY($1::int[])", 1);
+    let resp = run_query(&gw, &cast, json!([[], []])).await;
+    let rows = &payload(&resp)["rows"];
+    assert_eq!(rows, &json!([[[], false, [], false]]), "{}", resp.response);
+}
+
 /// The optional filter of a write: an empty list changes nothing, and is not
 /// taken for no filter.
 #[tokio::test]

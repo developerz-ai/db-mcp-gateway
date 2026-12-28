@@ -82,10 +82,10 @@ What differs between them: [multi-DB targets](website/docs/usage/multi-db.md).
 
 ## Deploy it
 
-**v2.10.1 — stable.** One image, one YAML file, and one Postgres for the gateway's own state:
+**v2.11.0 — stable.** One image, one YAML file, and one Postgres for the gateway's own state:
 
 ```bash
-docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.10.1
+docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.11.0
 ```
 
 Public, for `linux/amd64` and `linux/arm64`. A release is the image CI built and tested, signed with cosign. Pin the version in production; `:latest` tracks the newest release ([versions and signatures](website/docs/deployment/releasing.md)). Coming from 1.x: [upgrading](website/docs/deployment/upgrading-to-2.md).
