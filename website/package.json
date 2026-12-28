@@ -37,6 +37,9 @@
     "joi": "17.13.9",
     "parse5": "8.1.1",
     "serialize-javascript": ">=7.1.6 <8",
+    "sockjs": {
+      "uuid": ">=11.1.1 <12"
+    },
     "tinypool": "2.1.2",
     "uuid": "11.1.1",
     "websocket-driver": "0.8.3"
