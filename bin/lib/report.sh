@@ -14,6 +14,8 @@
 #       Run it with its output in the log; on failure print the first compile
 #       error or failed test and return the command's own exit status. A test
 #       run in which no test ran is a failure (4), whatever the runner says.
+#   report_not_run=<why>
+#       What the verdict of an `exit 75` says instead of the line above.
 #   report_spawn <command>...
 #       Run it with its output where it goes, but so that stopping the script
 #       stops it too, with everything it started.
@@ -84,7 +86,7 @@ report_verdict() {
     0) state=PASSED ;;
     75)
       state='NOT RUN (exit 75)'
-      report_detail='a required resource is unavailable, the change was not graded' ;;
+      report_detail=${report_not_run:-a required resource is unavailable, the change was not graded} ;;
     129 | 130 | 143) state="INTERRUPTED (exit $rc)" report_detail='' ;;
   esac
   if (( ${queue_waited:-0} > 0 )); then queued=", ${queue_waited}s of it queued"; fi

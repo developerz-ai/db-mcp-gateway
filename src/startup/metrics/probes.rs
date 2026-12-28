@@ -1,5 +1,5 @@
 //! `/healthz` and `/readyz` on the metrics listener, so kubelet probes need
-//! not reach the public port (plan 101 O14). The listener binds before the
+//! not reach the public port. The listener binds before the
 //! app state exists — a taken `METRICS_BIND` fails boot first — so the state
 //! arrives later through [`attach`]; until then the process is live but not
 //! ready.

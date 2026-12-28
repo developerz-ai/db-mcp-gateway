@@ -11,6 +11,7 @@ mod cancel_guard;
 mod error_body;
 pub mod failure_hold;
 mod late_read;
+mod later;
 mod metric_names;
 mod next_step;
 mod outcome;
@@ -26,13 +27,15 @@ pub use outcome::{ToolErrorMessages, outcome_from_exec_error, success_outcome, t
 // their per-tool wording; callers outside `src/tools/` must go through the
 // sanitized `outcome_from_exec_error` boundary instead.
 pub(in crate::tools) use late_read::LateRead;
+pub use later::Later;
+pub(in crate::tools) use later::own_store_failed;
 pub(in crate::tools) use outcome::{
     elapsed_ms_since, error_outcome, guard_rejected, invalid_arguments, no_memory,
     note_timeout_limit, write_state, written_outcome,
 };
 pub use types::{
-    AuditHeader, AuditStore, HitLimit, Outcome, Reply, RequestContext, Upstream, UpstreamClaim,
-    WriteEffect, WriteState,
+    AuditHeader, AuditStore, HitLimit, Outcome, RejectionDetail, Reply, RequestContext, Upstream,
+    UpstreamClaim, WriteEffect, WriteState,
 };
 pub use with_grants::run_audited;
 pub(in crate::tools) use with_grants::{

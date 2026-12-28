@@ -48,8 +48,8 @@ CTA that jumps to `/docs/deployment/quickstart`. Shape lifted from
   icon-font/SVG bundle keeps zero extra asset weight and renders
   consistently on every OS.
 
-The site shows the logo as `logo.webp` (30 KB); `logo.png` is for the README
-and link previews, which do not all read WebP.
+The site shows the logo as `logo.webp` (30 KB); `logo.png` (41 KB, 256 colours)
+is for the README and link previews, which do not all read WebP.
 
 Adding a fourth card, a testimonials strip, or any block that isn't in
 this section requires a spec update in the same PR — landing shape is a
@@ -207,7 +207,9 @@ Docusaurus classic theme (stock Infima) with a small, enumerated set of
 overrides in `website/src/css/custom.css`:
 
 1. **Brand color scale** — `--ifm-color-primary` and its six
-   dark/light shades set to emerald-500 (`#10b981`), plus
+   dark/light shades set to emerald-500 (`#10b981`) on dark and
+   emerald-700 (`#047857`) on light, where emerald-500 fails the 4.5:1
+   contrast text needs, plus
    `--docusaurus-highlighted-code-line-bg` tinted to match (light + dark
    variants). Drives buttons, links, sidebar-active, and code-line
    highlights without touching any other Infima surface.

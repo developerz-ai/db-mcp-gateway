@@ -33,7 +33,8 @@ pub struct ExecQuery<'a> {
 /// One positional parameter of a caller's statement, bound to its `$n` by
 /// position over the extended protocol: always a value, never SQL text. The
 /// SQL type follows the JSON type — `bool`, `int8`, `float8`, `text`,
-/// `jsonb` (an array or object) — except [`QueryParam::Null`], an untyped
+/// `jsonb` (an object, and an array where the statement does not ask for an
+/// SQL one: see `pg::params`) — except [`QueryParam::Null`], an untyped
 /// NULL whose type the server infers from where the placeholder stands.
 /// Values travel in binary, so a string is always `text`: a server-inferred
 /// type would read its bytes as that type's binary form.

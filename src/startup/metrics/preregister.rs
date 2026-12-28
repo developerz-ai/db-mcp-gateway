@@ -1,6 +1,6 @@
 //! Counters registered at `0` for every stable label set, so the first event
 //! of a kind is an increase from `0` rather than a new series `increase()`
-//! cannot see (plan 101 O4).
+//! cannot see.
 
 use db_mcp_gateway::audit::OutcomeCode;
 use db_mcp_gateway::config::ConfigFile;

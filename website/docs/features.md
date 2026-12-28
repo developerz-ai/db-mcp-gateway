@@ -28,7 +28,14 @@ What the gateway does today, with a pointer to the page that specifies each part
 - **Writes are opt-in twice.** They need a `query_write` grant and a separate write role on that database, which the gateway never creates. Then one `INSERT`, `UPDATE` or `DELETE` per call, with `dry_run` to rehearse it and [write fences](initial-idea/03-mcp-tools.md#write-fences) for work that moves between workers. Never schema changes.
 - **Every query ends.** 30 seconds at most, less where the grant says so, enforced by the database and by the gateway (on Redis by the gateway alone). When the agent disconnects, the statement is cancelled on Postgres and MongoDB (through a `mongos`, if the role may).
 - **Every result is bounded.** 1,000 rows unless the caller asks for more, 100,000 at most, less where the grant says so, and 32 MiB in any case. A cut result says `truncated: true`, which cap cut it and how to page on. The gateway stops reading; it does not add a `LIMIT` to your SQL. The cap limits what the agent sees, never how many rows a write changes.
-- **One caller cannot take a database.** 16 calls in flight per identity, and at most all but one of a pool's connections.
+- **One caller cannot take a database.** 16 calls in flight per identity, and at most all but one of a pool's connections. Its other calls wait for their turn.
+
+## Answers an agent can act on
+
+- **An error says what to do next.** A stable `code`, a `hint`, whether the same call is worth sending again (`retryable`) and when. A name that does not exist is answered with those that are close, a syntax error with its position ([reading an error](usage/headless-agents.md#reading-an-error)).
+- **A timeout says why.** When a Postgres read runs out of time, the `hint` names the table that took it and the indexes a filter there could use, where the plan shows it within a second. From 2.11.0.
+- **A needed reason is asked for before the call.** Where every grant demands a `reason`, the tool list shows it as required, so an agent sends it the first time and is not refused first. For a person whose grants may also come from the permissions store it says that some need one. From 2.11.0.
+- **The gateway comes first.** It tells every client that connects to use it before `psql`, `kubectl exec` or a DSN, and a [Claude Code plugin](usage/prefer-the-gateway.md#2-the-claude-code-plugin) teaches the same to each project. From 2.11.0.
 
 ## Audit
 
@@ -67,15 +74,21 @@ What an agent sees depends on the database's kind and on its grants; `list_serve
 | `mint_kube_token` | A cluster token that ends by itself within 16 minutes | `mint` |
 | `mint_secret` | Writes a random value into a Secret; the answer is its fingerprint | `mint` |
 
-The cluster and minting tools are listed only to a caller who can use them ([clusters and minting](initial-idea/15-clusters-and-minting.md)).
+The cluster and minting tools are listed only to a caller who can use them.
 
 ## Databases
 
 PostgreSQL, YugabyteDB, MongoDB and Redis-protocol servers (Redis, Dragonfly, Valkey, KeyDB) behind one gateway. MySQL and SQL Server are refused at boot. What differs between them: [multi-DB targets](usage/multi-db.md).
+
+## Clusters
+
+- **Look, act and mint are three grants**, by cluster and by namespace: read state, logs and metrics; start a listed CronJob or restart a Deployment; issue a token that ends by itself. A Secret's values are never shown ([clusters and minting](initial-idea/15-clusters-and-minting.md)).
+- **A shared Loki or Prometheus stays apart.** Name the label that is this cluster's: then no call reads another cluster's logs or metrics. A Loki, Mimir or Cortex with tenants can be used too (`loki_tenant`, `prometheus_tenant`, from 2.11.0); a tenant does not replace the label ([config reference](deployment/config-reference.md#kubernetes)).
 
 ## Operations
 
 - **One container and one Postgres** for its own state. Amd64 and arm64 images, signed, with an SBOM and build provenance ([releasing](deployment/releasing.md)). A Helm chart, a kustomize base, alerts and a dashboard ship in the repository ([Kubernetes](deployment/kubernetes.md)).
 - **Replicas need no sticky routing.** Sessions and logins live in the state DB.
 - **Config errors stop the boot** and name their place in the file. `--check` finds them in CI, without the secrets ([CLI](deployment/cli.md)). `SIGHUP` reloads config and certificates in place.
+- **A report on how it is used.** `db-mcp-gateway report` reads the audit log and shows refusals that led nowhere, slow and abandoned calls, and grants that nobody needed ([CLI](deployment/cli.md#report-what-to-look-at-next)). From 2.11.0.
 - **Probes and metrics.** `/healthz`, `/readyz` (rides out a state-DB stall of up to 15 s, counted from the first probe that fails; a target's outage never takes the gateway out of rotation) and Prometheus metrics on a listener of their own ([metric catalogue](deployment/quickstart.md#probes--metrics)).

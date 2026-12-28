@@ -22,6 +22,7 @@ mod logs_query;
 mod metrics_query;
 mod mint_kube_token;
 mod mint_secret;
+mod near;
 mod restart;
 mod rollout;
 mod top;

@@ -96,7 +96,7 @@ impl Statement {
             }
             match self.tokens.get(next + 1).map(|token| &token.kind) {
                 Some(Kind::Name(_)) => next += 1,
-                Some(Kind::Literal) => return (None, next + 2),
+                Some(Kind::Literal | Kind::Unknown) => return (None, next + 2),
                 _ => break,
             }
         }
@@ -140,7 +140,7 @@ impl Statement {
     }
 
     /// The counterpart of the parenthesis at `open`, or the end.
-    fn closed(&self, open: usize) -> usize {
+    pub(super) fn closed(&self, open: usize) -> usize {
         let mut depth = 0usize;
         let close = (open..self.tokens.len()).find(|at| {
             if self.is_symbol_at(*at, '(') {
@@ -156,7 +156,7 @@ impl Statement {
     fn names_in(&self, from: usize, to: usize) -> (Vec<Chain>, bool) {
         let (mut names, mut param, mut i) = (Vec::new(), false, from);
         while i < to {
-            param |= self.tokens[i].kind == Kind::Param;
+            param |= matches!(self.tokens[i].kind, Kind::Param(_));
             // The names of a query in it are of other tables.
             if self.is_symbol_at(i, '(') && self.word(i + 1).is_some_and(starts_query) {
                 i = self.closed(i);
@@ -203,11 +203,11 @@ impl Statement {
     }
 
     /// Whether an operator that is a word, or the `NOT` before it, is at `at`.
-    fn is_operator(&self, at: usize) -> bool {
+    pub(super) fn is_operator(&self, at: usize) -> bool {
         OPERATORS.iter().any(|word| self.is_keyword_at(at, word)) || self.is_keyword_at(at, "not")
     }
 
-    fn ends_expression(&self, at: usize) -> bool {
+    pub(super) fn ends_expression(&self, at: usize) -> bool {
         match self.word(at) {
             // `x NOT IN (…)` is one operator between its operands.
             Some("not") => !self.is_operator(at + 1),

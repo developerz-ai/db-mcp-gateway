@@ -1,4 +1,4 @@
-//! State-DB migrations from empty (plan 101, slice 03): every migration
+//! State-DB migrations from empty: every migration
 //! applies to a fresh database, a second run is a no-op, and the objects the
 //! audit slice reads exist afterwards. Both migrators also boot on a schema a
 //! newer release migrated, and refuse an edited applied migration.

@@ -1,6 +1,7 @@
 //! The text kept for a statement the target refused.
 //!
-//! The server's own message is never read. It can carry row data in any
+//! The server's own message is not read, but for the types some of them name
+//! (see `given`), which no message here repeats. It can carry row data in any
 //! position — quoted (`relation "alice@example.com" does not exist`, from a
 //! column cast to `regclass`), unquoted (the bytes of an encoding error, the
 //! text of a `RAISE EXCEPTION`) — and what is kept here is what the agent
@@ -11,135 +12,11 @@
 //! parser reported: a typo'd table is still named, in the caller's own
 //! spelling, and an error raised while rows were being read names nothing.
 
-/// Wording for one SQLSTATE; anything not listed falls back to its class.
-const BY_SQLSTATE: &[(&str, &str)] = &[
-    (
-        "08P01",
-        "protocol violation; a $n without a param is refused so",
-    ),
-    ("0A000", "feature not supported"),
-    ("21000", "subquery returned more than one row"),
-    ("22001", "value too long for the target type"),
-    ("22003", "numeric value out of range"),
-    ("22004", "null value not allowed"),
-    ("22007", "invalid date/time format"),
-    ("22008", "date/time field value out of range"),
-    ("22012", "division by zero"),
-    ("2201B", "invalid regular expression"),
-    ("22021", "invalid byte sequence for the encoding"),
-    ("22023", "invalid parameter value"),
-    ("22032", "invalid JSON text"),
-    ("22P02", "invalid input syntax for the target type"),
-    ("22P03", "invalid binary representation"),
-    ("22P05", "character cannot be converted between encodings"),
-    ("23502", "null value violates a not-null constraint"),
-    ("23503", "foreign key constraint violated"),
-    ("23505", "unique constraint violated"),
-    ("23514", "check constraint violated"),
-    ("23P01", "exclusion constraint violated"),
-    ("25006", "cannot write in a read-only transaction"),
-    ("25P02", "transaction is aborted"),
-    ("3D000", "database does not exist"),
-    ("3F000", "schema does not exist"),
-    ("40001", "could not serialize access; retry the statement"),
-    ("40P01", "deadlock detected"),
-    ("42501", "permission denied"),
-    ("42601", "syntax error"),
-    ("42602", "invalid name"),
-    ("42701", "column specified more than once"),
-    ("42702", "column reference is ambiguous"),
-    ("42703", "column does not exist"),
-    ("42704", "object does not exist"),
-    ("42712", "table name specified more than once"),
-    ("42725", "function or operator is not unique"),
-    ("42803", "column must appear in GROUP BY or an aggregate"),
-    ("42804", "datatype mismatch"),
-    ("42846", "cannot cast between these types"),
-    ("42883", "function or operator does not exist"),
-    ("42P01", "relation does not exist"),
-    ("42P02", "parameter does not exist"),
-    ("42P18", "could not determine a data type"),
-    ("54001", "statement too complex"),
-    ("55P03", "lock not available"),
-    ("P0001", "raised by a database function or trigger"),
-    ("P0002", "query returned no rows"),
-    ("P0003", "query returned more than one row"),
-    ("P0004", "assertion failed in a database function"),
-];
-
-/// Wording where one SQLSTATE covers unlike mistakes, told apart by the server
-/// function that raised it (the start of its name): the message is localised,
-/// the function is not. An unlisted one keeps its SQLSTATE's wording.
-const BY_ROUTINE: &[(&str, &str, &str)] = &[
-    ("22P02", "enum_in", "not a value of the enum type"),
-    (
-        "22P02",
-        "pg_strtoint",
-        "invalid input syntax for an integer",
-    ),
-    (
-        "22P02",
-        "string_to_uuid",
-        "invalid input syntax for type uuid",
-    ),
-    ("22P02", "boolin", "invalid input syntax for type boolean"),
-    ("22P02", "json", "invalid input syntax for type json"),
-    (
-        "22P02",
-        "float",
-        "invalid input syntax for a floating-point number",
-    ),
-    (
-        "42803",
-        "check_agg",
-        "an aggregate cannot stand here (in WHERE, ON or GROUP BY, or inside another); \
-         HAVING filters groups",
-    ),
-    (
-        "42883",
-        "op_error",
-        "operator does not exist for these types",
-    ),
-    (
-        "42P01",
-        "errorMissingRTE",
-        "missing FROM-clause entry for the table of",
-    ),
-];
-
-/// Wording for a SQLSTATE class (its first two characters).
-const BY_CLASS: &[(&str, &str)] = &[
-    ("22", "data exception"),
-    ("23", "integrity constraint violated"),
-    ("25", "invalid transaction state"),
-    ("40", "transaction rolled back"),
-    ("42", "syntax error or access rule violation"),
-    ("54", "program limit exceeded"),
-    ("55", "object not in the required state"),
-    ("P0", "error raised by a database function"),
-    ("XX", "internal error in the database server"),
-];
-
-const UNKNOWN: &str = "statement rejected by the database";
+use super::advice::scan::{Kind, scan};
+use super::wording::wording;
 
 /// Longest name kept; a longer one is not named at all.
 const MAX_NAME_CHARS: usize = 128;
-
-fn wording(sqlstate: &str, raised_by: Option<&str>) -> &'static str {
-    let by_routine = raised_by.and_then(|routine| {
-        BY_ROUTINE
-            .iter()
-            .find(|(state, start, _)| *state == sqlstate && routine.starts_with(start))
-            .map(|(_, _, text)| *text)
-    });
-    let lookup = |table: &[(&str, &'static str)], key: &str| {
-        table.iter().find(|(k, _)| *k == key).map(|(_, text)| *text)
-    };
-    by_routine
-        .or_else(|| lookup(BY_SQLSTATE, sqlstate))
-        .or_else(|| lookup(BY_CLASS, sqlstate.get(..2).unwrap_or(sqlstate)))
-        .unwrap_or(UNKNOWN)
-}
 
 /// The message for `sqlstate`, raised by the server function `raised_by`: the
 /// gateway's wording, then — for a parse or analysis diagnostic only — the
@@ -178,10 +55,12 @@ const COLUMN_REFERENCE: &[&str] = &["42702", "42703"];
 /// The identifier the caller typed at `position`, unless it is the operand
 /// of a cast: `email::regclass` looks its relation up from row data, so a
 /// position on that expression points at no name the caller chose.
-pub(super) fn name_at<'s>(sqlstate: &str, sql: &'s str, position: usize) -> Option<&'s str> {
-    let (name, after) = identifier_at(sql, position)?;
-    let named = !is_cast(name, after) || COLUMN_REFERENCE.contains(&sqlstate);
-    (named && name.chars().count() <= MAX_NAME_CHARS).then_some(name)
+pub(super) fn name_at(sqlstate: &str, sql: &str, position: usize) -> Option<String> {
+    let Held::Name { text, cast } = held_at(sql, position) else {
+        return None;
+    };
+    let named = !cast || COLUMN_REFERENCE.contains(&sqlstate);
+    (named && text.chars().count() <= MAX_NAME_CHARS).then_some(text)
 }
 
 /// The server's hint, when it can only be about the statement: a parse or
@@ -202,52 +81,72 @@ pub(super) fn safe_hint<'h>(
         return None;
     }
     let at = position.filter(|_| is_parser_diagnostic(sqlstate))?;
-    let on_cast = identifier_at(sql, at).is_some_and(|(name, after)| is_cast(name, after));
-    if on_cast { None } else { hint }
-}
-
-/// The operator starting at the 1-based character `position`.
-fn operator_at(sql: &str, position: usize) -> Option<&str> {
-    let (start, _) = sql.char_indices().nth(position.checked_sub(1)?)?;
-    let rest = &sql[start..];
-    let symbol = |c: char| "+-*/<>=~!@#%^&|`?".contains(c);
-    let len = rest.find(|c| !symbol(c)).unwrap_or(rest.len());
-    (len > 0).then(|| &rest[..len])
-}
-
-/// The (possibly qualified) identifier starting at the 1-based character
-/// `position`, and the text after it.
-fn identifier_at(sql: &str, position: usize) -> Option<(&str, &str)> {
-    let (start, _) = sql.char_indices().nth(position.checked_sub(1)?)?;
-    let rest = &sql[start..];
-    let mut len = part_len(rest)?;
-    while let Some(next) = rest[len..].strip_prefix('.').and_then(part_len) {
-        len += 1 + next;
+    match held_at(sql, at) {
+        Held::Name { cast: true, .. } | Held::Unknown => None,
+        Held::Name { .. } | Held::Other => hint,
     }
-    Some(rest.split_at(len))
 }
 
-fn is_cast(name: &str, after: &str) -> bool {
-    name.eq_ignore_ascii_case("cast") || after.trim_start().starts_with("::")
+/// `sql` from its 1-based character `position` on.
+fn from(sql: &str, position: usize) -> Option<&str> {
+    let (start, _) = sql.char_indices().nth(position.checked_sub(1)?)?;
+    Some(&sql[start..])
 }
 
-/// Byte length of the identifier `text` starts with — bare, or double-quoted
-/// with `""` for a quote inside — if it starts with one.
-fn part_len(text: &str) -> Option<usize> {
-    let Some(quoted) = text.strip_prefix('"') else {
-        let first = text.chars().next()?;
-        let bare = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-        return (first.is_alphabetic() || first == '_')
-            .then(|| text.find(|c| !bare(c)).unwrap_or(text.len()));
+/// The operator at the 1-based character `position`: a comment can start right
+/// behind it, with the characters of one.
+fn operator_at(sql: &str, position: usize) -> Option<String> {
+    let mut end = 0;
+    let operator = scan(from(sql, position)?).map_while(|token| match token.kind {
+        Kind::Symbol(c) if token.at == end && "+-*/<>=~!@#%^&|`?".contains(c) => {
+            end = token.end;
+            Some(c)
+        }
+        _ => None,
+    });
+    let operator: String = operator.collect();
+    (!operator.is_empty()).then_some(operator)
+}
+
+/// What a statement holds at one place.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    /// A name, qualified or not, each part as it is written there and nothing
+    /// of what stands between them, and whether it is cast to another type.
+    Name { text: String, cast: bool },
+    /// A name that is not certain to be read as Postgres reads it: nothing is
+    /// told of it.
+    Unknown,
+    /// No name: an operator, a literal, or nothing.
+    Other,
+}
+
+/// What `sql` holds from the 1-based character `position` on, by the rules the
+/// advice reads it by: a name it takes for another is not told by either.
+fn held_at(sql: &str, position: usize) -> Held {
+    let rest = from(sql, position).unwrap_or_default();
+    let mut tokens = scan(rest).peekable();
+    let mut text = match tokens.next() {
+        Some(token) if token.name().is_some() => rest[token.at..token.end].to_owned(),
+        Some(token) if token.kind == Kind::Unknown => return Held::Unknown,
+        _ => return Held::Other,
     };
-    let mut quotes = quoted.match_indices('"').map(|(at, _)| at).peekable();
-    while let Some(at) = quotes.next() {
-        // `""` is one escaped quote, not the end.
-        if quotes.next_if_eq(&(at + 1)).is_none() {
-            return Some(at + 2);
+    while tokens.next_if(|token| token.is_symbol('.')).is_some() {
+        match tokens.next_if(|token| !matches!(token.kind, Kind::Symbol(_))) {
+            Some(part) if part.name().is_some() => {
+                text.push('.');
+                text.push_str(&rest[part.at..part.end]);
+            }
+            Some(_) => return Held::Unknown,
+            // `o.*`
+            None => break,
         }
     }
-    None
+    let cast = tokens.next().is_some_and(|token| token.is_symbol(':'));
+    Held::Name {
+        cast: cast || text.eq_ignore_ascii_case("cast"),
+        text,
+    }
 }
 
 #[cfg(test)]

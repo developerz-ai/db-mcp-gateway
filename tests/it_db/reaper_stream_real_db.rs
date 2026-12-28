@@ -1,5 +1,5 @@
 //! An `abandoned` row the reaper writes reaches the stream sinks like any
-//! other audit row (plan 101 U2): a TCP syslog receiver on loopback gets the
+//! other audit row: a TCP syslog receiver on loopback gets the
 //! reaped row, with the id and fields of the durable `audit_calls` row.
 
 use std::time::Duration;

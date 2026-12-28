@@ -13,7 +13,7 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
 mkdir -p "$work/repo/bin/lib" "$work/repo/examples/demo" "$work/tools"
 cp bin/seed "$work/repo/bin/"
-cp bin/lib/dotenv.sh bin/lib/target-ro-role.sql "$work/repo/bin/lib/"
+cp bin/lib/dotenv.sh bin/lib/help.sh bin/lib/target-ro-role.sql "$work/repo/bin/lib/"
 cp examples/demo/seed.sql "$work/repo/examples/demo/"
 for tool in bash dirname grep cat; do
   ln -s "$(command -v "$tool")" "$work/tools/$tool"

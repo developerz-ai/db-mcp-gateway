@@ -1,6 +1,5 @@
-//! The gateway limits the advertised text quotes (`tools/list` descriptions,
-//! `initialize` instructions), read from the constants that enforce them so
-//! the text cannot drift from the behaviour.
+//! The gateway limits the `tools/list` descriptions quote, read from the
+//! constants that enforce them so the text cannot drift from the behaviour.
 
 use crate::exec::{DEFAULT_STATEMENT_TIMEOUT_MS, MAX_RESULT_BYTES};
 use crate::tools::GATEWAY_ROW_LIMIT_CEILING;

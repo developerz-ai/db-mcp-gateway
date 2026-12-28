@@ -94,7 +94,7 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     let target = (path.as_str(), "Event");
     let listed = list(&client, target, &selectors, None, SCAN_ITEMS, dated)
         .await
-        .map_err(|err| call.failed(err))?;
+        .map_err(|err| call.failed_to("list", "events", err))?;
     let mut events = listed.items;
     events.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     let over = events.len() > limit;

@@ -20,7 +20,7 @@ Rust + Cargo. The gate is `bin/check`, run from the repository root: `export PAT
 - `get_query_history` filters on the session's `identity.user_sub`, never on a client-supplied field; `limit` is clamped to the ceiling and `truncated` reports that clamp alone.
 - The SQL guard denies by default in both modes: DDL, `COPY`, `GRANT`/`REVOKE`, transaction control, multi-statement bodies and `EXPLAIN ANALYZE` are rejected whatever the grant says.
 - Hard ceilings: 100,000 rows and 30 s per statement. A grant may tighten them; it may never loosen them.
-- Error codes are contract, not prose: `forbidden_sql`, `reason_required`, `timeout`, `rate_limited`, `forbidden`, `invalid_arguments`, `syntax_error`, `unavailable`, `service_overloaded`, `internal`. A changed code is a behaviour change.
+- Error codes are contract, not prose: every spelling in `src/audit/outcome.rs`, plus `rate_limited` and `service_overloaded`. A changed code is a behaviour change.
 - Service accounts are the one exception to per-call SSO verification (spec 14): a `dbmcp_svc_` bearer mapped to exactly one `permissions:` group, audited as `service:<name>`, boot-gated off the admin group, no in-band mint or revoke.
 - A PR touching a CLAUDE.md security-review path (`src/auth/`, `src/authz/`, credential loading or storage — `src/config/secret*`, `src/state/` — the audit write path `src/audit/`, any MCP tool `src/tools/`, SQL execution `src/exec/`) must carry the label `security review required`, exact name. A missing label is a must-fix finding. The security pass on those PRs is the merge gate: any finding against a non-negotiable is must-fix, and the bot merges only once none is open.
 - A behaviour change updates `website/docs/initial-idea/` in the same PR. The spec is canonical; the reviewer's word is the spec's word.
@@ -38,7 +38,7 @@ Rust + Cargo. The gate is `bin/check`, run from the repository root: `export PAT
 
 - Generated and vendored output only: the Docusaurus build output (`website/build/`, `website/.docusaurus/`, `website/node_modules/` — gitignored, never committed) and vendored artefacts such as `website/package-lock.json`. Everything else under `website/` is authored, not generated: `website/docs/initial-idea/` is the canonical spec and `website/docs/usage/` is public API — review both, and review `.github/workflows/pages.yml` like any other workflow.
 - Style a formatter owns: rustfmt (edition 2024, max_width 100, Unix newlines) and clippy's `-D warnings` floor — `bin/lint` decides.
-- `bench-harness` and `test-support` off by default, and `benchmarks/results/` gitignored: a benchmark that does not ship is deliberate.
+- `bench-harness` and `test-support` off by default: a benchmark that does not ship is deliberate.
 - A `NOT RUN: <job>` notice in `bin/ci`'s output: the job's tool was missing on that box. It is neither a failure nor a pass.
 - A dummy service token under `tests/` (32 equal digits in a row, which `bin/secret-scan` lets through there): a placeholder no server ever issued. Any other `dbmcp_svc_` token, in any path, is a LIVE credential: report it. CLAUDE.md's credential non-disclosure rule applies to all paths.
 - The service-account exception to per-call SSO verification (spec 14): deliberate, audited as `service:<name>` — flag a change that drops the audit contract, not the exception.

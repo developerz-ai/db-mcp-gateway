@@ -112,10 +112,13 @@ impl Arguments {
 }
 
 pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
-    let args: Arguments = match parse_arguments(arguments) {
+    let mut args: Arguments = match parse_arguments(arguments) {
         Ok(args) => args,
         Err(message) => return reject_arguments(ctx, id, TOOL, &message).await,
     };
+    if args.namespace.is_none() && args.query.is_none() {
+        args.namespace = args::matched_namespace(&args.matchers);
+    }
     // Written down before the grant is judged, so the label is the configured
     // server's, whoever asks.
     let cluster = target_of(ctx, &args.server).and_then(|t| t.prometheus_selector.as_ref());
@@ -214,7 +217,10 @@ async fn compute(
         }
     };
     let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let backend = call.open_backend(&PROMETHEUS, &cluster, base).await?;
+    let tenant = cluster.target.prometheus_tenant.as_deref();
+    let backend = call
+        .open_backend(&PROMETHEUS, &cluster, base, tenant)
+        .await?;
     let answer = backend
         .get(path, &params, ANSWER_MAX_BYTES)
         .await

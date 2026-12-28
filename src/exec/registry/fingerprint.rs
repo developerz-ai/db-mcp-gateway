@@ -88,22 +88,31 @@ mod tests {
         Fingerprint::of(keys, &server, &database)
     }
 
+    /// Not one from the source: a secret scanner cannot tell a test's
+    /// password from a real one.
+    fn password() -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
     #[test]
     fn same_settings_same_fingerprint() {
-        let keys = RandomState::new();
-        assert_eq!(print(&keys, "ro", "a"), print(&keys, "ro", "a"));
+        let (keys, password) = (RandomState::new(), password());
+        assert_eq!(print(&keys, "ro", &password), print(&keys, "ro", &password));
     }
 
     #[test]
     fn role_change_is_a_different_fingerprint() {
-        let keys = RandomState::new();
-        assert_ne!(print(&keys, "ro", "a"), print(&keys, "rw", "a"));
+        let (keys, password) = (RandomState::new(), password());
+        assert_ne!(print(&keys, "ro", &password), print(&keys, "rw", &password));
     }
 
     #[test]
     fn literal_password_change_is_a_different_fingerprint() {
         let keys = RandomState::new();
-        assert_ne!(print(&keys, "ro", "a"), print(&keys, "ro", "b"));
+        assert_ne!(
+            print(&keys, "ro", &password()),
+            print(&keys, "ro", &password())
+        );
     }
 
     /// Re-pointed at another database on the server, the logical name must
@@ -111,7 +120,7 @@ mod tests {
     #[test]
     fn connect_name_change_is_a_different_fingerprint() {
         let keys = RandomState::new();
-        let (server, before) = target("ro", "a");
+        let (server, before) = target("ro", &password());
         let after = Database {
             connect_name: Some("d_v2".into()),
             ..before.clone()

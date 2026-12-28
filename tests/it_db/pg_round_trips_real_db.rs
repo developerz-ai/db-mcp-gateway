@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::exec::{
     Access, DbAdapter, ExecError, ExecQuery, ExecResult, ExplainQuery, GuardedSql, Identifier,
-    PgAdapter, PoolSizing, SampleQuery, SchemaDetail, SchemaQuery, TableStatsQuery,
+    PgAdapter, PoolSizing, QueryParam, SampleQuery, SchemaDetail, SchemaQuery, TableStatsQuery,
 };
+use serde_json::json;
 use sqlx::postgres::PgListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -230,6 +231,40 @@ async fn a_statement_costs_the_round_trips_it_needs() {
     assert!((4..=6).contains(&advised), "advice cost {advised}");
 }
 
+/// The type of an array with nothing in it is asked for in one round trip, and
+/// one more opens the transaction again where Postgres refuses the question.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_array_of_nothing_costs_the_question_for_its_type() {
+    let relay = Relay::start().await;
+    let a = relay.adapter().await;
+    let filter = "SELECT relname FROM pg_class WHERE $1::int[] IS NULL OR oid::int = ANY ($1)";
+    let twice = "SELECT $1::uuid[], 'x'::text = ANY ($1)";
+    for (sql, access, list, trips) in [
+        (filter, Access::ReadOnly, json!([1]), 5),
+        (filter, Access::ReadOnly, json!([]), 6),
+        (filter, Access::ReadOnly, json!([null]), 6),
+        (twice, Access::ReadOnly, json!([]), 7),
+        // Of the write tier the `money` scale is asked for, and no description.
+        (filter, Access::ReadWrite, json!([1]), 5),
+        (filter, Access::ReadWrite, json!([]), 6),
+        (twice, Access::ReadWrite, json!([]), 7),
+    ] {
+        let params = [QueryParam::Json(list)];
+        let run = || a.execute_with_params(query(sql, access), &params);
+        let (answer, cost) = relay.cost(run).await;
+        answer.unwrap_or_else(|err| panic!("{sql} {params:?}: {err:?}"));
+        assert_eq!(cost, trips, "{sql} {access:?} {params:?}");
+    }
+    // Asked about both, then about the first alone.
+    let both = "SELECT 1 = ANY ($1), $2::uuid[], 'x'::text = ANY ($2)";
+    let params = [json!([]), json!([])].map(QueryParam::Json);
+    let run = || a.execute_with_params(query(both, Access::ReadOnly), &params);
+    let (answer, cost) = relay.cost(run).await;
+    answer.expect("both lists");
+    assert_eq!(cost, 8, "{both}");
+}
+
 /// What the gateway asks of the catalog it need not have described: open,
 /// parse, run, commit.
 #[tokio::test]
@@ -285,6 +320,37 @@ async fn a_question_of_the_gateways_own_costs_one_less() {
     let stats = stats.expect("table_stats");
     assert!(stats.rows.is_empty() && stats.columns.contains(&"total_bytes".to_owned()));
     assert_eq!(cost, 5, "table_stats of nothing");
+}
+
+/// A read that runs out of its time costs what it did, and what it is told of
+/// that is paid for by asking: open, parse, run, and one question of the
+/// catalog. Nothing of it is part of a call that ends in time.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn what_took_a_slow_read_its_time_is_asked_in_four_round_trips() {
+    let relay = Relay::start().await;
+    let a = relay.adapter().await;
+    let sleeps = || ExecQuery {
+        statement_timeout_ms: Some(100),
+        ..query(
+            "SELECT pg_sleep(5), relname FROM pg_class",
+            Access::ReadOnly,
+        )
+    };
+    let (timed_out, cost) = relay.cost(|| a.execute(sleeps())).await;
+    assert!(
+        matches!(timed_out, Err(ExecError::Timeout)),
+        "{timed_out:?}"
+    );
+    // Open, describe, parse, run. The two of a release may be counted with
+    // them, as they may below.
+    assert!((4..=6).contains(&cost), "the read cost {cost}");
+    let before = relay.settled().await;
+    let slow = sleeps();
+    // Of too few rows to be told: asked for, and answered by nothing.
+    assert_eq!(a.why_slow(&slow, &[]).await, None);
+    let asked = relay.trips.load(Ordering::SeqCst) - before;
+    assert!((4..=6).contains(&asked), "the plan cost {asked}");
 }
 
 /// `sample` asks for one row past its cap and no more, so when these few small

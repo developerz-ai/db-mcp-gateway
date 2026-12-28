@@ -1,4 +1,4 @@
-//! Two-phase audit against the real state DB (plan 101, slice 04):
+//! Two-phase audit against the real state DB:
 //!
 //! - an intent with no completion row is reaped as `abandoned` once past the
 //!   grace, and one with a completion is left alone;

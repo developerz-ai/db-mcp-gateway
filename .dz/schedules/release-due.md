@@ -4,10 +4,10 @@ Weekly checkup, Mondays 03:00 UTC, fired by `schedules: release-due`. It covers 
 
 ## Judge
 
-Read everything merged since the last release: the window below with its diffs, then `git log "$last"..origin/main` for what the pathspec leaves out. Does someone running the gateway get something real from a release now?
+Read everything merged since the last release: the commits `bin/release next` lists (below) with their diffs, then `git log <last tag>..origin/main` for what it leaves out. Does someone running the gateway get something real from a release now?
 
 - Usually yes: a fix they can hit, a feature they can use, a dependency change that reaches the image they pull.
-- Usually no: a run of dev-dependency or CI bumps. `Cargo.toml` and `Cargo.lock` count as shipping below, so read whether a bump reaches the binary.
+- Usually no: a run of dev-dependency or CI bumps. The script counts `Cargo.toml` and `Cargo.lock` as shipping, so read whether a bump reaches the binary.
 
 Nothing real: no release, and it rolls into the next one. Say why either way: a release ask opens with your reason, and a no ends your run summary with `no release: <reason>`.
 
@@ -17,36 +17,27 @@ Only a fix for a *published* first-tier advisory ships before Monday: CISA KEV, 
 
 ## Decide
 
-```bash
-git fetch --tags --unshallow origin 2>/dev/null || git fetch --tags origin
-last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/main)
-git log --format='%h %cI %s' "$last"..origin/main -- src migrations migrations-mysql Cargo.toml Cargo.lock Dockerfile
-grep -m1 '^version' Cargo.toml
-```
+`bin/release next` fetches, lists the commits since the last tag that change what the image or the chart ships, and ends in one line with the version they call for, `<next>`.
 
-The pathspec names what reaches users. Prose, tests, CI and docs ship nothing.
-
-| Window | Do |
+| That line | Do |
 |---|---|
-| a command above failed | no verdict: surface it, file nothing |
-| empty | nothing |
-| the stamped version is already ahead of `$last` | nothing: a release is in flight, watch `release.yml` |
+| not `PASSED` | no verdict: surface it, file nothing |
+| `nothing to release` | nothing |
+| `<version> is on main already, without its tag` | nothing: a release is in flight, watch `release.yml` |
 | the oldest shipping commit is under 24 h old | usually nothing: next week's checkup sees it |
 | `main`'s latest `ci.yml` push run is not `success` | nothing: `cron.base_red_ask` owns a red `main` |
-| a breaking change in the window | no release ask. If no open issue titled `Major release pending` exists, file one for a maintainer, with no release steps |
+| `a breaking change since …` | no release ask. If no open issue titled `Major release pending` exists, file one for a maintainer, with no release steps |
 | otherwise | judge it above; when a release is needed, one ask, **Release `<next>`**, listing the commits |
-
-`<next>`: a `feat` subject in the window is a minor, anything else a patch.
 
 ## The ask
 
 Pre-flight guard: only a lane where `gh auth status` exits 0 files the ask (credentials come through `gh`'s standard `GH_TOKEN`, named here only). File nothing if an open issue title from `gh api --paginate "repos/developerz-ai/db-mcp-gateway/issues?state=open" | jq -r '.[] | select(.pull_request == null) | .title'` is exactly `Release <next>`, or an open PR title from `gh api --paginate "repos/developerz-ai/db-mcp-gateway/pulls?state=open" | jq -r '.[].title'` matches `^chore\(release\):`. A failed read is no verdict: file nothing and say so. Body, for the box that takes it:
 
 1. Re-run Decide on fresh `main`; still needed, or stop.
-2. Bump `version` in `Cargo.toml`, run `cargo update -p db-mcp-gateway` (so `Cargo.lock` carries it), and update every pinned image tag in the docs (`git grep -n 'db-mcp-gateway:<last>'`: `README.md`, `README.zh-CN.md`, `examples/`, `website/docs/deployment/quickstart.md`; `tests/doc_drift.rs` fails on a stale one), the chart's `version` and `appVersion` and the kustomize `newTag`. Nothing else in the diff: no source change, so no security-review path and no spec update.
+2. On a branch off `main`: `bin/release prepare <next>`. It moves the version and every pin of the old one, and runs the tests that hold them together. Nothing else in the diff: no source change, so no security-review path and no spec update.
 3. `bin/ci`, then one PR titled `chore(release): <next>`. It merges on green like any PR: `gate` and the review are required, never `--admin`.
-4. After it merges: `git fetch origin`, confirm `git show <merge sha>:Cargo.toml` shows `<next>`, then `git tag -a v<next> -m "v<next>" <merge sha> && git push origin v<next>`. An annotated tag on the merge commit, nothing else.
-5. Watch `release.yml` to the end: per-arch images, the multi-arch manifest on GHCR and DOCR at the semver tags and `:latest`, then the GitHub Release. Then `release-smoke.yml`, which it triggers: the published image runs on amd64 and arm64 and reports `<next>`. A failure is an issue for a maintainer.
+4. After it merges: `bin/release tag`, again while it says `NOT RUN` (CI still runs on the merge commit, or a registry did not answer). It needs no login for DOCR: without one it says `not looked at`, which is fine, because `release.yml` looks there. `FAILED`: nothing was tagged, and it is an issue for a maintainer. When it says `ready`, `bin/release tag --apply` pushes the annotated tag, which publishes.
+5. `bin/release watch` follows `release.yml` and then `release-smoke.yml` (the published images run on amd64 and arm64 and report `<next>`) to one verdict. `FAILED` is an issue for a maintainer.
 
 Never re-tag, move or delete a tag, never force-push `main`, and never publish by hand. A failed publish is an issue for a maintainer; the fix ships as the next patch.
 

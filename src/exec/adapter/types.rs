@@ -1,6 +1,8 @@
 //! The adapter contract's value types: which backend, what a call
 //! returned, and how it failed.
 
+use std::time::Duration;
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -50,6 +52,16 @@ pub enum ExecError {
 
     #[error("DB unavailable")]
     Unavailable,
+
+    /// The caller's own calls held its whole share of the pool for as long as
+    /// this one waited: nothing is known against the target, which was not
+    /// asked. Tools map it to `unavailable`, and say whose calls those are.
+    #[error("the caller's share of the pool is in use")]
+    ShareInUse {
+        /// How many calls the caller may have on this database at once.
+        share: usize,
+        waited: Duration,
+    },
 
     /// `COMMIT` of a write failed without a definitive answer from the
     /// server (lost connection, protocol error): the write may or may not

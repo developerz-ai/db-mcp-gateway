@@ -1,5 +1,5 @@
-//! A write committed in the target, then its completion row failed (plan 101
-//! U1). The client must not read "request rejected" as "nothing happened" —
+//! A write committed in the target, then its completion row failed. The
+//! client must not read "request rejected" as "nothing happened" —
 //! a blind retry would write twice — so the error body says the write is in
 //! (`write: "applied"`, the may-have-committed note in `message`), and the
 //! call is still accounted for: the intent is reaped as `abandoned`,

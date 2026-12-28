@@ -2,9 +2,9 @@
 //! `tools/list` payload, as served over HTTP, against committed fixtures in
 //! `tests/data/mcp/`. A change to a tool's name, title, description, schema
 //! or annotations, or to the instructions, shows up as a fixture diff in
-//! review. `tools_list.json` is what every caller but a read-only service
-//! account is answered; `tools_list_read_only_hints.json` the annotations that
-//! account gets in their place. Regenerate with `UPDATE_MCP_FIXTURES=1 cargo test --test
+//! review. `tools_list.json` is what a caller is answered of whom nothing is
+//! known for certain; `tools_list_read_only_hints.json` the annotations a
+//! read-only service account gets in their place. Regenerate with `UPDATE_MCP_FIXTURES=1 cargo test --test
 //! it_offline mcp_surface::`.
 
 use std::path::PathBuf;
@@ -112,8 +112,89 @@ async fn read_only_caller_hints_match_fixture() {
             tool["annotations"] = reference["annotations"].clone();
         }
     }
-    assert_eq!(own, shared, "only annotations may depend on the caller");
+    assert_eq!(own, shared, "without a grant only annotations differ");
     assert_matches_fixture("tools_list_read_only_hints.json", &Value::Object(hints));
+}
+
+/// The list of a service account holding `grants` on the cluster `k` and the
+/// Postgres server `db`, which has the databases `app` and `billing`.
+async fn list_of_a_caller_with(grants: &str) -> Value {
+    let servers = format!(
+        "servers:\n  - name: k\n    kind: kubernetes\n    host: k8s.invalid\n    \
+         kubernetes:\n      ca_file: {}/tests/data/test_ca.pem\n      \
+         token_file: /run/token\n      loki_url: http://loki.invalid\n      \
+         prometheus_url: http://prometheus.invalid\n      \
+         job_run: [{{ namespace: web, cronjob: report }}]\n      \
+         mint_service_accounts: [{{ namespace: web, name: reader }}]\n  \
+         - name: db\n    kind: postgres\n    host: db.invalid\n    databases:\n      \
+         - {{ name: app, role: ro, password: x }}\n      \
+         - {{ name: billing, role: ro, password: x }}\n",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let yaml = SERVICE_YAML
+        .replace("servers: []\n", &servers)
+        .replace("    grants: []\n", &format!("    grants:\n{grants}"));
+    let url = spawn_offline(Config::default(), &yaml).await;
+    post(&url, SERVICE_TOKEN, "tools/list").await
+}
+
+/// The matcher that stands for a missing `namespace` (spec 15 §Reading).
+fn on_web() -> Value {
+    json!({ "label": "namespace", "value": "web" })
+}
+
+/// Whether a client that checks its calls would send `args` to `name`.
+fn takes(tools: &[Value], name: &str, args: &Value) -> bool {
+    let tool = tools.iter().find(|tool| tool["name"] == name).expect(name);
+    accepts(&tool["inputSchema"], args)
+}
+
+/// Every byte of the list is in an agent's context for its whole session. This
+/// caller, reads on two databases and one namespace of a cluster, is a usual
+/// one. Raise the bound only for text that saves more than it costs.
+#[tokio::test]
+async fn a_usual_callers_list_stays_small() {
+    let list = list_of_a_caller_with(
+        "      - { server: db, database: app, action: query_read }\n      \
+         - { server: db, database: billing, action: query_read }\n      \
+         - { server: k, action: cluster_read, scope: { namespaces: [web] } }\n",
+    )
+    .await;
+    // Before the bound, so that a fall through the schema is not hidden by it.
+    let tools = list["tools"].as_array().expect("tools array");
+    for (args, for_logs, for_metrics) in [
+        (json!({ "server": "k" }), false, false),
+        (json!({ "server": "k", "metric": "up" }), false, false),
+        // No matcher at all stands for no namespace.
+        (
+            json!({ "server": "k", "matchers": [], "metric": "up" }),
+            false,
+            false,
+        ),
+        (json!({ "server": "k", "namespace": "web" }), true, false),
+        (
+            json!({ "server": "k", "namespace": "web", "metric": "up" }),
+            true,
+            true,
+        ),
+        (
+            json!({ "server": "k", "matchers": [on_web()] }),
+            true,
+            false,
+        ),
+        (
+            json!({ "server": "k", "matchers": [on_web()], "metric": "up" }),
+            true,
+            true,
+        ),
+    ] {
+        assert_eq!(takes(tools, "logs_query", &args), for_logs, "logs {args}");
+        let metrics = takes(tools, "metrics_query", &args);
+        assert_eq!(metrics, for_metrics, "metrics {args}");
+    }
+    let size = list.to_string().len();
+    assert_eq!(list["tools"].as_array().map(Vec::len), Some(19));
+    assert!(size <= 23_000, "{size} bytes");
 }
 
 /// What cluster and mint grants add to the list above, and that they only add.
@@ -123,20 +204,7 @@ async fn cluster_caller_additions_match_fixture() {
     let grants = ["cluster_read", "cluster_act", "mint"]
         .map(|action| format!("      - {{ server: k, action: {action}, scope: cluster_wide }}\n"))
         .concat();
-    let cluster = format!(
-        "servers:\n  - name: k\n    kind: kubernetes\n    host: k8s.invalid\n    \
-         kubernetes:\n      ca_file: {}/tests/data/test_ca.pem\n      \
-         token_file: /run/token\n      loki_url: http://loki.invalid\n      \
-         prometheus_url: http://prometheus.invalid\n      \
-         job_run: [{{ namespace: web, cronjob: report }}]\n      \
-         mint_service_accounts: [{{ namespace: web, name: reader }}]\n",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let yaml = SERVICE_YAML
-        .replace("servers: []\n", &cluster)
-        .replace("    grants: []\n", &format!("    grants:\n{grants}"));
-    let url = spawn_offline(Config::default(), &yaml).await;
-    let mut own = post(&url, SERVICE_TOKEN, "tools/list").await;
+    let mut own = list_of_a_caller_with(&grants).await;
     let own_tools = own["tools"].as_array_mut().expect("tools array");
 
     let plain = spawn_offline(Config::default(), SERVICE_YAML).await;
@@ -166,11 +234,6 @@ async fn cluster_caller_additions_match_fixture() {
             assert!(schema.get(keyword).is_none(), "{}", tool["name"]);
         }
     }
-    let modes = |name: &str| {
-        let tool = added.iter().find(|tool| tool["name"] == name).expect(name);
-        move |args: Value| accepts(&tool["inputSchema"], &args)
-    };
-    let (logs, metrics) = (modes("logs_query"), modes("metrics_query"));
     for (args, for_logs, for_metrics) in [
         (json!({ "server": "k" }), false, false),
         (json!({ "server": "k", "query": "q" }), true, true),
@@ -191,14 +254,31 @@ async fn cluster_caller_additions_match_fixture() {
         ),
         (json!({ "server": "k", "namespace": "web" }), true, false),
         (json!({ "server": "k", "metric": "up" }), false, false),
+        // No matcher at all stands for no namespace.
+        (
+            json!({ "server": "k", "matchers": [], "metric": "up" }),
+            false,
+            false,
+        ),
         (
             json!({ "server": "k", "namespace": "web", "metric": "up" }),
             true,
             true,
         ),
+        (
+            json!({ "server": "k", "matchers": [on_web()] }),
+            true,
+            false,
+        ),
+        (
+            json!({ "server": "k", "matchers": [on_web()], "metric": "up" }),
+            true,
+            true,
+        ),
     ] {
-        assert_eq!(logs(args.clone()), for_logs, "logs_query {args}");
-        assert_eq!(metrics(args.clone()), for_metrics, "metrics_query {args}");
+        assert_eq!(takes(&added, "logs_query", &args), for_logs, "logs {args}");
+        let metrics = takes(&added, "metrics_query", &args);
+        assert_eq!(metrics, for_metrics, "metrics {args}");
     }
     assert_matches_fixture(
         "tools_list_cluster_additions.json",

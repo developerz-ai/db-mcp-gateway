@@ -7,8 +7,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# shellcheck source=bin/lib/report.sh
-. bin/lib/report.sh
+# shellcheck source=bin/lib/queue.sh
+. bin/lib/queue.sh # and with it report.sh
 if [[ ${1:-} == --verbose ]]; then
   export DBMCP_VERBOSE=1
   shift
@@ -20,12 +20,10 @@ case "${1:-}" in
   --lib) lib_only=true ;;
   *) echo 'usage: bin/lint [--verbose] [--lib]' >&2; exit 2 ;;
 esac
+(( $# <= 1 )) || { echo 'usage: bin/lint [--verbose] [--lib]' >&2; exit 2; }
 
 report_begin "bin/lint${1:+ $1}"
 report_run cargo fmt --all -- --check
-
-# shellcheck source=bin/lib/queue.sh
-. bin/lib/queue.sh
 queue_lock heavy "bin/lint $*"
 
 if [[ $lib_only == true ]]; then

@@ -20,7 +20,7 @@ use super::super::cancel::BackendTag;
 use super::names::{MAX_LISTED, MAX_NEAR_MISSES};
 use super::nearby::Object;
 use super::scan::Name;
-use super::statement::Source;
+use super::statement::{Source, Statement};
 
 /// Each query's budget on the target.
 const LOOKUP_TIMEOUT_MS: u32 = 400;
@@ -73,6 +73,8 @@ pub(super) enum Entry {
     /// `round(numeric,integer)`.
     Signature(String),
     Column(Column),
+    /// The answer to [`all_seen`].
+    AllSeen,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +166,45 @@ pub(super) fn columns(sources: &[Source]) -> Option<String> {
     })
 }
 
+/// Whether the role may see every column `statement` can read: a row if so.
+/// The server names the types of columns whoever asks, and of one that is
+/// hidden from `describe_schema` that is not passed on. `None` when that cannot
+/// be asked.
+///
+/// The type at one place can come from any other: out of a subquery or a CTE,
+/// or of a cast to the row type of a table that is not read at all. So every
+/// name in the statement is taken for a table's, wherever it stands; a bare one
+/// for any there is of that name, when no search path tells which.
+pub(super) fn all_seen(statement: &Statement) -> Option<String> {
+    let names = statement.every_name()?;
+    let listed: Option<Vec<String>> = names
+        .into_iter()
+        .map(|(of, name)| {
+            let of = of.map_or(Some("NULL".to_owned()), literal)?;
+            Some(format!("({of}::name, {}::name)", literal(name)?))
+        })
+        .collect();
+    let listed = listed.filter(|listed| !listed.is_empty())?.join(", ");
+    let named = if statement.names_every_column() {
+        "AND a.attname IN (SELECT name FROM s)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "WITH s(schema, name) AS (VALUES {listed}) \
+         SELECT 'seen', '', '', '', '', NULL::text WHERE NOT EXISTS (SELECT 1 \
+           FROM s JOIN pg_class c ON c.relname = s.name \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = c.oid \
+           WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+             AND (n.nspname = s.schema OR s.schema IS NULL \
+               AND (pg_table_is_visible(c.oid) OR current_schemas(false) = '{{}}')) \
+             AND a.attnum > 0 AND NOT a.attisdropped {named} \
+             AND NOT (has_schema_privilege(n.oid, 'USAGE') AND has_column_privilege( \
+               a.attrelid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES')))"
+    ))
+}
+
 /// Ask `queries` in one message, for `found`. Several statements in one simple
 /// query run as one transaction of their own, which ends with it whatever
 /// happens in it: nothing is left for the connection's next user.
@@ -206,6 +247,7 @@ fn entry(row: &PgRow) -> Result<Entry, sqlx::Error> {
     Ok(match text(0)?.as_str() {
         "listed" => Entry::Listed(text(2)?),
         "signature" => Entry::Signature(text(2)?),
+        "seen" => Entry::AllSeen,
         "column" => Entry::Column(Column {
             source: text(1)?.parse().unwrap_or(usize::MAX),
             spelled: text(2)?,
@@ -246,7 +288,7 @@ fn resolved(relation: &[Name]) -> Option<String> {
 
 /// `text` as an SQL string, unless it holds a character a string could end
 /// or change its meaning by.
-pub(super) fn literal(text: &str) -> Option<String> {
+pub(in super::super) fn literal(text: &str) -> Option<String> {
     let plain = !text
         .chars()
         .any(|c| matches!(c, '\'' | '\\') || c.is_control());

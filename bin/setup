@@ -159,4 +159,4 @@ if $hooks; then
 else
   echo "  git hooks: opt in with 'bin/setup --hooks' (or 'git config core.hooksPath .githooks')"
 fi
-echo '✓ setup complete — next: bin/run, then bin/seed and bin/mcp-call (see CONTRIBUTING.md)'
+echo '✓ setup complete — next: bin/run (it seeds the demo data), then bin/mcp-call --list in another shell (see CONTRIBUTING.md)'

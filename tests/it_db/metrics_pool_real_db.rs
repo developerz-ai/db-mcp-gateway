@@ -1,4 +1,4 @@
-//! Target pool metrics against a real Postgres (plan 101 O3/O4): the
+//! Target pool metrics against a real Postgres: the
 //! sampler publishes the pool's true state while it lives, and every acquire
 //! lands in `pool_acquire_wait_seconds`.
 //!

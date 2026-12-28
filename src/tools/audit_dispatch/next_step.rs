@@ -5,6 +5,8 @@
 use crate::exec::DbRejection;
 use crate::exec::sql_guard::{Call, GuardError};
 
+use super::types::RejectionDetail;
+
 const ANSWERED: &str = "take the name from `near_misses` or `db_hint` if what you meant is there, \
                         else call describe_schema with `search` set to a part of it";
 const COLUMN: &str = "call describe_schema with `table` set to the table you read: it lists the \
@@ -25,9 +27,19 @@ const UNTYPED: &str = "cast the placeholder to the type you mean (`$1::text`)";
 const VALUE: &str = "a value does not fit the type it is read as: check the column's type with \
                      describe_schema and cast or rewrite the value";
 
+/// What the body says of a statement the target refused.
+pub(super) fn rejection_detail(rejection: &DbRejection) -> RejectionDetail {
+    RejectionDetail {
+        position: rejection.position(),
+        db_hint: rejection.hint().map(str::to_owned),
+        near_misses: rejection.near_misses().to_vec(),
+        next_step: after_rejection(rejection),
+    }
+}
+
 /// By SQLSTATE. `None` where the code's own hint already fits, and for the
 /// engines that answer no SQLSTATE.
-pub(super) fn after_rejection(rejection: &DbRejection) -> Option<&'static str> {
+fn after_rejection(rejection: &DbRejection) -> Option<&'static str> {
     Some(match rejection.sqlstate() {
         // The refusal already holds names that exist: no lookup is needed.
         "42703" | "42P01" if !rejection.near_misses().is_empty() || rejection.hint().is_some() => {
@@ -43,6 +55,9 @@ pub(super) fn after_rejection(rejection: &DbRejection) -> Option<&'static str> {
         "42P02" | "08P01" => PARAMS,
         "42P18" => UNTYPED,
         "22P02" | "22003" | "22007" | "22008" => VALUE,
+        "22P05" | "22023" | "42809" if rejection.hint().is_some() => {
+            "do what `db_hint` says and call again"
+        }
         _ => return None,
     })
 }
@@ -141,6 +156,17 @@ mod tests {
         assert!(after("42702").is_some_and(|step| step.contains("alias")));
         assert!(after("42P18").is_some_and(|step| step.contains("$1::text")));
         assert!(after("22P02").is_some_and(|step| step.contains("type")));
+    }
+
+    #[test]
+    fn a_refusal_the_db_hint_solves_points_there() {
+        for sqlstate in ["22P05", "22023", "42809"] {
+            let bare = DbRejection::new(sqlstate, "m", "app");
+            assert_eq!(after_rejection(&bare), None, "{sqlstate}");
+            let hinted = bare.with_hint(Some("use regexp_replace"), "app");
+            let step = after_rejection(&hinted).expect(sqlstate);
+            assert!(step.contains("`db_hint`"), "{sqlstate}: {step}");
+        }
     }
 
     #[test]

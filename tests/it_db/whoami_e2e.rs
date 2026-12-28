@@ -1,4 +1,4 @@
-//! `whoami` over real HTTP (plan 101 slice 06, M11): the caller's own
+//! `whoami` over real HTTP: the caller's own
 //! identity, groups, session expiry and grants — for an SSO session and a
 //! service account — each call audited, no target reached (the fixture's
 //! hosts are unresolvable). Shares `discovery_e2e`'s fixture.

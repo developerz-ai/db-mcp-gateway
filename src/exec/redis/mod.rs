@@ -137,7 +137,7 @@ impl RedisAdapter {
         .map_err(|_| ExecError::Connection)?;
         Ok(Self {
             pool: ConnPool::new(client, sizing, &db_label),
-            callers: CallerSlots::new(sizing),
+            callers: CallerSlots::for_reads(sizing),
             db_label,
             role: database.role.clone(),
             acquire_timeout: POOL_ACQUIRE_TIMEOUT,

@@ -34,6 +34,25 @@ fn the_name_at_the_error_position_is_kept_as_the_caller_spelled_it() {
             "SELECT t.nöpe::int FROM t",
             "column does not exist: t.nöpe",
         ),
+        (
+            "42703",
+            8,
+            "SELECT o . sal🙂ary FROM t",
+            "column does not exist: o.sal🙂ary",
+        ),
+        (
+            "42P01",
+            15,
+            "SELECT * FROM app/* why */.-- when\n\"T\"",
+            "relation does not exist: app.\"T\"",
+        ),
+        // What it is to the server is not certain.
+        (
+            "42703",
+            8,
+            r#"SELECT o.U&"n\0061me" FROM t"#,
+            "column does not exist",
+        ),
     ] {
         assert_eq!(rejection_message(sqlstate, None, Some(position), sql), want);
     }
@@ -78,6 +97,24 @@ fn a_position_on_a_cast_names_nothing() {
     }
 }
 
+/// However the two are kept apart, and whatever the name is written in.
+#[test]
+fn a_cast_is_seen_behind_any_name() {
+    for sql in [
+        "SELECT email🙂::regclass FROM users",
+        "SELECT email\u{3000}::regclass FROM users",
+        "SELECT email /* the :: */ ::regclass FROM users",
+        "SELECT email -- of\n::regclass FROM users",
+        "SELECT o . email::regclass FROM users o",
+        r#"SELECT U&"em\0061il"::regclass FROM users"#,
+        "SELECT o.Émail::regclass FROM users o",
+    ] {
+        let message = rejection_message("42P01", None, Some(8), sql);
+        assert_eq!(message, "relation does not exist", "{sql}");
+        assert_eq!(safe_hint("42P01", Some(8), sql, Some("a hint")), None);
+    }
+}
+
 #[test]
 fn a_position_on_no_identifier_names_nothing() {
     for (sql, position) in [
@@ -95,17 +132,6 @@ fn a_position_on_no_identifier_names_nothing() {
         rejection_message("42P01", None, Some(15), &long),
         "relation does not exist"
     );
-}
-
-#[test]
-fn unlisted_codes_fall_back_to_class_then_generic_wording() {
-    assert_eq!(wording("22999", None), "data exception");
-    assert_eq!(
-        wording("P0999", None),
-        "error raised by a database function"
-    );
-    assert_eq!(wording("F0000", None), UNKNOWN);
-    assert_eq!(wording("", None), UNKNOWN);
 }
 
 #[test]
@@ -176,6 +202,14 @@ fn the_raising_function_tells_mistakes_of_one_sqlstate_apart() {
             "SELECT 1 FROM t WHERE a IN ($1)",
             "IN",
             "operator does not exist for these types: IN",
+        ),
+        // A comment is none of it, whatever it is written with.
+        (
+            "42883",
+            "op_error",
+            "SELECT 1 FROM t WHERE a <=/*@@@*/ $1",
+            "<=",
+            "operator does not exist for these types: <=",
         ),
         // Class 22 is raised over values: the literal is never repeated.
         (

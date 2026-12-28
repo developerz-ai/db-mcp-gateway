@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 use serde::Serialize;
 use serde_json::Value;
 
+pub use super::tool_list::{ListedTool, ReasonRule, ToolsListView};
+
 /// MCP protocol revision this gateway speaks.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -101,15 +103,14 @@ pub struct ServerInfo {
 #[derive(Debug, Serialize)]
 pub struct EmptyResult {}
 
-#[derive(Debug, Serialize)]
+/// A tool the gateway knows. It goes out as a [`ListedTool`].
+#[derive(Debug)]
 pub struct Tool {
     pub name: &'static str,
     pub title: &'static str,
     pub description: String,
-    #[serde(rename = "inputSchema")]
     pub input_schema: Value,
     pub annotations: ToolAnnotations,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<ToolMeta>,
 }
 
@@ -170,7 +171,7 @@ impl ToolAnnotations {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ToolsListResult {
     pub tools: Vec<Tool>,
 }
@@ -191,11 +192,11 @@ pub static READ_ONLY_TOOLS_LIST: LazyLock<ToolsListResult> =
 pub static CLUSTER_TOOLS_LIST: LazyLock<ToolsListResult> =
     LazyLock::new(ToolsListResult::build_cluster);
 
-/// Entries of the static lists answered as one `tools/list`.
-#[derive(Debug, Serialize)]
-pub struct ToolsListView {
-    pub tools: Vec<&'static Tool>,
-}
+/// [`CLUSTER_TOOLS_LIST`] for a caller whose `cluster_read` grants all name
+/// namespaces: the read tools require a `namespace`, as every call without one
+/// is refused.
+pub static NAMESPACED_CLUSTER_TOOLS_LIST: LazyLock<ToolsListResult> =
+    LazyLock::new(ToolsListResult::build_namespaced_cluster);
 
 #[derive(Debug, Serialize)]
 pub struct CallToolResult {

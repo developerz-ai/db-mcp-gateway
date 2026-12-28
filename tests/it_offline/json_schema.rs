@@ -1,5 +1,6 @@
 //! The JSON Schema keywords that tie one key to another, as far as the
-//! schemas this repo publishes use them. Types and bounds are not looked at.
+//! schemas this repo publishes use them. Types are not looked at, nor bounds
+//! but `minItems`.
 
 use serde_json::Value;
 
@@ -22,5 +23,8 @@ pub fn accepts(schema: &Value, value: &Value) -> bool {
         && schema["enum"]
             .as_array()
             .is_none_or(|all| all.contains(value))
+        && schema["minItems"]
+            .as_u64()
+            .is_none_or(|least| value.as_array().is_none_or(|all| all.len() as u64 >= least))
         && schema.get("if").is_none_or(branch)
 }

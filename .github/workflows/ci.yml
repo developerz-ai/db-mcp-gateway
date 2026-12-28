@@ -48,7 +48,8 @@ jobs:
   # `offline-tests` is the one job filtered the other way round.
   #
   #   code     the PR or push touches more than docs. Docs = `website/`,
-  #            `docs/`, `.claude/` (its hooks are tested by workflow-lint.yml)
+  #            `docs/`, `.claude/` (its hooks are tested by workflow-lint.yml),
+  #            the plugin for other projects (`.claude-plugin/`, `plugins/`)
   #            and `*.md`, but for a page that a stack suite reads. `false`
   #            still runs every other Rust test (`offline-tests`): they hold
   #            the docs to the code, and which page is read by which test is
@@ -152,7 +153,7 @@ jobs:
           # Docs-only skips on a PR alone (see `code` above). An empty diff is
           # not docs-only: it runs everything.
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -s "$changed" ] \
-              && ! grep -qvzE '^(website/|docs/|\.claude/)|\.md$' "$changed" \
+              && ! grep -qvzE '^(website|docs|\.claude|\.claude-plugin|plugins)/|\.md$' "$changed" \
               && ! stack_suite_reads_a_change; then
             code=false
           fi
@@ -201,7 +202,7 @@ jobs:
               && git diff --name-only -z --no-renames "$base" HEAD > "$changed"; then
             rc=0
             { grep -qzE '^\.github/workflows/ci\.yml$' "$changed" \
-                || grep -qvzE '^(website|docs|tests|benchmarks|examples|deploy|bin|\.github|\.claude|\.dz|\.githooks|\.devcontainer|\.config)/|^[^/]+\.md$|^docker-compose\.dev\.yml$' "$changed"; } || rc=$?
+                || grep -qvzE '^(website|docs|tests|benchmarks|examples|deploy|bin|\.github|\.claude|\.claude-plugin|plugins|\.dz|\.githooks|\.devcontainer|\.config)/|^[^/]+\.md$|^docker-compose\.dev\.yml$' "$changed"; } || rc=$?
             if [ "$rc" = 1 ]; then
               publish=false
               echo "::notice::nothing in the image changed since $base: no image is published for this commit"
@@ -341,7 +342,7 @@ jobs:
     # put a job, an upload and a download in front of the same 45 s compile, and
     # leave the stack boot nothing to overlap. So a shard only ever saves its
     # part of the test time, and costs a compile: all tests take 67-85 s on one
-    # runner, and a PR that changes `src/` waits for `image-check` anyway.
+    # runner.
     strategy:
       fail-fast: false # a failure in one shard does not hide the others'
       matrix:
@@ -660,7 +661,7 @@ jobs:
         with:
           tool: cargo-audit@0.23.0
       # No ignores, here or in .cargo/audit.toml: a new one is a reviewed change.
-      - run: cargo audit
+      - run: .github/scripts/cargo_audit.sh
 
   # Spec 14 invariant: no literal dbmcp_svc_ service tokens in committed YAML.
   # The loader deliberately accepts Password::Literal for dev/test parity with
@@ -772,6 +773,15 @@ jobs:
   # The Dockerfile build a PR would otherwise first meet on `main` (C8):
   # amd64 only, never pushed. Reads `build`'s gha layer cache, never writes
   # one (a PR-scoped cache entry is unreadable by main and later PRs).
+  #
+  # It asks whether the build context is complete, the crate compiles and links
+  # as released and the runtime stage finds its files, not how fast the binary
+  # is. So the gateway's own crate is built unoptimised, in a quarter of the
+  # time (533 to 121 s on one 4-CPU builder): optimised, it took 217 of the job's
+  # 282 s, and every PR that ran this job waited for it. The rest of the release
+  # profile stays (no debug assertions, thin LTO), and so do the dependencies,
+  # which come from `main`'s layer: a flag that changed how they are built would
+  # compile all of them here. More codegen units cost twice the CPU, in the LTO.
   image-check:
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.outputs.image != 'false' }}
@@ -790,7 +800,9 @@ jobs:
           platforms: linux/amd64
           cache-from: type=gha,scope=linux-amd64
           push: false
-          build-args: GIT_SHA=${{ github.sha }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            CARGO_FLAGS=--config profile.release.package.db-mcp-gateway.opt-level=0
 
   # The declared MSRV (`rust-version` in Cargo.toml, read here, never
   # restated) still builds the lock: a dependency bump that needs a newer

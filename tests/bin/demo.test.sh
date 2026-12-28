@@ -8,7 +8,18 @@
 #   DEMO_PORT      host port (default 18443, away from bin/run's 8443)
 #   GATEWAY_IMAGE  image under test (default: the one the demo pins)
 set -euo pipefail
-cd "$(dirname "$0")/../../examples/demo"
+cd "$(dirname "$0")/../.."
+
+# From a copy that only its owner can read, as a clone under umask 077 is: the
+# containers run as other users.
+copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
+mkdir -p "$copy/examples" "$copy/config"
+cp -R examples/demo "$copy/examples/"
+cp config/dex.yaml "$copy/config/"
+cp Cargo.toml "$copy/"
+chmod -R go= "$copy"
+cd "$copy/examples/demo"
 
 port=${DEMO_PORT:-18443}
 
@@ -42,7 +53,7 @@ if [[ -z "${GATEWAY_IMAGE:-}" ]]; then
 fi
 compose=(docker compose -p "db-mcp-gateway-demo-test-$$")
 export DEMO_PORT=$port
-trap '"${compose[@]}" --profile sso down -v >/dev/null 2>&1 || true' EXIT
+trap '"${compose[@]}" --profile sso down -v >/dev/null 2>&1 || true; rm -rf "$copy"' EXIT
 
 # Never dumps container logs: `ready` prints the bearer token, and the leak
 # checks below fail precisely when a log holds a secret.

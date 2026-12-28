@@ -167,8 +167,17 @@ fn databases_in_reach(identity: &Identity, config: &ConfigFile, db_grants: &[Gra
 
 /// The first [`MAX_NAMES`] of `names`, and how many were left out.
 fn some_of<'a>(names: impl ExactSizeIterator<Item = &'a String>, separator: &str) -> String {
-    let more = names.len().saturating_sub(MAX_NAMES);
-    let shown: Vec<&str> = names.take(MAX_NAMES).map(String::as_str).collect();
+    first_of(MAX_NAMES, names.map(String::as_str), separator)
+}
+
+/// The first `at_most` of `names`, and how many were left out.
+pub(super) fn first_of<'a>(
+    at_most: usize,
+    names: impl ExactSizeIterator<Item = &'a str>,
+    separator: &str,
+) -> String {
+    let more = names.len().saturating_sub(at_most);
+    let shown: Vec<&str> = names.take(at_most).collect();
     let mut text = shown.join(separator);
     if more > 0 {
         text.push_str(&format!(" and {more} more"));

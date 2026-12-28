@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::exec::Access;
 use crate::exec::answer_memory::Checkpoint;
 use crate::exec::k8s::name::{is_label, is_object_name};
-use crate::exec::k8s::resource::object_path;
+use crate::exec::k8s::resource::PODS;
 use crate::exec::k8s::{ClusterClient, ClusterError};
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
@@ -23,6 +23,7 @@ use crate::tools::tabular::caps::TruncatedBy;
 use super::args;
 use super::call::{Answer, Call, audited, header};
 use super::grant::EVERY_NAMESPACE;
+use super::near::Named;
 
 const TOOL: &str = crate::mcp::protocol::K8S_LOGS_TOOL;
 const DEFAULT_LINES: u32 = 200;
@@ -96,8 +97,9 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
         grant,
         MAX_LINES,
     )?;
-    let pod =
-        object_path("v1", namespace, "pods", Some(&args.pod)).map_err(|err| call.failed(err))?;
+    let pod = PODS
+        .path(namespace, Some(&args.pod))
+        .map_err(|err| call.failed(err))?;
     let client = call.open(&cluster, Access::ReadOnly).await?;
     let since = args.since_seconds.map(|s| s.to_string());
     let mut query = vec![("timestamps", "true")];
@@ -110,22 +112,33 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
     if args.previous {
         query.push(("previous", "true"));
     }
-    let (log, asked) = read_end(&client, &format!("{pod}/log"), &query, lines)
-        .await
-        .map_err(|err| match err {
-            // Which one it is, the refusal says in words the gateway does not
-            // pass on.
-            ClusterError::Invalid => call.invalid(
+    let (log, asked) = match read_end(&client, &format!("{pod}/log"), &query, lines).await {
+        Ok(read) => read,
+        // Which one it is, the refusal says in words the gateway does not pass
+        // on.
+        Err(ClusterError::Invalid) => {
+            return Err(call.invalid(
                 "the cluster has no such log: a pod of several containers needs `container`, a \
                  container that has not started has none yet, and `previous` needs an earlier \
                  run; k8s_get on the pod shows its containers and their states",
-            ),
-            ClusterError::TooLarge => call.invalid(
+            ));
+        }
+        Err(ClusterError::TooLarge) => {
+            return Err(call.invalid(
                 "the last line of this log alone is more than the 4 MiB the gateway reads, so its \
                  end cannot be shown, whatever the arguments",
-            ),
-            err => call.failed(err),
-        })?;
+            ));
+        }
+        Err(err) => {
+            let named = Named {
+                resource: &PODS,
+                namespace,
+                name: &args.pod,
+            };
+            let refused = call.failed_to("get", "pods/log", err);
+            return Err(call.or_near(refused, &client, grant, named).await);
+        }
+    };
     let (shown, cut) = newest(&log, lines as usize);
     let truncated_by = match cut {
         // Fewer lines than wanted were read, for their size.

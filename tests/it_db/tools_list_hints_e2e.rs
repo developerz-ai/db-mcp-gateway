@@ -2,6 +2,8 @@
 //! metadata): one running gateway answers a read-only account read-only
 //! `run_query` / `explain` hints, and a writing one or a signed-in person the
 //! static list. Hints only: the refusal of a write is asserted beside them.
+//! `reason` follows the grants in the same way: required where every grant
+//! demands one.
 //!
 //! Needs the state DB and the target Postgres (`bin/dev up`).
 
@@ -20,6 +22,10 @@ const READER_TOKEN: &str =
     "dbmcp_svc_4444444444444444444444444444444444444444444444444444444444444444";
 const WRITER_TOKEN: &str =
     "dbmcp_svc_5555555555555555555555555555555555555555555555555555555555555555";
+const REASON_TOKEN: &str =
+    "dbmcp_svc_6666666666666666666666666666666666666666666666666666666666666666";
+const MIXED_TOKEN: &str =
+    "dbmcp_svc_7777777777777777777777777777777777777777777777777777777777777777";
 
 const YAML: &str = r#"
 servers:
@@ -35,6 +41,12 @@ servers:
         password: ro-dev-only
         write_role: app
         write_password: app-dev-only
+  - name: casual
+    kind: postgres
+    description: never reached
+    host: casual.example.invalid
+    databases:
+      - { name: app, role: ro, password: x }
 
 permissions:
   - group: svc-hints-read
@@ -43,6 +55,13 @@ permissions:
   - group: svc-hints-write
     grants:
       - { server: target, database: app, action: query_write }
+  - group: svc-hints-reason
+    grants:
+      - { server: target, database: app, action: query_read, constraints: { require_reason: true } }
+  - group: svc-hints-mixed
+    grants:
+      - { server: target, database: app, action: query_read, constraints: { require_reason: true } }
+      - { server: casual, database: app, action: query_read }
 
 service_accounts:
   - name: hints-reader
@@ -51,6 +70,12 @@ service_accounts:
   - name: hints-writer
     group: svc-hints-write
     token: dbmcp_svc_5555555555555555555555555555555555555555555555555555555555555555
+  - name: hints-reason
+    group: svc-hints-reason
+    token: dbmcp_svc_6666666666666666666666666666666666666666666666666666666666666666
+  - name: hints-mixed
+    group: svc-hints-mixed
+    token: dbmcp_svc_7777777777777777777777777777777777777777777777777777777777777777
 "#;
 
 /// The reviewed static list, what every other caller is answered.
@@ -163,8 +188,44 @@ async fn reader_and_writer_get_their_own_hints_and_the_reader_still_cannot_write
     owner(format!("DROP TABLE \"{table}\"")).await;
 }
 
+/// The `inputSchema` of `tool` in `list`.
+fn schema<'a>(list: &'a Value, tool: &str) -> &'a Value {
+    let tools = list["tools"].as_array().expect("tools array");
+    let entry = tools.iter().find(|entry| entry["name"] == tool);
+    &entry.unwrap_or_else(|| panic!("{tool} is listed"))["inputSchema"]
+}
+
+/// Whoever is refused without a `reason` everywhere reads so before the first
+/// call; whoever is refused on one server reads which.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn reason_is_required_in_the_schema_where_every_call_needs_one() {
+    ensure_read_role().await;
+    let gw = GatewayBuilder::new(&config_yaml(YAML))
+        .spawn(state_pool().await)
+        .await;
+    let always = tools_list(&gw.url, REASON_TOKEN).await;
+    let mixed = tools_list(&gw.url, MIXED_TOKEN).await;
+    for tool in ["run_query", "describe_schema", "sample_table", "explain"] {
+        let required = |list| schema(list, tool)["required"].as_array().expect(tool);
+        assert!(required(&always).contains(&json!("reason")), "{tool}");
+        assert!(!required(&mixed).contains(&json!("reason")), "{tool}");
+        let said = &schema(&mixed, tool)["properties"]["reason"]["description"];
+        let said = said.as_str().expect("described");
+        assert!(said.contains("target"), "{tool}: {said}");
+        assert!(!said.contains("casual"), "{tool}: {said}");
+    }
+
+    // What the schema says is what the call is held to.
+    let body = call_sql(&gw, REASON_TOKEN, "run_query", "SELECT 1").await;
+    assert_eq!(body["code"], "reason_required", "{body}");
+    let (state, subject) = (&gw.state_db, "service:hints-reason");
+    assert_audit_outcome(state, subject, "run_query", "reason_required", "bare").await;
+}
+
 /// DB grants can widen an SSO caller and the list does not read them, so a
-/// signed-in reader keeps the static list. Not a tool call: no audit row.
+/// signed-in reader keeps the static list, `reason` included, though every
+/// YAML grant of theirs demands one. Not a tool call: no audit row.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_signed_in_reader_is_answered_the_static_list() {
@@ -172,7 +233,7 @@ async fn a_signed_in_reader_is_answered_the_static_list() {
     let user = MockUser {
         sub: sub.clone(),
         email: "hints@example.com".into(),
-        groups: vec!["svc-hints-read".into()],
+        groups: vec!["svc-hints-reason".into()],
     };
     let idp = spawn_mock_idp("test-client", "test-secret", user).await;
     let gw = GatewayBuilder::new(&config_yaml(YAML))

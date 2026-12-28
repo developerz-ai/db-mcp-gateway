@@ -1,17 +1,24 @@
 //! What is told of the types around an operator, an argument or a literal.
 
-use super::lookup::Column;
+use super::super::super::rejection::Given;
+use super::casts::{UNLIKE, mended};
+use super::lookup::{Column, Entry};
 use super::names::list;
 use super::scan::Name;
 use super::suggest::{Advice, Catalog, MAX_FACTS};
 use super::trouble::Operands;
 
 impl Catalog<'_> {
-    /// What the types are is told, not which of them the placeholder needs:
-    /// that is the operator's to say.
+    /// Without the types the server names, which of them the placeholder needs
+    /// is not known: that is the operator's to say.
     pub(super) fn mismatch(&self, operands: &Operands) -> Advice {
         let mut hints = self.types(operands);
-        if operands.param {
+        let given = self.given(operands);
+        if let Some(given) = given {
+            hints.extend(mended(given, &self.statement.sides()));
+        } else if matches!(operands.given, Some(Given::Unlike(..))) {
+            hints.push(UNLIKE.to_owned());
+        } else if operands.param {
             hints.push(
                 "a string in `params` is bound as text: cast its placeholder to the type the \
                  other side needs, as in $1::<type>"
@@ -42,6 +49,13 @@ impl Catalog<'_> {
                 labelled.iter().map(takes).collect()
             },
         }
+    }
+
+    /// The types the server names for `operands`, unless one of them may be of a
+    /// column that is hidden from the role.
+    pub(super) fn given<'o>(&self, operands: &'o Operands) -> Option<&'o Given> {
+        let given = operands.given.as_ref();
+        given.filter(|_| self.found.contains(&Entry::AllSeen))
     }
 
     pub(super) fn types(&self, operands: &Operands) -> Vec<String> {

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::exec::Access;
 use crate::exec::k8s::name::is_object_name;
-use crate::exec::k8s::resource::object_path;
+use crate::exec::k8s::resource::DEPLOYMENTS;
 use crate::exec::k8s::scrub;
 use crate::mcp::jsonrpc::Response;
 use crate::tools::ToolCtx;
@@ -15,6 +15,7 @@ use crate::tools::audit_dispatch::reject_arguments;
 
 use super::call::{Answer, Call, audited, header};
 use super::grant::EVERY_NAMESPACE;
+use super::near::Named;
 
 const TOOL: &str = crate::mcp::protocol::ROLLOUT_STATUS_TOOL;
 
@@ -41,7 +42,7 @@ pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -
 }
 
 async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
-    let (namespace, name) = (Some(args.namespace.as_str()), Some(args.name.as_str()));
+    let namespace = Some(args.namespace.as_str());
     let cluster = call.read(&args.server, namespace, &EVERY_NAMESPACE)?;
     call.check_namespace(namespace)?;
     if !is_object_name(&args.name) {
@@ -49,10 +50,23 @@ async fn compute(call: Call<'_>, args: &Arguments) -> Answer {
             "`name` takes the bare name of one Deployment, e.g. \"web\", without its kind",
         ));
     }
-    let path =
-        object_path("apps/v1", namespace, "deployments", name).map_err(|err| call.failed(err))?;
+    let path = DEPLOYMENTS
+        .path(namespace, Some(&args.name))
+        .map_err(|err| call.failed(err))?;
     let client = call.open(&cluster, Access::ReadOnly).await?;
-    let object = client.get(&path).await.map_err(|err| call.failed(err))?;
+    let object = match client.get(&path).await {
+        Ok(object) => object,
+        Err(err) => {
+            let named = Named {
+                resource: &DEPLOYMENTS,
+                namespace,
+                name: &args.name,
+            };
+            let refused = call.failed_to("get", DEPLOYMENTS.plural, err);
+            let grant = &cluster.constraints;
+            return Err(call.or_near(refused, &client, grant, named).await);
+        }
+    };
     let status = status(&scrub("Deployment", object));
     Ok(call.ok(&status, Some(1), Some(false)))
 }

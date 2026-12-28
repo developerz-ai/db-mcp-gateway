@@ -23,6 +23,10 @@ use crate::exec::answer_memory::AnswerMemory;
 /// Most bytes read from one API answer, or from all the pages of one list.
 pub const BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A list whose objects are their metadata and nothing else, from an API that
+/// can answer one; the whole objects from any other.
+const METADATA_LIST: &str =
+    "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json";
 
 /// How a change is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,14 +120,19 @@ impl ClusterClient {
             .timeout(remaining))
     }
 
-    /// Ask for JSON.
-    async fn ask(&self, path: &str, query: &[(&str, &str)]) -> Result<Response, ClusterError> {
+    /// Ask for JSON, in the form `accept` names.
+    async fn ask(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &'static str,
+    ) -> Result<Response, ClusterError> {
         let request = self.request(Method::GET, path, query)?;
-        send(request.header(ACCEPT, "application/json")).await
+        send(request.header(ACCEPT, accept)).await
     }
 
     pub async fn get(&self, path: &str) -> Result<Value, ClusterError> {
-        let response = self.ask(path, &[]).await?;
+        let response = self.ask(path, &[], "application/json").await?;
         read_json(response, BODY_MAX_BYTES, AnswerMemory::current().as_ref()).await
     }
 
@@ -135,7 +144,18 @@ impl ClusterClient {
         query: &[(&str, &str)],
         max: usize,
     ) -> Result<Vec<u8>, ClusterError> {
-        let response = self.ask(path, query).await?;
+        let response = self.ask(path, query, "application/json").await?;
+        read_whole(response, max, AnswerMemory::current().as_ref()).await
+    }
+
+    /// [`Self::get_page`] for the objects' metadata alone.
+    pub async fn get_metadata_page(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        max: usize,
+    ) -> Result<Vec<u8>, ClusterError> {
+        let response = self.ask(path, query, METADATA_LIST).await?;
         read_whole(response, max, AnswerMemory::current().as_ref()).await
     }
 

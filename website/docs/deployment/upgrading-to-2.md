@@ -1,8 +1,9 @@
 # Upgrading to 2.0
 
-2.0 is the hardening + agent-power release (plan 101). Every break below fails
-**at boot** with the variable or key named — a misconfigured 2.0 never serves
-traffic half-configured. Check each item before you roll.
+2.0 is the hardening + agent-power release. A setting 2.0 no
+longer accepts fails **at boot** with the variable or key named — a misconfigured
+2.0 never serves traffic half-configured. What changed for clients shows on the
+request: the rows below on `GET /mcp` and on answers. Check each item before you roll.
 
 ## Must change
 

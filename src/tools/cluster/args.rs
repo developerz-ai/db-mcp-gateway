@@ -7,13 +7,26 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::authz::CLUSTER_WIDE_TARGET;
-use crate::exec::k8s::selector::Matcher;
+use crate::exec::k8s::selector::{MatchOp, Matcher};
 
 /// `namespace`. `*` says what leaving it out says, the whole cluster, and is
 /// judged as that.
 pub(super) fn namespace<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
     let namespace: Option<String> = Option::deserialize(from)?;
     Ok(namespace.filter(|name| name != CLUSTER_WIDE_TARGET))
+}
+
+/// The namespace that `matchers` name in place of the argument: every one on
+/// that label is `=`, with one and the same value. The call is then about that
+/// namespace from the start, for the grant, the audit row and the query alike;
+/// the matcher stays, and is one that repeats the argument. `*` is taken as it
+/// is written, a name nothing has, and not as the argument's "every namespace".
+pub(super) fn matched_namespace(matchers: &[Matcher]) -> Option<String> {
+    let mut named = matchers.iter().filter(|m| m.label == "namespace");
+    let first = named.next()?;
+    let says_so = |m: &Matcher| matches!(m.op, MatchOp::Equal) && m.value == first.value;
+    let one = says_so(first) && named.all(says_so) && first.value != CLUSTER_WIDE_TARGET;
+    one.then(|| first.value.clone())
 }
 
 /// A `…_seconds` argument: `900`, `"900"`, or as both query languages write
@@ -178,6 +191,34 @@ mod tests {
         }
         // No label has an empty name, and dropped it would leave one total.
         assert_eq!(take(json!({ "by": [""] })).unwrap().by, [""]);
+    }
+
+    #[test]
+    fn matchers_name_a_namespace_only_where_they_leave_no_doubt() {
+        let named = |matchers: &[(&str, &str, &str)]| {
+            let matchers = matchers
+                .iter()
+                .map(|(label, op, value)| json!({ "label": label, "op": op, "value": value }));
+            let given = json!({ "matchers": matchers.collect::<Vec<_>>() });
+            matched_namespace(&take(given).unwrap().matchers)
+        };
+        let (web, app) = (("namespace", "=", "web"), ("app", "=", "a"));
+        assert_eq!(named(&[app, web]).as_deref(), Some("web"));
+        assert_eq!(named(&[web, web]).as_deref(), Some("web"));
+        for doubtful in [
+            vec![],
+            vec![app],
+            vec![web, ("namespace", "=", "api")],
+            vec![web, ("namespace", "!=", "web")],
+            vec![("namespace", "=~", "web")],
+            vec![("namespace", "!=", "web")],
+            vec![("namespace", "!~", "web")],
+            // Not the argument's "every namespace".
+            vec![("namespace", "=", "*")],
+            vec![("exported_namespace", "=", "web")],
+        ] {
+            assert_eq!(named(&doubtful), None, "{doubtful:?}");
+        }
     }
 
     #[test]

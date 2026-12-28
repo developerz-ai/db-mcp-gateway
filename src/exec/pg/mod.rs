@@ -31,8 +31,10 @@
 //! it runs in, `ending` how that ends,
 //! `stream` owns row collection against the result budget, `describe` owns
 //! what a read returns, asked before it runs, `recast` owns the text cast of
-//! columns the driver cannot take, `advice` owns what a refused statement is
-//! told about the catalog: near names, signatures, types.
+//! columns the driver cannot take, `params` owns how the caller's are bound,
+//! `wording`, `redact` and `given` own what a refused statement is told, `advice` what
+//! it is told of the catalog: near names, signatures, types. `slow` owns what
+//! a read that ran out of its time is told, from the `plan` it has.
 //! `catalog`, `sample`, `explain` and `introspect` build the Postgres SQL
 //! behind the matching `DbAdapter` methods.
 
@@ -48,17 +50,22 @@ mod describe;
 mod ending;
 mod error;
 mod explain;
+mod given;
 mod introspect;
 mod methods;
+mod params;
+pub(crate) mod plan;
 pub(crate) mod pool_metrics;
 mod recast;
 mod redact;
 mod release;
 mod run;
 mod sample;
+mod slow;
 mod stream;
 mod tier;
 mod truncate;
+mod wording;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,7 +79,7 @@ use uuid::Uuid;
 use crate::audit::drain::DetachedTasks;
 use crate::config::{Database, Server};
 
-use super::adapter::{ExecError, ExecResult};
+use super::adapter::{DEFAULT_STATEMENT_TIMEOUT_MS, ExecError, ExecResult, TOKIO_TIMEOUT_SLACK_MS};
 use super::pool_sizing::PoolSizing;
 use super::query::ExecQuery;
 use super::sql_guard::Access;
@@ -94,6 +101,17 @@ pub use pool_metrics::TEST_SAMPLE_EVERY;
 /// the statement budget starts: a saturated pool is `unavailable`, not a
 /// `timeout` of the caller's query.
 pub(super) const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The longest a read takes from its caller's share of the pool to its answer:
+/// idle connections that turn out dead, a new one, the statement up to the
+/// ceiling, and a look at why that was not enough. No call holds its share for
+/// longer: not a write, and not one on Mongo or Redis. 38.5 s.
+pub(crate) const LONGEST_READ: Duration = call::IDLE_ANSWER
+    .saturating_add(POOL_ACQUIRE_TIMEOUT)
+    .saturating_add(Duration::from_millis(
+        DEFAULT_STATEMENT_TIMEOUT_MS as u64 + TOKIO_TIMEOUT_SLACK_MS,
+    ))
+    .saturating_add(slow::BUDGET);
 
 /// Per-`(server, database)` Postgres adapter: the read tier, plus the write
 /// tier when the database has a `write_role`. One instance per logical DB so

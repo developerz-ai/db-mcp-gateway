@@ -37,6 +37,7 @@ plan CLAUDE.md && planned 'bin/snapshot-check --slot <you> CLAUDE.md'
 # A page a database test reads needs that test, as in ci.yml.
 plan website/docs/deployment/operations.md && planned 'bin/snapshot-check --slot <you> website/docs/deployment/operations.md -- bin/test --test it_db audit_role_split_real_db::'
 plan website/docs/deployment/kubernetes.md && not_planned 'it_db'
+plan .claude-plugin/marketplace.json plugins/x/plugin.json && not_planned 'bin/check' && not_planned '--lib'
 plan src/exec/pg/advice/mod.rs && planned 'bin/test-yugabyte'
 plan tests/doc_drift.rs && planned 'bin/snapshot-check --slot <you> tests/doc_drift.rs'
 plan tests/it_global/json_logging.rs && planned 'bin/test --test it_global'

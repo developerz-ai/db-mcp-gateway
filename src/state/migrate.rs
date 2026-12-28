@@ -3,7 +3,7 @@
 //!
 //! Versions applied by a newer image are tolerated, so a one-release rollback
 //! boots: a drop lands only after the release that stopped using the object
-//! runs everywhere (expand/contract, plan 101 slice 03), so release N-1 runs on
+//! runs everywhere (expand/contract), so release N-1 runs on
 //! schema N. A known migration whose checksum changed, or a failed one, still
 //! refuses boot.
 

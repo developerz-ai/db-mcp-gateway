@@ -427,7 +427,7 @@ async fn auth_database_none_falls_back_to_database_name() {
 }
 
 // ---------------------------------------------------------------------------
-// Mongo parity (plan 101 slice 12 step 7): catalog listing and sampling
+// Catalog listing and sampling
 // ---------------------------------------------------------------------------
 
 /// `listCollections` and `listIndexes` pass the rejector and return one

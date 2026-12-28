@@ -11,20 +11,23 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use crate::audit_state_support::{Fault, StallProxy};
-use crate::common::audit::latest_audit;
+use crate::common::audit::{calls_for_request, latest_audit};
 use crate::common::env::state_db_url;
 use crate::common::gateway::{GatewayBuilder, LoggedInGateway, login, spawn_logged_in};
 use crate::common::idp::{MockUser, spawn_mock_idp};
 use crate::common::pg_target::ensure_read_role;
 use crate::permissions_listener_liveness_real_db::eventually;
 use db_mcp_gateway::authz::PermissionsCache;
+use db_mcp_gateway::exec::DEFAULT_POOL_MAX_CONNECTIONS;
 use db_mcp_gateway::state;
 use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
 use db_mcp_gateway::state::permissions::{
     GrantAction, GrantTarget, PermissionsChange, PermissionsSeed,
 };
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 
 const FENCE_YAML: &str = r#"
 servers:
@@ -753,6 +756,168 @@ async fn a_grant_changed_while_the_call_waits_stops_it() {
         forget_store_user(&fx, user.unwrap().id).await;
         fx.finish().await;
     }
+}
+
+/// The caller's whole share of the write pool, taken by unfenced writes that
+/// wait in the target for a lock this test holds.
+struct FullShare {
+    writes: Vec<JoinHandle<Value>>,
+    lock: Transaction<'static, Postgres>,
+}
+
+/// The epoch those writes put in their rows.
+const HOLDERS: i64 = 100;
+
+impl FullShare {
+    async fn of(fx: &Fixture) -> Self {
+        let mut lock = fx.target.begin().await.unwrap();
+        let sql = format!("LOCK TABLE \"{}\" IN EXCLUSIVE MODE", fx.table);
+        let locked = sqlx::query(sqlx::AssertSqlSafe(sql));
+        locked.execute(&mut *lock).await.unwrap();
+        let share = DEFAULT_POOL_MAX_CONNECTIONS - 1;
+        let write = json!({ "sql": insert(fx, HOLDERS) });
+        let writes = (0..share).map(|_| fx.spawn_call("run_query", write.clone()));
+        let writes = writes.collect();
+        eventually("the share is full", || async {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND starts_with(query, $1)",
+            )
+            .bind(insert(fx, HOLDERS))
+            .fetch_one(&fx.target)
+            .await
+            .unwrap();
+            waiting == i64::from(share)
+        })
+        .await;
+        Self { writes, lock }
+    }
+
+    /// Let them write, and nothing else has: neither before nor after them.
+    async fn alone_writes(self, fx: &Fixture) {
+        let all = vec![HOLDERS; self.writes.len()];
+        self.lock.commit().await.unwrap();
+        for write in self.writes {
+            assert_success(&write.await.unwrap());
+        }
+        assert_eq!(fx.landed().await, all);
+    }
+}
+
+fn insert(fx: &Fixture, epoch: i64) -> String {
+    format!("INSERT INTO \"{}\" (epoch) VALUES ({epoch})", fx.table)
+}
+
+/// A fenced write at `epoch`, past its turn on the key and holding it.
+async fn write_that_holds_the_key(fx: &Fixture, epoch: i64) -> JoinHandle<Value> {
+    let fence = json!({ "key": fx.key, "epoch": epoch });
+    let args = json!({ "sql": insert(fx, epoch), "fence": fence });
+    let write = fx.spawn_call("run_query", args);
+    eventually("the write holds its key", || async {
+        // Recorded by its first turn, and locked by its second. In this order:
+        // a row its first turn has not committed yet is as absent from the
+        // probe as a locked one, and an advance would get in between the two.
+        let recorded = fx.recorded().await;
+        let free =
+            sqlx::query("SELECT 1 FROM write_fences WHERE fence_key = $1 FOR UPDATE SKIP LOCKED")
+                .bind(&fx.key)
+                .fetch_optional(&fx.gw.state_db)
+                .await
+                .unwrap();
+        recorded == Some(epoch) && free.is_none()
+    })
+    .await;
+    write
+}
+
+/// The answer of a write that got no place in its caller's share: soon, and
+/// nothing was sent.
+async fn refused_soon(fx: &Fixture, write: JoinHandle<Value>) -> Value {
+    let refused = timeout(2 * state::ACQUIRE_TIMEOUT, write)
+        .await
+        .expect("a write does not wait long for its share")
+        .unwrap();
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let body = payload(&refused);
+    assert_eq!(body["write"], "not_applied", "{body}");
+    let request_id = body["request_id"].as_str().unwrap();
+    let rows = calls_for_request(&fx.gw.state_db, request_id).await;
+    assert_eq!(rows.len(), 1, "one row per call: {rows:?}");
+    assert_eq!(rows[0].0, body["code"].as_str().unwrap(), "{rows:?}");
+    body
+}
+
+/// A fenced write waits for its caller's share with its key locked. It gives
+/// up soon, and the holder that takes the work over gets past it.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_fenced_write_with_no_share_left_gives_its_key_back_soon() {
+    let fx = Fixture::new("writers").await;
+    let share = FullShare::of(&fx).await;
+    let asked = Instant::now();
+    let write = write_that_holds_the_key(&fx, 1).await;
+    let fence = json!({ "key": fx.key, "epoch": 2 });
+    let advance = fx.spawn_call("advance_fence", json!({ "fence": fence }));
+
+    let body = refused_soon(&fx, write).await;
+    assert!(
+        asked.elapsed() >= state::ACQUIRE_TIMEOUT,
+        "it had its wait: {body}"
+    );
+    assert_eq!(body["code"], "unavailable", "{body}");
+    assert_eq!(body["retryable"], true, "{body}");
+    let limit = json!({ "name": "concurrent_calls", "value": DEFAULT_POOL_MAX_CONNECTIONS - 1 });
+    assert_eq!(body["limit"], limit, "{body}");
+
+    let advanced = timeout(state::ACQUIRE_TIMEOUT, advance).await;
+    assert_success(&advanced.expect("the key is free").unwrap());
+    assert_eq!(fx.recorded().await, Some(2));
+    assert_eq!(
+        fx.latest("advance_fence", "took over").await.outcome,
+        "success"
+    );
+    share.alone_writes(&fx).await;
+    fx.finish().await;
+}
+
+/// Nothing looks at the grant again once a write waits for its share, so the
+/// wait is short: a write that is refused at its end has written nothing, and
+/// the next one meets the revocation.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_revoked_while_writes_wait_for_their_share_writes_nothing() {
+    let proxy = StallProxy::start().await;
+    let (fx, repo, grant, cache) = writer_by_store_grant(&proxy).await;
+    let share = FullShare::of(&fx).await;
+    let fenced = write_that_holds_the_key(&fx, 1).await;
+    let plain = fx.spawn_call("run_query", json!({ "sql": insert(&fx, 2) }));
+    eventually("the unfenced write commits its intent", || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM audit_call_intents WHERE user_sub = $1 AND sql = $2)",
+        )
+        .bind(&fx.gw.user_sub)
+        .bind(insert(&fx, 2))
+        .fetch_one(&fx.gw.state_db)
+        .await
+        .unwrap()
+    })
+    .await;
+    revoke_grant(&fx, &repo, grant, &cache).await;
+
+    let body = refused_soon(&fx, plain).await;
+    assert_eq!(body["code"], "unavailable", "{body}");
+    // `forbidden` if the revocation came before its last look at the grant.
+    let body = refused_soon(&fx, fenced).await;
+    let code = body["code"].as_str().unwrap();
+    assert!(["unavailable", "forbidden"].contains(&code), "{body}");
+    share.alone_writes(&fx).await;
+
+    let next = fx.call("run_query", json!({ "sql": insert(&fx, 3) })).await;
+    assert_eq!(next["result"]["isError"], true, "{next}");
+    assert!(!fx.landed().await.contains(&3), "written without a grant");
+    let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+    forget_store_user(&fx, user.unwrap().id).await;
+    fx.finish().await;
 }
 
 #[derive(Clone, Copy, PartialEq)]

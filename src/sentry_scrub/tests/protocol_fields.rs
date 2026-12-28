@@ -3,7 +3,7 @@
 
 use super::{scrub_event, scrubber};
 
-/// Every event field plan 101 slice 11 step 2 names, each carrying a secret
+/// Every event field of the Sentry protocol, each carrying a secret
 /// either by value pattern or under a sensitive key. One serialised check
 /// proves none survives; the event still round-trips.
 #[test]

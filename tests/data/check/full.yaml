@@ -40,8 +40,10 @@ servers:
       ca_file: tests/data/test_ca.pem
       token_file: /var/run/secrets/db-mcp-gateway/token
       loki_url: http://loki.example.internal:3100
+      loki_tenant: prod-logs
       loki_selector: { label: cluster, value: prod }
       prometheus_url: http://prometheus.example.internal:9090
+      prometheus_tenant: prod-metrics
       prometheus_selector: { label: cluster, value: prod }
       job_run:
         - namespace: web

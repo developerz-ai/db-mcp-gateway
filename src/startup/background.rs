@@ -27,8 +27,8 @@ use super::metrics::held::{held, unix_now_secs};
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 const PRUNE_MAX_JITTER: Duration = Duration::from_secs(300);
 /// Expired auth state is harmless until collected — lookups check expiry —
-/// so minutes, not seconds: at 30 s this loop was most of D1's log volume and
-/// a seq-scan DELETE every tick (plan 101 slice 01 findings 3–4).
+/// so minutes, not seconds: at 30 s this loop was most of one deployment's
+/// log volume and a seq-scan DELETE every tick.
 const AUTH_GC_EVERY: Duration = Duration::from_secs(300);
 const RESTART_BACKOFF: Duration = Duration::from_secs(5);
 /// Days a write fence may go untouched before the sweep deletes it. Without

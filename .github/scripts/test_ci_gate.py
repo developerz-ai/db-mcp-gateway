@@ -197,6 +197,11 @@ class ChangesFilter(unittest.TestCase):
         changed = [".dz/schedules/release-due.md", ".dz/maintainer/maintainer.yml"]
         self.assertEqual(self.outputs(changed)["code"], "true")
 
+    def test_the_plugin_for_other_projects_is_docs_only(self):
+        changed = [".claude-plugin/marketplace.json", "plugins/db-gateway/.claude-plugin/plugin.json"]
+        self.assertEqual(self.outputs(changed)["code"], "false")
+        self.assertEqual(self.outputs([*changed, "src/main.rs"])["code"], "true")
+
     def test_a_source_change_runs_the_code_jobs(self):
         self.assertEqual(self.outputs(["src/main.rs"])["code"], "true")
 

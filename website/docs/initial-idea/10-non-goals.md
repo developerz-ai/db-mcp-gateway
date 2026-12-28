@@ -24,7 +24,7 @@ One install = one organization. Two organizations sharing one gateway is explici
 
 ## Not a write-heavy tool
 
-Writes are possible (see [06-permissions](06-permissions.md)): a `query_write` grant runs single-statement `INSERT` / `UPDATE` / `DELETE` as a separate write role, with `rows_affected` and an optional `dry_run`. But the system is shaped around read-only debugging, and these stay out on purpose (plan 101, owner decision):
+Writes are possible (see [06-permissions](06-permissions.md)): a `query_write` grant runs single-statement `INSERT` / `UPDATE` / `DELETE` as a separate write role, with `rows_affected` and an optional `dry_run`. But the system is shaped around read-only debugging, and these stay out on purpose (owner decision):
 
 - **DDL / migrations** — schema changes belong in your migration tool and CI/CD, reviewed and versioned.
 - **Multi-statement or explicit transactions** — one call is one statement; `BEGIN`/`COMMIT` across calls would pin a connection to an agent.

@@ -14,7 +14,9 @@ use uuid::Uuid;
 use super::super::adapter::ExecError;
 use super::super::rejection::DbRejection;
 use super::super::sql_guard::Access;
+use super::given::given;
 use super::redact::{rejection_message, safe_hint};
+use super::wording::advice;
 use crate::pg_error::{has_source_location, judges_a_statement, not_the_statements};
 
 /// Where a target error came from. The names go on its log line as event
@@ -69,17 +71,20 @@ pub(super) fn classify(err: sqlx::Error, origin: &Origin<'_>, sql: &str) -> Exec
 }
 
 /// A statement-level refusal: the gateway's wording, the error position, and
-/// the server's hint when [`safe_hint`] admits it. `DETAIL` is never read.
+/// what the gateway knows to help against every such error, else the server's
+/// hint when [`safe_hint`] admits it. `DETAIL` is never read.
 fn rejection(sqlstate: &str, db: &dyn DatabaseError, role: &str, sql: &str) -> DbRejection {
     let position = error_position(db);
     let server = db.try_downcast_ref::<PgDatabaseError>();
     let hint = server.and_then(PgDatabaseError::hint);
     let raised_by = server.and_then(PgDatabaseError::routine);
     let message = rejection_message(sqlstate, raised_by, position, sql);
+    let hint = advice(sqlstate, raised_by).or_else(|| safe_hint(sqlstate, position, sql, hint));
     DbRejection::new(sqlstate, &message, role)
         .with_position(position)
         .with_raised_by(raised_by)
-        .with_hint(safe_hint(sqlstate, position, sql, hint), role)
+        .with_given(position.and_then(|_| given(sqlstate, raised_by, db.message())))
+        .with_hint(hint, role)
 }
 
 /// SQLSTATEs with which the target itself rolled the transaction back, for
@@ -169,6 +174,17 @@ fn sqlstate(err: &sqlx::Error) -> Option<String> {
         sqlx::Error::Database(db) => db.code().map(|code| code.into_owned()),
         _ => None,
     }
+}
+
+/// Whether the server refuses to parse a statement for the types in it: it has
+/// no operator, function or cast for them, more than one, or no way to tell
+/// them, they do not match, or one of them does not read a literal (class
+/// `22`, which nothing else raises before a statement runs).
+pub(super) fn refuses_types(err: &sqlx::Error) -> bool {
+    const OF_TYPES: &[&str] = &[
+        "42725", "42804", "42809", "42846", "42883", "42P08", "42P18",
+    ];
+    sqlstate(err).is_some_and(|code| code.starts_with("22") || OF_TYPES.contains(&code.as_str()))
 }
 
 /// Why acquiring a connection failed.

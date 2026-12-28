@@ -2,10 +2,12 @@
 //! Postgres names a role double-quoted (`permission denied to set role
 //! "app"`); the message a rejection keeps is the gateway's wording plus at
 //! most a name cut from the caller's SQL, and the hint is the server's text —
-//! both pass through the role redaction, whatever surrounds the role.
+//! both pass through the role redaction, whatever surrounds the role. Nor is
+//! any name told but whole.
 
 use proptest::prelude::*;
 
+use super::super::advice::scan::tests::bare_name;
 use super::{rejection_message, safe_hint};
 use crate::exec::DbRejection;
 
@@ -37,6 +39,21 @@ fn rejection(sqlstate: &str, position: usize, sql: &str, hint: &str, role: &str)
 }
 
 proptest! {
+    /// A part of a name is another name, and hides the cast behind it.
+    #[test]
+    fn a_name_is_told_whole_or_not_at_all(
+        name in bare_name(),
+        between in prop::sample::select(vec!["", " ", "\n", "/* x */"]),
+    ) {
+        let told = rejection_message("42703", None, Some(8), &format!("SELECT {name} FROM t"));
+        let whole = format!("column does not exist: {name}");
+        prop_assert!(told == whole || told == "column does not exist", "{}", told);
+        let cast = format!("SELECT {name}{between}::regclass FROM t");
+        let told = rejection_message("42P01", None, Some(8), &cast);
+        prop_assert_eq!(told, "relation does not exist");
+        prop_assert_eq!(safe_hint("42P01", Some(8), &cast, Some("a hint")), None);
+    }
+
     #[test]
     fn the_quoted_role_never_survives(
         role in role(),

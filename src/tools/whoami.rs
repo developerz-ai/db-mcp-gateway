@@ -28,10 +28,14 @@ use super::list_databases::{SafeDatabaseView, database_view};
 
 const TOOL_NAME: &str = "whoami";
 
-/// Takes none; an unknown key is `invalid_arguments` like every tool.
+/// An unknown key is `invalid_arguments`: this answers for the caller alone,
+/// and a `user` it ignored would read as another's.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Arguments {}
+struct Arguments {
+    #[serde(default)]
+    reason: Option<String>,
+}
 
 #[derive(Debug, Serialize)]
 struct WhoamiResult<'a> {
@@ -52,22 +56,22 @@ struct WhoamiResult<'a> {
 }
 
 pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
-    if let Err(message) = parse_arguments::<Arguments>(arguments) {
-        return reject_arguments(ctx, id, TOOL_NAME, &message).await;
-    }
-    run_audited(
-        ctx,
-        id,
-        AuditHeader::untargeted(TOOL_NAME),
-        |id, grants| async move {
-            let started = Instant::now();
-            let expires_at = match session_expiry(ctx).await {
-                Ok(expires_at) => expires_at,
-                Err(outcome) => return *outcome,
-            };
-            compute_outcome(id, ctx.identity, ctx.config, &grants, expires_at, started)
-        },
-    )
+    let args: Arguments = match parse_arguments(arguments) {
+        Ok(args) => args,
+        Err(message) => return reject_arguments(ctx, id, TOOL_NAME, &message).await,
+    };
+    let header = AuditHeader {
+        reason: args.reason.as_deref(),
+        ..AuditHeader::untargeted(TOOL_NAME)
+    };
+    run_audited(ctx, id, header, |id, grants| async move {
+        let started = Instant::now();
+        let expires_at = match session_expiry(ctx).await {
+            Ok(expires_at) => expires_at,
+            Err(outcome) => return *outcome,
+        };
+        compute_outcome(id, ctx.identity, ctx.config, &grants, expires_at, started)
+    })
     .await
 }
 

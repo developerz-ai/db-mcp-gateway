@@ -10,6 +10,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# shellcheck source=bin/lib/help.sh
+. bin/lib/help.sh
 # shellcheck source=bin/lib/dotenv.sh
 . bin/lib/dotenv.sh
 

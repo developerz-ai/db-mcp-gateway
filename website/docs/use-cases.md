@@ -87,10 +87,10 @@ permissions:
     grants:
       - { server: prod, database: "*", action: query_read }
       - { server: prod-cluster, action: cluster_read, scope: { namespaces: [web, api] } }
-      - { server: prod-cluster, action: cluster_act, scope: { namespaces: [web] } }   # start a listed CronJob
+      - { server: prod-cluster, action: cluster_act, scope: { namespaces: [web] } }   # start a listed CronJob, restart a Deployment
 ```
 
-It reads state, logs and metrics, and can start a CronJob you listed. It cannot change or delete anything else ([clusters and minting](initial-idea/15-clusters-and-minting.md)).
+It reads state, logs and metrics. In `web` it can also start a CronJob you listed and restart a Deployment's pods. It cannot change or delete anything else ([clusters and minting](initial-idea/15-clusters-and-minting.md)).
 
 ## Several kinds of database
 
@@ -112,4 +112,5 @@ Each query goes to one database; the agent does the joining ([multi-DB targets](
 1. Run the gateway beside what you have. Direct access keeps working.
 2. Give one team read access to staging through it, and read the audit log with them after a week.
 3. Add production with `require_reason`.
-4. Take the connection strings out of agent configs and laptops, then change those passwords, so that the copies stop working.
+4. Tell every project's agents to use the gateway first ([how](usage/prefer-the-gateway.md)).
+5. Take the connection strings out of agent configs and laptops, then change those passwords, so that the copies stop working.

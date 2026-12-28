@@ -81,6 +81,8 @@ const config: Config = {
       logo: {
         alt: 'db-mcp-gateway logo',
         src: 'img/logo.webp',
+        width: 38,
+        height: 32,
       },
       items: [
         {
@@ -127,7 +129,8 @@ const config: Config = {
     prism: {
       theme: prismThemes.oneLight,
       darkTheme: prismThemes.oneDark,
-      additionalLanguages: ['bash', 'toml', 'yaml', 'rust', 'sql', 'json'],
+      // Beside those prism-react-renderer bundles (yaml, sql, json, rust, …).
+      additionalLanguages: ['bash', 'toml'],
     },
   } satisfies Preset.ThemeConfig,
 };

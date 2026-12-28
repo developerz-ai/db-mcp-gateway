@@ -27,6 +27,7 @@ while (( $# )); do
   shift
 done
 ok='{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":false}}'
+[[ -z ${REFUSED:-} ]] || exit 7
 printf '%s' "${RESPONSE:-$ok}" > "$out"
 printf '%s' "${STATUS:-200}"
 STUB
@@ -47,6 +48,7 @@ argv=$(<"$work/argv")
 grep -qxF "header = \"Authorization: Bearer $token\"" "$work/stdin" || fail 'token not sent on stdin'
 
 # Arguments default to {}; --list is tools/list.
+call k8s_get || fail 'a tool name with a digit is refused'
 call list_servers || fail 'list_servers failed'
 [[ $(<"$work/argv") == *'"params":{"name":"list_servers","arguments":{}}'* ]] || fail 'empty arguments not {}'
 env=('RESPONSE={"jsonrpc":"2.0","id":1,"result":{"tools":[]}}')
@@ -71,6 +73,11 @@ call list_servers || fail 'MCP_URL override failed'
 [[ $(<"$work/argv") == *' http://localhost:18443/mcp' ]] || fail 'MCP_URL ignored'
 grep -qxF 'header = "Authorization: Bearer other-token"' "$work/stdin" || fail 'DBMCP_TOKEN ignored'
 env=()
+
+# Nobody there: the way to a gateway, and not curl's own exit code.
+env=(REFUSED=1)
+rc=0; call list_servers || rc=$?
+[[ $rc == 1 ]] && grep -qF 'start a gateway with bin/run' "$work/output" || fail "no gateway exited $rc: $(<"$work/output")"
 
 # A tool error or JSON-RPC error exits 1; bad usage exits 2.
 env=('RESPONSE={"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":true}}')

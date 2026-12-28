@@ -5,22 +5,17 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use serde_json::Value;
-use sqlx::encode::IsNull;
-use sqlx::error::BoxDynError;
-use sqlx::postgres::types::Oid;
-use sqlx::postgres::{PgArgumentBuffer, PgArguments, PgQueryResult, PgRow, PgTypeInfo};
-use sqlx::query::Query;
-use sqlx::{
-    Column, Either, Encode, Executor, Postgres, Row, SqlSafeStr, Transaction, Type, TypeInfo,
-};
+use sqlx::postgres::{PgQueryResult, PgRow};
+use sqlx::{Column, Either, Executor, Postgres, Row, Transaction, TypeInfo};
 use tokio::sync::Semaphore;
 
 use super::super::adapter::ExecError;
 use super::super::budget::ResultBudget;
-use super::super::query::{ExecQuery, QueryParam};
+use super::super::query::ExecQuery;
 use super::super::sql_guard::Access;
 use super::decode::{RowWeight, decode_row, decoders};
 use super::error::{Origin, classify};
+use super::params::{Param, bound_query};
 
 /// A row at least this big on the wire decodes under the adapter's
 /// large-row gate. Decoding copies the row, and an array can decode to
@@ -61,7 +56,7 @@ pub(super) struct Collected {
 pub(super) async fn stream_rows(
     tx: &mut Transaction<'_, Postgres>,
     query: &ExecQuery<'_>,
-    params: &[QueryParam],
+    params: &[Param<'_>],
     origin: &Origin<'_>,
     large_rows: &Semaphore,
     money_digits: u8,
@@ -169,68 +164,6 @@ async fn finishes(
     tokio::time::timeout(FINISH_WITHIN, to_the_end)
         .await
         .unwrap_or(false)
-}
-
-/// `sql` with `binds`, then `params`, bound to its `$n` in that order.
-pub(super) fn bound_query<'q>(
-    sql: impl SqlSafeStr,
-    binds: &'q [&'q str],
-    params: &'q [QueryParam],
-) -> Query<'q, Postgres, PgArguments> {
-    let mut query = sqlx::query(sql).persistent(false);
-    for bind in binds {
-        query = query.bind(*bind);
-    }
-    for param in params {
-        query = bind_param(query, param);
-    }
-    query
-}
-
-/// The types [`bound_query`] binds `binds` and `params` with, in its order:
-/// a statement prepared with them takes those binds unchanged.
-pub(super) fn bound_types(binds: &[&str], params: &[QueryParam]) -> Vec<PgTypeInfo> {
-    let binds = binds.iter().map(|_| <&str as Type<Postgres>>::type_info());
-    let params = params.iter().map(|param| match param {
-        QueryParam::Null => UntypedNull::type_info(),
-        QueryParam::Bool(_) => <bool as Type<Postgres>>::type_info(),
-        QueryParam::Int(_) => <i64 as Type<Postgres>>::type_info(),
-        QueryParam::Float(_) => <f64 as Type<Postgres>>::type_info(),
-        QueryParam::Text(_) => <&str as Type<Postgres>>::type_info(),
-        QueryParam::Json(_) => <Value as Type<Postgres>>::type_info(),
-    });
-    binds.chain(params).collect()
-}
-
-fn bind_param<'q>(
-    query: Query<'q, Postgres, PgArguments>,
-    param: &'q QueryParam,
-) -> Query<'q, Postgres, PgArguments> {
-    match param {
-        QueryParam::Null => query.bind(UntypedNull),
-        QueryParam::Bool(value) => query.bind(*value),
-        QueryParam::Int(value) => query.bind(*value),
-        QueryParam::Float(value) => query.bind(*value),
-        QueryParam::Text(value) => query.bind(value.as_str()),
-        QueryParam::Json(value) => query.bind(value),
-    }
-}
-
-/// A NULL declared with type OID 0, "unspecified": the server infers the
-/// type from the placeholder's use. Only a NULL may go untyped — it has no
-/// bytes for the inferred type's binary input to misread.
-struct UntypedNull;
-
-impl Type<Postgres> for UntypedNull {
-    fn type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(0))
-    }
-}
-
-impl Encode<'_, Postgres> for UntypedNull {
-    fn encode_by_ref(&self, _buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        Ok(IsNull::Yes)
-    }
 }
 
 /// Bytes the row's cells occupy in the driver's buffer; SQL NULL has none.

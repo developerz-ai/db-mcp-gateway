@@ -6,12 +6,15 @@
 #                         the first failure, a verdict line; the log has it all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=bin/lib/help.sh
+. bin/lib/help.sh
 export PATH="$HOME/.cargo/bin:$PATH"
 
 if [[ ${1:-} == --verbose ]]; then
   export DBMCP_VERBOSE=1
   shift
 fi
+(( $# == 0 )) || { echo 'usage: bin/check [--verbose]' >&2; exit 2; }
 
 unavailable() {
   printf 'check: %s (gate not run; exit 75)\n' "$1" >&2

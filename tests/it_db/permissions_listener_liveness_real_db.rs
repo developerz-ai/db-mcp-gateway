@@ -1,4 +1,4 @@
-//! Liveness of the permissions `LISTEN` connection (plan 101, A3).
+//! Liveness of the permissions `LISTEN` connection.
 //!
 //! A revoke reaches another replica through `NOTIFY`. When that replica's
 //! listener connection dies, the notification is lost; what bounds the

@@ -1,0 +1,13 @@
+{
+  "name": "db-gateway",
+  "displayName": "DB gateway",
+  "description": "Reads live databases through the connected db-mcp-gateway first, and only then by other means",
+  "author": {
+    "name": "developerz.ai",
+    "url": "https://github.com/developerz-ai"
+  },
+  "homepage": "https://developerz-ai.github.io/db-mcp-gateway/",
+  "repository": "https://github.com/developerz-ai/db-mcp-gateway",
+  "license": "MIT",
+  "keywords": ["database", "mcp", "postgres", "mongodb", "redis", "audit"]
+}

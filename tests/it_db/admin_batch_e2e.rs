@@ -1,4 +1,4 @@
-//! `POST /admin/v1/grants/batch` (plan 101 O10 d): one transaction, one
+//! `POST /admin/v1/grants/batch`: one transaction, one
 //! `permissions_audit` row per applied change, all or nothing.
 
 use reqwest::StatusCode;

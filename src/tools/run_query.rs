@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{Action, Grant, ServerKind};
-use crate::exec::{Access, ExecQuery, QueryParam};
+use crate::exec::{Access, ExecError, ExecQuery, QueryParam};
 use crate::mcp::jsonrpc::Response;
 use crate::state::fences::Fence;
 
@@ -256,7 +256,7 @@ async fn compute_outcome(
     if let Err(refused) = fence::confirm(ctx, &target, hold.as_mut()).await {
         return fence::timed(*refused, asked);
     }
-    let query = ExecQuery {
+    let query = || ExecQuery {
         sql: &args.sql,
         binds: &[],
         statement_timeout_ms: timeout_ms,
@@ -265,11 +265,17 @@ async fn compute_outcome(
         dry_run: args.dry_run,
         request_id: ctx.request.request_id,
     };
-    let executed = adapter.execute_with_params(query, params).await;
+    let executed = adapter.execute_with_params(query(), params).await;
     if let Some(hold) = hold {
         fence::release(ctx, hold);
     }
-    ended(id, executed, shaping, sent)
+    let timed_out = matches!(executed, Err(ExecError::Timeout));
+    let mut outcome = ended(id, executed, shaping, sent);
+    // Asked once the outcome has its `elapsed_ms`, which is the statement's.
+    if timed_out && access == Access::ReadOnly {
+        note_why_slow(&mut outcome, adapter.why_slow(&query(), params).await);
+    }
+    outcome
 }
 
 #[path = "run_query_access.rs"]
@@ -278,6 +284,7 @@ use access::{mongo_access, redis_access, statement_access};
 
 #[path = "run_query_result.rs"]
 mod result;
+use result::note_why_slow;
 pub(in crate::tools) use result::{Sent, ended};
 
 #[cfg(test)]

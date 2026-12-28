@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::common::agent::{AgentGateway, boot};
+use crate::common::audit::latest_audit;
 use crate::common::cleanup::delete_audit_calls;
 use crate::common::cluster_stub::ClusterStub;
 
@@ -167,6 +168,53 @@ async fn a_namespaced_read_grant_cannot_look_outside_its_namespace() {
         args["namespace"] = "web".into();
         let (code, body) = agent.call(RUN, tool, args.clone()).await;
         assert_eq!(code, "invalid_arguments", "{tool} {args}: {body}");
+    }
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+    delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
+}
+
+/// A namespace said as a matcher is judged as the argument is: it opens none
+/// the caller holds nothing on, and the audit row names the one asked for.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_namespace_said_as_a_matcher_is_judged_by_the_grant() {
+    let stub = stub().await;
+    let grant = "      - { server: k, action: cluster_read, scope: { namespaces: [web] } }\n";
+    let agent = booted(&stub, grant).await;
+    for (tool, metric) in [("logs_query", None), ("metrics_query", Some("up"))] {
+        let call = |namespace: Value, matchers: Value| {
+            let mut args = json!({ "server": "k", "matchers": matchers });
+            if !namespace.is_null() {
+                args["namespace"] = namespace;
+            }
+            if let Some(metric) = metric {
+                args["metric"] = metric.into();
+            }
+            agent.call(RUN, tool, args)
+        };
+        let other = json!([{ "label": "namespace", "value": "other" }]);
+        let (code, matched) = call(Value::Null, other).await;
+        assert_eq!(code, "forbidden", "{tool}: {matched}");
+        let row = latest_audit(&agent.gw.state_db, &agent.subject, tool, "matched").await;
+        assert_eq!(row.outcome, "forbidden", "{tool}");
+        assert_eq!(row.database.as_deref(), Some("other"), "{tool}");
+        // The same words as for the argument.
+        let (_, argued) = call(json!("other"), json!([])).await;
+        assert_eq!(matched["message"], argued["message"], "{tool}");
+        assert_eq!(matched["hint"], argued["hint"], "{tool}");
+        // A matcher does not lend its namespace to one the grant lacks.
+        let web = json!([{ "label": "namespace", "value": "web" }]);
+        let (code, body) = call(json!("other"), web).await;
+        assert_eq!(code, "forbidden", "{tool}: {body}");
+    }
+    // Beside free text it confines nothing, and so opens nothing.
+    for (tool, query) in [("logs_query", "{app=\"a\"}"), ("metrics_query", "up")] {
+        let args = json!({ "server": "k", "query": query,
+                           "matchers": [{ "label": "namespace", "value": "web" }] });
+        let (code, body) = agent.call(RUN, tool, args).await;
+        assert_eq!(code, "forbidden", "{tool}: {body}");
+        let row = latest_audit(&agent.gw.state_db, &agent.subject, tool, "free").await;
+        assert_eq!(row.database.as_deref(), Some("*"), "{tool}");
     }
     assert!(stub.seen().is_empty(), "{:?}", stub.seen());
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;

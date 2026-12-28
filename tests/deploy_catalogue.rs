@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -253,8 +254,12 @@ fn promtool_accepts_the_rules() {
         return;
     }
     let rules_dir = root().join("deploy/prometheus");
+    // As the caller: under umask 077 no other user can read a checkout's files.
+    let owner = std::fs::metadata(&rules_dir).expect("deploy/prometheus");
     let output = Command::new("docker")
-        .args(["run", "--rm", "--network=none", "-v"])
+        .args(["run", "--rm", "--network=none", "--user"])
+        .arg(format!("{}:{}", owner.uid(), owner.gid()))
+        .arg("-v")
         .arg(format!("{}:/rules:ro", Path::new(&rules_dir).display()))
         .args([
             "--entrypoint",

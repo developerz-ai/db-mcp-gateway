@@ -1,5 +1,5 @@
 //! `POST /admin/v1/explain` and grant `expires_at` over real HTTP + the real
-//! state DB (plan 101 O10 b/c). Every explain asserts its `admin.explain`
+//! state DB. Every explain asserts its `admin.explain`
 //! audit row.
 
 use chrono::{Duration as ChronoDuration, Utc};

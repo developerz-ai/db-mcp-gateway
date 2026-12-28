@@ -1,0 +1,15 @@
+{
+  "name": "db-mcp-gateway",
+  "description": "Claude Code plugins for projects whose databases are served by a db-mcp-gateway",
+  "owner": {
+    "name": "developerz.ai",
+    "url": "https://github.com/developerz-ai"
+  },
+  "plugins": [
+    {
+      "name": "db-gateway",
+      "source": "./plugins/db-gateway",
+      "category": "database"
+    }
+  ]
+}

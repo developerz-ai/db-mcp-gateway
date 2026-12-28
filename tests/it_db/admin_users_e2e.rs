@@ -1692,7 +1692,7 @@ async fn drop_seeded(pool: &PgPool, db_id: Uuid, grant_id: Uuid) {
         .await;
 }
 
-/// Plan 101 slice 09 step 1: admin routes share the bearer-gated per-identity
+/// Admin routes share the bearer-gated per-identity
 /// concurrency cap. Hold `DEFAULT_MAX_CONCURRENT_PER_IDENTITY` admin writes
 /// in flight (blocked on the admin's own row lock) and the next one is shed
 /// with `429 concurrency_limit_exceeded`, never queued.
@@ -1820,7 +1820,7 @@ async fn admin_routes_are_concurrency_capped_per_identity() {
     delete_permissions_user(&pool, &admin_sub).await;
 }
 
-/// Slice 08 step 2 (admin revoke): `POST /admin/v1/users/{id}/revoke-sessions`
+/// Admin revoke: `POST /admin/v1/users/{id}/revoke-sessions`
 /// kills every live session of the subject — its bearer is 401 on the next
 /// call — and every login it has under way, and writes exactly one audit row
 /// that counts them all, in the revoke's transaction.

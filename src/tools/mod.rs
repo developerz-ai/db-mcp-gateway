@@ -217,7 +217,7 @@ pub async fn dispatch_call(id: Value, ctx: ToolCtx<'_>, params: Option<Value>) -
     // hold it twice.
     let dispatch = Box::pin(async move {
         match call.name.as_str() {
-            LIST_SERVERS => list_servers::run(ctx, id).await,
+            LIST_SERVERS => list_servers::run(ctx, id, args).await,
             LIST_DATABASES => list_databases::run(ctx, id, args).await,
             DESCRIBE_SCHEMA => describe_schema::run(ctx, id, args).await,
             SAMPLE_TABLE => sample_table::run(ctx, id, args).await,

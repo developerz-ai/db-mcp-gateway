@@ -1,13 +1,16 @@
 use serde_json::{Value, json};
 
 use crate::mcp::protocol::{
-    CLUSTER_TOOLS_LIST, GET_QUERY_HISTORY_TOOL, LIST_SERVERS_TOOL, READ_ONLY_TOOLS_LIST,
-    TOOLS_LIST, ToolsListResult,
+    CLUSTER_TOOLS_LIST, GET_QUERY_HISTORY_TOOL, LIST_SERVERS_TOOL, ListedTool,
+    NAMESPACED_CLUSTER_TOOLS_LIST, READ_ONLY_TOOLS_LIST, ReasonRule, TOOLS_LIST, ToolsListResult,
 };
 
-fn tools(list: &ToolsListResult) -> Vec<Value> {
-    let value = serde_json::to_value(list).unwrap();
-    value["tools"].as_array().unwrap().clone()
+fn tools(list: &'static ToolsListResult) -> Vec<Value> {
+    let listed = |tool| ListedTool::new(tool, ReasonRule::AsListed);
+    let entries = list.tools.iter().map(listed);
+    entries
+        .map(|entry| serde_json::to_value(entry).unwrap())
+        .collect()
 }
 
 #[test]
@@ -51,6 +54,22 @@ fn the_read_only_list_differs_only_in_the_hints_of_the_query_tools() {
         assert_eq!(before, after);
     }
     assert_eq!(changed, [json!("explain"), json!("run_query")]);
+}
+
+/// `additionalProperties: false` refuses what the schema omits, and an agent
+/// told to say why it calls says it everywhere.
+#[test]
+fn every_tool_takes_a_reason() {
+    for list in [
+        &TOOLS_LIST,
+        &CLUSTER_TOOLS_LIST,
+        &NAMESPACED_CLUSTER_TOOLS_LIST,
+    ] {
+        for tool in tools(list) {
+            let reason = &tool["inputSchema"]["properties"]["reason"];
+            assert_eq!(reason["type"], "string", "{}", tool["name"]);
+        }
+    }
 }
 
 /// A client may resend an idempotent call after a dropped connection without

@@ -507,14 +507,22 @@
           "format": "uri",
           "description": "Loki base URL behind `logs_query`."
         },
+        "loki_tenant": {
+          "$ref": "#/$defs/backend_tenant",
+          "description": "The tenant whose logs are this cluster's, in a Loki with `auth_enabled: true`; sent as `X-Scope-OrgID`."
+        },
         "loki_selector": {
           "$ref": "#/$defs/cluster_selector",
-          "description": "The stream label that is this cluster's; required when another server has the same `loki_url`."
+          "description": "The stream label that is this cluster's; required when another server has the same `loki_url`, tenant or not."
         },
         "prometheus_url": {
           "type": "string",
           "format": "uri",
           "description": "Prometheus base URL behind `metrics_query`."
+        },
+        "prometheus_tenant": {
+          "$ref": "#/$defs/backend_tenant",
+          "description": "As `loki_tenant`, for a Prometheus API with tenants (Mimir, Cortex). Prometheus itself has none."
         },
         "prometheus_selector": {
           "$ref": "#/$defs/cluster_selector",
@@ -564,7 +572,31 @@
       "required": [
         "ca_file",
         "token_file"
-      ]
+      ],
+      "dependentRequired": {
+        "loki_tenant": [
+          "loki_url"
+        ],
+        "loki_selector": [
+          "loki_url"
+        ],
+        "prometheus_tenant": [
+          "prometheus_url"
+        ],
+        "prometheus_selector": [
+          "prometheus_url"
+        ]
+      }
+    },
+    "backend_tenant": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9!_.*'()-]{1,150}$",
+      "not": {
+        "enum": [
+          ".",
+          ".."
+        ]
+      }
     },
     "cluster_selector": {
       "type": "object",

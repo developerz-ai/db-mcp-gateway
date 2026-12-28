@@ -273,6 +273,6 @@ strip = "debuginfo"
 # sqlx-sqlite 0.9.1 accepts the fixed `libsqlite3-sys` (0.39.0+), but the lock
 # would still carry a crate nothing here builds. The stub below stands in for the driver so the vulnerable crate
 # leaves the lock; no gate compiles it, because the `sqlite` feature is off and
-# the stub is not a default workspace member (CLAUDE.md §"Dependency graph").
+# the stub is not a default workspace member (third_party/CLAUDE.md).
 [patch.crates-io]
 sqlx-sqlite = { path = "third_party/sqlx-sqlite-noop" }

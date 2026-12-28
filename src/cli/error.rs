@@ -27,6 +27,13 @@ pub enum CliError {
         code: String,
         message: String,
     },
+    /// A database of the gateway's own did not answer, or refused a read.
+    /// `reason` never holds the driver's text: that can quote the URL.
+    #[error("{database}: {reason}")]
+    Database {
+        database: &'static str,
+        reason: String,
+    },
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
@@ -42,7 +49,7 @@ impl CliError {
             Self::Refused { .. } | Self::Invalid(_) | Self::Config(_) | Self::ConfigFile(_) => {
                 EXIT_FAILED
             }
-            Self::Io { .. } | Self::Unreachable { .. } => EXIT_ERROR,
+            Self::Io { .. } | Self::Unreachable { .. } | Self::Database { .. } => EXIT_ERROR,
         }
     }
 

@@ -1,4 +1,7 @@
 name: release-smoke
+# Which release a run after a publish is for stands nowhere else: bin/release
+# watch finds it by this title. The other events keep GitHub's own.
+run-name: ${{ github.event_name == 'workflow_run' && format('release-smoke {0}', github.event.workflow_run.head_branch) || '' }}
 
 # Post-publish evidence that the image people pull runs: per architecture and per registry
 # (GHCR with no credential, DOCR with `DOCR_TOKEN`), pull `<registry>/<repo>:<version>`, check

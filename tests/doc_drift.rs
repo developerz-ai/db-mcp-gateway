@@ -16,6 +16,9 @@
 //! - every gateway config under `examples/` parses, and so does every config
 //!   snippet in the docs;
 //! - every key the config reference documents is in the published JSON Schema;
+//! - the README's translations have its headings and its links;
+//! - every documented `claude plugin install` names a plugin this repository's
+//!   marketplace has;
 //! - every link between the repository's Markdown files, anchors included, and
 //!   every page `llms.txt` lists resolves (the site's own pages are the
 //!   build's and `tests/bin/doc-anchors.test.sh`'s job).
@@ -82,11 +85,13 @@ fn files_under(dir: &str, exts: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-/// Every user-facing Markdown page: the site, the READMEs, the examples.
+/// Every user-facing Markdown page: the site, the READMEs, the examples, the
+/// Claude Code plugin.
 fn docs() -> Vec<(String, String)> {
     let mut paths: Vec<PathBuf> = READMES.iter().map(|rel| root().join(rel)).collect();
     paths.extend(files_under("website/docs", &["md"]));
     paths.extend(files_under("examples", &["md"]));
+    paths.extend(files_under("plugins", &["md"]));
     let rel = |p: &Path| p.strip_prefix(root()).unwrap().display().to_string();
     paths
         .iter()
@@ -839,6 +844,56 @@ fn repository_markdown_links_resolve() {
         }
     }
     assert!(checked >= 30, "only {checked} repository links found");
+}
+
+/// The heading levels in order, and every link but those to a heading of the
+/// same page (translated with it) and to the other README.
+fn outline_and_links(readme: &str) -> (Vec<usize>, BTreeSet<String>) {
+    let mut in_code = false;
+    let mut levels = Vec::new();
+    for line in readme.lines() {
+        in_code ^= line.starts_with("```");
+        let hashes = line.len() - line.trim_start_matches('#').len();
+        if !in_code && hashes > 0 {
+            levels.push(hashes);
+        }
+    }
+    let mut links = captures(r#"(?:\]\(|href=")([^)"\s]+)"#, readme);
+    links.retain(|link| !link.starts_with('#') && !READMES.contains(&link.as_str()));
+    (levels, links)
+}
+
+#[test]
+fn the_readme_translations_keep_its_structure() {
+    let (levels, links) = outline_and_links(&read(READMES[0]));
+    assert!(levels.len() >= 5 && links.len() >= 20, "README not read");
+    for translation in &READMES[1..] {
+        let (theirs, their_links) = outline_and_links(&read(translation));
+        assert_eq!(theirs, levels, "{translation}: other headings");
+        let differ: Vec<_> = links.symmetric_difference(&their_links).collect();
+        assert!(differ.is_empty(), "{translation}: only one has {differ:?}");
+    }
+}
+
+#[test]
+fn documented_plugins_are_in_the_marketplace() {
+    let marketplace: Value = serde_json::from_str(&read(".claude-plugin/marketplace.json"))
+        .expect("marketplace is JSON");
+    let market = marketplace["name"].as_str().expect("marketplace name");
+    let shipped: BTreeSet<String> = marketplace["plugins"]
+        .as_array()
+        .expect("plugins")
+        .iter()
+        .map(|plugin| format!("{}@{market}", plugin["name"].as_str().expect("plugin name")))
+        .collect();
+    let mut checked = 0;
+    for (rel, text) in docs() {
+        for plugin in captures(r"claude plugin install (\S+)", &text) {
+            checked += 1;
+            assert!(shipped.contains(&plugin), "{rel}: no plugin {plugin}");
+        }
+    }
+    assert!(checked >= 3, "only {checked} documented installs found");
 }
 
 /// `llms.txt` is written by hand: its links must exist, and a page added for

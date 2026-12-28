@@ -189,7 +189,11 @@ fn a_write_that_is_not_in_the_target_may_be_sent_again() {
         let body = failed(err, false);
         assert_eq!(body["write"], "not_applied", "{body}");
         assert_eq!(body["retryable"], true, "{body}");
-        assert_eq!(body["hint"], "transient: call again after a short backoff");
+        assert_eq!(
+            body["hint"],
+            "transient: wait `retry_after_s` seconds, then call again"
+        );
+        assert!(body["retry_after_s"].is_u64(), "{body}");
     }
     let refused = failed(ExecError::Sql, false);
     assert_eq!(refused["write"], "not_applied", "{refused}");

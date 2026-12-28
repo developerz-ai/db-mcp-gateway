@@ -1,4 +1,4 @@
-//! Upstream attribution for service tokens (plan 101 slice 12, spec 14):
+//! Upstream attribution for service tokens (spec 14):
 //! `x-dbmcp-run-id` / `x-dbmcp-on-behalf-of` land in the audit row as
 //! CLAIMED values, `require_upstream` refuses calls without them (audited
 //! `invalid_arguments`), an SSO session's headers are ignored, and

@@ -73,7 +73,12 @@ COPY . .
 # Keyed on the build context alone: a commit that changes none of it reuses
 # this layer. GIT_SHA is set in the runtime stage for that reason; here, every
 # commit recompiled the crate to write its own SHA into the binary.
-RUN cargo build --release --locked
+#
+# CARGO_FLAGS is for ci.yml's `image-check` alone, whose image nobody runs. What
+# is published is built without it (test_ci_workflow.py). Declared below the
+# dependencies, or their layer in main's cache would not serve that job.
+ARG CARGO_FLAGS=
+RUN cargo build --release --locked ${CARGO_FLAGS}
 
 # ---- libgcc ----
 # The one library the binary links that the runtime base below lacks.

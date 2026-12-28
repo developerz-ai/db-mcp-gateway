@@ -3,13 +3,15 @@
 //! release or path wrote it — and a `get_query_history` hash lookup seeks
 //! `audit_calls_history_sha_idx` instead of hashing the caller's history.
 
+use std::num::NonZeroU32;
+
 use db_mcp_gateway::audit::{self, AuditRow, HistoryQuery, OutcomeCode};
+use db_mcp_gateway::state;
 use db_mcp_gateway::state::audit::{HISTORY_BY_DIGEST_SQL, select_user_history};
 use sqlx::Row as _;
 use uuid::Uuid;
 
-use crate::common::cleanup::delete_audit_calls;
-use crate::common::env::state_pool;
+use crate::audit_state_support::ScratchDatabase;
 
 fn has_digest_property(properties: &str, label: &str) -> bool {
     properties.lines().any(|line| {
@@ -61,7 +63,13 @@ fn call(sub: &str, sql: &str) -> AuditRow {
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn every_row_carries_its_digest_and_the_lookup_seeks_it() {
-    let p = state_pool().await;
+    // A database of its own: the plan below depends on the table's statistics,
+    // and in the shared one those are of every other test's rows too.
+    let scratch = ScratchDatabase::create().await;
+    let connections = NonZeroU32::new(2).expect("non-zero");
+    let p = state::connect(&scratch.url, connections)
+        .await
+        .expect("migrates");
     let sub = format!("digest-{}", Uuid::new_v4().simple());
     for sql in ["SELECT 1", "SELECT 2", "SELECT 1", "SELECT 'é'"] {
         audit::log(&p, &call(&sub, sql)).await.expect("row");
@@ -197,5 +205,6 @@ async fn every_row_carries_its_digest_and_the_lookup_seeks_it() {
     assert!(indexed, "0027 index missing");
     tx.rollback().await.expect("rollback");
 
-    delete_audit_calls(&p, &sub).await;
+    p.close().await;
+    scratch.drop_database().await;
 }

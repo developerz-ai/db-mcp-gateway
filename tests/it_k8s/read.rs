@@ -99,6 +99,34 @@ async fn only_the_served_kinds_are_read() {
     }
 }
 
+/// The API server answers a list of names alone when asked for one.
+#[tokio::test]
+#[ignore = "needs a cluster: bin/test-k8s"]
+async fn a_name_that_is_not_there_is_answered_with_those_like_it() {
+    let agent = gateway("{ namespaces: [web] }").await;
+    for (tool, args, near) in [
+        (
+            "k8s_get",
+            json!({ "resource": "pods", "name": "chaty" }),
+            json!(["chatty"]),
+        ),
+        (
+            "rollout_status",
+            json!({ "name": "stalledd" }),
+            json!(["stalled"]),
+        ),
+        (
+            "k8s_get",
+            json!({ "resource": "secrets", "name": "dbs" }),
+            json!(null),
+        ),
+    ] {
+        let (code, body) = agent.call(RUN, tool, web(args.clone())).await;
+        assert_eq!(code, "not_found", "{tool} {args}: {body}");
+        assert_eq!(body["near_misses"], near, "{tool} {args}: {body}");
+    }
+}
+
 /// Page by page, every pod once: the token the API server gave is the one it
 /// takes back.
 #[tokio::test]

@@ -226,11 +226,12 @@ class Publish(Fixture):
         return self.outputs()["publish"]
 
     def test_docs_and_tests_publish_nothing(self):
-        self.commit("website/docs/a.md", "tests/it_db/main.rs", "README.md", ".github/workflows/weekly.yml")
+        self.commit("website/docs/a.md", "tests/it_db/main.rs", "README.md", ".github/workflows/weekly.yml",
+                    ".claude-plugin/marketplace.json", "plugins/x/.claude-plugin/plugin.json")
         self.assertEqual(self.publish([self.green]), "false")
 
     def test_the_image_and_unknown_paths_publish(self):
-        for path in ("src/lib.rs", "src/CLAUDE.md", "Cargo.lock", "migrations/1.sql", "new-thing/x", "docs2",
+        for path in ("src/lib.rs", "src/CLAUDE.md", "Cargo.lock", "migrations/1.sql", "new-thing/x", "docs2", "plugins2/x",
                      "Dockerfile", ".dockerignore", "build.rs", ".cargo/config.toml", ".github/workflows/ci.yml"):
             base = self.git("rev-parse", "HEAD")
             self.commit(path, "docs/a.md")
@@ -363,6 +364,25 @@ class ImageLayers(unittest.TestCase):
             steps = [line for line in f if re.match(r"(FROM|ARG|ENV|RUN|COPY|WORKDIR|ADD) ", line)]
         first = next(i for i, line in enumerate(steps) if "GIT_SHA" in line)
         self.assertEqual(steps[first:], ["ARG GIT_SHA=unknown\n", "ENV GIT_SHA=${GIT_SHA}\n"])
+
+    def test_only_the_image_nobody_runs_is_built_with_other_flags(self):
+        """`image-check` builds the crate unoptimised. What is published takes the
+        default, no flags; and the argument stands below the dependencies, whose
+        layer both share."""
+        with open(DOCKERFILE, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertGreater(lines.index("ARG CARGO_FLAGS="), next(i for i, l in enumerate(lines) if "chef cook" in l))
+        self.assertIn("RUN cargo build --release --locked ${CARGO_FLAGS}", lines)
+        folder = os.path.dirname(CI_YML)
+        named = []
+        for name in sorted(os.listdir(folder)):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                named += [name] * f.read().count("CARGO_FLAGS=")
+        self.assertEqual(named, ["ci.yml"])
+        # Its own crate only: a flag for the whole profile rebuilds the dependencies.
+        self.assertRegex(
+            job("image-check"), r"\n {12}CARGO_FLAGS=--config profile\.release\.package\.db-mcp-gateway\.opt-level=0\n"
+        )
 
 
 if __name__ == "__main__":

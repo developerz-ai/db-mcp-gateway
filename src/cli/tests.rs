@@ -59,6 +59,24 @@ fn check_flags_parse_and_no_secrets_needs_check() {
     );
 }
 
+#[test]
+fn report_looks_back_two_weeks_unless_told() {
+    let report = |more: &[&str]| {
+        let args = [&["db-mcp-gateway", "report", "--config", "c.yaml"], more].concat();
+        match action(&args) {
+            Action::Tool(Tool::Command(Command::Report(args))) => {
+                (args.since.to_string(), args.json)
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(report(&[]), ("14d".to_string(), false));
+    assert_eq!(
+        report(&["--since", "36h", "--json"]),
+        ("36h".to_string(), true)
+    );
+}
+
 /// The unknown-env warning is only as good as this list: it must hold every
 /// variable the deployment docs say the gateway reads.
 #[test]

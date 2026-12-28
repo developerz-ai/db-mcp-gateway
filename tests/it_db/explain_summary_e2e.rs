@@ -2,6 +2,8 @@
 //! catalog read is one sequential scan, a filter on its unique name index
 //! (with sequential scans off) is none. Every call asserts its audit row.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 
 use crate::common::audit::assert_audit_outcome;
@@ -77,4 +79,25 @@ async fn a_join_counts_every_node_and_names_each_seq_scan_once() {
     assert!(scans.contains(&json!("pg_namespace")), "{summary}");
     assert_eq!(scans.len(), 2, "each relation once: {summary}");
     assert!(summary["node_count"].as_u64() >= Some(5), "{summary}");
+}
+
+/// As many subqueries as the guard lets through, all in one filter: Postgres
+/// plans them in half a second. The bound is no measure of the summary, which
+/// takes milliseconds: one that looks at all of them for each takes minutes.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_thousand_subqueries_are_summarised_in_one_pass() {
+    let gw = boot().await;
+    let subqueries: Vec<String> = (0..1_000)
+        .map(|at| format!("(SELECT b.oid FROM pg_class b WHERE b.oid=a.oid)={at}"))
+        .collect();
+    let sql = format!(
+        "SELECT a.relname FROM pg_class a WHERE {}",
+        subqueries.join(" OR ")
+    );
+    let started = Instant::now();
+    let summary = summary(&gw, &sql).await;
+    assert!(summary["node_count"].as_u64() > Some(1_000), "{summary}");
+    assert_eq!(summary["seq_scans"][0], "pg_class", "{summary}");
+    assert!(started.elapsed() < Duration::from_secs(20));
 }

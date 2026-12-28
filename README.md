@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/logo.png" alt="db-mcp-gateway" width="200">
+  <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/logo.png" alt="db-mcp-gateway" width="120">
 </p>
 
 <h1 align="center">db-mcp-gateway</h1>
@@ -20,22 +20,9 @@
 
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
-Give an agent a database URL and that credential now lives on a laptop, in a
-config file, in shell history, and in whatever the agent decides to echo back.
-Rotating it means finding every copy. And every query it runs is attributed to
-nobody.
+**db-mcp-gateway is a self-hosted MCP server that stands between AI agents and your databases.** It holds the credentials, so no laptop, config file or prompt does. People sign in through your SSO, unattended agents use a service token. Every query is checked against permissions reviewed by pull request, and its audit row is committed before the answer goes out.
 
-**db-mcp-gateway holds the credential instead.** It is a self-hosted MCP server
-your team deploys once. Developers point their agent at one URL. The gateway
-authenticates people through your SSO and unattended agents by service token,
-checks each query against permissions reviewed by pull request, and commits an
-append-only audit row before any result goes back.
-
-## The denial is the product
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/denial-demo.gif" alt="Live demo: service:demo reads two customers, then the same account's INSERT is refused as forbidden_sql. Both calls are saved as audit_calls rows before the reply goes out." width="720">
-</p>
+For teams whose engineers and agents need real data: the platform team hands out access without handing out a password, and security can see who asked what, and why ([use cases](website/docs/use-cases.md)). It reads PostgreSQL, YugabyteDB, MongoDB and Redis, and Kubernetes clusters under grants of their own.
 
 ## Try it
 
@@ -47,99 +34,61 @@ docker compose up -d --wait
 docker compose run --rm ready   # prints the `claude mcp add` line to paste
 ```
 
-Then ask Claude for the 5 latest orders. The [quickstart](website/docs/deployment/quickstart.md#run-it-locally)
-shows the same with `curl`, the audit row it leaves, the browser login, and how to add a database of your own.
+Then ask Claude for the 5 latest orders. The [quickstart](website/docs/deployment/quickstart.md#run-it-locally) shows the same with `curl`, the audit row it leaves, the browser login, and how to add a database of your own.
 
-## Install
+## Connect an agent
 
-**v2.10.1 — stable.** Upgrading from 1.x: [`website/docs/deployment/upgrading-to-2.md`](website/docs/deployment/upgrading-to-2.md). One image, one YAML file, and one Postgres for the gateway's own state:
+Your team already runs a gateway? Then this is the whole setup:
+
+```bash
+claude mcp add --transport http --scope project db-gateway https://db.internal.acme.com/mcp
+```
+
+Run `/mcp` in Claude Code to sign in through the browser, and ask. No password, no token to paste. Step by step: [your first query](website/docs/usage/first-query.md).
+
+- **Cursor, VS Code, Codex and others:** [other clients](website/docs/usage/other-agents.md)
+- **CI jobs and agent fleets:** [service tokens](website/docs/usage/headless-agents.md)
+- **Every project at once:** the `db-gateway` plugin for Claude Code teaches agents to use the gateway before `psql`, `kubectl exec` or a DSN ([make every agent use it](website/docs/usage/prefer-the-gateway.md))
+
+## The denial is the product
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/developerz-ai/db-mcp-gateway/main/website/static/img/denial-demo.gif" alt="Live demo: service:demo reads two customers, then the same account's INSERT is refused as forbidden_sql. Both calls are saved as audit_calls rows before the reply goes out." width="720">
+</p>
+
+## What it does
+
+- **MCP tool surface.** `list_servers`, `list_databases`, `describe_schema`, `sample_table`, `run_query`, `advance_fence`, `explain`, `get_query_history`, `table_stats`, `db_activity`, `cancel_query`, `whoami`; for clusters, under grants of their own, `k8s_get`, `k8s_logs`, `k8s_events`, `k8s_top`, `rollout_status`, `logs_query`, `metrics_query`, `job_run`, `k8s_restart`; and to mint credentials `mint_kube_token`, `mint_secret`. A refused or failed call says what to do next.
+- **Credentials never leave the gateway.** No tool, error, log line or admin endpoint returns one.
+- **A name on every query.** Any OIDC provider (Okta, Entra ID, Keycloak, Zitadel and others) for people, `service:<name>` for unattended agents.
+- **Read-only by default.** A least-privilege role per database, a read-only transaction and a statement guard. Writes need a grant and a second role; schema changes are never possible.
+- **Permissions as code.** Group × server × database × action in YAML, with `require_reason`, `row_limit` and `statement_timeout_ms` per grant. No admin web UI, by design.
+- **Synchronous audit.** Identity, SQL, reason, row count, duration, outcome. If the row cannot be written, the call fails.
+- **Clusters behind the same door.** Logs, events, rollouts, metrics, a restart or a listed CronJob, granted by namespace ([clusters and minting](website/docs/initial-idea/15-clusters-and-minting.md)).
+
+[All features](website/docs/features.md) · [What it will not do](website/docs/initial-idea/10-non-goals.md) · [Against the alternatives](website/docs/comparison.md) · [Measured overhead](website/docs/benchmarks.md)
+
+## Supported databases
+
+| Database | An agent can | `sql` is |
+|---|---|---|
+| **PostgreSQL** | read; write under a `query_write` grant | one SQL statement |
+| **YugabyteDB** (YSQL, as `kind: postgres`) | the same, [CI-tested](website/docs/usage/multi-db.md#yugabytedb) | one SQL statement |
+| **MongoDB** | read | a JSON command document |
+| **Redis, Dragonfly, Valkey, KeyDB** (`kind: redis`) | read | a JSON array, `["HGETALL","user:1"]` |
+| **MySQL, SQL Server** | nothing yet: refused at boot, so that a wrong config fails the deploy and not a user | |
+
+What differs between them: [multi-DB targets](website/docs/usage/multi-db.md).
+
+## Deploy it
+
+**v2.10.1 — stable.** One image, one YAML file, and one Postgres for the gateway's own state:
 
 ```bash
 docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.10.1
 ```
 
-Public on GHCR, no auth needed to pull. Multi-arch (`linux/amd64`,
-`linux/arm64`); a release is the image CI built and tested, signed with cosign.
-`:latest` tracks the newest release; pin the version in production. Compatibility policy in
-[`website/docs/deployment/releasing.md`](website/docs/deployment/releasing.md),
-deployment in [`website/docs/deployment/quickstart.md`](website/docs/deployment/quickstart.md).
-
-Client side, that is the whole setup:
-
-```bash
-claude mcp add --transport http db-gateway --scope project https://db.internal.acme.com/mcp
-```
-
-The first call triggers SSO in a real browser — no embedded webview, no token
-pasting. Walk through it end to end in
-[`website/docs/usage/first-query.md`](website/docs/usage/first-query.md), or use
-another MCP client via
-[`website/docs/usage/other-agents.md`](website/docs/usage/other-agents.md).
-
----
-
-## Three pillars
-
-| Pillar | What it means |
-|---|---|
-| **Credentials never leave the gateway** | No DB URL on a laptop, ever. No tool returns one. No log line contains one. |
-| **Identity end-to-end** | Queries trace an SSO user or `service:<name>` identity through permissions to an audit row. |
-| **Config-as-code** | Permissions live in YAML, reviewed by PR. No in-band admin UI, by design. |
-
----
-
-## Supported databases
-
-"MySQL" means two unrelated things here, so both are stated once, in one table.
-**Query targets** are what an agent can read through the gateway. The
-**permissions store** is where the gateway keeps its own grant metadata — an
-agent never touches it.
-
-| | PostgreSQL | YugabyteDB (YSQL) | MongoDB | Redis / Dragonfly / Valkey | MySQL | MSSQL |
-|---|---|---|---|---|---|---|
-| **Query target** — agents can query it | yes | yes, as `kind: postgres` — [CI-tested](website/docs/usage/multi-db.md#yugabytedb) | yes, read-only | yes, read-only (`kind: redis`; Redis + Dragonfly CI-tested) | no — [rejected at boot](website/docs/usage/multi-db.md) | no — rejected at boot |
-| **Permissions store** — gateway's own state | yes | not tested | no, by design | no, by design | resolver path only, [no admin API](website/docs/deployment/admin-api.md) | no |
-
-A `server.kind` of `mysql` or `mssql` refuses to start rather than booting
-clean and failing every query, so a wrong config is caught at deploy time and
-not by a user. MySQL and MSSQL query adapters are on the roadmap. Writes
-(`query_write`) exist on Postgres-protocol targets only; Mongo and Redis stay
-read-only whatever the grant, and Redis key scoping is the ACL user's job
-([multi-db](website/docs/usage/multi-db.md)).
-
-**Performance:** measured numbers, and the harness to repeat them on your own
-hardware, are in [website/docs/benchmarks.md](website/docs/benchmarks.md), with
-the raw runs under [`benchmarks/results/`](benchmarks/results/).
-
----
-
-## What it does
-
-- **MCP tool surface** — `list_servers`, `list_databases`, `describe_schema`, `sample_table`, `run_query`, `advance_fence`, `explain`, `get_query_history`, `table_stats`, `db_activity`, `cancel_query`, `whoami`; for clusters, under grants of their own, `k8s_get`, `k8s_logs`, `k8s_events`, `k8s_top`, `rollout_status`, `logs_query`, `metrics_query`, `job_run`, `k8s_restart`; and to mint credentials `mint_kube_token`, `mint_secret` ([spec 15](website/docs/initial-idea/15-clusters-and-minting.md)). `run_query` takes SQL on PostgreSQL and YugabyteDB, a JSON command document on MongoDB, and a JSON argv array (`["HGETALL","user:1"]`) on Redis and Dragonfly.
-- **OIDC SSO** — Any OIDC-compliant identity provider (e.g. Okta, Google Workspace, Entra, Authentik, Keycloak). Browser-flow login from the agent.
-- **Read-only by default, writes opt-in per grant** — per-database least-privilege roles; a `query_write` grant permits data writes (INSERT/UPDATE/DELETE), never schema changes. Statement timeouts and row caps enforced at the DB *and* gateway layer.
-- **Permissions in YAML** — group × server × database × action, with per-grant constraints (`require_reason`, `row_limit`, `statement_timeout_ms`). Table and schema scoping is the target-DB role's job, not a grant's. Reviewed by PR, with the full change history git already gives you.
-- **Synchronous audit log** — identity, SQL, reason when supplied, row count, duration, outcome. The write commits *before* the response is sent; if it fails, the request fails. Retained in the gateway's Postgres with a configurable TTL and an hourly pruner, with optional `stdout`/`syslog` stream sinks for feeding an existing log pipeline or SIEM. Archive to object storage and OTLP streaming are [roadmap Phase 4](website/docs/initial-idea/11-roadmap.md), not shipped.
-- **Boring deployment** — `docker pull`, one YAML file, and one Postgres for the gateway's own state. The databases your agents query are your existing ones. No agent runtime, no query builder, no credential vault to operate.
-
-[Complete feature documentation →](website/docs/features.md)
-
----
-
-## Who it's for
-
-| If you are… | What you get |
-|---|---|
-| **Platform / SRE** | Agent database access without credential exposure, and one place to revoke it |
-| **A backend developer** | Production queries for debugging with no password on your laptop, every one attributed to you |
-| **Data / analytics engineers** | Agent-assisted access to supported targets through one interface, with resource limits already enforced |
-| **Security / compliance** | Per-query audited identity, reasons required where the applicable grant sets `require_reason`, and an audit trail you did not have to build |
-
-[Detailed use cases →](website/docs/use-cases.md)
-
----
-
-## How it works
+Public, for `linux/amd64` and `linux/arm64`. A release is the image CI built and tested, signed with cosign. Pin the version in production; `:latest` tracks the newest release ([versions and signatures](website/docs/deployment/releasing.md)). Coming from 1.x: [upgrading](website/docs/deployment/upgrading-to-2.md).
 
 ```
 ┌─────────┐    MCP/HTTPS    ┌──────────────┐ pg/mongo/redis┌──────────┐
@@ -156,54 +105,27 @@ the raw runs under [`benchmarks/results/`](benchmarks/results/).
                             └──────────────┘
 ```
 
----
-
 ## Docs
 
-| If you're… | Read |
+The same pages, easier to browse: [developerz-ai.github.io/db-mcp-gateway](https://developerz-ai.github.io/db-mcp-gateway/).
+
+| If you… | Read |
 |---|---|
-| Trying to understand what this is | [`website/docs/initial-idea/01-overview.md`](website/docs/initial-idea/01-overview.md) |
-| A developer whose org already runs it | [`website/docs/usage/first-query.md`](website/docs/usage/first-query.md) (5-min walkthrough) → [`website/docs/usage/claude-code.md`](website/docs/usage/claude-code.md) (reference) |
-| Running agents with nobody at the keyboard | [`website/docs/usage/headless-agents.md`](website/docs/usage/headless-agents.md) (service tokens, and the rules to put in the agent's prompt) |
-| A platform/SRE deploying it | [`website/docs/deployment/quickstart.md`](website/docs/deployment/quickstart.md) → [IdP guides](website/docs/deployment/idp/okta.md), [target roles](website/docs/deployment/target-roles.md), [operations](website/docs/deployment/operations.md) |
-| Adding it to a non-Claude MCP client | [`website/docs/usage/other-agents.md`](website/docs/usage/other-agents.md) |
-| Cutting a release | [`website/docs/deployment/releasing.md`](website/docs/deployment/releasing.md) |
-| Wondering what it *won't* do | [`website/docs/initial-idea/10-non-goals.md`](website/docs/initial-idea/10-non-goals.md) |
-| Tracking what's built vs planned | [`website/docs/initial-idea/11-roadmap.md`](website/docs/initial-idea/11-roadmap.md) |
-| Asking about performance | [`website/docs/benchmarks.md`](website/docs/benchmarks.md) |
-| Comparing against alternatives | [`website/docs/comparison.md`](website/docs/comparison.md) |
-
----
-
-## Built with
-
-| Concern | Choice |
-|---|---|
-| Language | Rust (stable) |
-| Async runtime | tokio |
-| HTTP | axum |
-| DB drivers | sqlx (Postgres, YugabyteDB YSQL), mongodb, redis (`tokio-rustls-comp`) |
-| Config | serde + YAML, validated at boot |
-| State store | Postgres (co-deployed) |
-| Distribution | OCI image — `ghcr.io/developerz-ai/db-mcp-gateway` |
-
----
+| deploy it | [quickstart](website/docs/deployment/quickstart.md#deploy-it-for-a-team) or [Kubernetes](website/docs/deployment/kubernetes.md), then [target roles](website/docs/deployment/target-roles.md) and your [identity provider](website/docs/deployment/idp/okta.md) |
+| operate it | [config reference](website/docs/deployment/config-reference.md), [operations](website/docs/deployment/operations.md), [CLI](website/docs/deployment/cli.md), [logging](website/docs/deployment/logging.md), [admin API](website/docs/deployment/admin-api.md) |
+| use it | [first query](website/docs/usage/first-query.md), [Claude Code](website/docs/usage/claude-code.md), [every tool and error code](website/docs/initial-idea/03-mcp-tools.md) |
+| want to know how it works | [overview](website/docs/initial-idea/01-overview.md), [architecture](website/docs/initial-idea/02-architecture.md), [permissions](website/docs/initial-idea/06-permissions.md) |
+| ask what is planned | [roadmap](website/docs/initial-idea/11-roadmap.md) |
+| found a vulnerability | [SECURITY.md](SECURITY.md), privately |
+| want to change it | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 ## AI-maintained
 
 db-mcp-gateway is maintained by AI: by [developerz.ai](https://developerz.ai), the way a human maintainer looks after an open-source project. The agent works publicly as `developerz-ai[bot]` and marks every comment it posts as bot-made. Its policy is committed in [`.dz/maintainer/maintainer.yml`](.dz/maintainer/maintainer.yml), and [`CLAUDE.md`](CLAUDE.md) binds it: no policy line relaxes a non-negotiable.
 
-| What arrives | What happens |
-|---|---|
-| an issue | triaged; asked for a reproduction when one is missing; a real bug is fixed and released |
-| a pull request | reviewed by the developerz.ai reviewer, driven to green, merged |
-| a pull request on a security-review path (auth, authz, audit, exec, tools, state, secrets) | labelled `security review required`, merged only once the mandatory security pass has nothing open |
-| Dependabot | driven to green and merged; every bump waits 14 days after upstream publishes it (security updates excepted) |
-| an outside change to CI, release or publish automation | declined: members maintain the pipeline that publishes the image |
-| a change that weakens a non-negotiable | declined with the rule quoted |
-| a breaking change (tool surface, error codes, config schema, audit shape) or a new feature | a human decides: the team still designs and builds features, humans and AI together |
-
-Scheduled checkups, briefs in [`.dz/schedules/`](.dz/schedules/): weekly `release-due` judges whether a release is needed, the platform's advisory watch files a confirmed security fix off-cycle, and `improve` (first and third Monday) lands at most three small, evidenced improvements.
+- **An issue** is triaged, and a real bug is fixed and released. **A pull request** is reviewed, driven to green and merged; one that touches auth, permissions, audit or query execution only after a security review.
+- **Declined:** a change that weakens a non-negotiable, with the rule quoted, and an outside change to the pipeline that publishes the image.
+- **Decided by a human:** breaking changes and new features.
 
 ## Star history
 

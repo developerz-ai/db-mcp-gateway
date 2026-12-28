@@ -1,4 +1,4 @@
-//! Concurrency shedding on the MCP endpoint (plan 101 slice 06 M15): a shed
+//! Concurrency shedding on the MCP endpoint: a shed
 //! `/mcp` request answers a JSON-RPC error whose `data` carries the stable
 //! code and `retry_after_s`, keeping the HTTP status and `Retry-After`; an
 //! admitted one reports the caller's budget in headers. Other gated routes

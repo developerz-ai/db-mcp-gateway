@@ -7,6 +7,7 @@ mod history;
 mod intents;
 mod permissions;
 mod reap;
+pub mod report;
 mod retention;
 
 #[cfg(any(test, debug_assertions))]

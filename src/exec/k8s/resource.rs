@@ -28,10 +28,13 @@ const fn cluster_kind(plural: &'static str, name: &'static str) -> Resource {
     }
 }
 
+pub const PODS: Resource = kind("pods", "Pod", "v1");
+pub const DEPLOYMENTS: Resource = kind("deployments", "Deployment", "apps/v1");
+
 /// Closed: each has a shape (`shape::of`) naming the fields shown, which the
 /// Kubernetes API itself defines. Nobody can say that of a custom resource.
 pub const SERVED: [Resource; 24] = [
-    kind("pods", "Pod", "v1"),
+    PODS,
     kind("services", "Service", "v1"),
     kind("endpoints", "Endpoints", "v1"),
     kind("configmaps", "ConfigMap", "v1"),
@@ -44,7 +47,7 @@ pub const SERVED: [Resource; 24] = [
     kind("serviceaccounts", "ServiceAccount", "v1"),
     kind("resourcequotas", "ResourceQuota", "v1"),
     kind("limitranges", "LimitRange", "v1"),
-    kind("deployments", "Deployment", "apps/v1"),
+    DEPLOYMENTS,
     kind("statefulsets", "StatefulSet", "apps/v1"),
     kind("daemonsets", "DaemonSet", "apps/v1"),
     kind("replicasets", "ReplicaSet", "apps/v1"),

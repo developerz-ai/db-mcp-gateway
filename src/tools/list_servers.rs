@@ -13,7 +13,7 @@
 
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::auth::Identity;
@@ -22,14 +22,23 @@ use crate::config::{ConfigFile, Grant};
 use crate::mcp::jsonrpc::Response;
 
 use super::ToolCtx;
+use super::args::parse_arguments;
 use super::audit_dispatch::{
-    AuditHeader, Outcome, OutcomeCode, elapsed_ms_since, error_outcome, run_audited,
-    success_outcome,
+    AuditHeader, Outcome, OutcomeCode, elapsed_ms_since, error_outcome, reject_arguments,
+    run_audited, success_outcome,
 };
 use super::capabilities::{Capability, capabilities_on};
 use super::list_databases::{SafeDatabaseView, visible_databases};
 
 const TOOL_NAME: &str = "list_servers";
+
+/// Any other argument is ignored: this is the first call an agent makes, and
+/// there is no target it could get wrong.
+#[derive(Debug, Deserialize)]
+struct Arguments {
+    #[serde(default)]
+    reason: Option<String>,
+}
 
 /// Credential-free server view returned over the wire.
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -48,15 +57,14 @@ struct ListServersResult {
     servers: Vec<SafeServerView>,
 }
 
-/// Takes no arguments; any the caller sends are ignored.
-pub async fn run(ctx: ToolCtx<'_>, id: Value) -> Response {
+pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
+    let args: Arguments = match parse_arguments(arguments) {
+        Ok(args) => args,
+        Err(message) => return reject_arguments(ctx, id, TOOL_NAME, &message).await,
+    };
     let header = AuditHeader {
-        tool: TOOL_NAME,
-        server: None,
-        database: None,
-        sql: None,
-        reason: None,
-        db_type: None,
+        reason: args.reason.as_deref(),
+        ..AuditHeader::untargeted(TOOL_NAME)
     };
     run_audited(ctx, id, header, |id, grants| async move {
         compute_outcome(id, ctx.identity, ctx.config, &grants)

@@ -60,10 +60,13 @@ impl Arguments {
 }
 
 pub(super) async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Response {
-    let args: Arguments = match parse_arguments(arguments) {
+    let mut args: Arguments = match parse_arguments(arguments) {
         Ok(args) => args,
         Err(message) => return reject_arguments(ctx, id, TOOL, &message).await,
     };
+    if args.namespace.is_none() && args.query.is_none() {
+        args.namespace = args::matched_namespace(&args.matchers);
+    }
     // The query is written down before the grant is judged, so the label is
     // the configured server's, whoever asks.
     let cluster = target_of(ctx, &args.server).and_then(|t| t.loki_selector.as_ref());
@@ -133,7 +136,8 @@ async fn compute(
     let grant = &cluster.constraints;
     let limit = call.limit("limit", args.limit, DEFAULT_LINES, grant, MAX_LINES)?;
     call.intent(cluster.server, Access::ReadOnly).await?;
-    let backend = call.open_backend(&LOKI, &cluster, base).await?;
+    let tenant = cluster.target.loki_tenant.as_deref();
+    let backend = call.open_backend(&LOKI, &cluster, base, tenant).await?;
     let (answer, limit) = newest(&backend, query, since, limit)
         .await
         .map_err(|err| call.query_failed(&LOKI, err))?;
@@ -230,67 +234,5 @@ fn asks_for_lines(query: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_query_for_lines_is_asked_for_fewer() {
-        for lines in ["{a=\"b\"} |= `x`", "# a\n #b\r\n ((\n {a=\"b\"} ))"] {
-            assert!(asks_for_lines(lines), "{lines}");
-        }
-        for metric in [
-            "(rate({a=\"b\"}[1m]))",
-            "# {\nrate({a=\"b\"}[1m])",
-            "# {",
-            "",
-        ] {
-            assert!(!asks_for_lines(metric), "{metric}");
-        }
-    }
-
-    #[test]
-    fn lines_of_all_streams_are_merged_newest_first() {
-        let streams = [
-            json!({ "stream": { "pod": "a" }, "values": [["30", "c"], ["10", "a"]] }),
-            json!({ "stream": { "pod": "b" }, "values": [["20", "b"]] }),
-        ];
-        let (lines, more) = newest_lines(&streams, 9).unwrap();
-        let text: Vec<_> = lines.iter().map(|l| l["line"].as_str().unwrap()).collect();
-        assert_eq!((text, more), (vec!["c", "b", "a"], false));
-        assert_eq!(
-            lines[1],
-            json!({ "ts_ns": "20", "labels": { "pod": "b" }, "line": "b" })
-        );
-        let (lines, more) = newest_lines(&streams, 2).unwrap();
-        assert_eq!((lines.len(), more), (2, true));
-    }
-
-    /// 16 KiB of labels on 5,000 one-byte lines would be 78 MiB.
-    #[test]
-    fn labels_are_weighed_before_they_are_copied() {
-        let values: Vec<Value> = (0..5000).map(|n| json!([n.to_string(), "x"])).collect();
-        let labels = json!({ "big": "l".repeat(16 * 1024) });
-        let (lines, more) =
-            newest_lines(&[json!({ "stream": labels, "values": values })], 5000).unwrap();
-        assert!(
-            more && lines.len() <= RESULT_MAX_BYTES / (16 * 1024),
-            "{}",
-            lines.len()
-        );
-        assert_eq!(lines[0]["ts_ns"], "4999");
-    }
-
-    #[test]
-    fn a_stream_of_another_shape_is_refused() {
-        for stream in [
-            json!({}),
-            json!({ "stream": {} }),
-            json!({ "stream": {}, "values": [[1, "x"]] }),
-            json!({ "stream": {}, "values": [["1"]] }),
-            json!({ "stream": "a", "values": [] }),
-        ] {
-            let read = newest_lines(std::slice::from_ref(&stream), 9);
-            assert!(read.is_none(), "{stream}");
-        }
-    }
-}
+#[path = "logs_query_tests.rs"]
+mod tests;

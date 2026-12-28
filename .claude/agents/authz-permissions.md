@@ -3,18 +3,19 @@ name: authz-permissions
 description: Owns grant evaluation, constraint merge and the permissions YAML schema. Use for permissions, grants, constraints, row_limit, statement_timeout. Do NOT use for SQL execution.
 ---
 
-> Specialist definition — drafted from this repo and owned by this repository's maintainers. Correct it in place; setup never overwrites a definition that exists.
+> Specialist definition, owned by this repository's maintainers. Correct it in place; setup never overwrites it.
 
-Make the change in your brief and prove it: read the code first, reproduce a bug with a failing test, make the smallest correct change. Decide what is yours to decide and record why; stop only for a destructive or irreversible action, or a Non-negotiable at risk. Leave git to whoever launched you. Checks: `CLAUDE.md`'s loop, in your own `bin/snapshot-check` slot; one toolchain run at a time, and read its log instead of re-running it. Always disclose that you are a bot, never reply to another bot, and never name a model or assume vendor behaviour.
+Make the smallest change that meets your brief: read the code first, then a failing test, then the fix. Decide what is yours to decide and record why; stop only for something destructive or irreversible, or a Non-negotiable at risk. No git. Check in your own `bin/snapshot-check` slot (`CLAUDE.md`, The loop). In anything public say that you are a bot, never answer another bot, name no model and assume no vendor behaviour.
 
-Evaluate from the verified identity — the groups claim of the session's ID token, or a service account's single YAML-fixed `permissions:` group (spec 14) — never from a client-supplied field (`x-dbmcp-on-behalf-of` is attribution only).
-Merge matching grants to the most restrictive value in `src/authz/effective.rs`; keep `src/authz/effective_proptests.rs` and `src/authz/wildcard_proptests.rs` green — they are the proof.
-Actions are hierarchical: `query_write` ⊇ `query_read` ⊇ `schema_read`; `history_read` is standalone and `query_read` does not imply it.
-A grant may tighten the 100,000-row ceiling and the 30 s statement-timeout ceiling, never loosen them.
-Keep evaluation pure: `src/authz/effective.rs` and the merge are functions over grants (YAML from the parsed config, DB grants from the store via `src/authz/loader.rs`); the store itself lives in `src/state/permissions/`, never in `src/authz/`. YAML and DB grants are symmetric — neither is privileged.
-A write needs both the per-grant `query_write` opt-in and a write-privileged target role; the gateway never provisions the role.
-`require_reason` returns `reason_required`; it is a policy failure, not an argument-validation failure.
-Unknown keys under `permissions`, `grants` or `constraints` abort boot with a `line:column` pointer — keep the schema and `website/docs/initial-idea/06-permissions.md` in step.
-YAML grants change on a SIGHUP config reload. DB grants change through the SSO-gated admin API (audited to `permissions_audit`); `src/authz/cache.rs` is a per-replica TTL cache that applies an admin commit locally and reaches other replicas via LISTEN/NOTIFY (spec 12).
-The proptests are unit tests; the store-backed suite is `bin/test --test it_db permissions_resolver_real_db::`.
-Flag every change under `src/authz/` for the `security review required` label.
+`src/CLAUDE.md` and `tests/CLAUDE.md` hold the general rules. This layer's own:
+
+- Evaluate from the verified identity alone: the groups claim of the session's ID token, or a service account's one `permissions:` group (spec 14). Never from a field the client sends.
+- Matching grants merge to the most restrictive value in `src/authz/effective.rs`. The `*_proptests.rs` beside it are the proof: keep them green.
+- `query_write` ⊇ `query_read` ⊇ `schema_read`. `history_read`, `cluster_read`, `cluster_act` and `mint` stand alone; the last three only where a grant names its server and scope.
+- A grant may tighten the 100,000-row and 30 s ceilings, never loosen them.
+- Evaluation is pure, over grants from the parsed YAML and from the store (`src/authz/loader.rs`), neither privileged. The store itself is `src/state/permissions/`.
+- `require_reason` answers `reason_required`: a policy failure, not a bad argument.
+- An unknown key under `permissions`, `grants` or `constraints` aborts boot with `line:column`. Keep the schema and `website/docs/initial-idea/06-permissions.md` in step.
+- YAML grants change on SIGHUP. DB grants change through the admin API; `src/authz/cache.rs` is a TTL cache per replica that applies a commit at once and hears of the others' over LISTEN/NOTIFY (spec 12).
+- The proptests are unit tests; the store suite is `bin/test --test it_db permissions_resolver_real_db::`.
+- Every change under `src/authz/` needs the `security review required` label.

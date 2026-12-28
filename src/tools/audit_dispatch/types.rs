@@ -13,6 +13,8 @@ use crate::exec::answer_memory::Full;
 use crate::exec::sql_guard::SqlLocation;
 use crate::mcp::jsonrpc::Response;
 
+use super::Later;
+
 /// What goes back to the client for one dispatch.
 #[derive(Debug)]
 pub enum Reply {
@@ -24,8 +26,10 @@ pub enum Reply {
     /// `request_id` the error body carries.
     ToolError,
     /// A spec 03 tool error raised by a gateway cap: rendered like
-    /// [`Self::ToolError`], with the body's `limit` naming the cap.
-    LimitHit(HitLimit),
+    /// [`Self::ToolError`], with the body's `limit` naming the cap. The second
+    /// field is the next step, when the gateway found out what the time went
+    /// on; `None` keeps the hint of the code.
+    LimitHit(HitLimit, Option<String>),
     /// A spec 03 tool error the target DB raised: rendered like
     /// [`Self::ToolError`], with what the DB pointed at in the statement.
     Rejected(Box<RejectionDetail>),
@@ -37,6 +41,9 @@ pub enum Reply {
     Hinted(&'static str),
     /// [`Self::Hinted`], with a step worked out for this caller.
     Directed(String),
+    /// A spec 03 tool error with a wait of its own: rendered like
+    /// [`Self::ToolError`], with what [`Later`] says of its cause.
+    Later(Later),
     /// The read is done, but there is no memory for its answer: the JSON-RPC
     /// error of a shed request, which the transport answers `429` or `503`.
     Overloaded(Full),

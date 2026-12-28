@@ -1,4 +1,4 @@
-//! Per-router time and size bounds (plan 101 slice 09 step 2).
+//! Per-router time and size bounds.
 //!
 //! Every router gets a whole-request timeout, a request-body deadline and an
 //! explicit body-size limit. A request past its timeout is dropped — for
@@ -41,8 +41,12 @@ const OAUTH_BODY_DEADLINE: Duration = Duration::from_secs(5);
 /// the statement ceiling, the intent and outcome audit writes — plus slack for
 /// the adapters' 0.5 s past the ceiling, authz, serialisation and opening the
 /// transaction: one round trip, though a target that never answers may take
-/// 5 s over it. 75 s. Not in the sum: a bearer check and a grant load that a
-/// stalled store draws out first. Counting those too would hold a client for
+/// 5 s over it. 75 s. A read may wait longer for its share, for as long as all
+/// that can follow still fits (`SHARE_WAIT` in `tools::audit_dispatch::work`,
+/// computed from this). A write never does: 5 s, 7 s to a connection when idle
+/// ones turn out dead, and 30.5 s are 42.5 s, which a fenced one begins within
+/// 30 s (`tools::fence`). Not in the sum: a bearer check and a grant load that
+/// a stalled store draws out first. Counting those too would hold a client for
 /// longer than most of them wait, for a call that has yet to begin.
 pub const MCP_TIMEOUT: Duration = Duration::from_millis(
     DEFAULT_STATEMENT_TIMEOUT_MS as u64

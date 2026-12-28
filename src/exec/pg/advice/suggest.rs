@@ -3,6 +3,8 @@
 //! known. What the statement leaves open is not guessed at: a wrong name sends
 //! the caller into the next refusal.
 
+use super::super::super::rejection::Given;
+use super::casts::call;
 use super::lookup::{Column, Entry, Named};
 use super::names::{MAX_LISTED, folded, list, nearest, needs_quotes};
 use super::nearness::Typed;
@@ -44,8 +46,8 @@ pub(super) fn advise(trouble: &Trouble, statement: &Statement, found: &[Entry]) 
 }
 
 pub(super) struct Catalog<'a> {
-    statement: &'a Statement,
-    found: &'a [Entry],
+    pub(super) statement: &'a Statement,
+    pub(super) found: &'a [Entry],
 }
 
 impl Catalog<'_> {
@@ -227,10 +229,22 @@ impl Catalog<'_> {
                 hints: Vec::new(),
             };
         }
+        let mut hints = self.types(arguments);
+        if let Some(Given::Arguments(given)) = self.given(arguments) {
+            let named: Vec<&str> = signatures.iter().map(|(_, name)| name.as_str()).collect();
+            hints.extend(call(given, &named, &self.spelled_arguments()));
+        }
         Advice {
             near_misses: nearest(signatures),
-            hints: self.types(arguments),
+            hints,
         }
+    }
+
+    /// The arguments of the function refused.
+    fn spelled_arguments(&self) -> Vec<Option<String>> {
+        let statement = self.statement;
+        let open = statement.refused.map(|at| statement.chain(at).1);
+        open.map_or(Vec::new(), |open| statement.spelled_arguments(open))
     }
 
     fn named(&self) -> impl Iterator<Item = &Named> {

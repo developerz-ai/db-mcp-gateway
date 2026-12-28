@@ -1,5 +1,5 @@
 //! The spec 03 tool error body: what went wrong (`code`, `message`), and
-//! what the agent can do next (`retryable`, `hint`, `limit`), and where in
+//! what the agent can do next (`retryable`, `retry_after_s`, `hint`, `limit`), and where in
 //! the statement it went wrong (`position`, `db_hint`, `near_misses`,
 //! `location`).
 
@@ -12,9 +12,10 @@ use crate::mcp::protocol::{CallToolResult, TextContent};
 
 use crate::exec::sql_guard::SqlLocation;
 
+use super::later::retry_after_s;
 use super::next_step::UNPARSED;
 use super::types::RejectionDetail;
-use super::{HitLimit, OutcomeCode, Reply, WriteState};
+use super::{HitLimit, Later, OutcomeCode, Reply, WriteState};
 
 /// Everything in a tool error body but the `request_id`, which only the
 /// chokepoint knows.
@@ -33,21 +34,23 @@ pub(super) struct ToolErrorBody<'a> {
 pub(super) enum ErrorDetail<'a> {
     #[default]
     None,
-    Limit(HitLimit),
+    Limit(HitLimit, Option<&'a str>),
     Rejection(&'a RejectionDetail),
     Location(SqlLocation),
     Hint(&'a str),
+    Later(Later),
 }
 
 impl<'a> ErrorDetail<'a> {
     pub(super) fn of(reply: &'a Reply) -> Self {
         match reply {
             Reply::Response(_) | Reply::ToolError | Reply::Overloaded(_) => Self::None,
-            Reply::LimitHit(limit) => Self::Limit(*limit),
+            Reply::LimitHit(limit, hint) => Self::Limit(*limit, hint.as_deref()),
             Reply::Rejected(rejection) => Self::Rejection(rejection),
             Reply::Unparsed(location) => Self::Location(*location),
             Reply::Hinted(hint) => Self::Hint(hint),
             Reply::Directed(hint) => Self::Hint(hint),
+            Reply::Later(later) => Self::Later(*later),
         }
     }
 
@@ -57,7 +60,9 @@ impl<'a> ErrorDetail<'a> {
             Self::Hint(hint) => Some(hint),
             Self::Rejection(rejection) => rejection.next_step,
             Self::Location(_) => Some(UNPARSED),
-            Self::None | Self::Limit(_) => None,
+            Self::Later(later) => later.hint(),
+            Self::Limit(_, hint) => *hint,
+            Self::None => None,
         }
     }
 }
@@ -72,13 +77,21 @@ pub(super) fn tool_error(id: Value, request_id: Uuid, body: ToolErrorBody<'_>) -
     let hint = write_hint(body.write)
         .or(body.detail.next_step())
         .unwrap_or_else(|| hint(body.code));
+    let retryable = retryable(body.code, body.write);
     let mut wire = serde_json::json!({
         "request_id": request_id.to_string(),
         "code": body.code.as_str(),
         "message": body.message,
-        "retryable": retryable(body.code, body.write),
+        "retryable": retryable,
         "hint": hint,
     });
+    if retryable {
+        let later = match body.detail {
+            ErrorDetail::Later(later) => Some(later),
+            _ => None,
+        };
+        wire["retry_after_s"] = retry_after_s(body.code, later, body.elapsed_ms).into();
+    }
     if let Some(write) = body.write {
         wire["write"] = serde_json::json!(write);
     }
@@ -87,7 +100,12 @@ pub(super) fn tool_error(id: Value, request_id: Uuid, body: ToolErrorBody<'_>) -
     }
     match body.detail {
         ErrorDetail::None | ErrorDetail::Hint(_) => {}
-        ErrorDetail::Limit(limit) => wire["limit"] = serde_json::json!(limit),
+        ErrorDetail::Limit(limit, _) => wire["limit"] = serde_json::json!(limit),
+        ErrorDetail::Later(later) => {
+            if let Some(limit) = later.limit() {
+                wire["limit"] = serde_json::json!(limit);
+            }
+        }
         ErrorDetail::Location(location) => wire["location"] = serde_json::json!(location),
         ErrorDetail::Rejection(rejection) => {
             if let Some(position) = rejection.position {
@@ -185,7 +203,7 @@ pub(super) fn hint(code: OutcomeCode) -> &'static str {
             "fix the statement and call again; describe_schema lists the real names"
         }
         OutcomeCode::Unavailable | OutcomeCode::AuditUnavailable => {
-            "transient: call again after a short backoff"
+            "transient: wait `retry_after_s` seconds, then call again"
         }
         OutcomeCode::UnsupportedBackend => {
             "this tool is not offered on this server's kind; `tools` in list_databases names \

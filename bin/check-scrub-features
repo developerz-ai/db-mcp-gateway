@@ -17,6 +17,8 @@
 # tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=bin/lib/help.sh
+. bin/lib/help.sh
 
 shipping_features=$(cargo tree -e features -i regex-syntax -e no-dev)
 
@@ -37,3 +39,4 @@ if [ "$status" -ne 0 ]; then
   echo "  in Cargo.toml."
   exit 1
 fi
+echo 'bin/check-scrub-features: PASSED: the graph that ships has every regex feature the scrubber needs'

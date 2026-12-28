@@ -3,10 +3,15 @@
     {
       "name": "list_servers",
       "title": "List servers",
-      "description": "List the servers you may use: logical name, kind (postgres, mongo, redis, kubernetes), description and `databases` — each with the actions, tools and limits your grants give you there. A kubernetes server has no databases but `capabilities`: the cluster tools you may call and the namespaces you may name. No connection info. Start here.",
+      "description": "Start here. The servers you may use: logical name, kind (postgres, mongo, redis, kubernetes), description and `databases`, each with your actions, whether writes can succeed, the tools that work there and the row, timeout and reason limits. A kubernetes server has `capabilities` instead: the cluster tools you may call and the namespaces you may name.",
       "inputSchema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Why you call; optional."
+          }
+        },
         "additionalProperties": false
       },
       "annotations": {
@@ -17,13 +22,17 @@
     {
       "name": "list_databases",
       "title": "List databases",
-      "description": "List the databases you may use on `server`, or on every server you can see when `server` is omitted: logical name, description, kind, your actions, whether writes can succeed, the tools that work there and the row/timeout/reason limits your grants enforce. A kubernetes server has none: see its `capabilities` in list_servers. No connection info.",
+      "description": "The databases you may use, on one `server` or on all: the `databases` of list_servers alone, so nothing new after that call. A kubernetes server has none.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "server": {
             "type": "string",
             "description": "Logical server name from list_servers; omit for all."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why you call; optional."
           }
         },
         "additionalProperties": false
@@ -72,7 +81,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -132,7 +141,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -172,11 +181,11 @@
             "type": "array",
             "maxItems": 100,
             "items": {},
-            "description": "Postgres only: values bound to $1..$n, in order — never parsed as SQL. JSON null, boolean, integer, number, string, array/object bind as an untyped NULL, bool, int8, float8, text, jsonb; cast in the SQL for any other type ($1::date). At most 100, each at most 64 KiB of JSON."
+            "description": "Postgres only: values bound to $1..$n, in order — never parsed as SQL. JSON null, boolean, integer, number, string, array/object bind as an untyped NULL, bool, int8, float8, text, jsonb; an array is an SQL array in = ANY ($1::uuid[]). Cast in the SQL for any other type ($1::date). At most 100, each at most 64 KiB of JSON."
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -196,7 +205,7 @@
     {
       "name": "run_query",
       "title": "Run query",
-      "description": "Run one statement under your grants. `sql` depends on the server kind (see its description). Take table and column names from describe_schema, never from memory. Returns columns, rows, truncated, row_limit, elapsed_ms and, for a write, rows_affected. Rows: default 1,000, `limit` up to 100,000, a grant may lower both; a result stops at 32 MiB. When `truncated`, `truncated_by` says which cap hit and `hint` what to do next. Statement timeout 30 s (a grant may lower it). Read-only unless a query_write grant allows one INSERT/UPDATE/DELETE on Postgres; `dry_run: true` runs that write and rolls it back (triggers fire; sequences advance); `fence` refuses a write from a superseded holder. Mongo and Redis are always read-only.",
+      "description": "Run one statement under your grants. Call describe_schema before the first query on a table: a guessed column name is the usual failed call. Returns columns, rows, truncated, row_limit, elapsed_ms and, for a write, rows_affected. Rows: default 1,000, `limit` up to 100,000, a grant may lower both; a result stops at 32 MiB. When `truncated`, `truncated_by` says which cap hit and `hint` what to do next. Statement timeout 30 s (a grant may lower it). Read-only unless a query_write grant allows one INSERT/UPDATE/DELETE on Postgres; `dry_run: true` runs that write and rolls it back (triggers fire; sequences advance); `fence` refuses a write from a superseded holder. Mongo and Redis are always read-only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -218,7 +227,7 @@
             "type": "array",
             "maxItems": 100,
             "items": {},
-            "description": "Postgres only: values bound to $1..$n, in order — never parsed as SQL. JSON null, boolean, integer, number, string, array/object bind as an untyped NULL, bool, int8, float8, text, jsonb; cast in the SQL for any other type ($1::date). At most 100, each at most 64 KiB of JSON."
+            "description": "Postgres only: values bound to $1..$n, in order — never parsed as SQL. JSON null, boolean, integer, number, string, array/object bind as an untyped NULL, bool, int8, float8, text, jsonb; an array is an SQL array in = ANY ($1::uuid[]). Cast in the SQL for any other type ($1::date). At most 100, each at most 64 KiB of JSON."
           },
           "dry_run": {
             "type": "boolean",
@@ -236,8 +245,7 @@
               "epoch": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 9007199254740991,
-                "description": "At most 2^53 - 1, the largest integer a JSON double keeps exact."
+                "maximum": 9007199254740991
               }
             },
             "required": [
@@ -259,7 +267,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -300,8 +308,7 @@
               "epoch": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 9007199254740991,
-                "description": "At most 2^53 - 1, the largest integer a JSON double keeps exact."
+                "maximum": 9007199254740991
               }
             },
             "required": [
@@ -313,7 +320,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -365,7 +372,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -400,7 +407,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           }
         },
         "required": [
@@ -429,7 +436,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           },
           "run_scoped": {
             "type": "boolean",
@@ -467,7 +474,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you are making this call; required when the grant sets require_reason."
+            "description": "Why you call; required when the grant sets require_reason."
           },
           "run_scoped": {
             "type": "boolean",
@@ -495,7 +502,12 @@
       "description": "Your authenticated identity, groups, session expiry and the grants that apply to you. No database call.",
       "inputSchema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Why you call; optional."
+          }
+        },
         "additionalProperties": false
       },
       "annotations": {

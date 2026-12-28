@@ -46,6 +46,22 @@ REVOKE INSERT, UPDATE, DELETE ON _sqlx_migrations FROM gateway_app;
 
 **What this does not cover.** `gateway_app` keeps `DELETE` on the audit tables, because the retention pruner runs inside the gateway on the same `STATE_DB_URL`. Revoking it fails every hourly prune (`audit_pruner_runs_total{result="error"}`) and nothing ages the rows out. A separate pruner credential, so the runtime role can be insert-only, is not supported yet. Neither is a tamper-evident hash chain over the rows: a role holding `DELETE`, or `gateway_owner`, can still remove rows, so keep `gateway_owner`'s credential out of the gateway's environment and stream rows to an external store (`logging.stream`) if you need a copy the gateway cannot touch.
 
+## Review the gateway every two weeks
+
+Run [`report`](cli.md#report-what-to-look-at-next), by hand or on a schedule (`--json` for an agent), and work through it from the top:
+
+```bash
+kubectl exec deploy/db-mcp-gateway -- /usr/local/bin/db-mcp-gateway report --since 14d
+```
+
+1. **Refusals whose next call rarely works.** The caller did not find its way: widen a grant, correct the agent's instructions, or open an issue if the message itself misleads.
+2. **Grants nobody needed.** Remove nothing when the section says `not judged`: the log does not cover the window. After a restore, wait until it does; a gap in the middle of a restored log is one the report cannot see. Otherwise remove an unused grant, and narrow one that was only used for a lesser action, by a reviewed change of the YAML or through the admin API. Leave what is there for a rare job, such as a quarterly export: compare with a longer window first, such as `--since 80d` where the log keeps 90 days.
+3. **Service accounts without a call.** Remove the account and its token.
+4. **Abandoned calls.** One with `access: write` may have changed the target; look its `request_id` up in the audit log.
+5. **Slow calls.** Look at the plan with `explain`, or tighten the grant's `statement_timeout_ms`.
+
+The report names people by their `user_sub`: share it as you would the audit log.
+
 ## Autovacuum on the audit tables
 
 Optional, for an installation with millions of audit rows. The retention pruner deletes about a hundredth of the rows a day, and autovacuum's defaults come by once a fifth of a table has changed, so what it deleted waits two to three weeks to be reclaimed. Run this once, as the tables' owner, at a quiet time:

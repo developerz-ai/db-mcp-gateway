@@ -10,7 +10,8 @@ use serde_json::Value;
 use crate::audit::intent::WRITE_MAY_HAVE_COMMITTED;
 use crate::exec::{Access, ExecError, ExecResult};
 use crate::tools::audit_dispatch::{
-    Outcome, OutcomeCode, WriteEffect, note_timeout_limit, outcome_from_exec_error, write_state,
+    Outcome, OutcomeCode, Reply, WriteEffect, note_timeout_limit, outcome_from_exec_error,
+    write_state,
 };
 use crate::tools::tabular::caps::Effect;
 use crate::tools::tabular::{RowShaping, rows_outcome};
@@ -79,6 +80,15 @@ pub(in crate::tools) fn ended(
         note_indeterminate_write(&mut outcome, sent.dry_run);
     }
     outcome
+}
+
+/// The `hint` of a read that ran out of its time says what took it, when that
+/// is known. Not the message, which the audit row keeps: it says what the
+/// caller asked and what became of it, and no more.
+pub(super) fn note_why_slow(outcome: &mut Outcome, why: Option<String>) {
+    if let (Reply::LimitHit(_, hint), Some(_)) = (&mut outcome.reply, &why) {
+        *hint = why;
+    }
 }
 
 /// A write cut off by the deadline or `cancel_query` may have been cut off

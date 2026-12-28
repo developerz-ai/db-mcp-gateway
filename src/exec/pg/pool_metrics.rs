@@ -3,7 +3,7 @@
 //! sampled on a timer while the pool lives, and `pool_acquire_wait_seconds`
 //! per acquire. Sampling, not set-on-change: a quiet pool's gauges stay
 //! inside the recorder's idle timeout and still read its true state, and a
-//! dropped pool's stop being refreshed and leave the scrape (plan 101 O3).
+//! dropped pool's stop being refreshed and leave the scrape.
 //! Lives beside the Postgres tiers; the other adapters reach it the way they
 //! reach `resolve_password`.
 

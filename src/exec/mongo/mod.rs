@@ -183,7 +183,7 @@ impl MongoAdapter {
             database_name,
             stale: AtomicBool::new(false),
             detached,
-            callers: CallerSlots::new(sizing),
+            callers: CallerSlots::for_reads(sizing),
             connections,
             fan_out: usize::try_from(sizing.max_connections.saturating_sub(1))
                 .unwrap_or(usize::MAX)

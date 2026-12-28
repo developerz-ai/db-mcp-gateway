@@ -13,6 +13,7 @@ use super::super::rejection::DbRejection;
 use super::super::sql_guard::Access;
 use super::cancel::ask_idle;
 use super::describe::Shape;
+use super::params::params_of;
 use super::run::Call;
 use super::tier::Tier;
 use super::{PgAdapter, catalog, explain, introspect, pool_metrics, sample};
@@ -31,10 +32,14 @@ impl DbAdapter for PgAdapter {
         let tier = self.tier(query.access).await?;
         let call = Call {
             query: &query,
-            params,
+            params: &params_of(query.sql, params),
             shape: Shape::Asked,
         };
         self.run(&tier, call).await
+    }
+
+    async fn why_slow(&self, query: &ExecQuery<'_>, params: &[QueryParam]) -> Option<String> {
+        self.look_why_slow(query, params).await
     }
 
     async fn describe_schema(&self, query: SchemaQuery<'_>) -> Result<ExecResult, ExecError> {
@@ -91,7 +96,7 @@ impl DbAdapter for PgAdapter {
         };
         let call = Call {
             query: &exec,
-            params,
+            params: &params_of(&sql, params),
             shape: Shape::Known,
         };
         // Positions count from the caller's statement, not the wrapper.
@@ -134,6 +139,7 @@ impl DbAdapter for PgAdapter {
             Err(
                 ExecError::Connection
                 | ExecError::Unavailable
+                | ExecError::ShareInUse { .. }
                 | ExecError::PasswordUnresolved { .. },
             ) => Ok(ExecResult {
                 truncated: true,

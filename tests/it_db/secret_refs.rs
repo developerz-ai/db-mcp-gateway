@@ -192,7 +192,7 @@ async fn malformed_state_db_url_leaks_no_dsn() {
     }
 }
 
-/// Password rotation without a restart (plan 101 slice 06): the password
+/// Password rotation without a restart: the password
 /// file is rewritten after the pool opened, the old sessions are killed, and
 /// the gateway picks up the new password — the adapter that saw the
 /// credential rejection goes stale and the registry re-opens it, resolving

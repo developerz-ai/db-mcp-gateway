@@ -1171,7 +1171,7 @@ async fn grant_on_soft_deleted_user_or_database_is_400() {
     h.cleanup().await;
 }
 
-/// Slice 05 step 8: a zero bound would disable the limit, not tighten it —
+/// A zero bound would disable the limit, not tighten it —
 /// POST and PATCH reject `row_limit: 0` / `statement_timeout_ms: 0` with 400
 /// and write nothing.
 #[tokio::test]

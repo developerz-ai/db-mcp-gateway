@@ -6,12 +6,17 @@
 mod catalog;
 mod cluster;
 mod cluster_act;
+mod listed;
 mod query;
+
+pub use listed::{ListedTool, ReasonRule, ToolsListView};
+
+use serde_json::{Value, json};
 
 use super::protocol::{EXPLAIN_TOOL, RUN_QUERY_TOOL, ToolAnnotations, ToolsListResult};
 
-const REASON_DESCRIPTION: &str =
-    "Why you are making this call; required when the grant sets require_reason.";
+/// `listed` puts what a caller's grants say in its place, where that is known.
+const REASON_DESCRIPTION: &str = "Why you call; required when the grant sets require_reason.";
 /// `db_activity` and `cancel_query`.
 const RUN_SCOPED_DESCRIPTION: &str = "Service accounts only: true refuses the call \
                                       (invalid_arguments) unless it carries x-dbmcp-run-id, so \
@@ -51,8 +56,18 @@ impl ToolsListResult {
         Self { tools }
     }
 
+    /// [`Self::build_cluster`] for a caller whose `cluster_read` grants all
+    /// name namespaces.
+    pub(super) fn build_namespaced_cluster() -> Self {
+        let mut list = Self::build_cluster();
+        for tool in &mut list.tools {
+            require_namespace(&mut tool.input_schema);
+        }
+        list
+    }
+
     /// [`Self::build`] for a caller that certainly cannot write. Derived from
-    /// the same entries, so only the hints can ever differ between callers.
+    /// the same entries, so nothing but the hints differs.
     pub(super) fn build_read_only() -> Self {
         let mut list = Self::build();
         for tool in &mut list.tools {
@@ -61,6 +76,41 @@ impl ToolsListResult {
             }
         }
         list
+    }
+}
+
+/// `schema` for a caller whose `cluster_read` grants all name namespaces. No
+/// such grant answers a call about the whole cluster, nor a free `query`.
+fn require_namespace(schema: &mut Value) {
+    let Some(fields) = schema.as_object_mut() else {
+        return;
+    };
+    let parts = fields.shift_remove("else");
+    let properties = fields.get_mut("properties").and_then(Value::as_object_mut);
+    let needed = if let Some(Value::Object(mut parts)) = parts {
+        // `cluster::either_mode` without the `query` one: what the mode by
+        // parts needs, every call needs.
+        if let Some(properties) = properties {
+            properties.shift_remove("query");
+        }
+        fields.shift_remove("if");
+        fields.shift_remove("then");
+        let needed = parts.shift_remove("required");
+        fields.extend(parts);
+        needed.unwrap_or_else(|| json!([]))
+    } else {
+        if let Some(namespace) = properties.and_then(|all| all.get_mut("namespace")) {
+            namespace["description"] = cluster::NAMESPACE.into();
+        }
+        json!(["namespace"])
+    };
+    let required = fields.get_mut("required").and_then(Value::as_array_mut);
+    if let (Some(required), Value::Array(needed)) = (required, needed) {
+        for name in needed {
+            if !required.contains(&name) {
+                required.push(name);
+            }
+        }
     }
 }
 

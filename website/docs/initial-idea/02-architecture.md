@@ -99,7 +99,7 @@ The gateway is the shared substrate for an *entire engineering org* hammering aw
 - **Per-database concurrency cap.** The pool `max_connections` is the upper bound. Bursts beyond that queue at the gateway with the `acquire_timeout` ceiling — agents see a clean `unavailable` error instead of cascading timeouts down to the DB.
 - **Tool dispatch is non-blocking.** Each MCP request is its own tokio task. Cancellations (agent disconnect, statement timeout) propagate cleanly down to the DB driver — `pg_cancel_backend` on Postgres — so an abandoned query doesn't burn a connection until it finishes on its own.
 - **Background work never competes with requests.** Pruning, reaping and sweeping run on a state-DB pool of their own, apart from the one that serves session reads and audit writes.
-- **Fairness.** One caller holds at most all but one of a database's connections, so nobody can occupy a pool alone; a caller at that share waits for its own calls, and the rest are served in order ([03 §Resource safety](03-mcp-tools.md#resource-safety)). There is no per-user priority.
+- **Fairness.** One caller holds at most all but one of a database's connections, so nobody can occupy a pool alone; a caller at that share waits for its own calls, in order. A read waits until 20 s after its request began: one served later could run to its end and be cut off without its answer ([09 §Shutdown](09-deployment.md#shutdown)). At most 8 of a caller's reads wait that long for one pool, half of its 16 places for requests; more of them, `db_activity`, and every call with write access wait 5 s. A call that gets no turn is `unavailable`, its message says that the caller's own calls are in the way, not the database, and `retry_after_s` when those have ended. The rest are served in order ([03 §Resource safety](03-mcp-tools.md#resource-safety)). There is no per-user priority.
 
 ### What this means in practice
 
@@ -107,7 +107,8 @@ The gateway is the shared substrate for an *entire engineering org* hammering aw
 |---|---|
 | 50 agents call `list_databases` simultaneously | All return in parallel; no target DB hit at all — the answer comes from config and grants |
 | 10 people's agents `run_query` against `prod/app` (pool max 4) | Four execute, six wait; one still waiting after 5 s gets `unavailable` |
-| One agent runs a slow 25s query | Other agents' queries against the same DB execute in parallel on other pool connections; that agent's own *next* query waits or fails fast |
+| One agent runs a slow 25s query | Other agents' queries against the same DB execute in parallel on other pool connections, and so do that agent's own while its share lasts |
+| One service account runs 3 slow queries against `prod/app` (pool max 4, share 3) and sends 5 quick reads | The 5 wait and run in order as the slow ones end. One still waiting 20 s after it was sent gets `unavailable` and when to call again. Other callers do not notice |
 | Agent disconnects mid-query | `pg_cancel_backend` fires, the connection returns to the pool within seconds, audit log records `outcome: cancelled` |
 | 1000 audit writes in 10s | The state-DB request pool absorbs the burst; if it can't, the *request* fails with `audit_unavailable` (synchronous audit invariant — see [01-overview](01-overview.md)) rather than queueing audit and lying about durability |
 | Gateway killed between the target commit and the audit row | The intent row committed before the target call survives; the reaper records the call as `outcome: abandoned` ([07](07-logging-retention.md) §"Intent and completion") |

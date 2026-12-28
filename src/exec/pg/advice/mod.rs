@@ -10,9 +10,10 @@
 //! column of any other table would send the caller to the same error again.
 //!
 //! Split by responsibility: `scan` and `sources` read the statement by its
-//! `keywords`, `trouble` says what is wrong with it, `lookup` and `nearby` ask
-//! the catalog, `suggest` and `types` word the answer, `nearness` compares names
-//! and `names` lists them.
+//! `keywords`, `reads` says which columns it can reach, `trouble` what is wrong
+//! with it, `lookup` and `nearby` ask the catalog, `suggest` and `types` word
+//! the answer, `casts` finds the cast a mismatch needs, spelled by `sides`,
+//! `nearness` compares names and `names` lists them.
 //!
 //! The lookup is best-effort under its own small budget: a slow or failed one
 //! leaves the advice that needs no catalog, never an error. A read's runs on
@@ -24,15 +25,20 @@
 //! target sends no more names than can be compared at once. So nothing is
 //! left at work when the caller is gone.
 
+mod casts;
 mod keywords;
 mod lookup;
-mod names;
+pub(super) mod names;
 mod nearby;
 mod nearness;
-mod scan;
+mod reads;
+pub(super) mod scan;
+mod sides;
 mod sources;
 mod statement;
 mod suggest;
+#[cfg(test)]
+mod trivia_tests;
 mod trouble;
 mod types;
 
@@ -44,6 +50,7 @@ use super::super::rejection::DbRejection;
 use super::cancel::{BackendTag, CancelOnDrop};
 use super::error::error_kind;
 use super::{POOL_ACQUIRE_TIMEOUT, PgAdapter};
+pub(super) use lookup::literal;
 use lookup::{Entry, LOOKUP_BUDGET};
 use statement::Statement;
 use suggest::advise;

@@ -17,12 +17,13 @@ use tokio::time::timeout_at;
 use crate::audit::drain::DetachedTasks;
 
 use super::super::adapter::{ExecError, ExecResult, effective_timeout_ms};
-use super::super::query::{ExecQuery, QueryParam};
+use super::super::query::ExecQuery;
 use super::super::sql_guard::Access;
 use super::cancel::{BackendTag, CancelOnDrop};
-use super::describe::{Described, Shape, describe_read};
+use super::describe::{Described, Shape, describe_read, typed_to_run};
 use super::ending::Ending;
 use super::error::{Origin, classify};
+use super::params::Asked;
 use super::stream::stream_rows;
 
 /// Postgres' own fallback for a locale that does not say.
@@ -33,7 +34,7 @@ const DEFAULT_MONEY_DIGITS: u8 = 2;
 #[derive(Clone, Copy)]
 pub(super) struct Call<'a> {
     pub(super) query: &'a ExecQuery<'a>,
-    pub(super) params: &'a [QueryParam],
+    pub(super) params: &'a [Asked<'a>],
     pub(super) shape: Shape,
 }
 
@@ -72,17 +73,33 @@ pub(super) async fn open_transaction<'c>(
     query: &ExecQuery<'_>,
     tag: &BackendTag,
 ) -> Result<Transaction<'c, Postgres>, sqlx::Error> {
+    let opening = sqlx::AssertSqlSafe(opening(query, tag));
+    conn.begin_with(opening).await
+}
+
+/// Open `tx` anew after an error that aborted it, in one message again: a
+/// pooler keeps it on its server connection. What ran in it is undone.
+pub(super) async fn reopen_transaction(
+    tx: &mut Transaction<'_, Postgres>,
+    query: &ExecQuery<'_>,
+    tag: &BackendTag,
+) -> Result<(), sqlx::Error> {
+    let reopening = format!("ROLLBACK; {}", opening(query, tag));
+    tx.execute(sqlx::AssertSqlSafe(reopening)).await?;
+    Ok(())
+}
+
+fn opening(query: &ExecQuery<'_>, tag: &BackendTag) -> String {
     let mode = match query.access {
         Access::ReadOnly => "READ ONLY",
         Access::ReadWrite => "READ WRITE",
     };
     let ms = effective_timeout_ms(query.statement_timeout_ms);
-    let opening = format!(
+    format!(
         "BEGIN {mode}; SET LOCAL statement_timeout = {ms}; \
          SET LOCAL application_name = '{tag}'; \
          SET LOCAL standard_conforming_strings = on"
-    );
-    conn.begin_with(sqlx::AssertSqlSafe(opening)).await
+    )
 }
 
 /// Run `call` in `tx` and end it, both by `ctx.deadline`: what the call may
@@ -145,6 +162,7 @@ async fn answer(
 ) -> Result<(ExecResult, Ending), ExecError> {
     let Call { query, params, .. } = call;
     let origin = &ctx.origin;
+    let params = &typed_to_run(tx, ctx, query, params).await?;
     let reads = query.access == Access::ReadOnly;
     let mut described = match (reads, call.shape) {
         (true, Shape::Asked) => Some(describe_read(tx, query, params, origin).await?),

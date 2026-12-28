@@ -1,6 +1,6 @@
 # Your first query
 
-A 5-minute walkthrough for a new engineer whose org has already deployed the gateway: add it to Claude Code → sign in → run a real query against a real DB → read your own audit row.
+A 5-minute walkthrough for an engineer whose org already runs the gateway: add it to Claude Code → sign in → run a real query against a real DB → read your own audit row.
 
 No gateway yet, or only want to try one? The [demo](../deployment/quickstart.md#run-it-locally) runs on your machine in a minute. If you've already done a first query and want the day-to-day reference, go to [claude-code.md](claude-code.md). For MongoDB targets the path is the same — see [multi-db.md](multi-db.md) for what changes at the `sql` field and which commands are allowed.
 
@@ -147,7 +147,7 @@ Ask for `whoami` first: it lists every server, database and action you hold now.
 
 ### `reason_required`
 
-Some grants — typically anything against prod — require a one-line reason on every query. The gateway refuses a call without one with `reason_required`; there is no special client prompt. The agent reads the error and calls again with a reason from what you asked it to do. When it knows none it asks you in chat, something like:
+Some grants, typically those on prod, require a one-line reason on every query. The gateway refuses a call without one with `reason_required`; there is no special client prompt. Mostly you never see it: the agent sends a reason from what you asked it to do, and if it forgot, it reads the error and calls again with one. When it knows none it asks you in chat, something like:
 
 ```text
 The gateway requires a reason for this query against prod.
@@ -158,7 +158,7 @@ Answer it and the agent retries with `reason` set. Put the reason in your reques
 
 ### `timeout` on `run_query`
 
-The query exceeded the grant's `statement_timeout_ms` — the error names the budget in its message and in `limit` (`{"name": "statement_timeout_ms", "value": …}`). Don't try to bypass it — narrow the query (tighter `WHERE`, smaller table, smaller window) or ask the agent to `explain` first to see what's expensive.
+The query exceeded the grant's `statement_timeout_ms`. The error names the budget in its message and in `limit` (`{"name": "statement_timeout_ms", "value": …}`). For a Postgres read the `hint` also says, where the plan shows it, which table took the time and which indexes a filter there could use (from 2.11.0). Sending the same query again runs into the same limit: narrow it (a filter on an indexed column, a smaller window) or ask the agent to `explain` it first.
 
 ### `truncated: true` in the response
 
@@ -186,5 +186,6 @@ Either:
 
 - [claude-code.md](claude-code.md) — full reference for the Claude Code integration (scope flags, removal, pre-configured OAuth)
 - [other-agents.md](other-agents.md) — Cursor, VS Code, Codex, Continue, Claude Desktop
+- [prefer-the-gateway.md](prefer-the-gateway.md) — make the agents of all your projects come this way
 - [../initial-idea/03-mcp-tools.md](../initial-idea/03-mcp-tools.md) — every tool the gateway exposes and what it returns
 - [../initial-idea/06-permissions.md](../initial-idea/06-permissions.md) — exactly how grants are evaluated

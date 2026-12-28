@@ -115,7 +115,10 @@ impl Tier {
             kind,
             pool,
             cancel_pool,
-            callers: CallerSlots::new(sizing),
+            callers: match kind {
+                TierKind::Read => CallerSlots::for_reads(sizing),
+                TierKind::Write => CallerSlots::for_writes(sizing),
+            },
             role: role.to_string(),
             stale: AtomicBool::new(false),
         });

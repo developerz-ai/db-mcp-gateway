@@ -6,6 +6,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# A tag brings no code that its commit's own push did not: nothing to compile.
+# git hands over one line per ref, `<local> <sha> <remote> <sha>`, and it is the
+# remote one that says what is pushed; a run by hand hands over none.
+refs=''
+[[ -t 0 ]] || refs=$(cat)
+if [[ -n $refs ]] && awk '$3 !~ /^refs\/tags\// { other = 1 } END { exit other }' <<< "$refs"; then exit 0; fi
+
 # shellcheck source=bin/lib/queue.sh
 . bin/lib/queue.sh
 # shellcheck source=bin/lib/report.sh

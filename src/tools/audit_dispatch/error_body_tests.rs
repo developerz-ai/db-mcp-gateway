@@ -104,10 +104,13 @@ fn a_landed_or_uncertain_write_is_told_to_verify_not_resend() {
 fn tool_error_names_the_cap_and_the_time_spent() {
     let body = ToolErrorBody {
         elapsed_ms: Some(212),
-        detail: ErrorDetail::Limit(HitLimit {
-            name: "statement_timeout_ms",
-            value: 200,
-        }),
+        detail: ErrorDetail::Limit(
+            HitLimit {
+                name: "statement_timeout_ms",
+                value: 200,
+            },
+            None,
+        ),
         ..read_error(OutcomeCode::Timeout)
     };
     let body = body_of(&tool_error(Value::from(1), Uuid::new_v4(), body));
@@ -118,6 +121,24 @@ fn tool_error_names_the_cap_and_the_time_spent() {
     );
     assert_eq!(body["retryable"], false);
     assert!(body["hint"].as_str().unwrap().contains("explain"));
+}
+
+/// What the time went on is a better next step than the code's own, and the
+/// cap is named all the same.
+#[test]
+fn a_timeout_with_a_known_cause_says_that_instead() {
+    let limit = HitLimit {
+        name: "statement_timeout_ms",
+        value: 200,
+    };
+    let reply = Reply::LimitHit(limit, Some("filter on an indexed column".into()));
+    let body = ToolErrorBody {
+        detail: ErrorDetail::of(&reply),
+        ..read_error(OutcomeCode::Timeout)
+    };
+    let body = body_of(&tool_error(Value::from(1), Uuid::new_v4(), body));
+    assert_eq!(body["hint"], "filter on an indexed column");
+    assert_eq!(body["limit"]["value"], 200);
 }
 
 /// One text for every engine and every tool: what only some of them have is

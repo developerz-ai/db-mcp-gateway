@@ -36,7 +36,7 @@ use crate::mcp::jsonrpc::Response;
 use super::args::{LIMIT_AT_LEAST_ONE, parse_arguments};
 use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, audit_outcome, elapsed_ms_since, error_outcome,
-    invalid_arguments, reject_arguments, run_audited, success_outcome,
+    invalid_arguments, own_store_failed, reject_arguments, run_audited, success_outcome,
 };
 use super::refusal::{Asked, refuse};
 use super::target::ensure_reason;
@@ -208,7 +208,7 @@ async fn compute_outcome(
                 class = %crate::state::connect_error_class(&err),
                 "history query failed"
             );
-            return error_outcome(OutcomeCode::Internal, "history query failed");
+            return own_store_failed(&err, "history query failed");
         }
     };
 
