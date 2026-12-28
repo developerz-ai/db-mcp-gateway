@@ -47,11 +47,23 @@ REFUSED=(
   {workerThreads,terminationGracePeriodSeconds}'=null'
 )
 
+# It downloads its schemas. One that did not arrive says nothing of the chart, so
+# the check is made again, twice at most; any other answer is final.
 kubeconform() {
-  docker run --rm -i "$KUBECONFORM" -strict -summary \
-    -kubernetes-version "$KUBERNETES_VERSION" \
-    -schema-location default \
-    -schema-location "$CRDS/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" - < "$1"
+  local attempt rc
+  for attempt in 1 2 3; do
+    rc=0
+    docker run --rm -i "$KUBECONFORM" -strict -summary \
+      -kubernetes-version "$KUBERNETES_VERSION" \
+      -schema-location default \
+      -schema-location "$CRDS/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" - \
+      < "$1" > "$work/kubeconform.out" 2>&1 || rc=$?
+    cat "$work/kubeconform.out"
+    [[ $rc != 0 ]] && grep -q 'failed downloading schema' "$work/kubeconform.out" || return "$rc"
+    echo "  a schema did not download, attempt $attempt of 3" >&2
+    sleep "$attempt"
+  done
+  return "$rc"
 }
 
 echo '→ promtool check rules'

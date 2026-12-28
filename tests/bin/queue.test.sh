@@ -35,13 +35,20 @@ wait_for() {
   fail "timed out waiting for '$1' in $2"
 }
 
+# Until <command> holds, for 10 s. One look decides: what is looked at twice
+# can change in between.
+eventually() {
+  for _ in $(seq 200); do "$@" && return 0; sleep 0.05; done
+  return 1
+}
+
 # Serialize: B waits while A holds the lock, names A, then runs after A ends.
 touch "$work/hold"
 HOLD="$work/hold" job ./job A &
 wait_for 'start A' "$work/log"
 job ./job B 2> "$work/b.err" &
 b=$!
-for _ in $(seq 100); do [[ -s $work/b.err ]] && break; sleep 0.05; done
+eventually test -s "$work/b.err" || true
 grep -qE '^queued: waiting for pid [0-9]+: job A, running for [0-9]+s, 0 more waiting before you \(lock \.git/dbmcp-heavy\.lock\)$' "$work/b.err" \
   || fail "waiter line wrong: $(<"$work/b.err")"
 ! grep -qxF 'start B' "$work/log" || fail 'B started while A held the lock'
@@ -55,12 +62,12 @@ mkdir "$work/no-setpriv"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$work/no-setpriv/setpriv"
 chmod +x "$work/no-setpriv/setpriv"
 : > "$work/log"; touch "$work/hold"
+rm "$work/b.err" # or the line from above is taken for this run's
 HOLD="$work/hold" job ./job A &
 wait_for 'start A' "$work/log"
 PATH=$work/no-setpriv:$PATH job ./job B 2> "$work/b.err" &
 b=$!
-for _ in $(seq 100); do [[ -s $work/b.err ]] && break; sleep 0.05; done
-grep -q '^queued: ' "$work/b.err" || fail "without setpriv: $(<"$work/b.err")"
+eventually grep -qs '^queued: ' "$work/b.err" || fail "without setpriv: $(<"$work/b.err")"
 rm "$work/hold"
 wait "$b" || fail "the wait failed without setpriv: $(<"$work/b.err")"
 [[ $(<"$work/log") == $'start A\nend A\nstart B\nend B' ]] || fail "not serialized without setpriv: $(<"$work/log")"
@@ -80,21 +87,19 @@ JOB
 HOLD="$work/hold" job ./job A &
 wait_for 'start A' "$work/log"
 # shellcheck source=bin/lib/queue.sh
-waiters() { (cd "$work" && . "$lib" && queue_waiters .git/dbmcp-heavy.lock); }
+waiters_are() { [[ $(cd "$work" && . "$lib" && queue_waiters .git/dbmcp-heavy.lock) == "$1" ]]; }
 for stop in reporting:TERM:143 job:TERM:143 job:KILL:137; do
   IFS=: read -r script signal expected <<< "$stop"
   (cd "$work" && LIB="$lib" LOG="$work/log" CARGO_TARGET_DIR="$work/build" exec bash "$script" B) > "$work/stop.out" 2>&1 &
   waiter=$!
-  for _ in $(seq 100); do [[ $(waiters) == 0 ]] || break; sleep 0.05; done
-  [[ $(waiters) == 1 ]] || fail "$stop: never queued: $(<"$work/stop.out")"
+  eventually waiters_are 1 || fail "$stop: never queued: $(<"$work/stop.out")"
   kill "-$signal" "$waiter"
   for _ in $(seq 20); do kill -0 "$waiter" 2>/dev/null || break; sleep 0.05; done
   if kill -0 "$waiter" 2>/dev/null; then rm "$work/hold"; fail "$stop waits for the lock"; fi
   rc=0; wait "$waiter" 2>/dev/null || rc=$?
   [[ $rc == "$expected" ]] || fail "$stop: rc=$rc"
   [[ $script != reporting || $(tail -1 "$work/stop.out") == 'bin/x: INTERRUPTED (exit 143) in '* ]] || fail "$stop: $(<"$work/stop.out")"
-  for _ in $(seq 20); do [[ $(waiters) != 0 ]] || break; sleep 0.05; done
-  [[ $(waiters) == 0 ]] || fail "$stop: the stopped run still waits for the lock"
+  eventually waiters_are 0 || fail "$stop: the stopped run still waits for the lock"
 done
 rm "$work/hold"; wait
 flock -n "$work/.git/dbmcp-heavy.lock" true || fail 'the lock stayed with a stopped run'
