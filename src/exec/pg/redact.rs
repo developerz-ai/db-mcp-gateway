@@ -55,7 +55,7 @@ const COLUMN_REFERENCE: &[&str] = &["42702", "42703"];
 /// The identifier the caller typed at `position`, unless it is the operand
 /// of a cast: `email::regclass` looks its relation up from row data, so a
 /// position on that expression points at no name the caller chose.
-pub(super) fn name_at<'s>(sqlstate: &str, sql: &'s str, position: usize) -> Option<&'s str> {
+pub(super) fn name_at(sqlstate: &str, sql: &str, position: usize) -> Option<String> {
     let Held::Name { text, cast } = held_at(sql, position) else {
         return None;
     };
@@ -87,21 +87,33 @@ pub(super) fn safe_hint<'h>(
     }
 }
 
-/// The operator starting at the 1-based character `position`.
-fn operator_at(sql: &str, position: usize) -> Option<&str> {
+/// `sql` from its 1-based character `position` on.
+fn from(sql: &str, position: usize) -> Option<&str> {
     let (start, _) = sql.char_indices().nth(position.checked_sub(1)?)?;
-    let rest = &sql[start..];
-    let symbol = |c: char| "+-*/<>=~!@#%^&|`?".contains(c);
-    let len = rest.find(|c| !symbol(c)).unwrap_or(rest.len());
-    (len > 0).then(|| &rest[..len])
+    Some(&sql[start..])
+}
+
+/// The operator at the 1-based character `position`: a comment can start right
+/// behind it, with the characters of one.
+fn operator_at(sql: &str, position: usize) -> Option<String> {
+    let mut end = 0;
+    let operator = scan(from(sql, position)?).map_while(|token| match token.kind {
+        Kind::Symbol(c) if token.at == end && "+-*/<>=~!@#%^&|`?".contains(c) => {
+            end = token.end;
+            Some(c)
+        }
+        _ => None,
+    });
+    let operator: String = operator.collect();
+    (!operator.is_empty()).then_some(operator)
 }
 
 /// What a statement holds at one place.
 #[derive(Debug, PartialEq, Eq)]
-enum Held<'s> {
-    /// A name, qualified or not, as it is written there, and whether it is
-    /// cast to another type.
-    Name { text: &'s str, cast: bool },
+enum Held {
+    /// A name, qualified or not, each part as it is written there and nothing
+    /// of what stands between them, and whether it is cast to another type.
+    Name { text: String, cast: bool },
     /// A name that is not certain to be read as Postgres reads it: nothing is
     /// told of it.
     Unknown,
@@ -111,30 +123,29 @@ enum Held<'s> {
 
 /// What `sql` holds from the 1-based character `position` on, by the rules the
 /// advice reads it by: a name it takes for another is not told by either.
-fn held_at(sql: &str, position: usize) -> Held<'_> {
-    let start = position
-        .checked_sub(1)
-        .and_then(|at| sql.char_indices().nth(at));
-    let rest = start.map_or("", |(start, _)| &sql[start..]);
+fn held_at(sql: &str, position: usize) -> Held {
+    let rest = from(sql, position).unwrap_or_default();
     let mut tokens = scan(rest).peekable();
-    let mut end = match tokens.next() {
-        Some(token) if token.name().is_some() => token.end,
+    let mut text = match tokens.next() {
+        Some(token) if token.name().is_some() => rest[token.at..token.end].to_owned(),
         Some(token) if token.kind == Kind::Unknown => return Held::Unknown,
         _ => return Held::Other,
     };
     while tokens.next_if(|token| token.is_symbol('.')).is_some() {
         match tokens.next_if(|token| !matches!(token.kind, Kind::Symbol(_))) {
-            Some(part) if part.name().is_some() => end = part.end,
+            Some(part) if part.name().is_some() => {
+                text.push('.');
+                text.push_str(&rest[part.at..part.end]);
+            }
             Some(_) => return Held::Unknown,
             // `o.*`
             None => break,
         }
     }
-    let text = &rest[..end];
     let cast = tokens.next().is_some_and(|token| token.is_symbol(':'));
     Held::Name {
-        text,
         cast: cast || text.eq_ignore_ascii_case("cast"),
+        text,
     }
 }
 

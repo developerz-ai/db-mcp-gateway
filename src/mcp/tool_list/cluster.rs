@@ -198,7 +198,7 @@ fn matchers() -> Value {
 /// `parts`, of which it needs `required`. Not `oneOf`: some clients refuse one
 /// at the top of a schema.
 ///
-/// A matcher may stand for the `namespace`, so `matchers` is enough here.
+/// A matcher may stand for the `namespace`, so one of them is enough here.
 /// Whether one of them does is for the gateway to judge: saying it takes
 /// `contains`, which fewer clients know.
 fn either_mode(mut tool: Tool, required: &[&str], parts: &[&str]) -> Tool {
@@ -207,7 +207,7 @@ fn either_mode(mut tool: Tool, required: &[&str], parts: &[&str]) -> Tool {
         .map(|name| (name.to_string(), json!(false)))
         .collect();
     let mut by_parts = json!({
-        "if": { "required": ["matchers"] },
+        "if": { "required": ["matchers"], "properties": { "matchers": { "minItems": 1 } } },
         "else": { "required": ["namespace"] }
     });
     if !required.is_empty() {

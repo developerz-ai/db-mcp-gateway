@@ -284,6 +284,20 @@ async fn an_empty_list_is_one_of_what_it_is_compared_with() {
         json!([3, [], 4]),
         6,
     ));
+    // Cast to one type and compared with another: the cast is not to say what
+    // the comparison takes, whichever of the two Postgres reads first.
+    let found = "'x'::text = ANY ($1) AS found";
+    for by in ["$1::uuid[]", "CAST($1 AS uuid[])"] {
+        for selected in [
+            format!("pg_typeof({by}), {found}"),
+            format!("{found}, pg_typeof({by})"),
+        ] {
+            let sql = format!("SELECT count(*) FROM (SELECT {selected}) t WHERE found");
+            for (list, want) in [(json!([]), 0), (json!([null]), 0), (json!(["x"]), 1)] {
+                calls.push((sql.clone(), json!([list]), want));
+            }
+        }
+    }
     for (sql, params, want) in calls {
         let resp = run_query(&gw, &sql, params.clone()).await;
         let answered = resp.response["result"]["isError"] == false;

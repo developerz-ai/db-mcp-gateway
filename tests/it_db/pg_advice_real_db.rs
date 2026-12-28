@@ -1025,12 +1025,14 @@ async fn a_name_is_read_as_postgres_reads_it_or_not_at_all() {
     let rest = proptest::collection::vec(proptest::sample::select(PIECES), 0..24);
     let drawn = (first, rest);
     let mut runner = TestRunner::default();
-    let written: Vec<String> = (0..32)
+    let mut written: Vec<String> = (0..32)
         .map(|at| {
             let (first, rest) = drawn.new_tree(&mut runner).expect("a name").current();
             format!("{first}{at}_{}", String::from_iter(rest))
         })
         .collect();
+    // Longer than Postgres reads one, by itself and in every run.
+    written.push(format!("a32_{}", "é".repeat(40)));
     let shop = Shop::open().await;
     shop.exec(&format!(
         "CREATE TABLE $s.odd (seen int, {} int); GRANT SELECT (seen) ON $s.odd TO $r",
@@ -1049,17 +1051,19 @@ async fn a_name_is_read_as_postgres_reads_it_or_not_at_all() {
     let (mut hidden, mut missing, mut granted) = (Vec::new(), Vec::new(), Vec::new());
     for name in &written {
         hidden.push(shop.read(&compared(name), |_| true).await);
+        // Another one from its start on: its end can be more than is read.
         missing.push(
-            shop.read(&format!("SELECT {name}x FROM $s.odd"), |_| true)
+            shop.read(&format!("SELECT x{name} FROM $s.odd"), |_| true)
                 .await,
         );
     }
     // Before the wait for what an answer may lack the first time.
     assert_eq!(named.len(), written.len());
+    assert!(!named.iter().any(|name| name.starts_with('x')), "{named:?}");
     for (at, name) in written.iter().enumerate() {
         let (hidden, missing) = (&hidden[at], &missing[at]);
         assert!(!hidden.hint.contains("integer"), "{name:?}: {hidden:?}");
-        let whole = format!("42703 column does not exist: {name}x");
+        let whole = format!("42703 column does not exist: x{name}");
         assert!(
             missing.message == whole || missing.message == "42703 column does not exist",
             "{name:?}: {missing:?}"
@@ -1322,6 +1326,7 @@ async fn a_slow_read_is_told_the_table_its_time_went_to() {
     ])
     .await;
     let param = [QueryParam::Json(json!([1, 2]))];
+    let empty = [QueryParam::Json(json!([]))];
     let mut told = Vec::new();
     for (sql, params, wanted) in [
         // Not the index on a column the role may not see.
@@ -1331,6 +1336,12 @@ async fn a_slow_read_is_told_the_table_its_time_went_to() {
             "it reads all of public.events (about 30 thousand rows); filter on an indexed column, \
              the first of any of these: (id), (account_id, day) WHERE (account_id > 5), \
              (lower(note))",
+        ),
+        // With its params bound as the read had them.
+        (
+            "SELECT count(*) FROM events WHERE note LIKE '%x%' AND id <> ALL ($1)",
+            &empty,
+            "it reads all of public.events (about 30 thousand rows); ",
         ),
         // Once for each row of the table it is written around.
         (
@@ -1536,7 +1547,7 @@ permissions:
 "#;
 
 /// Over HTTP the advice is the error body's `db_hint`; the audit row keeps
-/// the refusal alone.
+/// the refusal alone, and neither what the caller wrote around the name.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn the_agent_reads_the_advice_and_the_audit_row_the_refusal() {
@@ -1550,7 +1561,7 @@ async fn the_agent_reads_the_advice_and_the_audit_row_the_refusal() {
         },
     )
     .await;
-    let sql = shop.sql("SELECT o.price FROM $s.orders AS o");
+    let sql = shop.sql("SELECT o /* of a customer */ . -- in euros\n price FROM $s.orders AS o");
     let arguments = json!({ "server": "target", "database": "app", "sql": sql });
     let deadline = Instant::now() + PATIENCE;
     let body = loop {
@@ -1568,7 +1579,9 @@ async fn the_agent_reads_the_advice_and_the_audit_row_the_refusal() {
         body["db_hint"], "o has id, user_id, total, status, created_at, \"shipTo\"",
         "{body}"
     );
+    let message = "42703 column does not exist: o.price";
+    assert_eq!(body["message"], message, "{body}");
     assert_eq!(row.outcome, "undefined_object");
     let kept = row.error_message.expect("a message");
-    assert_eq!(kept, "42703 column does not exist: o.price");
+    assert_eq!(kept, message);
 }

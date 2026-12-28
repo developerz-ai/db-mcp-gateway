@@ -9,7 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::audit_state_support::ScratchDatabase;
+use crate::common::audit::latest_audit;
 use crate::common::env::{mysql_dsn, mysql_pool};
+use crate::common::gateway::GatewayBuilder;
+use crate::common::pg_target::ensure_read_role;
+use crate::common::{mongo_target, pg_target};
 use db_mcp_gateway::exec::k8s::{ClusterError, selector};
 use db_mcp_gateway::exec::sql_guard::check_sql;
 use db_mcp_gateway::exec::{Access, mongo, redis};
@@ -338,32 +342,31 @@ async fn refusals_are_folded_and_followed_to_the_callers_next_call() {
     );
 }
 
-/// The row of a slow call is written after that of a refusal it was running
-/// beside, but it began before: it is not what the caller did next.
+/// Only a call that began once the refusal was recorded can be an answer to it:
+/// not one that was already running, though its row is written later, and not
+/// one begun beside the refused call.
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_call_that_was_already_running_is_no_follow_up() {
+async fn a_call_begun_before_the_refusal_is_no_follow_up() {
     let log = Log::create().await;
-    let refusal = Call {
-        minutes_ago: 10,
-        ..refused(ALICE, "syntax_error", "42601 syntax error")
+    let ran = |minutes_ago, minutes: i64, call| Call {
+        minutes_ago,
+        elapsed_ms: Some(minutes * 60_000),
+        ..call
     };
-    log.add(refusal).await;
-    let minutes = |minutes: i64| Some(minutes * 60_000);
-    log.add(Call {
-        minutes_ago: 5,
-        elapsed_ms: minutes(20),
-        ..ALICE
-    })
-    .await;
+    let refusal = refused(ALICE, "syntax_error", "42601 syntax error");
+    // From 20 minutes ago to 10.
+    log.add(ran(10, 10, refusal)).await;
+    log.add(ran(5, 25, ALICE)).await;
+    log.add(ran(14, 1, ALICE)).await;
+    log.add(ran(9, 2, ALICE)).await;
     let alone = json_report(&log.scratch.url, &[], &[]).await;
-    log.add(Call {
-        minutes_ago: 1,
-        elapsed_ms: minutes(8),
+    let explain = Call {
         tool: "explain",
         ..ALICE
-    })
-    .await;
+    };
+    log.add(ran(1, 8, explain)).await;
+    log.add(ran(2, 1, ALICE)).await;
     let followed = json_report(&log.scratch.url, &[], &[]).await;
     log.drop().await;
 
@@ -706,6 +709,12 @@ async fn grants_and_service_accounts_nobody_used_are_listed() {
     log.reaches_back().await;
     let repo = PgPermissionsRepo::new(log.pool.clone());
     let [used, unused] = store_grants(&repo, "alice", "").await;
+    let expired = store_unreadable_grant(&repo, &used).await;
+    sqlx::query("UPDATE permissions_grants SET expires_at = now() WHERE id = $1")
+        .bind(expired)
+        .execute(&log.pool)
+        .await
+        .unwrap();
     // Covered by the first `engineers` grant and by the store's one on `app`.
     log.add(ALICE).await;
     // A refused call needs no grant.
@@ -779,7 +788,8 @@ async fn a_grant_is_judged_by_what_the_rows_prove() {
     let read = "db_type = 'mongo', sql = $2";
     let sampled = "billing.users [detail=full, sampled ≤ 100 docs per collection]";
     log.add_with(schema, read, sampled).await;
-    // A write that may have committed, by a gateway that stopped.
+    // A write that may have committed, by a gateway that stopped. The row names
+    // no group, so the limits on it may have been the engineers'.
     log.add(Call {
         access: Some("write"),
         outcome: "abandoned",
@@ -798,17 +808,172 @@ async fn a_grant_is_judged_by_what_the_rows_prove() {
     let after_a_listing = json_report(&log.scratch.url, &[], &[]).await;
     log.drop().await;
 
-    let app = "permissions[0].grants[0]".to_string();
     let wildcard = "permissions[0].grants[2]".to_string();
-    assert_eq!(
-        unneeded(&found),
-        [(app.clone(), Value::Null), (wildcard.clone(), Value::Null)]
-    );
-    let schema_read = json!("schema_read");
+    assert_eq!(unneeded(&found), [(wildcard.clone(), Value::Null)]);
     assert_eq!(
         unneeded(&after_a_listing),
-        [(app, schema_read.clone()), (wildcard, schema_read)]
+        [(wildcard, json!("schema_read"))]
     );
+}
+
+const TARGETS: &str = "servers:
+  - name: pg
+    kind: postgres
+    host: localhost
+    port: __TARGET_PORT__
+    tls: insecure
+    databases:
+      - name: app
+        role: dbmcp_test_ro
+        password: ro-dev-only
+        write_role: app
+        write_password: app-dev-only
+  - name: docs
+    kind: mongo
+    host: localhost
+    port: __MONGO_PORT__
+    tls: insecure
+    databases: [{ name: app, role: app, password: app-dev-only }]
+";
+
+/// One call of each kind that a grant on a database lets in: its tool, server,
+/// further arguments, and the action that allows it.
+fn granted_calls() -> [(&'static str, &'static str, Value, &'static str); 12] {
+    let read = json!({ "sql": "SELECT 1" });
+    // Let in, whatever the target makes of it.
+    let write = json!({ "sql": "INSERT INTO report_no_such_table VALUES (1)" });
+    let fence = json!({ "fence": { "key": Uuid::new_v4(), "epoch": 1 } });
+    [
+        ("describe_schema", "pg", json!({}), "schema_read"),
+        (
+            "describe_schema",
+            "docs",
+            json!({ "detail": "full" }),
+            "query_read",
+        ),
+        ("table_stats", "pg", json!({}), "schema_read"),
+        ("db_activity", "pg", json!({}), "schema_read"),
+        ("run_query", "pg", read.clone(), "query_read"),
+        ("run_query", "pg", write.clone(), "query_write"),
+        ("explain", "pg", read, "query_read"),
+        ("explain", "pg", write, "query_write"),
+        (
+            "sample_table",
+            "pg",
+            json!({ "table": "report_no_such_table" }),
+            "query_read",
+        ),
+        ("cancel_query", "pg", json!({}), "query_read"),
+        ("advance_fence", "pg", fence, "query_write"),
+        ("get_query_history", "pg", json!({}), "history_read"),
+    ]
+}
+
+/// The gateway itself says whose grants take part in a call: beside the one that
+/// allows it, a grant that demands a reason makes the call fail without one, or
+/// it does not. The report lists just the others as unused.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_that_took_part_in_a_call_is_not_unused() {
+    ensure_read_role().await;
+    let log = Log::create().await;
+    log.reaches_back().await;
+    let (mut probes, mut blocks, mut accounts) = (Vec::new(), String::new(), String::new());
+    for (n, (tool, server, args, action)) in granted_calls().into_iter().enumerate() {
+        for beside in ["schema_read", "query_read", "query_write", "history_read"] {
+            // Boot refuses a write grant on Mongo.
+            if (server, beside) == ("docs", "query_write") {
+                continue;
+            }
+            let account = format!("probe-{n}-{}", beside.replace('_', "-"));
+            let token = format!("dbmcp_svc_{0}{0}", Uuid::new_v4().simple());
+            let grant = |action: &str, constraints: &str| {
+                format!(
+                    "      - {{ server: {server}, database: app, action: {action}{constraints} }}\n"
+                )
+            };
+            blocks += &format!("  - group: {account}\n    grants:\n");
+            blocks += &grant(action, "");
+            blocks += &grant(beside, ", constraints: { require_reason: true }");
+            accounts += &format!("  - {{ name: {account}, group: {account}, token: {token} }}\n");
+            let mut args = args.clone();
+            args["server"] = json!(server);
+            args["database"] = json!("app");
+            probes.push((account, token, tool, args));
+        }
+    }
+    let targets = pg_target::config_yaml(&mongo_target::config_yaml(TARGETS));
+    let yaml = format!("{targets}permissions:\n{blocks}service_accounts:\n{accounts}");
+    let gateway = GatewayBuilder::new(&yaml).spawn(log.pool.clone()).await;
+
+    let mut took_part = Vec::new();
+    for (account, token, tool, mut args) in probes {
+        let subject = format!("service:{account}");
+        if tool == "cancel_query" {
+            args["request_id"] = json!(own_intent(&log.pool, &subject).await);
+        }
+        let outcome = async |args: &Value| {
+            let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                  "params": { "name": tool, "arguments": args } });
+            let sent = reqwest::Client::new()
+                .post(format!("{}/mcp", gateway.url))
+                .bearer_auth(&token)
+                .json(&request)
+                .send();
+            assert!(sent.await.unwrap().status().is_success());
+            let row = latest_audit(&log.pool, &subject, tool, &account).await;
+            row.outcome.as_str()
+        };
+        let without_reason = outcome(&args).await;
+        args["reason"] = json!("probe");
+        let with_reason = outcome(&args).await;
+        assert!(
+            ![
+                "forbidden",
+                "forbidden_sql",
+                "invalid_arguments",
+                "reason_required"
+            ]
+            .contains(&with_reason),
+            "{account}, {tool}: {with_reason}"
+        );
+        took_part.push((account, without_reason == "reason_required"));
+    }
+    let (code, text) = report(&log.scratch.url, &yaml, &["--json"], &[]).await;
+    log.drop().await;
+
+    assert_eq!(code, 0, "{text}");
+    let found: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(found["grants"]["unneeded"]["cut"], false);
+    let listed = unneeded(&found);
+    let is_unused = |block: usize, grant: usize| {
+        let entry = format!("permissions[{block}].grants[{grant}]");
+        listed.contains(&(entry, Value::Null))
+    };
+    let wrong = took_part.iter().enumerate().filter(|(block, probe)| {
+        // The first grant is the one that allows the call.
+        is_unused(*block, 0) || is_unused(*block, 1) == probe.1
+    });
+    let wrong: Vec<_> = wrong.map(|(_, probe)| probe).collect();
+    assert!(
+        wrong.is_empty(),
+        "took part or not, listed otherwise: {wrong:?}"
+    );
+}
+
+/// A request of `subject` that it may cancel.
+async fn own_intent(pool: &PgPool, subject: &str) -> Uuid {
+    let request = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO audit_call_intents (request_id, user_sub, user_email, tool, server_name, \
+           database_name, access) VALUES ($1, $2, 'x', 'run_query', 'pg', 'app', 'read')",
+    )
+    .bind(request.to_string())
+    .bind(subject)
+    .execute(pool)
+    .await
+    .expect("seed an intent");
+    request
 }
 
 /// `query_read` for `user_sub` on the databases `app` and `billing` of `prod`,
@@ -830,6 +995,15 @@ async fn store_grants(
         grant.await.unwrap()
     };
     [grant("app").await, grant("billing").await]
+}
+
+/// What the resolver passes over unread: a grant that has expired, with
+/// constraints that nobody can read.
+async fn store_unreadable_grant(repo: &dyn PermissionsSeed, like: &PermissionsGrant) -> Uuid {
+    let constraints = json!({ "row_limit": "many" });
+    let target = like.target.clone();
+    let grant = repo.create_grant(like.user_id, target, GrantAction::HistoryRead, constraints);
+    grant.await.unwrap().id
 }
 
 #[tokio::test]
@@ -1119,6 +1293,12 @@ async fn grants_of_a_mysql_store_are_judged() {
     let user_sub = format!("000-report-{}", Uuid::new_v4().simple());
     let repo = MysqlPermissionsRepo::new(mysql.clone());
     let [used, unused] = store_grants(&repo, &user_sub, &user_sub).await;
+    let expired = store_unreadable_grant(&repo, &used).await;
+    sqlx::query("UPDATE permissions_grants SET expires_at = UTC_TIMESTAMP(6) WHERE id = ?")
+        .bind(expired.to_string())
+        .execute(&mysql)
+        .await
+        .unwrap();
     let mut users = vec![used.user_id];
     for n in 0..20 {
         let sub = format!("{user_sub}-{n}");
@@ -1140,6 +1320,7 @@ async fn grants_of_a_mysql_store_are_judged() {
     let env = [("PERMISSIONS_DB_DSN", dsn.as_str())];
     let (code, text) = report(reader.url.as_str(), &config, &["--json"], &env).await;
     let (no_dsn_code, no_dsn) = report(&log.scratch.url, &config, &[], &[]).await;
+    delete(&mysql, "permissions_grants", expired).await;
     for grant in [&used, &unused] {
         delete(&mysql, "permissions_grants", grant.id).await;
         if let GrantTarget::Specific { database_id } = grant.target {

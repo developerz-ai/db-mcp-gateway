@@ -21,8 +21,9 @@ use super::super::sql_guard::Access;
 use super::advice::{literal, names};
 use super::cancel::{BackendTag, CancelOnDrop};
 use super::catalog_full::index_is_seen;
+use super::describe::typed;
 use super::error::error_kind;
-use super::params::{Param, bound_query, params_of};
+use super::params::{Asked, bound_query, params_of};
 use super::plan::{Scan, scans};
 use super::run::open_transaction;
 use super::{POOL_ACQUIRE_TIMEOUT, PgAdapter};
@@ -89,11 +90,12 @@ impl PgAdapter {
 async fn look(
     conn: &mut PgConnection,
     explain: &ExecQuery<'_>,
-    params: &[Param<'_>],
+    params: &[Asked<'_>],
     tag: &BackendTag,
 ) -> Result<Option<Costliest>, sqlx::Error> {
     let mut tx = open_transaction(conn, explain, tag).await?;
-    let plan = bound_query(sqlx::AssertSqlSafe(explain.sql), &[], params)
+    let params = typed(&mut tx, explain, params).await?;
+    let plan = bound_query(sqlx::AssertSqlSafe(explain.sql), &[], &params)
         .fetch_one(&mut *tx)
         .await?;
     // As it was sent: how large it is decides whether it is parsed.

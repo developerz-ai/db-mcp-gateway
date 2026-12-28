@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use chrono::Utc;
+use db_mcp_gateway::authz::loader::has_expired;
 use db_mcp_gateway::authz::to_config_grant;
 use db_mcp_gateway::config::{
     ConfigFile, ConfigLoadError, Grant, PermissionsDsnMissing, PermissionsStoreDriver,
@@ -25,7 +27,9 @@ pub struct Stored {
     pub grants: Vec<Grant>,
 }
 
-/// Every live grant by its holder's `user_sub`; none with `driver: none`.
+/// Every live grant by its holder's `user_sub`; none with `driver: none`. An
+/// expired one is passed over before it is read, as the resolver does: nobody
+/// need be able to read it any more.
 pub async fn stored_grants(
     config: &ConfigFile,
     state_db: &PgPool,
@@ -36,8 +40,9 @@ pub async fn stored_grants(
         PermissionsStoreDriver::Mysql => (MYSQL_STORE, mysql_grants(&mysql_pool()?).await),
     };
     let rows = rows.map_err(|err| store_error(store, &err))?;
+    let now = Utc::now();
     let mut stored = BTreeMap::<String, Stored>::new();
-    for (user_sub, row) in rows {
+    for (user_sub, row) in rows.into_iter().filter(|(_, row)| !has_expired(row, now)) {
         let id = row.id;
         // One the resolver cannot read costs its holder every call, so it is
         // what to fix first.

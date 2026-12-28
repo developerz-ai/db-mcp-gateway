@@ -10,26 +10,41 @@ use super::shapes;
 /// database, `0` when it has none of them. Who refused the statement is cut off
 /// first: the shapes begin after it. `abandoned` has its own list.
 ///
-/// The next call is the next one to begin: a slow call that was under way when
-/// another was refused is no answer to that refusal, though its row is later.
+/// The next call is the first that the caller began once the refusal was
+/// recorded: one it ran beside the refused call is no answer to the refusal. So
+/// the beginning of every call and the end of every refused one are laid out in
+/// time, and `later`, how many calls begin after a point, is the same for a
+/// refusal as for the call that comes next.
 pub(super) const REFUSALS_SQL: &str = concat!(
-    "WITH calls AS ( \
-       SELECT user_sub, upstream_run_id, outcome, \
-              regexp_replace(error_message, \
-                '^([\\w ]+ (rejected by gateway|rejected the SQL|was rejected)|`sql`): ', '') AS said, \
-              lead(outcome) OVER following AS next_outcome, lead(tool) OVER following AS next_tool \
-       FROM audit_calls WHERE occurred_at BETWEEN $1 AND $2 \
-       WINDOW following AS (PARTITION BY user_sub, upstream_run_id ORDER BY ",
+    "WITH events AS ( \
+       SELECT id, user_sub, upstream_run_id, true AS begins, ",
     began!(),
-    ", id) \
+    " AS at, outcome, tool, NULL AS said \
+       FROM audit_calls WHERE occurred_at BETWEEN $1 AND $2 \
+       UNION ALL \
+       SELECT id, user_sub, upstream_run_id, false, occurred_at, outcome, NULL, \
+              regexp_replace(error_message, \
+                '^([\\w ]+ (rejected by gateway|rejected the SQL|was rejected)|`sql`): ', '') \
+       FROM audit_calls WHERE occurred_at BETWEEN $1 AND $2 \
+         AND outcome <> 'abandoned' AND outcome NOT IN ",
+    worked!(),
+    " ), numbered AS ( \
+       SELECT *, count(*) FILTER (WHERE begins) OVER ( \
+         PARTITION BY user_sub, upstream_run_id ORDER BY at DESC, begins, id \
+         ROWS UNBOUNDED PRECEDING) AS later \
+       FROM events \
+     ), followed AS ( \
+       SELECT begins, outcome, said, ROW(user_sub, upstream_run_id) AS caller, \
+              max(outcome) FILTER (WHERE begins) OVER next AS next_outcome, \
+              max(tool) FILTER (WHERE begins) OVER next AS next_tool \
+       FROM numbered WINDOW next AS (PARTITION BY user_sub, upstream_run_id, later) \
      ), refused AS ( \
-       SELECT outcome, ROW(user_sub, upstream_run_id) AS caller, next_outcome, next_tool, \
+       SELECT outcome, caller, next_outcome, next_tool, \
               CASE WHEN said IS NOT NULL THEN coalesce( \
                 (SELECT min(place) FROM unnest($4::text[]) WITH ORDINALITY AS shape(pattern, place) \
                  WHERE said LIKE pattern), 0) END AS shape \
-       FROM calls WHERE outcome <> 'abandoned' AND outcome NOT IN ",
-    worked!(),
-    " ) \
+       FROM followed WHERE NOT begins \
+     ) \
      SELECT outcome, shape, count(*) AS calls, count(DISTINCT caller) AS callers, \
             count(*) FILTER (WHERE next_outcome IN ",
     worked!(),
@@ -49,9 +64,10 @@ pub struct Refusal {
     pub message: Option<&'static str>,
     pub calls: i64,
     pub callers: i64,
-    /// How often the next call the same caller began, whatever its tool, worked.
+    /// How often the next call the same caller began after it, whatever its tool,
+    /// worked.
     pub next_succeeded: i64,
-    /// How often the caller began no further call in the window.
+    /// How often the caller began no other in the window.
     pub next_none: i64,
     /// The tool the same callers called next most often.
     pub next_tool: Option<String>,

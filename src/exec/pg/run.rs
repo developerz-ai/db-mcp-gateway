@@ -20,10 +20,10 @@ use super::super::adapter::{ExecError, ExecResult, effective_timeout_ms};
 use super::super::query::ExecQuery;
 use super::super::sql_guard::Access;
 use super::cancel::{BackendTag, CancelOnDrop};
-use super::describe::{Described, Shape, describe_read, typed};
+use super::describe::{Described, Shape, describe_read, typed_to_run};
 use super::ending::Ending;
 use super::error::{Origin, classify};
-use super::params::Param;
+use super::params::Asked;
 use super::stream::stream_rows;
 
 /// Postgres' own fallback for a locale that does not say.
@@ -34,7 +34,7 @@ const DEFAULT_MONEY_DIGITS: u8 = 2;
 #[derive(Clone, Copy)]
 pub(super) struct Call<'a> {
     pub(super) query: &'a ExecQuery<'a>,
-    pub(super) params: &'a [Param<'a>],
+    pub(super) params: &'a [Asked<'a>],
     pub(super) shape: Shape,
 }
 
@@ -146,7 +146,7 @@ async fn answer(
 ) -> Result<(ExecResult, Ending), ExecError> {
     let Call { query, params, .. } = call;
     let origin = &ctx.origin;
-    let params = &*typed(tx, query, params, origin).await?;
+    let params = &typed_to_run(tx, query, params, origin).await?;
     let reads = query.access == Access::ReadOnly;
     let mut described = match (reads, call.shape) {
         (true, Shape::Asked) => Some(describe_read(tx, query, params, origin).await?),

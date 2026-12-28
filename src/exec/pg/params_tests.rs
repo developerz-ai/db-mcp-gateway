@@ -5,7 +5,10 @@ use super::*;
 /// How the one param of `sql` is bound.
 fn bound(sql: &str, param: Value) -> String {
     let params = [QueryParam::Json(param)];
-    format!("{:?}", params_of(sql, &params)[0])
+    match params_of(sql, &params)[0] {
+        Asked::Nulls(count) => format!("Nulls({count})"),
+        known => format!("{:?}", known.bound(None)),
+    }
 }
 
 #[test]
@@ -38,7 +41,10 @@ fn an_array_is_one_where_the_statement_asks_for_one() {
     // Each by its own number, and only an array can be one.
     let params = [json!([1]), json!([1]), json!({"a": 1})].map(QueryParam::Json);
     let sql = "SELECT $2::int[], $1, $3::int[]";
-    let bound = params_of(sql, &params);
+    let bound: Vec<Param<'_>> = params_of(sql, &params)
+        .into_iter()
+        .map(|asked| asked.bound(None))
+        .collect();
     assert_eq!(bound[0], Param::Plain(&params[0]));
     assert_eq!(bound[1], Param::Integers(vec![Some(1)]));
     assert_eq!(bound[2], Param::Plain(&params[2]));
@@ -69,16 +75,21 @@ fn integers_stay_integers_and_the_rest_is_text() {
 }
 
 /// An empty list, or one of NULLs, is of the type of what it is compared with,
-/// and that is asked for: unless a cast says it, or the statement has the array
-/// where it does not have to be one.
+/// and that is asked for: unless the statement casts it somewhere, which would
+/// be the answer, or has it where it does not have to be an array.
 #[test]
 fn an_array_of_nothing_is_asked_about_where_nothing_says_its_type() {
     for (sql, nothing, null) in [
         ("SELECT 1 FROM t WHERE id = any($1)", "Nulls(0)", "Nulls(1)"),
         (
-            "SELECT 1 FROM t WHERE $1::int[] IS NULL OR id <> ALL ($1)",
+            "SELECT 1 FROM t WHERE id = any($1) OR other <> ALL ($1)",
             "Nulls(0)",
             "Nulls(1)",
+        ),
+        (
+            "SELECT $1::uuid[], 'x'::text = ANY ($1)",
+            "Texts([])",
+            "Texts([None])",
         ),
         (
             "SELECT 1 FROM t WHERE id = any($1::uuid[])",

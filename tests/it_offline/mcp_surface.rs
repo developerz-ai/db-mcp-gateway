@@ -165,6 +165,12 @@ async fn a_usual_callers_list_stays_small() {
     for (args, for_logs, for_metrics) in [
         (json!({ "server": "k" }), false, false),
         (json!({ "server": "k", "metric": "up" }), false, false),
+        // No matcher at all stands for no namespace.
+        (
+            json!({ "server": "k", "matchers": [], "metric": "up" }),
+            false,
+            false,
+        ),
         (json!({ "server": "k", "namespace": "web" }), true, false),
         (
             json!({ "server": "k", "namespace": "web", "metric": "up" }),
@@ -248,6 +254,12 @@ async fn cluster_caller_additions_match_fixture() {
         ),
         (json!({ "server": "k", "namespace": "web" }), true, false),
         (json!({ "server": "k", "metric": "up" }), false, false),
+        // No matcher at all stands for no namespace.
+        (
+            json!({ "server": "k", "matchers": [], "metric": "up" }),
+            false,
+            false,
+        ),
         (
             json!({ "server": "k", "namespace": "web", "metric": "up" }),
             true,

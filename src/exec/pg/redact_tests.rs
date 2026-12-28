@@ -38,7 +38,13 @@ fn the_name_at_the_error_position_is_kept_as_the_caller_spelled_it() {
             "42703",
             8,
             "SELECT o . sal🙂ary FROM t",
-            "column does not exist: o . sal🙂ary",
+            "column does not exist: o.sal🙂ary",
+        ),
+        (
+            "42P01",
+            15,
+            "SELECT * FROM app/* why */.-- when\n\"T\"",
+            "relation does not exist: app.\"T\"",
         ),
         // What it is to the server is not certain.
         (
@@ -196,6 +202,14 @@ fn the_raising_function_tells_mistakes_of_one_sqlstate_apart() {
             "SELECT 1 FROM t WHERE a IN ($1)",
             "IN",
             "operator does not exist for these types: IN",
+        ),
+        // A comment is none of it, whatever it is written with.
+        (
+            "42883",
+            "op_error",
+            "SELECT 1 FROM t WHERE a <=/*@@@*/ $1",
+            "<=",
+            "operator does not exist for these types: <=",
         ),
         // Class 22 is raised over values: the literal is never repeated.
         (

@@ -1,15 +1,15 @@
 //! Which grants the calls of the window needed.
 //!
-//! A call needs one action on one target. It needed every live grant that
-//! covers both, since evaluation merges them all, and `authz` says which those
-//! are: `query_read` covers a `describe_schema`, a wildcard what its `except:`
-//! leaves. So a grant is unused when no call a grant let through fell under it,
-//! and wider than used when every one of them would have been allowed by a
-//! lesser action.
+//! A tool asks for one action on its target, some for a second. Every live
+//! grant that covers one of them took part in the call, since evaluation merges
+//! them all, and `authz` says which those are: `query_read` covers a
+//! `describe_schema`, a wildcard what its `except:` leaves. So a grant is unused
+//! when it took part in no call that was let through, and wider than used when
+//! a lesser action would have taken part in each of them just so.
 //!
 //! People remove grants on the strength of this. So a call whose row leaves
-//! open what it needed, or as whom, is credited to every grant that could have
-//! let it through.
+//! open what it asked for, or as whom, is credited to every grant that may have
+//! taken part.
 
 use std::collections::BTreeMap;
 
@@ -120,7 +120,7 @@ impl<'c> Review<'c> {
             None => databases_of(self.config, &used.server_name),
         };
         for database in databases {
-            for action in may_need(used) {
+            for action in asked_about(used) {
                 let target = (used.server_name.as_str(), database);
                 self.credit(&caller, *action, target, used.first_at);
             }
@@ -253,21 +253,24 @@ fn databases_of<'c>(config: &'c ConfigFile, server: &str) -> Vec<&'c str> {
     databases.map(|database| database.name.as_str()).collect()
 }
 
-/// The action the call was allowed by, or each it may have been when its row
-/// does not say which. None for a tool that answers whoever asks.
-fn may_need(used: &Use) -> &'static [Action] {
+/// Every action whose grants took part in the call: those its tool asks `authz`
+/// about, whether to allow it or for the limits it runs under. Where the row
+/// does not say, those it may have asked about. None for a tool that answers
+/// whoever asks.
+fn asked_about(used: &Use) -> &'static [Action] {
     use Action::*;
     match used.tool.as_str() {
         WHOAMI | LIST_SERVERS => &[],
-        DESCRIBE_SCHEMA if used.sampled => &[QueryRead],
+        // Documents are read under the limits of `query_read`, the rest under
+        // those of `schema_read`.
+        DESCRIBE_SCHEMA if used.sampled => &[SchemaRead, QueryRead],
         DESCRIBE_SCHEMA | TABLE_STATS | DB_ACTIVITY => &[SchemaRead],
         // With a `server`, on which it shows what `schema_read` covers.
         LIST_DATABASES => &[SchemaRead],
-        RUN_QUERY | EXPLAIN => match used.access.as_deref() {
-            Some("read") => &[QueryRead],
-            Some("write") => &[QueryWrite],
-            _ => &[QueryRead, QueryWrite],
-        },
+        RUN_QUERY | EXPLAIN if used.access.as_deref() == Some("read") => &[QueryRead],
+        // `query_write` lets a write in, and it runs under the limits of
+        // `query_read`.
+        RUN_QUERY | EXPLAIN => &[QueryRead, QueryWrite],
         SAMPLE_TABLE | CANCEL_QUERY => &[QueryRead],
         ADVANCE_FENCE => &[QueryWrite],
         GET_QUERY_HISTORY => &[HistoryRead],

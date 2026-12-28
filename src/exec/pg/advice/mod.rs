@@ -37,6 +37,8 @@ mod sides;
 mod sources;
 mod statement;
 mod suggest;
+#[cfg(test)]
+mod trivia_tests;
 mod trouble;
 mod types;
 

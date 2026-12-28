@@ -17,7 +17,7 @@ pub(in super::super) struct NullArray {
 
 impl NullArray {
     /// `None` when `array` is not the type of one.
-    pub(in super::super) fn of(array: &PgTypeInfo, count: usize) -> Option<Self> {
+    pub(super) fn of(array: &PgTypeInfo, count: usize) -> Option<Self> {
         let PgTypeKind::Array(element) = array.kind() else {
             return None;
         };

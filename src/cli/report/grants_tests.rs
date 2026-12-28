@@ -64,13 +64,13 @@ fn entry(index: usize) -> String {
     format!("permissions[0].grants[{index}]")
 }
 
-/// One action for every tool this build has: a tool that is not known here is
-/// taken for another release's, and credits whatever its caller holds.
+/// A tool that is not known here is taken for another release's, and credits
+/// whatever its caller holds.
 #[test]
 fn every_advertised_tool_is_known() {
     let tools = TOOLS_LIST.tools.iter().chain(&CLUSTER_TOOLS_LIST.tools);
     for tool in tools {
-        let needs = may_need(&call("u", &[], tool.name, ("prod", "app")));
+        let needs = asked_about(&call("u", &[], tool.name, ("prod", "app")));
         let whoever_asks = [LIST_SERVERS, WHOAMI].contains(&tool.name);
         assert_eq!(needs.len(), usize::from(!whoever_asks), "{}", tool.name);
     }
@@ -127,7 +127,7 @@ fn a_call_that_does_not_say_what_it_needed_credits_all_it_may_have() {
 
 /// `detail: full` on Mongo reads documents, which `schema_read` does not cover.
 #[test]
-fn a_schema_read_from_documents_needs_query_read() {
+fn a_schema_read_from_documents_asks_for_query_read_too() {
     let grants = "  - group: ops
     grants: [{ server: prod, database: app, action: query_read }]
 ";

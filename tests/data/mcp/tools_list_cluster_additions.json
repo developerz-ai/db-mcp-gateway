@@ -359,7 +359,12 @@
           "if": {
             "required": [
               "matchers"
-            ]
+            ],
+            "properties": {
+              "matchers": {
+                "minItems": 1
+              }
+            }
           },
           "else": {
             "required": [
@@ -506,7 +511,12 @@
           "if": {
             "required": [
               "matchers"
-            ]
+            ],
+            "properties": {
+              "matchers": {
+                "minItems": 1
+              }
+            }
           },
           "else": {
             "required": [

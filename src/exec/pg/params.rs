@@ -22,8 +22,35 @@ use super::advice::scan::{Kind, Token, tokens};
 
 #[path = "params_nulls.rs"]
 mod nulls;
-pub(super) use nulls::NullArray;
-use nulls::UntypedNull;
+use nulls::{NullArray, UntypedNull};
+
+/// One of the caller's params, as the statement asks for it. Only [`typed`]
+/// makes it one that can be bound.
+///
+/// [`typed`]: super::describe::typed
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Asked<'a> {
+    Plain(&'a QueryParam),
+    /// These, as an SQL array.
+    Array(&'a [Value]),
+    /// So many NULLs and nothing else, or nothing at all, compared with what
+    /// alone says of which type they are.
+    Nulls(usize),
+}
+
+impl<'a> Asked<'a> {
+    /// As it is bound, when Postgres takes it for a `taken`. NULLs of no known
+    /// type are of text.
+    pub(super) fn bound(self, taken: Option<&PgTypeInfo>) -> Param<'a> {
+        match self {
+            Self::Plain(param) => Param::Plain(param),
+            Self::Array(elements) => array(elements),
+            Self::Nulls(count) => taken
+                .and_then(|taken| NullArray::of(taken, count))
+                .map_or_else(|| Param::Texts(vec![None; count]), Param::Nulls),
+        }
+    }
+}
 
 /// One of the caller's params, as it is bound.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,40 +61,8 @@ pub(super) enum Param<'a> {
     /// Any other, each element as text: Postgres casts an array of text to one
     /// of any type that can be written as text.
     Texts(Vec<Option<String>>),
-    /// So many NULLs and nothing else, or nothing at all, compared with what
-    /// alone says of which type they are.
-    Nulls(usize),
-    /// The same, of the type Postgres takes it for.
-    NullsOf(NullArray),
-}
-
-impl Param<'_> {
-    pub(super) fn is_untyped(&self) -> bool {
-        matches!(self, Self::Nulls(_))
-    }
-
-    /// The type to ask for it with: for an untyped one Postgres answers which
-    /// it takes.
-    pub(super) fn asked_type(&self) -> PgTypeInfo {
-        match self {
-            Self::Nulls(_) => UntypedNull::type_info(),
-            other => other.bound_type(),
-        }
-    }
-
-    fn bound_type(&self) -> PgTypeInfo {
-        match self {
-            Self::Plain(QueryParam::Null) => UntypedNull::type_info(),
-            Self::Plain(QueryParam::Bool(_)) => <bool as Type<Postgres>>::type_info(),
-            Self::Plain(QueryParam::Int(_)) => <i64 as Type<Postgres>>::type_info(),
-            Self::Plain(QueryParam::Float(_)) => <f64 as Type<Postgres>>::type_info(),
-            Self::Plain(QueryParam::Text(_)) => <&str as Type<Postgres>>::type_info(),
-            Self::Plain(QueryParam::Json(_)) => <Value as Type<Postgres>>::type_info(),
-            Self::Integers(_) => <Vec<Option<i64>> as Type<Postgres>>::type_info(),
-            Self::Texts(_) | Self::Nulls(_) => <Vec<Option<String>> as Type<Postgres>>::type_info(),
-            Self::NullsOf(nulls) => nulls.array.clone(),
-        }
-    }
+    /// One of NULLs, of the type Postgres takes it for.
+    Nulls(NullArray),
 }
 
 /// Where a statement has one of its placeholders.
@@ -81,8 +76,8 @@ struct Places {
     elsewhere: bool,
 }
 
-/// `params` as `sql`, which has them as `$1..$n`, takes them.
-pub(super) fn params_of<'a>(sql: &str, params: &'a [QueryParam]) -> Vec<Param<'a>> {
+/// `params` as `sql`, which has them as `$1..$n`, asks for them.
+pub(super) fn params_of<'a>(sql: &str, params: &'a [QueryParam]) -> Vec<Asked<'a>> {
     let is_array = |param: &QueryParam| matches!(param, QueryParam::Json(Value::Array(_)));
     let places = if params.iter().any(is_array) {
         places_in(&tokens(sql))
@@ -92,21 +87,23 @@ pub(super) fn params_of<'a>(sql: &str, params: &'a [QueryParam]) -> Vec<Param<'a
     let numbered = params.iter().zip(1..);
     numbered
         .map(|(param, number)| match (param, places.get(&number)) {
-            (QueryParam::Json(Value::Array(elements)), Some(places))
-                if places.cast || places.compared =>
-            {
-                array(elements, *places)
-            }
-            _ => Param::Plain(param),
+            (QueryParam::Json(Value::Array(elements)), Some(places)) => match places {
+                // With a cast beside it, that would say the type, and not what
+                // it is compared with: text is cast to any.
+                Places {
+                    compared: true,
+                    cast: false,
+                    elsewhere: false,
+                } if elements.iter().all(Value::is_null) => Asked::Nulls(elements.len()),
+                Places { compared: true, .. } | Places { cast: true, .. } => Asked::Array(elements),
+                _ => Asked::Plain(param),
+            },
+            _ => Asked::Plain(param),
         })
         .collect()
 }
 
-fn array(elements: &[Value], places: Places) -> Param<'static> {
-    let asked = places.compared && !places.elsewhere;
-    if asked && elements.iter().all(Value::is_null) {
-        return Param::Nulls(elements.len());
-    }
+fn array(elements: &[Value]) -> Param<'static> {
     let integers: Option<Vec<Option<i64>>> = elements
         .iter()
         .map(|element| match element {
@@ -224,8 +221,22 @@ pub(super) fn bound_query<'q>(
 /// a statement prepared with them takes those binds unchanged.
 pub(super) fn bound_types(binds: &[&str], params: &[Param<'_>]) -> Vec<PgTypeInfo> {
     let binds = binds.iter().map(|_| <&str as Type<Postgres>>::type_info());
-    let params = params.iter().map(Param::bound_type);
+    let params = params.iter().map(type_of);
     binds.chain(params).collect()
+}
+
+fn type_of(param: &Param<'_>) -> PgTypeInfo {
+    match param {
+        Param::Plain(QueryParam::Null) => UntypedNull::type_info(),
+        Param::Plain(QueryParam::Bool(_)) => <bool as Type<Postgres>>::type_info(),
+        Param::Plain(QueryParam::Int(_)) => <i64 as Type<Postgres>>::type_info(),
+        Param::Plain(QueryParam::Float(_)) => <f64 as Type<Postgres>>::type_info(),
+        Param::Plain(QueryParam::Text(_)) => <&str as Type<Postgres>>::type_info(),
+        Param::Plain(QueryParam::Json(_)) => <Value as Type<Postgres>>::type_info(),
+        Param::Integers(_) => <Vec<Option<i64>> as Type<Postgres>>::type_info(),
+        Param::Texts(_) => <Vec<Option<String>> as Type<Postgres>>::type_info(),
+        Param::Nulls(nulls) => nulls.array.clone(),
+    }
 }
 
 fn bind_param<'q>(
@@ -241,8 +252,7 @@ fn bind_param<'q>(
         Param::Plain(QueryParam::Json(value)) => query.bind(value),
         Param::Integers(elements) => query.bind(elements),
         Param::Texts(elements) => query.bind(elements),
-        Param::Nulls(count) => query.bind(vec![None::<String>; *count]),
-        Param::NullsOf(nulls) => query.bind(nulls),
+        Param::Nulls(nulls) => query.bind(nulls),
     }
 }
 

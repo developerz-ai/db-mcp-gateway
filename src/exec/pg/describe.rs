@@ -14,16 +14,14 @@
 //! that answers: a read never runs twice, and its side effects (a volatile
 //! function) never repeat. It also names a zero-row read's columns (#136).
 
-use std::borrow::Cow;
-
 use sqlx::postgres::{PgStatement, PgTypeInfo};
 use sqlx::{Column, Either, Executor, Postgres, SqlSafeStr, Statement, Transaction, TypeInfo};
 
 use super::super::adapter::ExecError;
-use super::super::query::ExecQuery;
+use super::super::query::{ExecQuery, QueryParam};
 use super::decode::ColumnDecoder;
 use super::error::{Origin, classify};
-use super::params::{NullArray, Param, bound_types};
+use super::params::{Asked, Param, bound_types};
 use super::recast;
 
 /// What is known of a read's columns before it runs.
@@ -47,44 +45,55 @@ pub(super) struct Described {
     pub(super) column_types: Vec<String>,
 }
 
-/// `params` of `query`, each array of NULLs or of nothing with the type of what
-/// it is compared with: an empty list of ids is one of ids. An array has to say
-/// of what type it is, and a NULL in its place would not do: `<> ALL` of an
-/// empty one holds for every row. One round trip, only when there is such an
-/// array. What Postgres has against the statement is the answer to it.
-pub(super) async fn typed<'p, 'a>(
+/// `params` of `query` as they are bound: each array of NULLs or of nothing
+/// with the type of what it is compared with, so that an empty list of ids is
+/// one of ids. An array has to say of what type it is, and a NULL in its place
+/// would not do: `<> ALL` of an empty one holds for every row. One round trip,
+/// only when there is such an array.
+pub(super) async fn typed<'a>(
     tx: &mut Transaction<'_, Postgres>,
     query: &ExecQuery<'_>,
-    params: &'p [Param<'a>],
-    origin: &Origin<'_>,
-) -> Result<Cow<'p, [Param<'a>]>, ExecError> {
-    if !params.iter().any(Param::is_untyped) {
-        return Ok(Cow::Borrowed(params));
+    params: &[Asked<'a>],
+) -> Result<Vec<Param<'a>>, sqlx::Error> {
+    if !params.iter().any(|param| matches!(param, Asked::Nulls(_))) {
+        return Ok(untaken(params));
     }
-    let mut types = bound_types(query.binds, &[]);
-    types.extend(params.iter().map(Param::asked_type));
-    let statement = match prepare(tx, query.sql, &types).await {
-        Ok(statement) => statement,
-        Err(err) => {
-            return match classify(err, origin, query.sql) {
-                // A type the driver cannot look up: `describe_read` sees to it.
-                ExecError::Sql => Ok(Cow::Borrowed(params)),
-                refused => Err(refused),
-            };
-        }
-    };
+    // For one with no type Postgres answers which it takes.
+    let asked = params.iter().map(|param| match param {
+        Asked::Nulls(_) => Param::Plain(&QueryParam::Null),
+        other => other.bound(None),
+    });
+    let types = bound_types(query.binds, &asked.collect::<Vec<_>>());
+    let statement = prepare(tx, query.sql, &types).await?;
     let taken = match statement.parameters() {
         Some(Either::Left(types)) => types,
         _ => &[],
     };
-    let taken = taken.iter().skip(query.binds.len());
-    let typed = params.iter().zip(taken).map(|(param, taken)| match param {
-        Param::Nulls(count) => {
-            NullArray::of(taken, *count).map_or_else(|| param.clone(), Param::NullsOf)
-        }
-        other => other.clone(),
-    });
-    Ok(Cow::Owned(typed.collect()))
+    let numbered = params.iter().zip(query.binds.len()..);
+    let bound = numbered.map(|(param, at)| param.bound(taken.get(at)));
+    Ok(bound.collect())
+}
+
+fn untaken<'a>(params: &[Asked<'a>]) -> Vec<Param<'a>> {
+    params.iter().map(|param| param.bound(None)).collect()
+}
+
+/// [`typed`] of the statement that runs. What Postgres has against it is the
+/// answer to it.
+pub(super) async fn typed_to_run<'a>(
+    tx: &mut Transaction<'_, Postgres>,
+    query: &ExecQuery<'_>,
+    params: &[Asked<'a>],
+    origin: &Origin<'_>,
+) -> Result<Vec<Param<'a>>, ExecError> {
+    match typed(tx, query, params).await {
+        Ok(typed) => Ok(typed),
+        Err(err) => match classify(err, origin, query.sql) {
+            // A type the driver cannot look up: `describe_read` sees to it.
+            ExecError::Sql => Ok(untaken(params)),
+            refused => Err(refused),
+        },
+    }
 }
 
 /// Describe `query`, a read, and decide the statement to run. A statement
