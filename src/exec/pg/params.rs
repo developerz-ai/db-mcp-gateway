@@ -7,6 +7,8 @@
 //! than it reads. Read off the statement and not asked of the target: a write
 //! is not described, and the question would cost it a round trip.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 use sqlx::encode::IsNull;
 use sqlx::error::BoxDynError;
@@ -35,7 +37,7 @@ pub(super) fn params_of<'a>(sql: &str, params: &'a [QueryParam]) -> Vec<Param<'a
     let arrays = if params.iter().any(is_array) {
         arrays_in(&tokens(sql))
     } else {
-        Vec::new()
+        HashSet::new()
     };
     let numbered = params.iter().zip(1..);
     numbered
@@ -69,7 +71,7 @@ fn text(element: &Value) -> Option<String> {
 }
 
 /// The numbers of the placeholders that have to be SQL arrays.
-fn arrays_in(tokens: &[Token]) -> Vec<usize> {
+fn arrays_in(tokens: &[Token]) -> HashSet<usize> {
     let placeholder = |(at, token): (usize, &Token)| match token.kind {
         Kind::Param(number) if is_array(tokens, at) => Some(number),
         _ => None,
@@ -120,8 +122,17 @@ fn is_array_type(tokens: &[Token]) -> bool {
         at += 1;
     }
     if symbol(at, '(') {
-        let close = (at..tokens.len()).find(|at| symbol(*at, ')'));
-        at = close.map_or(tokens.len(), |close| close + 1);
+        // Numbers and words, and no placeholder: what is read for one is not
+        // read again for the next.
+        let is_modifier = |token: &Token| {
+            let sign = token.is_symbol(',') || token.is_symbol('-');
+            sign || matches!(token.kind, Kind::Name(_) | Kind::Literal)
+        };
+        at += 1;
+        while tokens.get(at).is_some_and(is_modifier) {
+            at += 1;
+        }
+        return symbol(at, ')') && symbol(at + 1, '[');
     }
     symbol(at, '[')
 }
@@ -215,6 +226,7 @@ mod tests {
             "SELECT $1::character varying(20)[]",
             "SELECT $1::timestamp with time zone[]",
             "SELECT $1::text IS NULL OR tag = any($1::text[])",
+            "SELECT $1::numeric(5, -2)[]",
         ] {
             assert_eq!(bound(sql, json!(["a"])), r#"Texts([Some("a")])"#, "{sql}");
         }
@@ -225,6 +237,8 @@ mod tests {
             "SELECT 1 FROM t WHERE doc @> $1",
             "SELECT any_of($1), '$1::text[]' -- = any($1)",
             "SELECT $1",
+            "SELECT $1::a($1::b)[] FROM t",
+            "SELECT $1::numeric(5",
         ] {
             assert!(bound(sql, json!(["a"])).starts_with("Plain("), "{sql}");
         }
@@ -235,6 +249,16 @@ mod tests {
         assert_eq!(bound[0], Param::Plain(&params[0]));
         assert_eq!(bound[1], Param::Integers(vec![Some(1)]));
         assert_eq!(bound[2], Param::Plain(&params[2]));
+    }
+
+    /// Of a type that is never closed, a scan to the end of the statement for
+    /// each placeholder would be one of 64 KiB, ten thousand times.
+    #[test]
+    fn a_statement_full_of_placeholders_is_read_in_one_pass() {
+        let sql = "$1::a(".repeat(64 * 1024 / 6);
+        let started = std::time::Instant::now();
+        assert!(bound(&sql, json!(["a"])).starts_with("Plain("));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

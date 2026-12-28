@@ -164,6 +164,8 @@ hook pre-push <<< 'refs/tags/v1.0.0 1 refs/tags/v1.0.0 0' || fail "a tag push wa
 printf '%s\n' 'refs/tags/v1.0.0 1 refs/tags/v1.0.0 0' 'refs/heads/main 1 refs/heads/main 0' > "$work/refs"
 hook pre-push < "$work/refs" || fail "pre-push failed: $(<"$work/output")"
 [[ -s $work/calls ]] || fail 'a branch pushed beside a tag was not checked'
+hook pre-push <<< 'refs/tags/v1.0.0 1 refs/heads/main 0' || fail "pre-push failed: $(<"$work/output")"
+[[ -s $work/calls ]] || fail 'a tag pushed onto a branch was not checked'
 hook pre-push < /dev/null || fail "pre-push failed: $(<"$work/output")"
 [[ $(tail -1 "$work/output") == 'pre-push: PASSED in '* ]] || fail "no verdict: $(<"$work/output")"
 [[ $(<"$work/calls") == $'cargo clippy --all-targets --all-features -- -D warnings\nbin/test --unit' ]] \

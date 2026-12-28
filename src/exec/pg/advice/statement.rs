@@ -96,7 +96,7 @@ impl Statement {
             }
             match self.tokens.get(next + 1).map(|token| &token.kind) {
                 Some(Kind::Name(_)) => next += 1,
-                Some(Kind::Literal) => return (None, next + 2),
+                Some(Kind::Literal | Kind::Escaped) => return (None, next + 2),
                 _ => break,
             }
         }

@@ -18,9 +18,10 @@ pub(in super::super) struct Token {
 pub(in super::super) enum Kind {
     /// An identifier or a keyword.
     Name(Name),
-    /// A string or a number: nothing of it is kept. Also a name in Unicode
-    /// escapes (`U&"…"`): what it spells is not known here.
+    /// A string or a number: nothing of it is kept.
     Literal,
+    /// A name in Unicode escapes (`U&"…"`): what it spells is not known here.
+    Escaped,
     /// `$1`, by its number; one past any there can be is 0, as none is.
     Param(usize),
     /// Any other character, one at a time.
@@ -115,11 +116,13 @@ fn word(rest: &str) -> (Option<Kind>, usize) {
     if after.starts_with('\'') && matches!(text.as_str(), "e" | "b" | "x" | "n") {
         return (Some(Kind::Literal), len + string_len(after, text == "e"));
     }
-    if text == "u" && (after.starts_with("&\"") || after.starts_with("&'")) {
-        return (
-            Some(Kind::Literal),
-            len + 1 + string_len(&after[1..], false),
-        );
+    let escaped = match after.get(..2).filter(|_| text == "u") {
+        Some("&\"") => Some(Kind::Escaped),
+        Some("&'") => Some(Kind::Literal),
+        _ => None,
+    };
+    if escaped.is_some() {
+        return (escaped, len + 1 + string_len(&after[1..], false));
     }
     let name = Name {
         text,

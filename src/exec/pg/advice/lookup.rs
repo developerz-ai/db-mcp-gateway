@@ -20,7 +20,7 @@ use super::super::cancel::BackendTag;
 use super::names::{MAX_LISTED, MAX_NEAR_MISSES};
 use super::nearby::Object;
 use super::scan::Name;
-use super::statement::{Chain, Source};
+use super::statement::{Source, Statement};
 
 /// Each query's budget on the target.
 const LOOKUP_TIMEOUT_MS: u32 = 400;
@@ -166,31 +166,43 @@ pub(super) fn columns(sources: &[Source]) -> Option<String> {
     })
 }
 
-/// Whether the role may see every column of `sources` that one of `names` can
-/// mean: a row if so. The server names the types of columns whoever asks, and
-/// of one that is hidden from `describe_schema` that is not passed on. `None`
-/// when there is no such column, or that cannot be asked.
-pub(super) fn all_seen(sources: &[Source], names: &[Chain]) -> Option<String> {
-    let relations = sources.iter().filter_map(|source| source.relation.as_ref());
-    let relations: Option<Vec<String>> = relations
-        .map(|relation| Some(format!("({})", resolved(relation)?)))
+/// Whether the role may see every column `statement` can read: a row if so.
+/// The server names the types of columns whoever asks, and of one that is
+/// hidden from `describe_schema` that is not passed on. `None` when that cannot
+/// be asked.
+///
+/// The type at one place can come from any other: out of a subquery or a CTE,
+/// or of a cast to the row type of a table that is not read at all. So every
+/// name in the statement is taken for a table's, wherever it stands; a bare one
+/// for any there is of that name, when no search path tells which.
+pub(super) fn all_seen(statement: &Statement) -> Option<String> {
+    let names = statement.every_name()?;
+    let listed: Option<Vec<String>> = names
+        .into_iter()
+        .map(|(of, name)| {
+            let of = of.map_or(Some("NULL".to_owned()), literal)?;
+            Some(format!("({of}::name, {}::name)", literal(name)?))
+        })
         .collect();
-    let names: Option<Vec<String>> = names
-        .iter()
-        .map(|chain| literal(&chain.last()?.text))
-        .collect();
-    let (relations, names) = (relations?, names?);
-    (!relations.is_empty() && !names.is_empty()).then(|| {
-        format!(
-            "SELECT 'seen', '', '', '', '', NULL::text WHERE NOT EXISTS (SELECT 1 \
-               FROM (VALUES {}) AS s(relation) LEFT JOIN pg_attribute a \
-                 ON a.attrelid = s.relation AND a.attnum > 0 AND a.attname IN ({}) \
-               WHERE s.relation IS NULL OR NOT has_column_privilege( \
-                 a.attrelid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES'))",
-            relations.join(", "),
-            names.join(", ")
-        )
-    })
+    let listed = listed.filter(|listed| !listed.is_empty())?.join(", ");
+    let named = if statement.names_every_column() {
+        "AND a.attname IN (SELECT name FROM s)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "WITH s(schema, name) AS (VALUES {listed}) \
+         SELECT 'seen', '', '', '', '', NULL::text WHERE NOT EXISTS (SELECT 1 \
+           FROM s JOIN pg_class c ON c.relname = s.name \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = c.oid \
+           WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+             AND (n.nspname = s.schema OR s.schema IS NULL \
+               AND (pg_table_is_visible(c.oid) OR current_schemas(false) = '{{}}')) \
+             AND a.attnum > 0 AND NOT a.attisdropped {named} \
+             AND NOT (has_schema_privilege(n.oid, 'USAGE') AND has_column_privilege( \
+               a.attrelid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES')))"
+    ))
 }
 
 /// Ask `queries` in one message, for `found`. Several statements in one simple

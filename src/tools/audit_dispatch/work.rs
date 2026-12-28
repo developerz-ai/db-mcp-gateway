@@ -35,8 +35,9 @@ pub(super) async fn run_work<Fut>(
 where
     Fut: Future<Output = Outcome>,
 {
-    // A listing of what runs is asked for when the share is full. It says so
-    // soon, rather than queue behind the calls it is to show.
+    // For reads alone: a pool of writes keeps nobody waiting for longer than
+    // its own bound. A listing of what runs is asked for when the share is
+    // full. It says so soon, rather than queue behind the calls it is to show.
     let patience = match tool {
         DB_ACTIVITY_TOOL => Duration::ZERO,
         _ => SHARE_WAIT,

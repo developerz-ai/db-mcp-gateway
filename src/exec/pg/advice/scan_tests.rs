@@ -8,6 +8,7 @@ fn read(sql: &str) -> String {
         Kind::Name(name) if name.quoted => format!("[{}]", name.text),
         Kind::Name(name) => name.text.clone(),
         Kind::Literal => "'".to_owned(),
+        Kind::Escaped => "U&".to_owned(),
         Kind::Param(number) => format!("${number}"),
         Kind::Symbol(symbol) => symbol.to_string(),
     };
@@ -36,7 +37,7 @@ fn names_are_told_from_strings_comments_and_numbers() {
         ("a::uuid", "a : : uuid"),
         (
             r#"U&"ord\0065rs" . u&'d\0061t' U&"a""b" u & "c" u"#,
-            "' . ' ' u & [c] u",
+            "U& . ' U& u & [c] u",
         ),
         ("'open from x", "'"),
         (r#""open from x"#, "[open from x]"),

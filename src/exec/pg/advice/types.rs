@@ -51,16 +51,11 @@ impl Catalog<'_> {
         }
     }
 
-    /// The types the server names for `operands`, unless a column among them may
-    /// be hidden from the role.
+    /// The types the server names for `operands`, unless one of them may be of a
+    /// column that is hidden from the role.
     pub(super) fn given<'o>(&self, operands: &'o Operands) -> Option<&'o Given> {
-        let sources = &self.statement.sources;
-        let of_a_table = sources.iter().any(|source| source.relation.is_some());
-        // Which tables are read is not always certain.
-        let seen = operands.names.is_empty()
-            || (!sources.is_empty() && !of_a_table)
-            || self.found.contains(&Entry::AllSeen);
-        operands.given.as_ref().filter(|_| seen)
+        let given = operands.given.as_ref();
+        given.filter(|_| self.found.contains(&Entry::AllSeen))
     }
 
     pub(super) fn types(&self, operands: &Operands) -> Vec<String> {

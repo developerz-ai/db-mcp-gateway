@@ -2,23 +2,31 @@
 //! the JSON, the text form, a role that may only read, and the window the log
 //! does not reach back to. The command is run as an operator runs it.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::process::Command;
 
 use crate::audit_state_support::ScratchDatabase;
 use crate::common::env::{mysql_dsn, mysql_pool};
+use db_mcp_gateway::exec::k8s::{ClusterError, selector};
+use db_mcp_gateway::exec::sql_guard::check_sql;
+use db_mcp_gateway::exec::{Access, mongo, redis};
 use db_mcp_gateway::state;
 use db_mcp_gateway::state::permissions::mysql::MysqlPermissionsRepo;
 use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
 use db_mcp_gateway::state::permissions::{
     DbType, GrantAction, GrantTarget, PermissionsGrant, PermissionsSeed,
 };
+use db_mcp_gateway::tools::run_query;
 use serde_json::{Value, json};
 use sqlx::{Connection, Executor, MySqlPool, PgConnection, PgPool};
 use uuid::Uuid;
 
 /// In every column a report must never print.
 const PRIVATE: &str = "private-marker";
+/// In every place an error message repeats something of a call: a name, a value,
+/// an argument. Its first letters are looked for, so that half of it counts.
+const TYPED: &str = "zqxhunter2";
 const TWO: NonZeroU32 = NonZeroU32::new(2).expect("2 is non-zero");
 
 const CONFIG: &str = r#"
@@ -105,6 +113,17 @@ impl Log {
         .await
         .expect("seed a call");
         request_id
+    }
+
+    /// A refused call with `message`, which only its test knows.
+    async fn add_refusal(&self, message: &str) {
+        let request_id = self.add(refused(ALICE, "syntax_error", "")).await;
+        sqlx::query("UPDATE audit_calls SET error_message = $2 WHERE request_id = $1")
+            .bind(request_id)
+            .bind(message)
+            .execute(&self.pool)
+            .await
+            .expect("seed its message");
     }
 }
 
@@ -249,9 +268,9 @@ async fn calls_and_callers_are_counted_inside_the_window() {
 #[serial_test::parallel(world)]
 async fn refusals_are_folded_and_followed_to_the_callers_next_call() {
     let log = Log::create().await;
-    let sleep = "SQL rejected by gateway: function `pg_sleep` is not allowed at line 3, column 17";
-    let import = "SQL rejected by gateway: function `lo_import` is not allowed at line 1, column 8";
-    let missing = r#"42P01 relation "orders" does not exist"#;
+    let sleep = "SQL rejected by gateway: function `pg_sleep` at line 3, column 17 is not allowed";
+    let import = "SQL rejected by gateway: function `lo_import` at line 1, column 8 is not allowed";
+    let missing = "42P01 relation does not exist: orders";
     let at = |minutes_ago, call| Call {
         minutes_ago,
         ..call
@@ -287,14 +306,295 @@ async fn refusals_are_folded_and_followed_to_the_callers_next_call() {
         found["refusals"],
         json!({ "total": 2, "cut": false, "items": [
             { "outcome": "forbidden_sql",
-              "message": "SQL rejected by gateway: function … is not allowed at line N, column N",
+              "message": "function … is not allowed",
               "calls": 3, "callers": 2, "next_succeeded": 2, "next_none": 0,
               "next_tool": "describe_schema" },
-            { "outcome": "undefined_object", "message": "42P01 relation … does not exist",
+            { "outcome": "undefined_object", "message": "42P01 relation does not exist",
               "calls": 2, "callers": 1, "next_succeeded": 0, "next_none": 1,
               "next_tool": "run_query" },
         ]})
     );
+}
+
+/// A refused `run_query` argument, as `tools::args::parse_arguments` words it
+/// and cuts it.
+fn bad_arguments(changed: Value) -> String {
+    let mut args = json!({ "server": "s", "database": "d", "sql": "SELECT 1" });
+    for (name, value) in changed.as_object().unwrap() {
+        args[name] = value.clone();
+    }
+    let err = serde_json::from_value::<run_query::Arguments>(args).unwrap_err();
+    let mut message = format!("invalid arguments: {err}");
+    message.truncate(256);
+    message
+}
+
+fn refused_sql(sql: &str) -> String {
+    let err = check_sql(sql, Access::ReadOnly).unwrap_err();
+    format!("SQL rejected by gateway: {err}")
+}
+
+fn refused_mongo(command: &str) -> String {
+    let err = mongo::rejector::validate_command(command).unwrap_err();
+    format!("query rejected by gateway: {err}")
+}
+
+fn refused_redis(command: &str) -> String {
+    let err = redis::rejector::validate_command(command).unwrap_err();
+    format!("command rejected by gateway: {err}")
+}
+
+/// Messages about the arguments of a call, each with the line it is shown as.
+/// The files that word them are named in `src/state/audit/report/shapes.rs`.
+fn argument_messages() -> Vec<(String, &'static str)> {
+    let long = format!("[\"alice@example.com\", \"{}\"]", TYPED.repeat(40));
+    let matcher = json!([{ "label": format!("{TYPED}/name"), "value": TYPED }]);
+    let matcher: Vec<selector::Matcher> = serde_json::from_value(matcher).unwrap();
+    let not_a_label = selector::log_query("web", None, &matcher, &[], &[]).unwrap_err();
+    vec![
+        (
+            bad_arguments(json!({ "params": format!("[\"alice@example.com\", \"{TYPED}\"]") })),
+            "invalid arguments: invalid type: …, expected a sequence",
+        ),
+        // Cut before it says what was expected.
+        (
+            bad_arguments(json!({ "params": long })),
+            "invalid arguments: invalid type",
+        ),
+        (
+            bad_arguments(json!({ "limit": format!("it's `{TYPED}`") })),
+            "invalid arguments: invalid type: …, expected u32",
+        ),
+        (
+            bad_arguments(json!({ "limit": -5 })),
+            "invalid arguments: invalid value: …, expected u32",
+        ),
+        (
+            bad_arguments(json!({ "fence": TYPED })),
+            "invalid arguments: invalid type: …, expected struct FenceArg",
+        ),
+        (
+            bad_arguments(json!({ TYPED: 1 })),
+            "invalid arguments: unknown field",
+        ),
+        (
+            bad_arguments(json!({ "fence": { "key": TYPED } })),
+            "invalid arguments: missing field",
+        ),
+        (
+            format!("invalid arguments: unknown variant `{TYPED}`, expected `pods` or `nodes`"),
+            "invalid arguments: unknown variant",
+        ),
+        (
+            format!("`{TYPED}` exceeds 65536 bytes"),
+            "`…` exceeds … bytes",
+        ),
+        (
+            format!("`{TYPED}` contains a control character"),
+            "`…` contains a control character",
+        ),
+        (
+            format!("`columns` names `{TYPED}` twice"),
+            "`columns` names … twice",
+        ),
+        (
+            "`params[3]` ($4): 70000 bytes of JSON; at most 65536".to_string(),
+            "`params[…]` …: … bytes of JSON",
+        ),
+        (format!("unknown tool: {TYPED}"), "unknown tool"),
+        (
+            not_a_label,
+            "a `matchers` label holds letters, digits and `_`",
+        ),
+        (
+            format!(
+                "`matchers` must not name `{TYPED}`: the gateway sets it to this server's own cluster"
+            ),
+            "`matchers` must not name …: the gateway sets it",
+        ),
+        (
+            format!(
+                "write fence is stale: key \"{TYPED}\\\"{TYPED}\" is at epoch 7, this call holds 6"
+            ),
+            "write fence is stale",
+        ),
+    ]
+}
+
+/// The statement of a call, refused by the gateway or by its target.
+fn statement_messages() -> Vec<(String, &'static str)> {
+    let target = |text: &str| format!("the target DB rejected the SQL: {text}");
+    vec![
+        (
+            format!("42P01 relation does not exist: {TYPED}"),
+            "42P01 relation does not exist",
+        ),
+        (
+            format!(r#"42P01 relation does not exist: "a ""{TYPED}"" it's"."{TYPED}""#),
+            "42P01 relation does not exist",
+        ),
+        (
+            target(&format!("42601 syntax error: {TYPED}")),
+            "42601 syntax error",
+        ),
+        (
+            target("42883 operator does not exist for these types: ->>"),
+            "42883 operator does not exist for these types",
+        ),
+        (target("22999 data exception"), "22… data exception"),
+        (
+            "catalog query was rejected: 57P05 statement rejected by the database".to_string(),
+            "… statement rejected by the database",
+        ),
+        (
+            format!(
+                "column does not exist: {TYPED}, {TYPED}; describe_schema lists the table's columns"
+            ),
+            "column does not exist",
+        ),
+        (
+            target(&format!("40324 unrecognized pipeline stage: ${TYPED}")),
+            "40324 unrecognized pipeline stage",
+        ),
+        (
+            target(&format!(
+                "26 collection `{TYPED}` does not exist in this database"
+            )),
+            "26 collection … does not exist",
+        ),
+        // Redis answers in its own words, and quotes the command.
+        (
+            target(&format!(
+                "ERR unknown command 'X', with args beginning with: '{TYPED}'"
+            )),
+            "ERR",
+        ),
+        (
+            refused_sql(&format!("SELECT pg_read_file('{TYPED}')")),
+            "function … is not allowed",
+        ),
+        (
+            refused_sql(&format!("SELECT {TYPED} FROM pg_stat_activity")),
+            "relation … is not allowed",
+        ),
+        (
+            refused_sql(&format!("DROP TABLE {TYPED}")),
+            "statement … is not allowed",
+        ),
+        (
+            refused_sql(&format!("SELECT 1 FROM WHERE {TYPED}")),
+            "could not parse SQL",
+        ),
+        (
+            refused_mongo(&format!(r#"{{"{TYPED}": 1}}"#)),
+            "mongo command … is not in the read-only allow set",
+        ),
+        (
+            refused_mongo(&format!(r#"{{"find": "users", "{TYPED}": 1}}"#)),
+            "mongo command … does not allow top-level field",
+        ),
+        (
+            refused_redis(&format!(r#"["{TYPED}"]"#)),
+            "redis command … is not in the read-only allowlist",
+        ),
+        (
+            refused_redis(&format!(r#"["SCAN", "0", "{TYPED}", "1"]"#)),
+            "redis command … does not allow option",
+        ),
+    ]
+}
+
+/// The place a call names, and what became of it.
+fn target_messages() -> Vec<(String, &'static str)> {
+    let note = "access: write; the statement may have committed";
+    vec![
+        (
+            format!("`{TYPED}` is a kubernetes cluster and holds no database; run_query is for database servers"),
+            "`…` is a kubernetes cluster and holds no database",
+        ),
+        (
+            "your grants on this database do not cover sample_table".to_string(),
+            "your grants on this database do not cover …",
+        ),
+        (
+            format!("no cluster_read grant on that namespace; on this server yours covers: {TYPED}, api and 3 more"),
+            "no … grant on that namespace",
+        ),
+        (
+            format!("a call without a `namespace` spans the whole cluster, which needs a cluster_wide cluster_read grant; on this server yours covers the namespaces: {TYPED}"),
+            "a call without a `namespace` spans the whole cluster",
+        ),
+        (
+            format!("no mint grant on this server; you hold one on: {TYPED}"),
+            "no … grant on this server",
+        ),
+        (
+            format!("this server has no `loki_url` configured; logs_query works on: {TYPED}"),
+            "this server has no `loki_url` configured",
+        ),
+        (
+            format!("the cluster's RBAC does not let the gateway's service account `list` `pods` in namespace `{TYPED}`"),
+            "the cluster's RBAC does not let the gateway's service account",
+        ),
+        (
+            format!("{} ({note}); the Job is named {TYPED}", ClusterError::Timeout),
+            "the cluster API did not answer in time",
+        ),
+        (
+            ClusterError::Status(502).to_string(),
+            "the cluster API answered HTTP",
+        ),
+        (
+            "query exceeded the configured statement_timeout (30000 ms); narrow the query, or on Postgres check its plan with explain".to_string(),
+            "query exceeded the configured statement_timeout",
+        ),
+        (
+            format!("tool outcome undefined_object: 42P01 relation does not exist: {TYPED} ({note})"),
+            "tool outcome …",
+        ),
+        // No message of this build, whatever it looks like.
+        (
+            format!("a message of another release about {TYPED}"),
+            "(a message this build does not know)",
+        ),
+    ]
+}
+
+/// What a line shows of an error message is the gateway's own words: nothing a
+/// caller typed, quoted or not, whole or cut short.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_refusal_never_repeats_what_the_caller_typed() {
+    for cases in [argument_messages(), statement_messages(), target_messages()] {
+        let log = Log::create().await;
+        let mut expected = BTreeMap::new();
+        for (message, line) in &cases {
+            log.add_refusal(message).await;
+            *expected.entry(line.to_string()).or_insert(0) += 1;
+        }
+        let whole = json_report(&log.scratch.url, &[], &[]).await;
+        for (message, _) in &cases {
+            if let Some(at) = message.find(TYPED) {
+                log.add_refusal(&message[..at + 6]).await;
+            }
+        }
+        let cut = json_report(&log.scratch.url, &[], &[]).await;
+        let (_, text) = report(&log.scratch.url, CONFIG, &[], &[]).await;
+        log.drop().await;
+
+        let refusals = whole["refusals"]["items"].as_array().unwrap();
+        let shown = refusals.iter().map(|refusal| {
+            let line = refusal["message"].as_str().unwrap().to_string();
+            (line, refusal["calls"].as_i64().unwrap())
+        });
+        assert_eq!(shown.collect::<BTreeMap<_, _>>(), expected);
+        for printed in [whole.to_string(), cut.to_string(), text] {
+            assert!(!printed.contains(&TYPED[..3]), "{printed}");
+            assert!(!printed.contains("alice@example.com"), "{printed}");
+        }
+        // Every line there is, was read.
+        assert_eq!(cut["refusals"]["cut"], false);
+    }
 }
 
 #[tokio::test]
@@ -406,7 +706,7 @@ async fn abandoned_and_slow_calls_are_named_by_their_request() {
         ..refused(
             ALICE,
             "timeout",
-            "query exceeded its statement timeout (30000 ms)",
+            "query exceeded the configured statement_timeout (30000 ms)",
         )
     };
     log.add(timed_out).await;
@@ -423,7 +723,7 @@ async fn abandoned_and_slow_calls_are_named_by_their_request() {
     assert_eq!(found["refusals"]["total"], 1);
     assert_eq!(
         found["refusals"]["items"][0]["message"],
-        "query exceeded its statement timeout (N ms)"
+        "query exceeded the configured statement_timeout"
     );
 
     let slowest = found["slowest"].as_array().unwrap();
@@ -452,7 +752,7 @@ async fn the_text_form_has_every_section() {
         "note: the audit log starts at ",
         "calls by tool and outcome (ms):",
         "run_query / success",
-        "  1x invalid_arguments: … must be at least N",
+        "  1x invalid_arguments: `…` must be at least 1",
         "      1 caller(s); no next call",
         "callers:",
         "service:bot",
@@ -553,8 +853,7 @@ async fn long_lists_are_cut_and_say_so() {
             "INSERT INTO audit_calls (id, request_id, user_sub, user_email, tool, server_name, \
                database_name, outcome, error_message, elapsed_ms) \
              SELECT gen_random_uuid(), 'r' || n, 'user-' || n, 'x', 'run_query', 'prod', 'app', \
-               CASE WHEN n % 2 = 0 THEN 'abandoned' ELSE 'syntax_error' END, \
-               'message ' || translate((n % 150)::text, '0123456789', 'abcdefghij'), n \
+               CASE WHEN n % 2 = 0 THEN 'abandoned' ELSE 'outcome-' || n % 150 END, 'message', n \
              FROM generate_series(1, 5000) n",
         )
         .await

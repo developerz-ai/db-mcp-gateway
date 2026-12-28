@@ -835,10 +835,9 @@ async fn a_mismatch_is_told_the_cast_that_mends_it() {
             "a condition has to stand here, and this is integer; compare it with something",
             "SELECT 1 FROM $s.mix WHERE n <> 0",
         ),
-        // Of a set operation the tables are not told apart, nor so the types.
         (
             "SELECT n FROM $s.mix UNION SELECT raw FROM $s.mix",
-            "cast one to the other's type, or both to text",
+            "the types are integer and text; cast one to the other's type, or both to text",
             "SELECT count(*) FROM (SELECT n::text FROM $s.mix UNION SELECT raw FROM $s.mix) u",
         ),
         (
@@ -872,33 +871,91 @@ async fn a_mismatch_is_told_the_cast_that_mends_it() {
 }
 
 /// The type of a column the role may not see is the server's to say to whoever
-/// asks it, and not passed on.
+/// asks it, and not passed on, wherever in the statement the column stands. Once
+/// it is granted the same statement is told it.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn the_type_of_a_hidden_column_is_not_told() {
+    use Access::{ReadOnly, ReadWrite};
     let shop = Shop::open().await;
-    let mut told = Vec::new();
-    for (sql, seen) in [
+    let statements = [
         (
             "SELECT id FROM $s.orders WHERE margin_secret LIKE total",
-            false,
+            ReadOnly,
         ),
-        ("SELECT upper(o.margin_secret) FROM $s.orders o", false),
+        ("SELECT upper(o.margin_secret) FROM $s.orders o", ReadOnly),
         (
             "SELECT id FROM $s.orders WHERE margin_secret = status",
-            false,
+            ReadOnly,
         ),
-        ("SELECT upper(o.id) FROM $s.orders o", true),
-    ] {
-        let looked_up = |told: &Told| !told.near.is_empty() || told.hint.contains(" is ");
-        told.push((sql, shop.read(sql, looked_up).await, seen));
+        // By another name, out of a subquery or a CTE.
+        (
+            "SELECT * FROM (SELECT margin_secret AS s FROM $s.orders) x WHERE x.s = '{}'::jsonb",
+            ReadOnly,
+        ),
+        (
+            "WITH x AS (SELECT margin_secret AS s FROM $s.orders) \
+             SELECT 1 FROM x WHERE x.s = '{}'::jsonb",
+            ReadOnly,
+        ),
+        // With no name around the place, or only one that may be seen.
+        (
+            "SELECT 1 WHERE (SELECT margin_secret FROM $s.orders)",
+            ReadOnly,
+        ),
+        (
+            "SELECT 1 FROM $s.users WHERE email = (SELECT margin_secret FROM $s.orders)",
+            ReadOnly,
+        ),
+        (
+            "SELECT CASE WHEN true THEN user_id ELSE margin_secret END FROM $s.orders",
+            ReadOnly,
+        ),
+        // Not named at all, or of a table that is not read.
+        (
+            "SELECT 1 FROM $s.orders o \
+             WHERE ROW(o.*) = ROW(1, NULL, NULL, NULL, NULL, NULL, '{}'::jsonb)",
+            ReadOnly,
+        ),
+        (
+            "SELECT 1 FROM $s.orders x(a, b, c, d, e, f, g) WHERE g = '{}'::jsonb",
+            ReadOnly,
+        ),
+        (
+            "SELECT 1 WHERE (NULL::$s.orders).margin_secret = '{}'::jsonb",
+            ReadOnly,
+        ),
+        (
+            "INSERT INTO $s.orders VALUES (1, NULL, 1, NULL, NULL, NULL, 'x'::text)",
+            ReadWrite,
+        ),
+    ];
+    let said = |told: &Told| {
+        ["given (", "the types are", "this is", "the column is"]
+            .iter()
+            .any(|types| told.hint.contains(types))
+    };
+    let (mut hidden, mut granted) = (Vec::new(), Vec::new());
+    for (sql, access) in statements {
+        // One answer can miss what the catalog had to say.
+        for _ in 0..3 {
+            hidden.push((sql, shop.refused_once(sql, &[], access).await));
+        }
+    }
+    let beside = shop.read("SELECT upper(o.id) FROM $s.orders o", said).await;
+    shop.exec("GRANT SELECT ON $s.orders TO $r").await;
+    for (sql, access) in statements {
+        granted.push((sql, shop.refused(sql, &[], access, said).await));
     }
     shop.close().await;
-    for (sql, answer, seen) in told {
-        let said = answer.hint.contains("given (") || answer.hint.contains("the types are");
-        assert_eq!(said, seen, "{sql}: {answer:?}");
+    assert!(said(&beside), "{beside:?}");
+    for (sql, answer) in hidden {
+        assert!(!said(&answer), "{sql}: {answer:?}");
+        assert!(!answer.hint.contains("integer"), "{sql}: {answer:?}");
+    }
+    for (sql, answer) in granted {
         assert!(
-            seen || !answer.hint.contains("integer"),
+            said(&answer) && answer.hint.contains("integer"),
             "{sql}: {answer:?}"
         );
     }

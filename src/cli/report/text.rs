@@ -113,7 +113,7 @@ fn tool_calls(out: &mut String, group: &ToolCalls) {
 }
 
 fn refusal(out: &mut String, found: &Refusal) {
-    let message = found.message.as_deref().unwrap_or("(no message)");
+    let message = found.message.unwrap_or("(no message)");
     line(
         out,
         format_args!("  {}x {}: {message}", found.calls, found.outcome),

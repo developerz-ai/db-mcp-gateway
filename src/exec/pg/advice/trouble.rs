@@ -88,6 +88,7 @@ impl Trouble {
     /// says enough, or names nothing that can be asked for.
     pub(super) fn questions(&self, statement: &Statement) -> Vec<String> {
         let columns = || lookup::columns(&statement.sources);
+        let seen = |of: &Operands| of.given.as_ref().and_then(|_| lookup::all_seen(statement));
         match self {
             Self::NoRelation { schema, name } => lookup::relations(schema.as_deref(), name),
             Self::NotInFrom { .. } => Vec::new(),
@@ -95,7 +96,7 @@ impl Trouble {
             // The answers most likely to be of use come first.
             Self::NoFunction { name, arguments } => [
                 lookup::signatures(name),
-                lookup::all_seen(&statement.sources, &arguments.names),
+                seen(arguments),
                 columns().filter(|_| !arguments.names.is_empty()),
                 lookup::functions(name),
             ]
@@ -103,7 +104,7 @@ impl Trouble {
             .flatten()
             .collect(),
             Self::Mismatch(operands) => [
-                lookup::all_seen(&statement.sources, &operands.names),
+                seen(operands),
                 columns().filter(|_| !operands.names.is_empty()),
             ]
             .into_iter()

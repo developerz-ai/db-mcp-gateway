@@ -6,11 +6,15 @@ use super::*;
 use crate::config::Config;
 use crate::transport::MCP_TIMEOUT;
 
-fn slots(max_connections: u32) -> CallerSlots {
-    CallerSlots::new(PoolSizing {
+fn pool(max_connections: u32) -> PoolSizing {
+    PoolSizing {
         max_connections,
         ..PoolSizing::default()
-    })
+    }
+}
+
+fn slots(max_connections: u32) -> CallerSlots {
+    CallerSlots::for_reads(pool(max_connections))
 }
 
 const SHORT: Duration = Duration::from_millis(20);
@@ -62,6 +66,18 @@ async fn a_patient_call_waits_until_its_time_and_never_less_than_any_other() {
         assert!(matches!(refused, Err(ExecError::ShareInUse { .. })));
         assert!(waited >= least, "{until:?}: {waited:?}");
     }
+}
+
+/// Whatever its call was allowed: the pool decides, not the tool.
+#[tokio::test]
+async fn nobody_waits_long_for_a_pool_of_writes() {
+    let slots = CallerSlots::for_writes(pool(2));
+    let _held = for_caller(a(), slots.take(SHORT)).await.expect("slot");
+    let asked = Instant::now();
+    let call = patient_until(asked + Duration::from_secs(60), slots.take(SHORT));
+    let refused = for_caller(a(), call).await;
+    assert!(matches!(refused, Err(ExecError::ShareInUse { share: 1, waited }) if waited >= SHORT));
+    assert!(asked.elapsed() < Duration::from_secs(30));
 }
 
 /// The rest wait as before, or one database would take every place the caller

@@ -210,9 +210,9 @@ calls by tool and outcome (ms):
         96         -         -         -  run_query / forbidden_sql
 
 refusals and errors, and what the same caller did next:
-  96x forbidden_sql: SQL rejected by gateway: function … is not allowed at line N, column N
+  96x forbidden_sql: function … is not allowed
       4 caller(s); next call mostly run_query, worked 12.5%, none 5.2%
-  81x undefined_object: 42P01 relation … does not exist
+  81x undefined_object: 42P01 relation does not exist
       9 caller(s); next call mostly run_query, worked 86.4%, none 2.5%
 
 callers:
@@ -236,7 +236,7 @@ service accounts without a call:
 
 ### Reading it
 
-- **Refusals and errors** are grouped by outcome and message, with quoted names shown as `…` and numbers as `N`; the code of a target's error stays. A caller is a `user_sub` and the run it claims (`x-dbmcp-run-id`), so agents that share a service account are followed apart. "Next call" is that caller's next call, whatever its tool. A refusal whose next call rarely works leads nowhere: its message, a grant or the agent's instructions need work. `abandoned` calls are listed on their own.
+- **Refusals and errors** are grouped by outcome and by the shape of the message: the gateway's own words up to where the message starts to vary, with `…` for what varies inside them. What a message names or quotes, a function, a table, a field or a value, is in the audit log only. An argument error that quotes a long value is cut before it says which type was expected, so it has a line of its own. A message this build has no shape for, such as one an older release wrote, is counted as `(a message this build does not know)`. A caller is a `user_sub` and the run it claims (`x-dbmcp-run-id`), so agents that share a service account are followed apart. "Next call" is that caller's next call, whatever its tool. A refusal whose next call rarely works leads nowhere: its message, a grant or the agent's instructions need work. `abandoned` calls are listed on their own.
 - **Grants nobody needed** is the least-privilege review. A call that worked (`success` or `dry_run`) needs one action: `schema_read` for `describe_schema`, `table_stats` and `db_activity`; `query_read` for `run_query`, `explain`, `sample_table` and `cancel_query`; `query_write` for a `run_query` or `explain` of a write and for `advance_fence`; `history_read` for `get_query_history`; for the cluster tools the action that unlocks them. It is credited to every live grant that covers it, by the evaluation that allowed it: `query_read` covers a `describe_schema`, and `database: "*"` covers every database but its `except:`. Two grants that cover the same call were both needed.
   - `unused`: no call that worked fell under the grant.
   - `used for X only`: a grant of `X` would have done.
@@ -248,7 +248,7 @@ service accounts without a call:
 
 One connection: a read of the store's grants, then one read-only transaction over the audit log, with no parallel workers, 30 s for each query and a minute for all of it, so that it does not keep a new release's migration waiting. The grouping happens in Postgres, so the command itself stays small. Fourteen days of a log of a million rows take a few seconds; a window that holds a million rows takes about twenty, so run that one at a quiet hour. A role with `SELECT` on `audit_calls`, `audit_call_intents`, `permissions_users`, `permissions_databases` and `permissions_grants` is enough.
 
-It never prints a statement, a `reason`, a param or an email address. `user_sub` is shown as the [admin API](admin-api.md) shows it. For a person that is personal data: keep the report where you keep the audit log.
+It never prints a statement, a `reason`, a param, an email address or anything of an error message but the gateway's own words. `user_sub` is shown as the [admin API](admin-api.md) shows it. For a person that is personal data: keep the report where you keep the audit log.
 
 ### `--json`
 
@@ -260,7 +260,7 @@ One object. Keys may be added, never renamed.
 | `log_starts` | The oldest call in the log, `null` when it is empty |
 | `retention_days` | `AUDIT_RETENTION_DAYS` |
 | `calls` | List of `tool`, `outcome`, `calls`, `p50_ms`, `p95_ms`, `max_ms` (`null` when no call of the group got as far as doing work) |
-| `refusals` | List of `outcome`, `message`, `calls`, `callers`, `next_succeeded` and `next_none` (counts out of `calls`), `next_tool` |
+| `refusals` | List of `outcome`, `message` (its shape, `null` when the calls had none), `calls`, `callers`, `next_succeeded` and `next_none` (counts out of `calls`), `next_tool` |
 | `callers` | List of `user_sub`, `calls`, `errors`, `last_call` |
 | `abandoned` | List of `occurred_at`, `request_id`, `tool`, `server`, `database`, `access` |
 | `slowest` | Plain array of `occurred_at`, `request_id`, `tool`, `server`, `database`, `elapsed_ms` |

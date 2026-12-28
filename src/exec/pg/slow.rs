@@ -12,7 +12,6 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{Executor, PgConnection, Row};
 
@@ -97,8 +96,8 @@ async fn look(
     let plan = bound_query(sqlx::AssertSqlSafe(explain.sql), &[], params)
         .fetch_one(&mut *tx)
         .await?;
-    let plan: Value = plan.try_get(0)?;
-    let Some(question) = question(&scans(&plan)) else {
+    // As it was sent: how large it is decides whether it is parsed.
+    let Some(question) = question(&scans(plan.try_get_unchecked(0)?)) else {
         return Ok(None);
     };
     let found = (&mut *tx)

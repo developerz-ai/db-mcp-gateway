@@ -3,8 +3,7 @@
 //! Every list is grouped, ordered and cut in the database, and the one that
 //! cannot be cut ([`for_each_use`]) is handed over row by row, so the command
 //! holds the same few kilobytes whatever the tables hold. No query selects
-//! `sql`, `params` or `reason`, and an error message is folded before calls are
-//! grouped by it.
+//! `sql`, `params`, `reason` or an error message.
 
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
@@ -13,6 +12,19 @@ use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
 use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Row, Transaction};
+
+/// The outcomes of a call that did its work. A macro, so that `concat!` keeps
+/// every statement static.
+macro_rules! worked {
+    () => {
+        "('success', 'dry_run')"
+    };
+}
+
+mod refusals;
+mod shapes;
+
+pub use refusals::Refusal;
 
 /// One snapshot for every section, and nothing that lasts past it: behind a
 /// transaction-mode pooler a session setting would stay on a connection the
@@ -26,46 +38,12 @@ const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; \
      SET LOCAL idle_in_transaction_session_timeout = '30s'; \
      SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL jit = off";
 
-/// The outcomes of a call that did its work. A macro, so that `concat!` keeps
-/// every statement static.
-macro_rules! worked {
-    () => {
-        "('success', 'dry_run')"
-    };
-}
-
 const CALLS_SQL: &str = "SELECT tool, outcome, count(*) AS calls, \
        percentile_disc(0.5) WITHIN GROUP (ORDER BY elapsed_ms) AS p50_ms, \
        percentile_disc(0.95) WITHIN GROUP (ORDER BY elapsed_ms) AS p95_ms, \
        max(elapsed_ms) AS max_ms, count(*) OVER () AS total \
      FROM audit_calls WHERE occurred_at >= $1 \
      GROUP BY tool, outcome ORDER BY calls DESC, tool, outcome LIMIT $2";
-
-/// Quoted text becomes `…` and a number `N`, but not the code of a target's
-/// error, which stands first or behind a colon. `abandoned` has its own list.
-const REFUSALS_SQL: &str = concat!(
-    "WITH calls AS ( \
-       SELECT user_sub, upstream_run_id, outcome, error_message, \
-              lead(outcome) OVER following AS next_outcome, lead(tool) OVER following AS next_tool \
-       FROM audit_calls WHERE occurred_at >= $1 \
-       WINDOW following AS (PARTITION BY user_sub, upstream_run_id ORDER BY occurred_at, id) \
-     ), refused AS ( \
-       SELECT outcome, ROW(user_sub, upstream_run_id) AS caller, next_outcome, next_tool, \
-              left(regexp_replace( \
-                regexp_replace(error_message, \
-                  '`[^`]*`|\"[^\"]*\"|(?<!\\w)''[^'']*''(?!\\w)', '…', 'g'), \
-                '(?<!^|: )\\m\\d[\\w-]*(\\.\\d+)?', 'N', 'g'), 300) AS message \
-       FROM calls WHERE outcome <> 'abandoned' AND outcome NOT IN ",
-    worked!(),
-    " ) \
-     SELECT outcome, message, count(*) AS calls, count(DISTINCT caller) AS callers, \
-            count(*) FILTER (WHERE next_outcome IN ",
-    worked!(),
-    " ) AS next_succeeded, \
-            count(*) FILTER (WHERE next_outcome IS NULL) AS next_none, \
-            mode() WITHIN GROUP (ORDER BY next_tool) AS next_tool, count(*) OVER () AS total \
-     FROM refused GROUP BY outcome, message ORDER BY calls DESC, outcome, message LIMIT $2"
-);
 
 const CALLERS_SQL: &str = concat!(
     "SELECT user_sub, count(*) AS calls, count(*) FILTER (WHERE outcome NOT IN ",
@@ -150,22 +128,6 @@ pub struct ToolCalls {
     pub max_ms: Option<i64>,
 }
 
-/// One kind of refusal or error. A caller is a `user_sub` and the run it
-/// claimed.
-#[derive(Debug, Serialize, sqlx_macros::FromRow)]
-pub struct Refusal {
-    pub outcome: String,
-    pub message: Option<String>,
-    pub calls: i64,
-    pub callers: i64,
-    /// How often the same caller's next call, whatever its tool, worked.
-    pub next_succeeded: i64,
-    /// How often the caller made no further call in the window.
-    pub next_none: i64,
-    /// The tool the same callers called next most often.
-    pub next_tool: Option<String>,
-}
-
 #[derive(Debug, Serialize, sqlx_macros::FromRow)]
 pub struct Caller {
     pub user_sub: String,
@@ -234,7 +196,7 @@ pub async fn activity(
     let since = |sql, limit: i64| sqlx::query(sql).bind(from).bind(limit);
     Ok(Activity {
         calls: top(conn, since(CALLS_SQL, 200)).await?,
-        refusals: top(conn, since(REFUSALS_SQL, 50)).await?,
+        refusals: top(conn, refusals::query(from, 50)).await?,
         callers: top(conn, since(CALLERS_SQL, 50)).await?,
         abandoned: top(conn, since(ABANDONED_SQL, 20)).await?,
         slowest: sqlx::query_as(SLOWEST_SQL)

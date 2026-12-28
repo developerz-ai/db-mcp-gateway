@@ -1,8 +1,8 @@
 //! A caller whose own calls hold its share of a database's pool, over real
 //! HTTP: its next calls wait their turn and are served, one that gets no turn
 //! is told whose calls are in the way, and one whose client leaves the queue
-//! leaves nothing behind but its audit row. That other callers are untouched
-//! is `caller_share_e2e`'s.
+//! leaves nothing behind but its audit row. Only reads wait that long. That
+//! other callers are untouched is `caller_share_e2e`'s.
 
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,29 @@ impl Caller {
         find().await.expect("just seen")
     }
 
+    /// Refused after the short wait, and told whose calls are in the way.
+    async fn assert_told_of_its_share(&self, refused: &Answer) {
+        let (body, waited) = (&refused.body, refused.waited);
+        assert!(
+            waited >= SHORT_WAIT && waited < 2 * SHORT_WAIT,
+            "{waited:?}: {body}"
+        );
+        assert_eq!(body["code"], "unavailable", "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
+        // By then the call that held the share has met the statement ceiling.
+        assert_eq!(body["retry_after_s"], 25, "{body}");
+        let limit = json!({ "name": "concurrent_calls", "value": 1 });
+        assert_eq!(body["limit"], limit, "{body}");
+        let hint = body["hint"].as_str().expect("a hint");
+        assert!(hint.starts_with("not an outage"), "{hint}");
+        let message = body["message"].as_str().expect("a message");
+        assert!(
+            message.starts_with("the caller's share of the connection pool is in use"),
+            "{message}"
+        );
+        assert_eq!(self.assert_audited(refused, "unavailable").await, message);
+    }
+
     async fn assert_audited(&self, answer: &Answer, outcome: &str) -> String {
         let rows = calls_for_request(self.state_db(), &answer.request_id).await;
         assert_eq!(rows.len(), 1, "one row per call: {rows:?}");
@@ -181,29 +204,9 @@ async fn calls_behind_the_callers_own_slow_one_are_served_or_told_why_not() {
     ];
 
     for refused in join_all(refused).await {
-        let refused = refused.expect("answered");
-        let (body, waited) = (&refused.body, refused.waited);
-        assert!(
-            waited >= SHORT_WAIT && waited < 2 * SHORT_WAIT,
-            "{waited:?}"
-        );
-        assert_eq!(body["code"], "unavailable", "{body}");
-        assert_eq!(body["retryable"], true, "{body}");
-        // By then the call that held the share has met the statement ceiling.
-        assert_eq!(body["retry_after_s"], 25, "{body}");
-        let limit = json!({ "name": "concurrent_calls", "value": 1 });
-        assert_eq!(body["limit"], limit, "{body}");
-        let hint = body["hint"].as_str().expect("a hint");
-        assert!(hint.starts_with("not an outage"), "{hint}");
-        let message = body["message"].as_str().expect("a message");
-        assert!(
-            message.starts_with("the caller's share of the connection pool is in use"),
-            "{message}"
-        );
-        assert_eq!(
-            caller.assert_audited(&refused, "unavailable").await,
-            message
-        );
+        caller
+            .assert_told_of_its_share(&refused.expect("answered"))
+            .await;
     }
 
     let held = holder.await.expect("answered");
@@ -257,11 +260,13 @@ async fn a_client_that_leaves_the_queue_leaves_its_row_and_nothing_else() {
     delete_audit_calls(caller.state_db(), &caller.sub).await;
 }
 
-/// A slow write holds the caller's share of the write pool: what runs there
-/// cannot be listed, and the reads still are, marked incomplete.
+/// A slow write holds the caller's share of the write pool. No call with write
+/// access waits long for it, whatever the tool: a grant could end meanwhile.
+/// What runs there cannot be listed either; the reads still are, marked
+/// incomplete.
 #[tokio::test]
 #[serial_test::parallel(world)]
-async fn a_slow_write_of_the_caller_leaves_db_activity_its_reads() {
+async fn calls_with_write_access_never_wait_long_for_their_share() {
     let caller = Caller::boot().await;
     let target = PgPool::connect(&owner_url()).await.expect("the target");
     let table = format!("share_wait_{}", Uuid::new_v4().simple());
@@ -272,21 +277,43 @@ async fn a_slow_write_of_the_caller_leaves_db_activity_its_reads() {
         let sql = sqlx::AssertSqlSafe(sql);
         sqlx::query(sql).execute(&target).await.expect("a table");
     }
-    let slow = format!("DELETE FROM {table} WHERE pg_sleep(8) IS NOT NULL");
-    let write = caller.query(&slow);
-    caller.until_sent(&slow).await;
-
-    let listed = caller
-        .call("db_activity", json!({}))
+    let slow = format!("DELETE FROM {table} WHERE pg_sleep(12) IS NOT NULL");
+    let holder = caller.query(&slow);
+    eventually("the slow write runs", || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE state = 'active' AND starts_with(query, $1))",
+        )
+        .bind(&slow)
+        .fetch_one(&target)
         .await
-        .expect("answered");
-    assert!(!write.is_finished(), "nothing was in the way");
+        .expect("activity is readable")
+    })
+    .await;
+
+    let insert = format!("INSERT INTO {table} VALUES (2)");
+    let listing = caller.call("db_activity", json!({}));
+    let refused = [
+        caller.query(&insert),
+        caller.call("run_query", json!({ "sql": insert, "dry_run": true })),
+        caller.call("explain", json!({ "sql": insert })),
+    ];
+    for refused in join_all(refused).await {
+        let refused = refused.expect("answered");
+        caller.assert_told_of_its_share(&refused).await;
+        assert_eq!(refused.body["write"], "not_applied", "{}", refused.body);
+    }
+    let listed = listing.await.expect("answered");
     assert_eq!(listed.body["truncated"], true, "{}", listed.body);
     caller.assert_audited(&listed, "success").await;
+    assert!(!holder.is_finished(), "nothing was in the way");
 
-    let write = write.await.expect("answered");
-    assert_eq!(write.body["rows_affected"], 1, "{}", write.body);
-    caller.assert_audited(&write, "success").await;
+    let held = holder.await.expect("answered");
+    assert_eq!(held.body["rows_affected"], 1, "{}", held.body);
+    caller.assert_audited(&held, "success").await;
+    let left = sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}"));
+    let left: i64 = sqlx::query_scalar(left).fetch_one(&target).await.unwrap();
+    assert_eq!(left, 0, "a refused write landed");
     let drop = sqlx::AssertSqlSafe(format!("DROP TABLE {table}"));
     sqlx::query(drop).execute(&target).await.expect("dropped");
     delete_audit_calls(caller.state_db(), &caller.sub).await;

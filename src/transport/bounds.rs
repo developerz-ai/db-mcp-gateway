@@ -41,10 +41,12 @@ const OAUTH_BODY_DEADLINE: Duration = Duration::from_secs(5);
 /// the statement ceiling, the intent and outcome audit writes — plus slack for
 /// the adapters' 0.5 s past the ceiling, authz, serialisation and opening the
 /// transaction: one round trip, though a target that never answers may take
-/// 5 s over it. 75 s. A call whose audit writes take no time may spend what
+/// 5 s over it. 75 s. A read whose audit writes take no time may spend what
 /// that leaves on a longer wait for its share (`exec::pool_sizing::SHARE_WAIT`):
-/// 32 s from the start of the request, 5 s for a connection and 30.5 s of
-/// statement are 67.5 s. Not in the sum: a bearer check and a grant load that a
+/// 32 s from the start of the request, 5 s for a connection, 30.5 s of statement
+/// and 1 s to look why it ran out of time are 68.5 s. A write never does: 5 s,
+/// 5 s and 30.5 s are 40.5 s, which a fenced one begins within 30 s
+/// (`tools::fence`). Not in the sum: a bearer check and a grant load that a
 /// stalled store draws out first. Counting those too would hold a client for
 /// longer than most of them wait, for a call that has yet to begin.
 pub const MCP_TIMEOUT: Duration = Duration::from_millis(

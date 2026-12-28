@@ -10,10 +10,10 @@
 //! column of any other table would send the caller to the same error again.
 //!
 //! Split by responsibility: `scan` and `sources` read the statement by its
-//! `keywords`, `trouble` says what is wrong with it, `lookup` and `nearby` ask
-//! the catalog, `suggest` and `types` word the answer, `casts` finds the cast a
-//! mismatch needs, spelled by `sides`, `nearness` compares names and `names`
-//! lists them.
+//! `keywords`, `reads` says which columns it can reach, `trouble` what is wrong
+//! with it, `lookup` and `nearby` ask the catalog, `suggest` and `types` word
+//! the answer, `casts` finds the cast a mismatch needs, spelled by `sides`,
+//! `nearness` compares names and `names` lists them.
 //!
 //! The lookup is best-effort under its own small budget: a slow or failed one
 //! leaves the advice that needs no catalog, never an error. A read's runs on
@@ -31,6 +31,7 @@ mod lookup;
 pub(super) mod names;
 mod nearby;
 mod nearness;
+mod reads;
 pub(super) mod scan;
 mod sides;
 mod sources;
