@@ -1,0 +1,86 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.developerz-ai/db-mcp-gateway",
+  "title": "db-mcp-gateway",
+  "description": "Self-hosted MCP gateway: audited, SSO-gated, read-only database access for AI agents.",
+  "version": "2.11.0",
+  "repository": {
+    "url": "https://github.com/developerz-ai/db-mcp-gateway",
+    "source": "github"
+  },
+  "websiteUrl": "https://developerz-ai.github.io/db-mcp-gateway/",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/developerz-ai/db-mcp-gateway:2.11.0",
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--publish",
+          "value": "127.0.0.1:8443:8443",
+          "description": "Serve on this machine only: this entry runs the gateway without TLS"
+        },
+        {
+          "type": "named",
+          "name": "--mount",
+          "value": "type=bind,src={config_path},dst=/etc/gateway/config.yml,readonly",
+          "description": "The gateway's config: database servers and who may read them",
+          "isRequired": true,
+          "variables": {
+            "config_path": {
+              "description": "Absolute path of the YAML config, readable by uid 65532. Pass each ${ENV:NAME} it refers to as a variable of the container too",
+              "format": "filepath",
+              "isRequired": true
+            }
+          }
+        }
+      ],
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://localhost:8443/mcp"
+      },
+      "environmentVariables": [
+        {
+          "name": "STATE_DB_URL",
+          "description": "The gateway's own Postgres, for sessions and the audit log",
+          "placeholder": "postgres://user:password@host:5432/gateway",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "OIDC_ISSUER",
+          "description": "Issuer URL of the identity provider people sign in with",
+          "isRequired": true
+        },
+        {
+          "name": "OIDC_CLIENT_ID",
+          "description": "Client ID of the gateway's application at the identity provider",
+          "isRequired": true
+        },
+        {
+          "name": "OIDC_CLIENT_SECRET",
+          "description": "Client secret of that application",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "OIDC_REDIRECT_URL",
+          "description": "Redirect URI registered for that application",
+          "default": "http://localhost:8443/auth/callback"
+        },
+        {
+          "name": "SESSION_SIGNING_KEY",
+          "description": "Signs the gateway's session tokens; at least 32 bytes, e.g. from openssl rand -hex 32",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "TLS_DISABLED",
+          "description": "Plain HTTP, for the loopback address above. A deployment for a team serves TLS: see the quickstart",
+          "value": "true"
+        }
+      ]
+    }
+  ]
+}

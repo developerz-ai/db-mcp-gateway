@@ -95,6 +95,7 @@ printf 'version: 0.1.0\nappVersion: "1.2.0"\n' > deploy/helm/db-mcp-gateway/Char
 printf 'images:\n  - name: x\n    newTag: "1.2.0"\n' > deploy/kustomize/base/kustomization.yaml
 printf 'image: ${GATEWAY_IMAGE:-%s:1.2.0}\n' "$image" > examples/demo/docker-compose.yml
 printf '`%s:1.2.0 --check` and %s:1.2.0-rc1\n' "$image" "$image" > website/docs/deployment/quickstart.md
+printf '{\n  "version": "1.2.0",\n  "packages": [\n    {\n      "identifier": "%s:1.2.0"\n    }\n  ]\n}\n' "$image" > server.json
 echo 1 > src/lib.rs
 commit() { git add -A && git commit -q --allow-empty -m "$@"; }
 publish() { git push -q origin HEAD:main; }
@@ -147,8 +148,8 @@ git switch -qc branch v1.2.0
 echo 4 > src/lib.rs; commit 'fix: on the branch'
 echo theirs > src/lib.rs
 head=$(git rev-parse HEAD)
-release prepare --next; says 0 'PASSED in *: 8 files at 1.3.0, not committed. *"chore(release): 1.3.0"*'
-files='Cargo.toml Cargo.lock README.md README.zh-CN.md deploy/helm/db-mcp-gateway/Chart.yaml deploy/kustomize/base/kustomization.yaml examples/demo/docker-compose.yml website/docs/deployment/quickstart.md'
+release prepare --next; says 0 'PASSED in *: 9 files at 1.3.0, not committed. *"chore(release): 1.3.0"*'
+files='Cargo.toml Cargo.lock README.md README.zh-CN.md deploy/helm/db-mcp-gateway/Chart.yaml deploy/kustomize/base/kustomization.yaml server.json examples/demo/docker-compose.yml website/docs/deployment/quickstart.md'
 grep -qxF -- "--slot release $files -- cargo test --all-features --test doc_drift --test deploy_catalogue -- --skip promtool" "$work/checked" \
   || fail "the pins were not checked: $(<"$work/checked")"
 [[ $(git diff --name-only | grep -v '^src/' | sort) == "$(tr ' ' '\n' <<< "$files" | sort)" && $(git rev-parse HEAD) == "$head" ]] || fail 'wrong files, or a commit'
@@ -158,6 +159,7 @@ grep -qxF -- "--slot release $files -- cargo test --all-features --test doc_drif
 grep -q '^README.md:1:.*Since 1.2.0' "$work/out" || fail 'a line that still names the old version is not shown'
 [[ $(<deploy/helm/db-mcp-gateway/Chart.yaml) == $'version: 0.1.0\nappVersion: "1.3.0"' ]] || fail 'Chart.yaml'
 [[ $(<deploy/kustomize/base/kustomization.yaml) == *'newTag: "1.3.0"' && $(<examples/demo/docker-compose.yml) == *':1.3.0}' ]] || fail 'kustomize or the example'
+[[ $(jq -r '.version, .packages[0].identifier' server.json) == $'1.3.0\n'"$image:1.3.0" ]] || fail "server.json: $(<server.json)"
 [[ $(<website/docs/deployment/quickstart.md) == *':1.3.0 --check` and '*':1.2.0-rc1' ]] || fail 'quickstart'
 git restore src/lib.rs
 release prepare 1.3.0; says 1 'FAILED (exit 1) in *: 1.3.0 is not higher than 1.3.0, which Cargo.toml has'
@@ -172,7 +174,7 @@ echo 'appVersion: 1.2.0' > deploy/helm/db-mcp-gateway/Chart.yaml; commit 'unquot
 release prepare 1.3.0; says 1 'FAILED (exit 1) in *: deploy/helm/db-mcp-gateway/Chart.yaml has no pin of 1.2.0 that this script knows; no file was changed'
 [[ -z $(git status --porcelain) ]] || fail "a refused prepare changed $(git status --porcelain)"
 echo 'appVersion: "1.2.0"' > deploy/helm/db-mcp-gateway/Chart.yaml; commit 'quoted'
-release prepare 1.3.0; says 0 'PASSED in *: 8 files at 1.3.0, *'
+release prepare 1.3.0; says 0 'PASSED in *: 9 files at 1.3.0, *'
 git restore .
 
 # --- tag
@@ -263,7 +265,7 @@ release watch; says 75 'NOT RUN (exit 75) in *: the GitHub API does not answer'
 # --- a prerelease: it has a tag of its own, and the last stable release only
 # says how far the next version moves.
 echo 5 > src/lib.rs; commit 'feat: for 1.4.0'
-release prepare 1.4.0-rc1; says 0 'PASSED in *: 8 files at 1.4.0-rc1, *'
+release prepare 1.4.0-rc1; says 0 'PASSED in *: 9 files at 1.4.0-rc1, *'
 commit 'chore(release): 1.4.0-rc1' && publish
 bump=$(git rev-parse HEAD)
 release next; says 0 'PASSED in *: 1.4.0-rc1 is on main already, without its tag: bin/release tag'

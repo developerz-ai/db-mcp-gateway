@@ -122,6 +122,10 @@ ENV MALLOC_MMAP_THRESHOLD_=1048576
 # eight for every CPU. Many answers of tiny values at once then outgrow a
 # 512 MiB container; with two heaps they do not, for a few percent of latency.
 ENV MALLOC_ARENA_MAX=2
+# The MCP registry lists an image only under the server name that its label
+# gives (server.json). In here, so every architecture has it from the build:
+# release.yml re-tags the image and never relabels it.
+LABEL io.modelcontextprotocol.server.name="io.github.developerz-ai/db-mcp-gateway"
 # The commit this image was built from: `build_info{git_sha}` and `--check
 # --json` read it at run time (src/startup/metrics/loaded.rs). Last, so a new
 # SHA invalidates no layer.
