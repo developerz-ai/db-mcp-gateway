@@ -4,7 +4,7 @@
 use super::super::super::rejection::{DbRejection, Given, RaisedBy};
 use super::super::redact::name_at;
 use super::lookup;
-use super::scan::Name;
+use super::scan::{Kind, Name};
 use super::statement::{Chain, Statement};
 
 /// The names around the place the server pointed at, and whether a `$n`
@@ -44,7 +44,15 @@ impl Trouble {
     /// here can help with. A name counts only where `redact` would repeat
     /// it: an error over row data points at no name the caller chose, and
     /// neither it nor the catalog's answer may tell what the row held.
+    ///
+    /// Nor with a statement that is not certain to be read here as Postgres
+    /// reads it: a hint that is wrong is worse than none, and a name that is
+    /// taken for another can be one the role may not see.
     pub(super) fn of(rejection: &DbRejection, statement: &Statement, sql: &str) -> Option<Self> {
+        let mut tokens = statement.tokens.iter();
+        if tokens.any(|token| token.kind == Kind::Unknown) {
+            return None;
+        }
         let (position, at) = (rejection.position()?, statement.refused?);
         let (sqlstate, raised_by) = (rejection.sqlstate(), rejection.raised_by());
         let operands = |(names, param)| Operands {
@@ -181,15 +189,20 @@ mod tests {
         assert!(!names.contains(&"other".to_owned()), "{names:?}");
     }
 
-    /// What it spells is not decoded: nothing is said about another name.
+    /// Wherever that stands: nothing is said about any other name either.
     #[test]
-    fn a_name_in_unicode_escapes_is_no_trouble() {
-        for (sql, marker) in [
-            (r#"SELECT U&"emi\0061l" FROM users"#, "U&"),
-            (r#"SELECT o.U&"emi\0061l" FROM users o"#, "o.U"),
+    fn a_statement_that_is_not_known_to_the_end_is_no_trouble() {
+        for sql in [
+            r#"SELECT emial, U&"n\0061me" FROM users"#,
+            r#"SELECT emial FROM users WHERE (NULL::hr.U&"p\0061y").salary = 1"#,
+            "SELECT emial, Émile FROM users",
+            "SELECT emial, 1st FROM users",
+            "SELECT emial \u{1} FROM users",
         ] {
-            assert_eq!(trouble("42703", "errorMissingColumn", sql, marker), None);
+            assert_eq!(trouble("42703", "errorMissingColumn", sql, "emial"), None);
         }
+        let sql = "SELECT emial, émile🙂 FROM users";
+        assert!(trouble("42703", "errorMissingColumn", sql, "emial").is_some());
     }
 
     /// Without a position, or on a cast's operand, the error came from row

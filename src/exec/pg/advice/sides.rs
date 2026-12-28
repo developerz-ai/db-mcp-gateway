@@ -15,8 +15,17 @@ pub(super) struct Sides {
     pub(super) right: Option<String>,
     /// Whether that is so: an array, of the type the server names.
     pub(super) of_array: bool,
-    /// The `$1` of `IN ($1)`.
-    pub(super) in_param: Option<String>,
+    /// What an `IN` is given.
+    pub(super) list: Option<List>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum List {
+    /// `IN ($1)`: that parameter, which is the right side.
+    OfOne,
+    /// Of several, of what is no parameter, or behind a `NOT`: what mends one
+    /// of them is not known to mend them all, or to leave the `NOT` as it is.
+    Other,
 }
 
 impl Sides {
@@ -57,17 +66,17 @@ impl Statement {
             .iter()
             .any(|word| self.is_keyword_at(right, word))
             && self.is_symbol_at(right + 1, '(');
-        let in_param = match self.tokens.get(right + 1).map(|token| &token.kind) {
-            Some(Kind::Param(number)) if self.is_in_list(right) => Some(format!("${number}")),
-            _ => None,
+        let list = self.is_in_list(right).then(|| self.list(at, right));
+        let right = match list {
+            Some(List::OfOne) => self.plain(right + 1),
+            _ => self.plain(right + if of_array { 2 } else { 0 }),
         };
-        let right = self.plain(right + if of_array { 2 } else { 0 });
         let right = right.filter(|(_, after)| self.is_over(*after));
         Sides {
             left: self.plain_before(at),
             right: right.map(|(spelled, _)| spelled),
             of_array,
-            in_param,
+            list,
         }
     }
 
@@ -107,6 +116,17 @@ impl Statement {
     /// Whether `at` opens the list of an `IN`.
     fn is_in_list(&self, at: usize) -> bool {
         self.is_symbol_at(at, '(') && self.follows(at, "in")
+    }
+
+    /// The list that opens at `open`, of the `IN` or `NOT IN` refused at `at`.
+    fn list(&self, at: usize, open: usize) -> List {
+        let param = self.tokens.get(open + 1).map(|token| &token.kind);
+        let of_one = matches!(param, Some(Kind::Param(_))) && self.is_symbol_at(open + 2, ')');
+        if of_one && open == at + 1 && !self.follows(at, "not") {
+            List::OfOne
+        } else {
+            List::Other
+        }
     }
 
     /// The one that ends right before `at`, unless it is only the end of an
@@ -155,6 +175,7 @@ impl Statement {
 #[cfg(test)]
 mod tests {
     use super::super::statement::tests::refused_at_mark;
+    use super::List;
 
     #[test]
     fn only_a_whole_operand_is_spelled() {
@@ -188,8 +209,42 @@ mod tests {
         }
         let sides = refused_at_mark("SELECT 1 FROM t WHERE id @= ANY ($2)").sides();
         assert_eq!((sides.right.as_deref(), sides.of_array), (Some("$2"), true));
-        let sides = refused_at_mark("SELECT 1 FROM t WHERE id @NOT IN ($2, $3)").sides();
-        assert_eq!((sides.right, sides.in_param.as_deref()), (None, Some("$2")));
+    }
+
+    #[test]
+    fn a_list_is_of_one_only_when_nothing_else_is_in_it() {
+        for (sql, right, list) in [
+            ("SELECT 1 FROM t WHERE id @IN ($2)", Some("$2"), List::OfOne),
+            (
+                "SELECT 1 FROM t WHERE NOT id @IN ($2) AND a",
+                Some("$2"),
+                List::OfOne,
+            ),
+            ("SELECT 1 FROM t WHERE id @NOT IN ($2)", None, List::Other),
+            ("SELECT 1 FROM t WHERE id NOT @IN ($2)", None, List::Other),
+            (
+                "SELECT 1 FROM t WHERE id @NOT IN ($2, $3)",
+                None,
+                List::Other,
+            ),
+            ("SELECT 1 FROM t WHERE id @IN ($2, $3)", None, List::Other),
+            ("SELECT 1 FROM t WHERE id @IN ($2::text)", None, List::Other),
+            ("SELECT 1 FROM t WHERE id @IN ('a')", None, List::Other),
+            (
+                "SELECT 1 FROM t WHERE id @IN (SELECT a FROM b)",
+                None,
+                List::Other,
+            ),
+        ] {
+            let sides = refused_at_mark(sql).sides();
+            assert_eq!(
+                (sides.right.as_deref(), sides.list),
+                (right, Some(list)),
+                "{sql}"
+            );
+        }
+        let sides = refused_at_mark("SELECT 1 FROM t WHERE id @= $1").sides();
+        assert_eq!(sides.list, None);
     }
 
     #[test]

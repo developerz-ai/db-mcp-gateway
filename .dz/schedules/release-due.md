@@ -36,7 +36,7 @@ Pre-flight guard: only a lane where `gh auth status` exits 0 files the ask (cred
 1. Re-run Decide on fresh `main`; still needed, or stop.
 2. On a branch off `main`: `bin/release prepare <next>`. It moves the version and every pin of the old one, and runs the tests that hold them together. Nothing else in the diff: no source change, so no security-review path and no spec update.
 3. `bin/ci`, then one PR titled `chore(release): <next>`. It merges on green like any PR: `gate` and the review are required, never `--admin`.
-4. After it merges: `bin/release tag`, again while it says `NOT RUN` (CI still runs on the merge commit). When it says `ready`, `bin/release tag --apply` pushes the annotated tag, which publishes.
+4. After it merges: `bin/release tag`, again while it says `NOT RUN` (CI still runs on the merge commit, or a registry did not answer). It needs no login for DOCR: without one it says `not looked at`, which is fine, because `release.yml` looks there. `FAILED`: nothing was tagged, and it is an issue for a maintainer. When it says `ready`, `bin/release tag --apply` pushes the annotated tag, which publishes.
 5. `bin/release watch` follows `release.yml` and then `release-smoke.yml` (the published images run on amd64 and arm64 and report `<next>`) to one verdict. `FAILED` is an issue for a maintainer.
 
 Never re-tag, move or delete a tag, never force-push `main`, and never publish by hand. A failed publish is an issue for a maintainer; the fix ships as the next patch.

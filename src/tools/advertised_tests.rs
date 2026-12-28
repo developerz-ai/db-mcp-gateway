@@ -384,9 +384,10 @@ fn a_namespace_no_call_can_do_without_is_required() {
         ("k8s_get", json!(["server", "resource", "namespace"])),
         ("k8s_events", json!(["server", "namespace"])),
         ("k8s_top", json!(["server", "namespace"])),
-        ("logs_query", json!(["server", "namespace"])),
-        ("metrics_query", json!(["server", "namespace", "metric"])),
         ("k8s_logs", json!(["server", "namespace", "pod"])),
+        // A matcher may name the namespace of these two.
+        ("logs_query", json!(["server"])),
+        ("metrics_query", json!(["server", "metric"])),
     ] {
         for kind in [IdentityKind::Sso, IdentityKind::Service] {
             let schema = schema_for(&config, kind, tool);
@@ -394,9 +395,14 @@ fn a_namespace_no_call_can_do_without_is_required() {
             // Free query text needs a cluster_wide grant.
             assert!(schema["properties"].get("query").is_none(), "{tool}");
             assert!(!schema.to_string().contains("cluster_wide"), "{tool}");
-            for keyword in ["if", "then", "else"] {
-                assert!(schema.get(keyword).is_none(), "{tool}: {keyword}");
-            }
+            let unless_matched = tool
+                .ends_with("_query")
+                .then(|| json!([{ "required": ["matchers"] }, { "required": ["namespace"] }]));
+            let conditional = schema
+                .get("if")
+                .map(|_| json!([schema["if"], schema["else"]]));
+            assert_eq!(conditional, unless_matched, "{tool}");
+            assert!(schema.get("then").is_none(), "{tool}");
         }
     }
 }

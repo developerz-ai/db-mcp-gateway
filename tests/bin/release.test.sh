@@ -2,10 +2,11 @@
 # bin/release, on a real repository with an `origin`: `next` counts only what
 # ships and leaves a breaking change to a maintainer; `prepare` moves every pin
 # of the old version and nothing else, or refuses and changes nothing; `tag`
-# refuses or waits on what CI says, is a dry run without --apply, and tags the
-# commit that set the version, once; `watch` ends in what release.yml and
-# release-smoke.yml became. Stubbed: gh, sleep, bin/snapshot-check.
-# shellcheck disable=SC2015  # `fail` exits, so `a && b || fail` cannot misfire
+# refuses or waits on what CI and the registries say, is a dry run without
+# --apply, and tags the commit that set the version, once; `watch` ends in what
+# release.yml and release-smoke.yml became. A prerelease goes the same way.
+# Stubbed: gh, docker, sleep, bin/snapshot-check.
+# shellcheck disable=SC2015,SC2016  # `fail` exits, so `a && b || fail` cannot misfire; quoted text is a workflow's
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
@@ -26,6 +27,16 @@ done < <(sed -n 's/^!//p' .dockerignore)
 grep -qF "format('release-smoke {0}', github.event.workflow_run.head_branch)" .github/workflows/release-smoke.yml \
   || { echo 'FAIL: release-smoke.yml does not title its runs release-smoke <tag>' >&2; exit 1; }
 
+# `tag` looks for the image where release.yml's job `reuse` does, in the same way.
+for line in '  REGISTRY: ghcr.io' '  IMAGE_NAME: ${{ github.repository }}' '  DOCR_REGISTRY: registry.digitalocean.com' \
+  '  DOCR_IMAGE_NAME: developerz-ai/db-mcp-gateway' '            "$REGISTRY/$IMAGE_NAME:sha-${GITHUB_SHA::7}"' \
+  '            "$DOCR_REGISTRY/$DOCR_IMAGE_NAME:sha-${GITHUB_SHA::7}"' \
+  '                  if ! docker buildx imagetools inspect "$image" > /dev/null; then'; do
+  grep -qxF "$line" .github/workflows/release.yml || { echo "FAIL: release.yml no longer says: $line" >&2; exit 1; }
+done
+names=(ghcr.io/developerz-ai/db-mcp-gateway registry.digitalocean.com/developerz-ai/db-mcp-gateway)
+grep -qxF "IMAGES=(${names[*]})" bin/release || { echo 'FAIL: bin/release does not look in the two registries of release.yml' >&2; exit 1; }
+
 mkdir "$work/tools" "$work/gh"
 # Answers `gh api <path> --jq <filter>` from the next of the files
 # gh/<workflow>.<n>.json (the last one stays), gh/jobs.json; no file, no answer.
@@ -41,6 +52,15 @@ esac
 jq -r "$4" "$answer"
 [[ ${#answers[@]} -lt 2 ]] || rm "$answer"
 GH
+# The registries: they have the images that gh/images lists, but one with a file
+# gh/error.<registry> fails with what that says. The words are buildx's own.
+cat > "$work/tools/docker" <<'DOCKER'
+#!/usr/bin/env bash
+[[ $# == 4 && "$1 $2 $3" == 'buildx imagetools inspect' ]] || exit 9
+if [[ -e $GH/error.${4%%/*} ]]; then cat "$GH/error.${4%%/*}" >&2; exit 1; fi
+grep -qxF "$4" "$GH/images" || { echo "ERROR: $4: not found" >&2; exit 1; }
+echo "Name: $4"
+DOCKER
 printf '#!/usr/bin/env bash\n' > "$work/tools/sleep"
 chmod +x "$work/tools/"*
 # runs <workflow> <n> <status> <conclusion or null> [title]
@@ -73,7 +93,6 @@ printf '[[package]]\nname = "db-mcp-gateway"\nversion = "1.2.0"\n\n[[package]]\n
 for readme in README.md README.zh-CN.md; do printf '**v1.2.0 — stable.** Since 1.2.0.\ndocker pull %s:1.2.0\n' "$image" > "$readme"; done
 printf 'version: 0.1.0\nappVersion: "1.2.0"\n' > deploy/helm/db-mcp-gateway/Chart.yaml
 printf 'images:\n  - name: x\n    newTag: "1.2.0"\n' > deploy/kustomize/base/kustomization.yaml
-# shellcheck disable=SC2016  # the default is Compose's to expand
 printf 'image: ${GATEWAY_IMAGE:-%s:1.2.0}\n' "$image" > examples/demo/docker-compose.yml
 printf '`%s:1.2.0 --check` and %s:1.2.0-rc1\n' "$image" "$image" > website/docs/deployment/quickstart.md
 echo 1 > src/lib.rs
@@ -146,9 +165,14 @@ git restore .
 export PINS_RC=101
 release prepare 1.4.0; says 1 'FAILED (exit 1) in *: the tests that hold the pins to the crate failed; the files are at 1.4.0'
 unset PINS_RC
-git restore .
+bash -c "$(sed -n 's/^to start over: //p' "$work/out")"
+[[ -z $(git status --porcelain) ]] || fail 'the way back it gives leaves a file changed'
+# All or nothing: once the pin is mended, the next try has to go through.
 echo 'appVersion: 1.2.0' > deploy/helm/db-mcp-gateway/Chart.yaml; commit 'unquoted'
-release prepare 1.3.0; says 1 'FAILED (exit 1) in *: deploy/helm/db-mcp-gateway/Chart.yaml has no pin of 1.2.0 that this script knows*'
+release prepare 1.3.0; says 1 'FAILED (exit 1) in *: deploy/helm/db-mcp-gateway/Chart.yaml has no pin of 1.2.0 that this script knows; no file was changed'
+[[ -z $(git status --porcelain) ]] || fail "a refused prepare changed $(git status --porcelain)"
+echo 'appVersion: "1.2.0"' > deploy/helm/db-mcp-gateway/Chart.yaml; commit 'quoted'
+release prepare 1.3.0; says 0 'PASSED in *: 8 files at 1.3.0, *'
 git restore .
 
 # --- tag
@@ -157,6 +181,9 @@ release tag; says 1 'FAILED (exit 1) in *: v1.2.0 is published, *'
 release prepare 1.3.0; commit 'feat: with its version (1.3.0)' && publish
 bump=$(git rev-parse HEAD)
 echo later > docs.md; commit 'docs: later' && publish
+# A dependency's own `version = ` line is not the gateway's.
+sed -i.bak '/^\[dependencies.other\]$/,$ s/^version = .*/version = "1.2.9"/' Cargo.toml && rm Cargo.toml.bak
+commit 'chore(deps): other' && publish
 release next; says 0 'PASSED in *: 1.3.0 is on main already, without its tag: bin/release tag'
 release tag; says 75 'NOT RUN (exit 75) in *: the GitHub API did not answer'
 runs ci.yml 1 in_progress null
@@ -167,13 +194,49 @@ release tag --apply; says 1 "FAILED (exit 1) in *: ci.yml concluded 'failure'; *
 echo '{"workflow_runs": []}' > "$work/gh/ci.yml.1.json"
 release tag --apply; says 75 'NOT RUN (exit 75) in *: ci.yml run not registered yet*'
 runs ci.yml 1 completed success
+# Both registries have to have the image: a pushed tag cannot be taken back. One
+# that is down has not said no.
+down="ERROR: failed to do request: Head \"https://x.invalid/v2/manifests/sha-${bump:0:7}\": 503 Service Unavailable"
+: > "$work/gh/images"
+for name in "${names[@]}"; do
+  release tag --apply; says 1 'FAILED (exit 1) in *: ci.yml is green but sha-<7> is missing from a registry *'
+  grep -qxF "no image: $name:sha-${bump:0:7}" "$work/out" || fail 'the registry without the image is not named'
+  echo "$down" > "$work/gh/error.${name%%/*}"
+  release tag --apply; says 75 "NOT RUN (exit 75) in *: ${name%%/*} did not say whether it has the image"
+  rm "$work/gh/error.${name%%/*}"
+  echo "$name:sha-${bump:0:7}" >> "$work/gh/images"
+done
+# The private one may want a login this box lacks: release.yml has it, so the
+# public one's word is enough. The public one asks nobody for a login.
+public=${names[0]%%/*} private=${names[1]%%/*}
+for refusal in 'failed to authorize: failed to fetch anonymous token: unexpected status from GET request to https://x.invalid/auth: 401 Unauthorized' \
+  'unexpected status from HEAD request to https://x.invalid/v2: 403 Forbidden' 'unauthorized: authentication required' \
+  'denied: requested access to the resource is denied' 'no basic auth credentials'; do
+  echo "ERROR: $refusal" > "$work/gh/error.$private"
+  release tag; says 0 'PASSED in *: ready, nothing was pushed: *'
+  grep -q "^not looked at: $private wants a login .*; release.yml looks there " "$work/out" || fail "'$refusal' is passed over in silence"
+  mv "$work/gh/error.$private" "$work/gh/error.$public"
+  release tag --apply; says 75 "NOT RUN (exit 75) in *: $public did not say whether it has the image"
+  rm "$work/gh/error.$public"
+done
+# No word of the private one stands in for an image the public one lacks, and a
+# fault of this box is no registry's answer.
+echo 'ERROR: 401 Unauthorized' > "$work/gh/error.$private"
+mv "$work/gh/images" "$work/gh/had"; : > "$work/gh/images"
+release tag --apply; says 1 'FAILED (exit 1) in *: ci.yml is green but sha-<7> is missing from a registry *'
+mv "$work/gh/had" "$work/gh/images"
+echo 'ERROR: open /x/.docker/config.json: permission denied' > "$work/gh/error.$private"
+release tag --apply; says 75 "NOT RUN (exit 75) in *: $private did not say whether it has the image"
+rm "$work/gh/error.$private"
+[[ -z $(git tag -l v1.3.0) && -z $(git ls-remote origin refs/tags/v1.3.0) ]] || fail 'a tag without its image'
 release tag; says 0 "PASSED in *: ready, nothing was pushed: bin/release tag --apply publishes 1.3.0 from ${bump:0:7}"
 grep -q ' docs: later$' "$work/out" || fail 'what the release leaves out is not shown'
 [[ -z $(git tag -l v1.3.0) && -z $(git ls-remote origin refs/tags/v1.3.0) ]] || fail 'a dry run made a tag'
 git tag v1.3.0 # left behind by hand, on the wrong commit
 release tag --apply; says 1 'FAILED (exit 1) in *: this clone has another v1.3.0, on *'
 git tag -d v1.3.0 > /dev/null
-release tag --apply; says 0 "PASSED in *: v1.3.0 is pushed, on ${bump:0:7}: bin/release watch"
+release watch; says 75 'NOT RUN (exit 75) in *: v1.3.0 is not pushed yet: bin/release tag'
+release tag --apply; says 0 "PASSED in *: v1.3.0 is pushed, on ${bump:0:7}: bin/release watch 1.3.0"
 [[ $(git --git-dir="$work/origin" cat-file -t v1.3.0) == tag && $(git --git-dir="$work/origin" rev-parse 'v1.3.0^{commit}') == "$bump" ]] \
   || fail 'not an annotated tag on the commit that set the version'
 release tag --apply; says 1 'FAILED (exit 1) in *: v1.3.0 is published, *'
@@ -196,5 +259,24 @@ runs release-smoke.yml 3 completed success 'release-smoke v1.2.0'
 release watch; says 75 'NOT RUN (exit 75) in *: release-smoke.yml has no run for v1.3.0'
 rm "$work/gh/"release*.json
 release watch; says 75 'NOT RUN (exit 75) in *: the GitHub API does not answer'
+
+# --- a prerelease: it has a tag of its own, and the last stable release only
+# says how far the next version moves.
+echo 5 > src/lib.rs; commit 'feat: for 1.4.0'
+release prepare 1.4.0-rc1; says 0 'PASSED in *: 8 files at 1.4.0-rc1, *'
+commit 'chore(release): 1.4.0-rc1' && publish
+bump=$(git rev-parse HEAD)
+release next; says 0 'PASSED in *: 1.4.0-rc1 is on main already, without its tag: bin/release tag'
+printf '%s\n' "${names[@]/%/:sha-${bump:0:7}}" > "$work/gh/images"
+release tag --apply; says 0 "PASSED in *: v1.4.0-rc1 is pushed, on ${bump:0:7}: *"
+release next; says 0 'PASSED in *: 1.4.0, a minor, for the feat since v1.3.0'
+runs release.yml 1 completed success
+runs release-smoke.yml 1 completed success 'release-smoke v1.3.0'
+release watch; says 75 'NOT RUN (exit 75) in *: release-smoke.yml has no run for v1.4.0-rc1'
+runs release-smoke.yml 1 completed success 'release-smoke v1.4.0-rc1'
+release watch; says 0 'PASSED in *: v1.4.0-rc1 is published, and the published images run'
+# From a branch that has not seen it.
+git switch -qc behind "$shipped"
+release prepare 1.4.0-rc1; says 1 'FAILED (exit 1) in *: v1.4.0-rc1 is published, and a published tag never moves'
 
 echo 'ok: bin/release'

@@ -41,7 +41,7 @@ Connected but `list_servers` is empty: signed in, no grant. `whoami` shows the g
 
 ## Writes
 
-Only where `list_servers` says `writes` is true, and only when the user asked for the change. One `INSERT`, `UPDATE` or `DELETE` a call. Run it with `dry_run` first, compare `rows_affected` with what you expect, then run it. Schema changes belong in a migration.
+Only where `list_servers` says `writes` is true, and only when the user asked for the change. One `INSERT`, `UPDATE` or `DELETE` a call. `dry_run` runs it and rolls it back: compare `rows_affected` with what you expect, then run it. Sequences advance and triggers fire in a dry run too, so skip it where a trigger acts outside the database, and count the rows with a `SELECT` instead. Schema changes belong in a migration.
 
 ## Other codes
 

@@ -59,7 +59,7 @@ Select the columns the question needs, never `*` on a table about people. Count 
 
 ## When the gateway cannot answer
 
-1. **Ask for a grant** when the server or database is missing from `list_servers`, or the answer is `forbidden`. Call `whoami`, then tell the user what to request: your group, the server, the database, the action (`schema_read`, `query_read`), and why. A grant is a change its operators review, usually a PR to the gateway's config. Do not go around a refusal.
-2. **Infrastructure access** (`psql`, `kubectl exec`, a DSN) only when the gateway does not serve that database or is down, and only with access you were given. Say so first: what you will use and why the gateway could not. Read-only transaction, short statement timeout, `LIMIT`. Never print the DSN.
+1. **Ask for a grant** when the server or database is missing from `list_servers`, or the answer is `forbidden`. Call `whoami`, then tell the user what to request: your group, the server, the database, the action (`schema_read`, `query_read`), and why. A grant is a change its operators review, usually a PR to the gateway's config. `list_servers` shows what you are granted, not all that is served, and no refusal tells which it is. Do not go around one.
+2. **Infrastructure access** (`psql`, `kubectl exec`, a DSN) only when the project's docs, the user or the gateway's operators say it does not serve that database, or when it is down; never because a grant is missing, and only with access you were given. Say so first: what you will use and why the gateway could not. Read-only transaction, short statement timeout, `LIMIT`. Never print the DSN.
 
 `forbidden`, `timeout` and an expired sign-in are not "down".

@@ -9,13 +9,16 @@
 #                                 run the tests that hold the pins to the crate.
 #                                 Commits nothing. --next also counts the commits
 #                                 of the branch you are on
-#   bin/release tag [--apply]     once that is merged and main's CI is green: the
-#                                 commit that gets the tag. --apply creates the
-#                                 annotated tag and pushes it, which publishes
+#   bin/release tag [--apply]     once that is merged, main's CI is green and both
+#                                 registries have the image: the commit that gets
+#                                 the tag. --apply creates the annotated tag and
+#                                 pushes it, which publishes
 #   bin/release watch [version]   follow release.yml, then release-smoke.yml, to
-#                                 the end, 10 to 60 minutes (default: the last tag)
+#                                 the end, 10 to 60 minutes (default: the version
+#                                 that main has)
 # The last line is the verdict (bin/lib/report.sh). Exit 1: refused, or it
-# failed. Exit 75: ask again later (CI still runs, GitHub does not answer).
+# failed. Exit 75: ask again later (CI still runs, or GitHub or a registry does
+# not answer).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -34,8 +37,13 @@ later() { report_not_run=$1; exit 75; }
 # Helm chart, both published by release.yml. No prose.
 SHIPS=(Dockerfile Cargo.toml Cargo.lock rust-toolchain.toml third_party src migrations migrations-mysql
   config/example.yaml deploy/helm/db-mcp-gateway ':(exclude,glob)**/*.md')
+# Where release.yml looks for the image that CI built (its job `reuse`): the
+# public registry, which answers anybody, then the private one.
+IMAGES=(ghcr.io/developerz-ai/db-mcp-gateway registry.digitalocean.com/developerz-ai/db-mcp-gateway)
 VERSION='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'
 
+# `last` is the last stable release. It says how far the next version moves, not
+# whether some version has been released: a prerelease has a tag too (`published`).
 fetch_main() {
   local depth=()
   [[ $(git rev-parse --is-shallow-repository) == false ]] || depth=(--unshallow)
@@ -44,8 +52,20 @@ fetch_main() {
     || refuse 'no release tag (vX.Y.Z) on origin/main'
 }
 
-# The gateway's own version in a manifest or lock file on stdin.
-crate_version() { sed -nE '/^\[package\]$/,/^$/ s/^version = "(.*)"$/\1/p'; }
+# Whether origin has this very tag.
+published() {
+  local rc=0
+  git ls-remote --exit-code --tags origin "refs/tags/$1" > /dev/null || rc=$?
+  case $rc in
+    0) return 0 ;;
+    2) return 1 ;;
+    *) later 'git ls-remote origin failed' ;;
+  esac
+}
+
+# The gateway's own version in a manifest (read as release.yml's preflight reads
+# it) or lock file on stdin.
+crate_version() { sed -nE '/^\[package\]/,/^\[/ s/^version *= *"([^"]*)".*/\1/p'; }
 lock_version() { sed -nE '/^name = "db-mcp-gateway"$/ { n; s/^version = "(.*)"$/\1/p; }'; }
 
 # Whether version $1 is higher than $2; a prerelease is lower than its release.
@@ -80,15 +100,15 @@ release_next() {
   fetch_main
   judge origin/main
   stamped=$(git show origin/main:Cargo.toml | crate_version)
-  if higher "$stamped" "${last#v}"; then
-    report_detail="$stamped is on main already, without its tag: bin/release tag"
-  else
+  if published "v$stamped"; then
     report_detail="${next:+$next, }$why"
+  else
+    report_detail="$stamped is on main already, without its tag: bin/release tag"
   fi
 }
 
 release_prepare() {
-  local version=$1 old quoted dirty left file
+  local version=$1 old quoted dirty left file staged i
   local -a files
   fetch_main
   if [[ $version == --next ]]; then
@@ -99,6 +119,7 @@ release_prepare() {
   old=$(crate_version < Cargo.toml)
   higher "$version" "${last#v}" || refuse "$version is not higher than the last release, $last"
   higher "$version" "$old" || refuse "$version is not higher than $old, which Cargo.toml has"
+  ! published "v$version" || refuse "v$version is published, and a published tag never moves"
 
   # A pin as tests/doc_drift.rs and tests/deploy_catalogue/ read it. Only those:
   # a page may name the old version for another reason, and so may another crate.
@@ -109,20 +130,21 @@ release_prepare() {
   dirty=$(git status --porcelain -- "${files[@]}")
   [[ -z $dirty ]] || { echo "$dirty"; refuse 'these files have uncommitted changes, which would end up in the release: commit them first'; }
 
-  local edited
-  edited=$(mktemp)
+  # All of them, or none: a file at the new version would stop the next try.
+  staged=$(mktemp -d)
   # shellcheck disable=SC2064 # the name as it is now
-  trap "rc=\$?; rm -f '$edited'; report_verdict \"\$rc\"" EXIT
-  for file in "${files[@]}"; do
+  trap "rc=\$?; rm -rf '$staged'; report_verdict \"\$rc\"" EXIT
+  for i in "${!files[@]}"; do
+    file=${files[$i]}
     case $file in
-      Cargo.toml) sed -E "/^\[package\]\$/,/^\$/ s/^version = \"$quoted\"\$/version = \"$version\"/" "$file" ;;
+      Cargo.toml) sed -E "/^\[package\]/,/^\[/ s/^version = \"$quoted\"\$/version = \"$version\"/" "$file" ;;
       Cargo.lock) sed -E "/^name = \"db-mcp-gateway\"\$/ { n; s/^version = \"$quoted\"\$/version = \"$version\"/; }" "$file" ;;
       *) sed -E -e "s,(developerz-ai/db-mcp-gateway:)$quoted([^0-9A-Za-z.+-]|\$),\1$version\2,g" \
         -e "s/\*\*v$quoted —/**v$version —/" -e "s/^(appVersion: |    newTag: )\"$quoted\"/\1\"$version\"/" "$file" ;;
-    esac > "$edited"
-    ! cmp -s "$file" "$edited" || refuse "$file has no pin of $old that this script knows; nothing was changed in it"
-    cat "$edited" > "$file"
+    esac > "$staged/$i"
+    ! cmp -s "$file" "$staged/$i" || refuse "$file has no pin of $old that this script knows; no file was changed"
   done
+  for i in "${!files[@]}"; do cat "$staged/$i" > "${files[$i]}"; done
   git --no-pager diff --stat -- "${files[@]}"
   left=$(git grep -nF "$old" -- README.md README.zh-CN.md examples deploy website/docs/deployment | cut -c1-160) || true
   [[ -z $left ]] || printf 'still names %s, is that meant?\n%s\n' "$old" "$left"
@@ -131,27 +153,56 @@ release_prepare() {
   # promtool needs Docker and reads no version.
   report_spawn bin/snapshot-check --slot release "${files[@]}" -- \
     cargo test --all-features --test doc_drift --test deploy_catalogue -- --skip promtool \
-    || refuse "the tests that hold the pins to the crate failed; the files are at $version"
+    || {
+      echo "to start over: git restore ${files[*]}"
+      refuse "the tests that hold the pins to the crate failed; the files are at $version"
+    }
   report_detail="${#files[@]} files at $version, not committed. In a PR of their own: \"chore(release): $version\". After the merge: bin/release tag"
 }
 
+# Asks both registries for the image of <commit>, with release.yml's own command,
+# and sets `image` to `present` or `missing`. That one takes any failure for a
+# missing image; here only a registry that says "not found" is an answer. The
+# private one may want a login that this box lacks. One CI job pushes to both, and
+# release.yml looks there with its own login before it publishes, so the public
+# one's word is enough here.
+find_images() {
+  local name error login='unauthorized|403 forbidden|no basic auth credentials|denied'
+  image=present
+  for name in "${IMAGES[@]/%/:sha-${1:0:7}}"; do
+    if error=$(docker buildx imagetools inspect "$name" 2>&1 > /dev/null); then
+      echo "image: $name"
+    elif [[ $error == *"$name: not found"* ]]; then
+      echo "no image: $name"
+      image=missing
+      return
+    # "permission denied" is this box's own, a file or a socket.
+    elif [[ $name != "${IMAGES[0]}":* && ${error,,} =~ $login && ${error,,} != *'permission denied'* ]]; then
+      echo "not looked at: ${name%%/*} wants a login that this box does not have; release.yml looks there before it publishes"
+    else
+      echo "$error"
+      later "${name%%/*} did not say whether it has the image"
+    fi
+  done
+}
+
 release_tag() {
-  local apply=$1 version tag commit since run status conclusion url action reason rc=0 local_tag
+  local apply=$1 version tag candidate commit='' since run status conclusion url old action reason image=unchecked local_tag
   command -v gh >/dev/null 2>&1 || later 'gh is not installed'
+  command -v docker >/dev/null 2>&1 || later 'docker is not installed'
   fetch_main
   version=$(git show origin/main:Cargo.toml | crate_version)
   tag=v$version
-  git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null || rc=$?
-  case $rc in
-    0) refuse "$tag is published, and a published tag never moves. For a new one: bin/release prepare" ;;
-    2) ;;
-    *) later 'git ls-remote origin failed' ;;
-  esac
+  ! published "$tag" || refuse "$tag is published, and a published tag never moves. For a new one: bin/release prepare"
   # The commit that set the version, not the tip: one that changed no file of the
-  # image since has no image to release.
-  commit=$(git log -1 --first-parent --format=%H -G'^version = ' origin/main -- Cargo.toml)
-  [[ $(git show "$commit:Cargo.toml" | crate_version) == "$version" && $(git show "$commit:Cargo.lock" | lock_version) == "$version" ]] \
-    || refuse "Cargo.toml and Cargo.lock of ${commit:0:7}, the last commit to set the version, do not both say $version"
+  # image since has no image to release. Told by the version each commit has: a
+  # line `version = ` in the diff may be a dependency's.
+  while read -r candidate; do
+    [[ $(git show "$candidate:Cargo.toml" | crate_version) == "$version" ]] || break
+    commit=$candidate
+  done < <(git rev-list --first-parent origin/main -- Cargo.toml)
+  [[ $(git show "$commit:Cargo.lock" | lock_version) == "$version" ]] \
+    || refuse "Cargo.lock of ${commit:0:7}, the commit that set the version, does not say $version"
   echo "$tag is for $(git log -1 --format='%h %cI %s' "$commit")"
   since=$(git log --first-parent --format='  %h %s' "$commit..origin/main")
   [[ -z $since ]] || printf 'on main since, and not in it:\n%s\n' "$since"
@@ -161,12 +212,15 @@ release_tag() {
     || later 'the GitHub API did not answer'
   read -r status conclusion url <<< "$run"
   echo "ci.yml on it: $status $conclusion $url"
-  # What release.yml will make of that run, by its own rule: a push takes
-  # GitHub a moment to register, and nothing ships from a red commit.
-  read -r action reason < <(python3 -I .github/scripts/release_reuse_decision.py "$status" "$conclusion" unchecked \
-    "$(($(date +%s) - $(git log -1 --format=%ct "$commit") > 120))" 0) || true
+  # What release.yml will make of that run and of the images, by its own rule: a
+  # push takes GitHub a moment to register, nothing ships from a red commit, and
+  # a pushed tag whose image is missing can neither publish nor go away.
+  old=$(($(date +%s) - $(git log -1 --format=%ct "$commit") > 120))
+  decide() { read -r action reason < <(python3 -I .github/scripts/release_reuse_decision.py "$status" "$conclusion" "$image" "$old" 0) || true; }
+  decide
+  if [[ $action == check-image ]]; then find_images "$commit"; decide; fi
   case $action in
-    check-image) ;;
+    reuse) ;;
     wait) later "$reason: again when it is done (gh run watch ${url##*/})" ;;
     *) refuse "${reason:-no answer from release_reuse_decision.py}" ;;
   esac
@@ -183,7 +237,7 @@ release_tag() {
     git tag -a "$tag" -m "$tag" "$commit"
   fi
   git push origin "refs/tags/$tag" || refuse "the push of $tag failed; run it again"
-  report_detail="$tag is pushed, on ${commit:0:7}: bin/release watch"
+  report_detail="$tag is pushed, on ${commit:0:7}: bin/release watch $version"
 }
 
 # Follows one run of <workflow>, whichever of its latest ones the jq filter picks,
@@ -217,9 +271,10 @@ release_watch() {
   command -v gh >/dev/null 2>&1 || later 'gh is not installed'
   if [[ -z $version ]]; then
     fetch_main
-    version=${last#v}
+    version=$(git show origin/main:Cargo.toml | crate_version)
   fi
   tag=v$version
+  published "$tag" || later "$tag is not pushed yet: bin/release tag"
   follow release.yml "event=push&branch=$tag" true 8 \
     || refuse "$tag is not fully published. $failed. An issue for a maintainer; the fix is the next patch"
   # Its title carries the tag (`run-name` in release-smoke.yml).

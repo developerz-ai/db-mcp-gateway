@@ -4,7 +4,9 @@ For a team that runs a gateway and has several projects whose databases it serve
 
 The rule:
 
-> **Read these databases through the gateway.** `psql`, `kubectl exec`, `ssh` or a DSN from an env file is the fallback: only for a database the gateway does not serve, or while it is down. Then only to read, and said out loud first.
+> **Read these databases through the gateway.** `psql`, `kubectl exec`, `ssh` or a DSN from an env file is the fallback: only for a database the gateway does not serve, or while it is down. Then only to read, and said out loud first. A missing grant is neither: ask for it.
+
+`list_servers` cannot tell an agent that a database is not served. It shows what the caller is granted, and a refusal does not say whether the name exists. So write down which databases the gateway serves, as in the [five lines](#4-five-lines-in-claudemd-or-agentsmd) below.
 
 ## Why
 
@@ -30,7 +32,7 @@ Cheapest first. Each reaches agents the one before it does not.
 
 ### 1. The gateway says it itself
 
-From 2.11.0 the gateway tells every client that connects to use it for each database it lists, and to go direct only where it cannot answer. That is in the `instructions` of its `initialize` answer, which many clients put in the agent's system prompt. You do nothing but upgrade.
+From 2.11.0 the gateway tells every client that connects to use it for each database it serves, to ask for the grant when `list_servers` does not show one, and to go direct only to a database that the project's docs or the operator say it does not serve, or while it is unavailable. That is in the `instructions` of its `initialize` answer, which many clients put in the agent's system prompt. You do nothing but upgrade.
 
 It is advice, not a lock: the text says that the user's own instructions come first. It also reaches only an agent that is already connected, and not every client shows it.
 
@@ -67,7 +69,7 @@ For what only this project knows: which server and database are its own. Copy, a
 - Staging and production data: the `db-gateway` MCP server. Ours are `prod` / `app` and `staging` / `app`.
 - `list_servers` first, `describe_schema` before the first query on a table, a `reason` on every call.
 - `psql`, `kubectl exec`, `ssh` or a DSN only if the gateway does not serve the database or is down: read only, and say so first.
-- A refusal is not "down". On `forbidden` ask the platform team for a grant. On `timeout` narrow the query.
+- A refusal is not "down". On `forbidden`, or if `list_servers` does not show one of ours, ask the platform team for a grant. On `timeout` narrow the query.
 - The local and test databases are yours. Use them directly.
 ```
 

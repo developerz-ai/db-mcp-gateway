@@ -12,6 +12,7 @@
 //! parser reported: a typo'd table is still named, in the caller's own
 //! spelling, and an error raised while rows were being read names nothing.
 
+use super::advice::scan::{Kind, scan};
 use super::wording::wording;
 
 /// Longest name kept; a longer one is not named at all.
@@ -55,9 +56,11 @@ const COLUMN_REFERENCE: &[&str] = &["42702", "42703"];
 /// of a cast: `email::regclass` looks its relation up from row data, so a
 /// position on that expression points at no name the caller chose.
 pub(super) fn name_at<'s>(sqlstate: &str, sql: &'s str, position: usize) -> Option<&'s str> {
-    let (name, after) = identifier_at(sql, position)?;
-    let named = !is_cast(name, after) || COLUMN_REFERENCE.contains(&sqlstate);
-    (named && name.chars().count() <= MAX_NAME_CHARS).then_some(name)
+    let Held::Name { text, cast } = held_at(sql, position) else {
+        return None;
+    };
+    let named = !cast || COLUMN_REFERENCE.contains(&sqlstate);
+    (named && text.chars().count() <= MAX_NAME_CHARS).then_some(text)
 }
 
 /// The server's hint, when it can only be about the statement: a parse or
@@ -78,8 +81,10 @@ pub(super) fn safe_hint<'h>(
         return None;
     }
     let at = position.filter(|_| is_parser_diagnostic(sqlstate))?;
-    let on_cast = identifier_at(sql, at).is_some_and(|(name, after)| is_cast(name, after));
-    if on_cast { None } else { hint }
+    match held_at(sql, at) {
+        Held::Name { cast: true, .. } | Held::Unknown => None,
+        Held::Name { .. } | Held::Other => hint,
+    }
 }
 
 /// The operator starting at the 1-based character `position`.
@@ -91,39 +96,46 @@ fn operator_at(sql: &str, position: usize) -> Option<&str> {
     (len > 0).then(|| &rest[..len])
 }
 
-/// The (possibly qualified) identifier starting at the 1-based character
-/// `position`, and the text after it.
-fn identifier_at(sql: &str, position: usize) -> Option<(&str, &str)> {
-    let (start, _) = sql.char_indices().nth(position.checked_sub(1)?)?;
-    let rest = &sql[start..];
-    let mut len = part_len(rest)?;
-    while let Some(next) = rest[len..].strip_prefix('.').and_then(part_len) {
-        len += 1 + next;
-    }
-    Some(rest.split_at(len))
+/// What a statement holds at one place.
+#[derive(Debug, PartialEq, Eq)]
+enum Held<'s> {
+    /// A name, qualified or not, as it is written there, and whether it is
+    /// cast to another type.
+    Name { text: &'s str, cast: bool },
+    /// A name that is not certain to be read as Postgres reads it: nothing is
+    /// told of it.
+    Unknown,
+    /// No name: an operator, a literal, or nothing.
+    Other,
 }
 
-fn is_cast(name: &str, after: &str) -> bool {
-    name.eq_ignore_ascii_case("cast") || after.trim_start().starts_with("::")
-}
-
-/// Byte length of the identifier `text` starts with — bare, or double-quoted
-/// with `""` for a quote inside — if it starts with one.
-fn part_len(text: &str) -> Option<usize> {
-    let Some(quoted) = text.strip_prefix('"') else {
-        let first = text.chars().next()?;
-        let bare = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-        return (first.is_alphabetic() || first == '_')
-            .then(|| text.find(|c| !bare(c)).unwrap_or(text.len()));
+/// What `sql` holds from the 1-based character `position` on, by the rules the
+/// advice reads it by: a name it takes for another is not told by either.
+fn held_at(sql: &str, position: usize) -> Held<'_> {
+    let start = position
+        .checked_sub(1)
+        .and_then(|at| sql.char_indices().nth(at));
+    let rest = start.map_or("", |(start, _)| &sql[start..]);
+    let mut tokens = scan(rest).peekable();
+    let mut end = match tokens.next() {
+        Some(token) if token.name().is_some() => token.end,
+        Some(token) if token.kind == Kind::Unknown => return Held::Unknown,
+        _ => return Held::Other,
     };
-    let mut quotes = quoted.match_indices('"').map(|(at, _)| at).peekable();
-    while let Some(at) = quotes.next() {
-        // `""` is one escaped quote, not the end.
-        if quotes.next_if_eq(&(at + 1)).is_none() {
-            return Some(at + 2);
+    while tokens.next_if(|token| token.is_symbol('.')).is_some() {
+        match tokens.next_if(|token| !matches!(token.kind, Kind::Symbol(_))) {
+            Some(part) if part.name().is_some() => end = part.end,
+            Some(_) => return Held::Unknown,
+            // `o.*`
+            None => break,
         }
     }
-    None
+    let text = &rest[..end];
+    let cast = tokens.next().is_some_and(|token| token.is_symbol(':'));
+    Held::Name {
+        text,
+        cast: cast || text.eq_ignore_ascii_case("cast"),
+    }
 }
 
 #[cfg(test)]

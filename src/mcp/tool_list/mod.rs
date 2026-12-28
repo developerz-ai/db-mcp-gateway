@@ -80,24 +80,30 @@ impl ToolsListResult {
 }
 
 /// `schema` for a caller whose `cluster_read` grants all name namespaces. No
-/// such grant answers a call without a `namespace`, nor a free `query`.
+/// such grant answers a call about the whole cluster, nor a free `query`.
 fn require_namespace(schema: &mut Value) {
     let Some(fields) = schema.as_object_mut() else {
         return;
     };
-    // `cluster::either_mode`: what the mode that is left needs, it always needs.
-    fields.shift_remove("if");
-    fields.shift_remove("then");
-    let needed = match fields.shift_remove("else") {
-        Some(mut parts) => parts["required"].take(),
-        None => json!(["namespace"]),
-    };
-    if let Some(properties) = fields.get_mut("properties").and_then(Value::as_object_mut) {
-        properties.shift_remove("query");
-        if let Some(namespace) = properties.get_mut("namespace") {
+    let parts = fields.shift_remove("else");
+    let properties = fields.get_mut("properties").and_then(Value::as_object_mut);
+    let needed = if let Some(Value::Object(mut parts)) = parts {
+        // `cluster::either_mode` without the `query` one: what the mode by
+        // parts needs, every call needs.
+        if let Some(properties) = properties {
+            properties.shift_remove("query");
+        }
+        fields.shift_remove("if");
+        fields.shift_remove("then");
+        let needed = parts.shift_remove("required");
+        fields.extend(parts);
+        needed.unwrap_or_else(|| json!([]))
+    } else {
+        if let Some(namespace) = properties.and_then(|all| all.get_mut("namespace")) {
             namespace["description"] = cluster::NAMESPACE.into();
         }
-    }
+        json!(["namespace"])
+    };
     let required = fields.get_mut("required").and_then(Value::as_array_mut);
     if let (Some(required), Value::Array(needed)) = (required, needed) {
         for name in needed {

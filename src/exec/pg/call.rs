@@ -39,7 +39,7 @@ use super::{POOL_ACQUIRE_TIMEOUT, PgAdapter, pool_metrics};
 /// round trip, and the longest one still healthy is two packets lost in a row
 /// on a 300 ms link, 1.8 s with the kernel's resends. A target slower than
 /// that costs the call the one connection it waited on, never the others.
-const IDLE_ANSWER: Duration = Duration::from_secs(2);
+pub(super) const IDLE_ANSWER: Duration = Duration::from_secs(2);
 
 impl PgAdapter {
     /// Run `call` on `tier`'s query pool. The transaction mode comes from

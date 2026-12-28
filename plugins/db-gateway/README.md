@@ -1,6 +1,6 @@
 # db-gateway plugin
 
-One skill for Claude Code: in a project whose database is served by a [db-mcp-gateway](https://github.com/developerz-ai/db-mcp-gateway), read it through the gateway. `psql`, `kubectl exec`, SSH or a DSN from an env file is the fallback, read-only and said out loud. The skill names no server, so one copy fits every deployment.
+One skill for Claude Code: in a project whose database is served by a [db-mcp-gateway](https://github.com/developerz-ai/db-mcp-gateway), read it through the gateway. `psql`, `kubectl exec`, SSH or a DSN from an env file is the fallback for a database it does not serve or while it is down, read-only and said out loud. A missing grant is asked for, not gone around. The skill names no server, so one copy fits every deployment.
 
 ## Install
 
@@ -25,4 +25,4 @@ The plugin has no version number: each commit of this repository is one. `claude
 
 ## What stays in your project
 
-Only what is true for that project alone, in its `CLAUDE.md`: which server and database are yours, who grants access, encrypted or personal columns, and names that are easy to guess wrong. Delete any copy of the rules this skill states, or the two will drift.
+Only what is true for that project alone, in its `CLAUDE.md`: which server and database are yours, which databases the gateway does not serve, who grants access, encrypted or personal columns, and names that are easy to guess wrong. Delete any copy of the rules this skill states, or the two will drift.

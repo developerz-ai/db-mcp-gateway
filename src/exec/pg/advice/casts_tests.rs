@@ -130,14 +130,30 @@ fn an_operator_is_told_the_cast_it_has() {
         told("text", "=", "bigint", &written_out),
         "put the number in quotes, or cast the text: t.a::numeric"
     );
-    let listed = Sides {
-        in_param: Some("$1".to_owned()),
+    let of_one = Sides {
+        right: Some("$1".to_owned()),
+        list: Some(List::OfOne),
         ..Sides::default()
     };
     assert_eq!(
-        told("uuid", "=", "jsonb", &listed),
+        told("uuid", "=", "jsonb", &of_one),
         "an array in `params` is a list to = ANY ($1), not to IN ($1)"
     );
+    assert_eq!(
+        told("uuid", "=", "text", &of_one),
+        "cast one side: $1::uuid, or (...)::text"
+    );
+    // Of any other the types are all there is to say.
+    let listed = Sides {
+        left: Some("a".to_owned()),
+        list: Some(List::Other),
+        ..Sides::default()
+    };
+    for right in ["jsonb", "text", "bigint"] {
+        for left in ["uuid", "text", "json", "timestamp with time zone"] {
+            assert_eq!(told(left, "<>", right, &listed), "", "{left} {right}");
+        }
+    }
     assert_eq!(
         told("uuid", "=", "text", &Sides::default()),
         "cast one side: (...)::uuid, or (...)::text"

@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 # remote one that says what is pushed; a run by hand hands over none.
 refs=''
 [[ -t 0 ]] || refs=$(cat)
-if [[ -n $refs ]] && ! awk '{ print $3 }' <<< "$refs" | grep -qv '^refs/tags/'; then exit 0; fi
+if [[ -n $refs ]] && awk '$3 !~ /^refs\/tags\// { other = 1 } END { exit other }' <<< "$refs"; then exit 0; fi
 
 # shellcheck source=bin/lib/queue.sh
 . bin/lib/queue.sh

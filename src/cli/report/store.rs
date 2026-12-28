@@ -6,11 +6,10 @@ use db_mcp_gateway::authz::to_config_grant;
 use db_mcp_gateway::config::{
     ConfigFile, ConfigLoadError, Grant, PermissionsDsnMissing, PermissionsStoreDriver,
 };
-use db_mcp_gateway::state::permissions::mysql::MysqlPermissionsRepo;
 use db_mcp_gateway::state::permissions::pg::export::all_live_grants;
-use db_mcp_gateway::state::permissions::{LiveGrant, Page, PermissionsRepo, RepoError};
-use sqlx::PgPool;
-use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+use db_mcp_gateway::state::permissions::{GrantAction, LiveGrant, RepoError};
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlRow};
+use sqlx::{MySqlPool, PgPool, Row};
 use uuid::Uuid;
 
 use super::super::CliError;
@@ -34,7 +33,7 @@ pub async fn stored_grants(
     let (store, rows) = match config.permissions_store_driver() {
         PermissionsStoreDriver::YamlOnly => return Ok(BTreeMap::new()),
         PermissionsStoreDriver::Pg => (STATE_DB, all_live_grants(state_db).await),
-        PermissionsStoreDriver::Mysql => (MYSQL_STORE, mysql_grants(&mysql_repo()?).await),
+        PermissionsStoreDriver::Mysql => (MYSQL_STORE, mysql_grants(&mysql_pool()?).await),
     };
     let rows = rows.map_err(|err| store_error(store, &err))?;
     let mut stored = BTreeMap::<String, Stored>::new();
@@ -51,35 +50,48 @@ pub async fn stored_grants(
 }
 
 /// Not `state::connect_permissions_mysql`: that one migrates.
-fn mysql_repo() -> Result<MysqlPermissionsRepo, CliError> {
+fn mysql_pool() -> Result<MySqlPool, CliError> {
     let dsn = std::env::var("PERMISSIONS_DB_DSN")
         .map_err(|_| CliError::Invalid(PermissionsDsnMissing.to_string()))?;
     let options: MySqlConnectOptions = dsn
         .parse()
         .map_err(|_| ConfigLoadError::PermissionsDsnInvalid)?;
-    let pool = MySqlPoolOptions::new()
+    Ok(MySqlPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(CONNECT_TIMEOUT)
-        .connect_lazy_with(options);
-    Ok(MysqlPermissionsRepo::new(pool))
+        .connect_lazy_with(options))
 }
 
-async fn mysql_grants(repo: &MysqlPermissionsRepo) -> Result<Vec<(String, LiveGrant)>, RepoError> {
-    let mut grants = Vec::new();
-    for page in 0.. {
-        let offset = page * Page::MAX_LIMIT;
-        let users = repo
-            .list_users(Page::new(Some(Page::MAX_LIMIT), Some(offset)))
-            .await?;
-        for user in &users {
-            let held = repo.live_grants_for_sub(&user.user_sub).await?;
-            grants.extend(held.into_iter().map(|grant| (user.user_sub.clone(), grant)));
-        }
-        if users.len() < Page::MAX_LIMIT as usize {
-            break;
-        }
-    }
-    Ok(grants)
+/// [`all_live_grants`] of a MySQL store, which the gateway itself only asks for
+/// one caller at a time: the same joins as its `live_grants_for_sub`.
+async fn mysql_grants(pool: &MySqlPool) -> Result<Vec<(String, LiveGrant)>, RepoError> {
+    let rows = sqlx::query(
+        "SELECT u.user_sub, g.id, COALESCE(g.server, d.server) AS server, d.db_name, g.action, \
+                g.constraints_json, g.expires_at \
+         FROM permissions_grants g \
+         JOIN permissions_users u ON u.id = g.user_id \
+         LEFT JOIN permissions_databases d ON d.id = g.database_id AND d.deleted_at IS NULL \
+         WHERE u.deleted_at IS NULL AND g.revoked_at IS NULL \
+           AND (g.db_name_wildcard OR d.id IS NOT NULL) \
+         ORDER BY u.user_sub, g.created_at, g.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let grant = |row: &MySqlRow| {
+        let id = Uuid::parse_str(row.try_get("id")?);
+        Ok((
+            row.try_get("user_sub")?,
+            LiveGrant {
+                id: id.map_err(|err| sqlx::Error::Decode(err.into()))?,
+                server: row.try_get("server")?,
+                db_name: row.try_get("db_name")?,
+                action: GrantAction::parse(row.try_get("action")?)?,
+                constraints: row.try_get("constraints_json")?,
+                expires_at: row.try_get("expires_at")?,
+            },
+        ))
+    };
+    rows.iter().map(grant).collect()
 }
 
 fn store_error(store: &'static str, err: &RepoError) -> CliError {

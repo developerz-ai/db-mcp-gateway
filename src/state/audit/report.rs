@@ -21,9 +21,18 @@ macro_rules! worked {
     };
 }
 
+/// When a call began, as near as its row says: `occurred_at` is when it ended.
+/// `elapsed_ms` is missing from a call that was refused before it did any work.
+macro_rules! began {
+    () => {
+        "occurred_at - coalesce(elapsed_ms, 0) * interval '1 millisecond'"
+    };
+}
+
 mod refusals;
 mod shapes;
 
+use refusals::REFUSALS_SQL;
 pub use refusals::Refusal;
 
 /// One snapshot for every section, and nothing that lasts past it: behind a
@@ -42,41 +51,49 @@ const CALLS_SQL: &str = "SELECT tool, outcome, count(*) AS calls, \
        percentile_disc(0.5) WITHIN GROUP (ORDER BY elapsed_ms) AS p50_ms, \
        percentile_disc(0.95) WITHIN GROUP (ORDER BY elapsed_ms) AS p95_ms, \
        max(elapsed_ms) AS max_ms, count(*) OVER () AS total \
-     FROM audit_calls WHERE occurred_at >= $1 \
-     GROUP BY tool, outcome ORDER BY calls DESC, tool, outcome LIMIT $2";
+     FROM audit_calls WHERE occurred_at BETWEEN $1 AND $2 \
+     GROUP BY tool, outcome ORDER BY calls DESC, tool, outcome LIMIT $3";
 
 const CALLERS_SQL: &str = concat!(
     "SELECT user_sub, count(*) AS calls, count(*) FILTER (WHERE outcome NOT IN ",
     worked!(),
     ") AS errors, max(occurred_at) AS last_call, count(*) OVER () AS total \
-     FROM audit_calls WHERE occurred_at >= $1 \
-     GROUP BY user_sub ORDER BY calls DESC, user_sub LIMIT $2"
+     FROM audit_calls WHERE occurred_at BETWEEN $1 AND $2 \
+     GROUP BY user_sub ORDER BY calls DESC, user_sub LIMIT $3"
 );
 
-/// Only the intent says that an `explain` was of a write. It is written before
-/// its call's row, by no more than the call took.
+/// Every call but those refused for what they asked: whatever became of one of
+/// the others, a grant let it through. What access a `run_query` or `explain`
+/// needed is in its intent, written before the call's row by no more than the
+/// call took. A Mongo `describe_schema` that read documents says so in brackets
+/// after what it read.
 const USES_SQL: &str = concat!(
-    "SELECT c.user_sub, coalesce(c.groups, '[]') AS groups, c.tool, c.server_name, \
-            c.database_name, w.request_id IS NOT NULL AS wrote, min(c.occurred_at) AS first_at \
-     FROM audit_calls c LEFT JOIN audit_call_intents w \
-       ON w.request_id = c.request_id AND w.access = 'write' \
-      AND w.occurred_at >= $1::timestamptz - interval '1 hour' \
-     WHERE c.occurred_at >= $1 AND c.server_name IS NOT NULL AND c.database_name IS NOT NULL \
-       AND c.outcome IN ",
-    worked!(),
-    " GROUP BY 1, 2, 3, 4, 5, 6"
+    "SELECT user_sub, groups, tool, server_name, database_name, access, \
+            coalesce(tool = 'describe_schema' AND db_type = 'mongo' AND sql LIKE '% [%]', false) \
+              AS sampled, min(",
+    began!(),
+    ") AS first_at \
+     FROM audit_calls LEFT JOIN ( \
+       SELECT request_id, access FROM audit_call_intents \
+       WHERE tool IN ('run_query', 'explain') \
+         AND occurred_at BETWEEN $1::timestamptz - interval '1 hour' AND $2 \
+     ) AS intent USING (request_id) \
+     WHERE occurred_at BETWEEN $1 AND $2 AND server_name IS NOT NULL \
+       AND outcome NOT IN ('forbidden', 'forbidden_sql', 'invalid_arguments', 'reason_required', \
+                           'unsupported_backend') \
+     GROUP BY 1, 2, 3, 4, 5, 6, 7"
 );
 
 const ABANDONED_SQL: &str = "SELECT c.occurred_at, c.request_id, c.tool, \
        c.server_name AS server, c.database_name AS database, i.access, count(*) OVER () AS total \
      FROM audit_calls c LEFT JOIN audit_call_intents i ON i.request_id = c.request_id \
-     WHERE c.occurred_at >= $1 AND c.outcome = 'abandoned' \
-     ORDER BY c.occurred_at DESC, c.id LIMIT $2";
+     WHERE c.occurred_at BETWEEN $1 AND $2 AND c.outcome = 'abandoned' \
+     ORDER BY c.occurred_at DESC, c.id LIMIT $3";
 
 const SLOWEST_SQL: &str = "SELECT occurred_at, request_id, tool, server_name AS server, \
        database_name AS database, elapsed_ms \
      FROM audit_calls \
-     WHERE occurred_at >= $1 AND outcome = 'success' AND elapsed_ms IS NOT NULL \
+     WHERE occurred_at BETWEEN $1 AND $2 AND outcome = 'success' AND elapsed_ms IS NOT NULL \
      ORDER BY elapsed_ms DESC, occurred_at DESC LIMIT 10";
 
 /// The first rows of a list, and how many the whole list has.
@@ -157,27 +174,32 @@ pub struct SlowCall {
     pub elapsed_ms: i64,
 }
 
-/// Calls that worked, alike in everything a grant is judged by.
+/// Calls a grant let through, alike in everything a grant is judged by.
 #[derive(Debug, sqlx_macros::FromRow)]
 pub struct Use {
     pub user_sub: String,
-    pub groups: Json<Vec<String>>,
+    /// `None` for an abandoned call, whose row does not say.
+    pub groups: Option<Json<Vec<String>>>,
     pub tool: String,
     pub server_name: String,
-    /// For a cluster tool the namespace, or `*`.
-    pub database_name: String,
-    /// The call needed write access.
-    pub wrote: bool,
-    /// The first of them.
+    /// For a cluster tool the namespace, or `*`. `None` for a call about the
+    /// whole server.
+    pub database_name: Option<String>,
+    /// `read` or `write`, of a `run_query` or `explain`; `None` when no intent
+    /// says.
+    pub access: Option<String>,
+    /// A `describe_schema` that read documents.
+    pub sampled: bool,
+    /// When the first of them began.
     pub first_at: DateTime<Utc>,
 }
 
-/// The transaction the whole report is read in. Dropping it rolls it back.
+/// A transaction to read the report in. Dropping it rolls it back.
 pub async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
     pool.begin_with(BEGIN_SQL).await
 }
 
-/// The last `hours`.
+/// The last `hours`, up to when this transaction began.
 pub async fn window(conn: &mut PgConnection, hours: i32) -> Result<Window, sqlx::Error> {
     sqlx::query_as(
         "SELECT now() - make_interval(hours => $1) AS \"from\", now() AS \"to\", \
@@ -188,19 +210,21 @@ pub async fn window(conn: &mut PgConnection, hours: i32) -> Result<Window, sqlx:
     .await
 }
 
-/// What the calls since `from` say by themselves.
-pub async fn activity(
-    conn: &mut PgConnection,
-    from: DateTime<Utc>,
-) -> Result<Activity, sqlx::Error> {
-    let since = |sql, limit: i64| sqlx::query(sql).bind(from).bind(limit);
+/// What the calls of the window say by themselves.
+pub async fn activity(conn: &mut PgConnection, window: &Window) -> Result<Activity, sqlx::Error> {
+    let first = |sql, limit: i64| {
+        let within = sqlx::query(sql).bind(window.from).bind(window.to);
+        within.bind(limit)
+    };
+    let patterns = shapes::patterns();
     Ok(Activity {
-        calls: top(conn, since(CALLS_SQL, 200)).await?,
-        refusals: top(conn, refusals::query(from, 50)).await?,
-        callers: top(conn, since(CALLERS_SQL, 50)).await?,
-        abandoned: top(conn, since(ABANDONED_SQL, 20)).await?,
+        calls: top(conn, first(CALLS_SQL, 200)).await?,
+        refusals: top(conn, first(REFUSALS_SQL, 50).bind(patterns)).await?,
+        callers: top(conn, first(CALLERS_SQL, 50)).await?,
+        abandoned: top(conn, first(ABANDONED_SQL, 20)).await?,
         slowest: sqlx::query_as(SLOWEST_SQL)
-            .bind(from)
+            .bind(window.from)
+            .bind(window.to)
             .fetch_all(conn)
             .await?,
     })
@@ -210,10 +234,11 @@ pub async fn activity(
 /// databases times tools is more than a report should hold.
 pub async fn for_each_use(
     conn: &mut PgConnection,
-    from: DateTime<Utc>,
+    window: &Window,
     mut each: impl FnMut(&Use),
 ) -> Result<(), sqlx::Error> {
-    let mut uses = sqlx::query_as::<_, Use>(USES_SQL).bind(from).fetch(conn);
+    let uses = sqlx::query_as::<_, Use>(USES_SQL);
+    let mut uses = uses.bind(window.from).bind(window.to).fetch(conn);
     while let Some(used) = uses.try_next().await? {
         each(&used);
     }
@@ -223,16 +248,17 @@ pub async fn for_each_use(
 /// Those of `subs` that made no call at all, refused ones included.
 pub async fn without_calls(
     conn: &mut PgConnection,
-    from: DateTime<Utc>,
+    window: &Window,
     subs: &[String],
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT sub FROM unnest($2::text[]) WITH ORDINALITY AS account(sub, place) \
+        "SELECT sub FROM unnest($3::text[]) WITH ORDINALITY AS account(sub, place) \
          WHERE NOT EXISTS (SELECT 1 FROM audit_calls c \
-                           WHERE c.user_sub = account.sub AND c.occurred_at >= $1) \
+                           WHERE c.user_sub = account.sub AND c.occurred_at BETWEEN $1 AND $2) \
          ORDER BY place",
     )
-    .bind(from)
+    .bind(window.from)
+    .bind(window.to)
     .bind(subs)
     .fetch_all(conn)
     .await

@@ -209,7 +209,7 @@ fn unneeded(out: &mut String, found: &UnneededGrant) {
     );
 }
 
-fn time(at: DateTime<Utc>) -> String {
+pub fn time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 

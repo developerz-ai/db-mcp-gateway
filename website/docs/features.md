@@ -33,8 +33,8 @@ What the gateway does today, with a pointer to the page that specifies each part
 ## Answers an agent can act on
 
 - **An error says what to do next.** A stable `code`, a `hint`, whether the same call is worth sending again (`retryable`) and when. A name that does not exist is answered with those that are close, a syntax error with its position ([reading an error](usage/headless-agents.md#reading-an-error)).
-- **A timeout says why.** When a Postgres read runs out of time, the answer names the table that took it and the indexes a filter there could use. From 2.11.0.
-- **A needed reason is asked for before the call.** Where your grants demand a `reason`, the tool list shows it as required, so an agent sends it the first time and is not refused first. From 2.11.0.
+- **A timeout says why.** When a Postgres read runs out of time, the `hint` names the table that took it and the indexes a filter there could use, where the plan shows it within a second. From 2.11.0.
+- **A needed reason is asked for before the call.** Where every grant demands a `reason`, the tool list shows it as required, so an agent sends it the first time and is not refused first. For a person whose grants may also come from the permissions store it says that some need one. From 2.11.0.
 - **The gateway comes first.** It tells every client that connects to use it before `psql`, `kubectl exec` or a DSN, and a [Claude Code plugin](usage/prefer-the-gateway.md#2-the-claude-code-plugin) teaches the same to each project. From 2.11.0.
 
 ## Audit

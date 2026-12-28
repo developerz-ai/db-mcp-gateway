@@ -150,8 +150,7 @@ impl Caller {
         );
         assert_eq!(body["code"], "unavailable", "{body}");
         assert_eq!(body["retryable"], true, "{body}");
-        // By then the call that held the share has met the statement ceiling.
-        assert_eq!(body["retry_after_s"], 25, "{body}");
+        assert_eq!(body["retry_after_s"], 34, "{body}");
         let limit = json!({ "name": "concurrent_calls", "value": 1 });
         assert_eq!(body["limit"], limit, "{body}");
         let hint = body["hint"].as_str().expect("a hint");
@@ -218,6 +217,36 @@ async fn calls_behind_the_callers_own_slow_one_are_served_or_told_why_not() {
         assert!(served.body["rows"][0].is_array(), "{}", served.body);
         caller.assert_audited(&served, "success").await;
     }
+    delete_audit_calls(caller.state_db(), &caller.sub).await;
+}
+
+/// A read waits for as long as its request has time left for all that may
+/// follow, and no longer: served later it could run to its end and be cut off
+/// without its answer. It is told so, and when those calls will have ended.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_read_without_time_left_to_run_is_told_when_the_share_is_free() {
+    let caller = Caller::boot().await;
+    let slow = sleep(26);
+    let holder = caller.query(&slow);
+    caller.until_sent(&slow).await;
+
+    let refused = caller.query(&sleep(0)).await.expect("answered");
+    assert!(!holder.is_finished(), "the share came free");
+    let (body, waited) = (&refused.body, refused.waited);
+    let (least, most) = (Duration::from_secs(19), Duration::from_secs(25));
+    assert!(waited > least && waited < most, "{waited:?}: {body}");
+    assert_eq!(body["code"], "unavailable", "{body}");
+    assert_eq!(body["limit"]["name"], "concurrent_calls", "{body}");
+    // The longest a call holds its share: 7 s to a connection, 30.5 s for its
+    // statement, 1 s to look why that was too little.
+    let free = waited.as_secs_f64() + body["retry_after_s"].as_f64().expect("a number");
+    assert!((38.5..45.0).contains(&free), "free after {free} s: {body}");
+    caller.assert_audited(&refused, "unavailable").await;
+
+    let held = holder.await.expect("answered");
+    assert!(held.body["rows"][0].is_array(), "{}", held.body);
+    caller.assert_audited(&held, "success").await;
     delete_audit_calls(caller.state_db(), &caller.sub).await;
 }
 

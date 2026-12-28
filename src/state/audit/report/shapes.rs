@@ -15,6 +15,33 @@ pub const UNKNOWN: &str = "(a message this build does not know)";
 /// Every shape. The first one a message has is the one shown, so the narrower
 /// stands before the wider.
 pub fn all() -> impl Iterator<Item = &'static str> {
+    WHOLE.iter().copied().chain(openings())
+}
+
+/// [`all`] as `LIKE` patterns.
+pub fn patterns() -> Vec<String> {
+    let openings = openings().map(|shape| like(shape) + "%");
+    WHOLE
+        .iter()
+        .map(|shape| like(shape))
+        .chain(openings)
+        .collect()
+}
+
+fn like(shape: &str) -> String {
+    let mut pattern = String::with_capacity(shape.len() + 8);
+    for c in shape.chars() {
+        match c {
+            '…' => pattern.push('%'),
+            '%' | '_' | '\\' => pattern.extend(['\\', c]),
+            c => pattern.push(c),
+        }
+    }
+    pattern
+}
+
+/// The shapes a message begins with.
+fn openings() -> impl Iterator<Item = &'static str> {
     let groups = [
         ARGUMENTS,
         TOOL_ARGUMENTS,
@@ -30,23 +57,10 @@ pub fn all() -> impl Iterator<Item = &'static str> {
     groups.into_iter().flatten().copied()
 }
 
-/// `shape` as a `LIKE` pattern for the messages that start with it.
-pub fn pattern(shape: &str) -> String {
-    let mut pattern = String::with_capacity(shape.len() + 8);
-    for c in shape.chars() {
-        match c {
-            '…' => pattern.push('%'),
-            '%' | '_' | '\\' => pattern.extend(['\\', c]),
-            c => pattern.push(c),
-        }
-    }
-    pattern.push('%');
-    pattern
-}
-
-/// `tools/args.rs`, `tools/mod.rs` and what serde says there. A long value is
-/// cut off together with the type that was expected.
-const ARGUMENTS: &[&str] = &[
+/// The shapes a message has from end to end. serde quotes the caller's value and
+/// then says what it expected: only the end of the message is sure to be its
+/// own. A long value is cut off together with that end.
+const WHOLE: &[&str] = &[
     "invalid arguments: invalid type: …, expected a sequence",
     "invalid arguments: invalid type: …, expected a string",
     "invalid arguments: invalid type: …, expected string or map",
@@ -55,10 +69,14 @@ const ARGUMENTS: &[&str] = &[
     "invalid arguments: invalid type: …, expected u32",
     "invalid arguments: invalid type: …, expected u64",
     "invalid arguments: invalid type: …, expected struct FenceArg",
-    "invalid arguments: invalid type",
     "invalid arguments: invalid value: …, expected a nonzero u32",
     "invalid arguments: invalid value: …, expected u32",
     "invalid arguments: invalid value: …, expected u64",
+];
+
+/// `tools/args.rs`, `tools/mod.rs` and what else serde says there.
+const ARGUMENTS: &[&str] = &[
+    "invalid arguments: invalid type",
     "invalid arguments: invalid value",
     "invalid arguments: invalid length",
     "invalid arguments: missing field",

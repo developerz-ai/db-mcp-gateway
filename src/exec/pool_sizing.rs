@@ -13,7 +13,7 @@ use crate::config::{Database, PoolConfig, Server};
 
 mod share;
 
-pub(crate) use share::{CallerSlots, SHARE_WAIT, patient_until};
+pub(crate) use share::{CallerSlots, patient_until};
 
 /// Default upper bound on one database's query pool.
 ///

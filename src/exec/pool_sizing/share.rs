@@ -9,21 +9,13 @@ use std::time::Duration;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout_at};
 
-use super::super::adapter::{Caller, DEFAULT_STATEMENT_TIMEOUT_MS, ExecError, current_caller};
+use super::super::adapter::{Caller, ExecError, current_caller};
 use super::PoolSizing;
 
-/// How far into its request a read may wait for its caller's share: the
-/// statement ceiling, and what a call takes around its statement. Every call
-/// that held the share when this one came has ended by then, so the next in
-/// line is always served. Less would seldom help: in two days of a production
-/// deployment, 35 of the 41 calls that ran for over 5 s ran for over 20 s.
-pub(crate) const SHARE_WAIT: Duration =
-    Duration::from_millis(DEFAULT_STATEMENT_TIMEOUT_MS as u64 + 2_000);
-
-/// Reads of one caller that may wait that long for one pool at a time: half of
-/// what `MAX_CONCURRENT_PER_IDENTITY` lets it have in flight by default. More,
-/// and one busy database would take the caller's places for all the others,
-/// which runs that share a service account would feel first.
+/// Reads of one caller that may wait past the adapter's own bound for one pool
+/// at a time: half of what `MAX_CONCURRENT_PER_IDENTITY` lets it have in flight
+/// by default. More, and one busy database would take the caller's places for
+/// all the others, which runs that share a service account would feel first.
 const PATIENT_CALLS: usize = 8;
 
 /// Callers tracked before idle ones are swept. Subjects come from the IdP,

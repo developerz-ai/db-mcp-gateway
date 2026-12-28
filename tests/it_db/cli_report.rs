@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::audit_state_support::ScratchDatabase;
 use crate::common::env::{mysql_dsn, mysql_pool};
@@ -20,6 +22,8 @@ use db_mcp_gateway::state::permissions::{
 use db_mcp_gateway::tools::run_query;
 use serde_json::{Value, json};
 use sqlx::{Connection, Executor, MySqlPool, PgConnection, PgPool};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 /// In every column a report must never print.
@@ -102,7 +106,8 @@ impl Log {
         .bind(call.minutes_ago)
         .bind(call.user_sub)
         .bind(PRIVATE)
-        .bind(json!(call.groups))
+        // The reaper does not know them.
+        .bind((call.outcome != "abandoned").then(|| json!(call.groups)))
         .bind(call.tool)
         .bind(call.database)
         .bind(call.outcome)
@@ -117,13 +122,29 @@ impl Log {
 
     /// A refused call with `message`, which only its test knows.
     async fn add_refusal(&self, message: &str) {
-        let request_id = self.add(refused(ALICE, "syntax_error", "")).await;
-        sqlx::query("UPDATE audit_calls SET error_message = $2 WHERE request_id = $1")
+        self.add_with(
+            refused(ALICE, "syntax_error", ""),
+            "error_message = $2",
+            message,
+        )
+        .await;
+    }
+
+    /// `call`, with what a [`Call`] does not hold: `column` is set with `$2`.
+    async fn add_with(&self, call: Call, column: &'static str, value: &str) {
+        let request_id = self.add(call).await;
+        let sql = format!("UPDATE audit_calls SET {column} WHERE request_id = $1");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(request_id)
-            .bind(message)
+            .bind(value)
             .execute(&self.pool)
             .await
-            .expect("seed its message");
+            .expect("seed the rest of a call");
+    }
+
+    /// A call before every window, without which no grant is judged.
+    async fn reaches_back(&self) {
+        self.add(BEFORE).await;
     }
 }
 
@@ -153,6 +174,13 @@ const ALICE: Call = Call {
     outcome: "success",
     elapsed_ms: Some(10),
     message: None,
+};
+
+/// Older than the default window.
+const BEFORE: Call = Call {
+    minutes_ago: 15 * 24 * 60,
+    user_sub: "carol",
+    ..ALICE
 };
 
 const BOT: Call = Call {
@@ -225,13 +253,7 @@ async fn calls_and_callers_are_counted_inside_the_window() {
         "no grants for this server/database",
     ))
     .await;
-    let too_old = 15 * 24 * 60;
-    log.add(Call {
-        minutes_ago: too_old,
-        user_sub: "carol",
-        ..ALICE
-    })
-    .await;
+    log.add(BEFORE).await;
 
     let found = json_report(&log.scratch.url, &[], &[]).await;
     let one_day = json_report(&log.scratch.url, &["--since", "20d"], &[]).await;
@@ -316,6 +338,81 @@ async fn refusals_are_folded_and_followed_to_the_callers_next_call() {
     );
 }
 
+/// The row of a slow call is written after that of a refusal it was running
+/// beside, but it began before: it is not what the caller did next.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_call_that_was_already_running_is_no_follow_up() {
+    let log = Log::create().await;
+    let refusal = Call {
+        minutes_ago: 10,
+        ..refused(ALICE, "syntax_error", "42601 syntax error")
+    };
+    log.add(refusal).await;
+    let minutes = |minutes: i64| Some(minutes * 60_000);
+    log.add(Call {
+        minutes_ago: 5,
+        elapsed_ms: minutes(20),
+        ..ALICE
+    })
+    .await;
+    let alone = json_report(&log.scratch.url, &[], &[]).await;
+    log.add(Call {
+        minutes_ago: 1,
+        elapsed_ms: minutes(8),
+        tool: "explain",
+        ..ALICE
+    })
+    .await;
+    let followed = json_report(&log.scratch.url, &[], &[]).await;
+    log.drop().await;
+
+    let next = |found: &Value| {
+        let refusal = &found["refusals"]["items"][0];
+        ["next_none", "next_succeeded", "next_tool"].map(|key| refusal[key].clone())
+    };
+    assert_eq!(next(&alone), [json!(1), json!(0), Value::Null]);
+    assert_eq!(next(&followed), [json!(0), json!(1), json!("explain")]);
+}
+
+/// A row can be written while the report starts, with a later time than the end
+/// it states.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_row_after_the_window_is_in_no_section() {
+    let log = Log::create().await;
+    log.reaches_back().await;
+    let before = json_report(&log.scratch.url, &[], &[]).await;
+    let later = |call| Call {
+        minutes_ago: -5,
+        ..call
+    };
+    log.add(later(ALICE)).await;
+    log.add(later(BOT)).await;
+    log.add(later(refused(ALICE, "syntax_error", "42601 syntax error")))
+        .await;
+    log.add(later(Call {
+        outcome: "abandoned",
+        ..BOT
+    }))
+    .await;
+    let after = json_report(&log.scratch.url, &[], &[]).await;
+    log.drop().await;
+
+    assert_eq!(before["calls"]["total"], 0);
+    assert_eq!(before["grants"]["unneeded"]["total"], 4);
+    for section in [
+        "calls",
+        "refusals",
+        "callers",
+        "abandoned",
+        "slowest",
+        "grants",
+    ] {
+        assert_eq!(after[section], before[section], "{section}");
+    }
+}
+
 /// A refused `run_query` argument, as `tools::args::parse_arguments` words it
 /// and cuts it.
 fn bad_arguments(changed: Value) -> String {
@@ -364,6 +461,11 @@ fn argument_messages() -> Vec<(String, &'static str)> {
         (
             bad_arguments(json!({ "limit": format!("it's `{TYPED}`") })),
             "invalid arguments: invalid type: …, expected u32",
+        ),
+        // Only the end is serde's.
+        (
+            bad_arguments(json!({ "dry_run": format!("{TYPED}, expected a sequence") })),
+            "invalid arguments: invalid type: …, expected a boolean",
         ),
         (
             bad_arguments(json!({ "limit": -5 })),
@@ -601,6 +703,7 @@ async fn a_refusal_never_repeats_what_the_caller_typed() {
 #[serial_test::parallel(world)]
 async fn grants_and_service_accounts_nobody_used_are_listed() {
     let log = Log::create().await;
+    log.reaches_back().await;
     let repo = PgPermissionsRepo::new(log.pool.clone());
     let [used, unused] = store_grants(&repo, "alice", "").await;
     // Covered by the first `engineers` grant and by the store's one on `app`.
@@ -608,7 +711,7 @@ async fn grants_and_service_accounts_nobody_used_are_listed() {
     // A refused call needs no grant.
     log.add(Call {
         database: "billing",
-        ..refused(ALICE, "syntax_error", "42601 syntax error")
+        ..refused(ALICE, "forbidden_sql", "there is no statement to run")
     })
     .await;
     // A `query_write` grant that only ever read.
@@ -631,22 +734,14 @@ async fn grants_and_service_accounts_nobody_used_are_listed() {
         grants["silent_service_accounts"],
         json!(["service:idle-bot"])
     );
-    let listed = |found: &Value| -> Vec<(String, Value)> {
-        let items = found["grants"]["unneeded"]["items"].as_array().unwrap();
-        let entry = |item: &Value| item["grant"].as_str().unwrap().to_string();
-        let pairs = items
-            .iter()
-            .map(|item| (entry(item), item["used_for"].clone()));
-        pairs.collect()
-    };
     let nobody = [
         ("permissions[0].grants[1]".to_string(), Value::Null),
         ("permissions[0].grants[2]".to_string(), Value::Null),
         (unused.id.to_string(), Value::Null),
     ];
     let only_read = ("permissions[1].grants[0]".to_string(), json!("query_read"));
-    assert_eq!(listed(&found), [&nobody[..], &[only_read]].concat());
-    assert_eq!(listed(&after_a_write), nobody);
+    assert_eq!(unneeded(&found), [&nobody[..], &[only_read]].concat());
+    assert_eq!(unneeded(&after_a_write), nobody);
     assert_ne!(used.id, unused.id);
     assert_eq!(
         *by(&grants["unneeded"], "grant", "permissions[0].grants[2]"),
@@ -656,6 +751,64 @@ async fn grants_and_service_accounts_nobody_used_are_listed() {
     );
     let stored = by(&grants["unneeded"], "grant", &unused.id.to_string());
     assert_eq!(stored["user"], "alice");
+}
+
+/// Each listed grant and what it was used for.
+fn unneeded(found: &Value) -> Vec<(String, Value)> {
+    let items = found["grants"]["unneeded"]["items"].as_array().unwrap();
+    let entry = |item: &Value| item["grant"].as_str().unwrap().to_string();
+    let pairs = items
+        .iter()
+        .map(|item| (entry(item), item["used_for"].clone()));
+    pairs.collect()
+}
+
+/// A grant is listed only where the rows prove it: a call that reached its
+/// target needed one whatever became of it, and so did a listing of a server.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_grant_is_judged_by_what_the_rows_prove() {
+    let log = Log::create().await;
+    log.reaches_back().await;
+    let schema = Call {
+        tool: "describe_schema",
+        database: "billing",
+        ..ALICE
+    };
+    // Mongo's `detail: full` reads documents, and its row says so.
+    let read = "db_type = 'mongo', sql = $2";
+    let sampled = "billing.users [detail=full, sampled ≤ 100 docs per collection]";
+    log.add_with(schema, read, sampled).await;
+    // A write that may have committed, by a gateway that stopped.
+    log.add(Call {
+        access: Some("write"),
+        outcome: "abandoned",
+        elapsed_ms: None,
+        ..BOT
+    })
+    .await;
+    let found = json_report(&log.scratch.url, &[], &[]).await;
+    let listing = Call {
+        tool: "list_databases",
+        access: None,
+        ..ALICE
+    };
+    log.add_with(listing, "database_name = nullif('', $2)", "")
+        .await;
+    let after_a_listing = json_report(&log.scratch.url, &[], &[]).await;
+    log.drop().await;
+
+    let app = "permissions[0].grants[0]".to_string();
+    let wildcard = "permissions[0].grants[2]".to_string();
+    assert_eq!(
+        unneeded(&found),
+        [(app.clone(), Value::Null), (wildcard.clone(), Value::Null)]
+    );
+    let schema_read = json!("schema_read");
+    assert_eq!(
+        unneeded(&after_a_listing),
+        [(app, schema_read.clone()), (wildcard, schema_read)]
+    );
 }
 
 /// `query_read` for `user_sub` on the databases `app` and `billing` of `prod`,
@@ -739,6 +892,7 @@ async fn abandoned_and_slow_calls_are_named_by_their_request() {
 #[serial_test::parallel(world)]
 async fn the_text_form_has_every_section() {
     let log = Log::create().await;
+    log.reaches_back().await;
     log.add(ALICE).await;
     let invalid = "`limit` must be at least 1";
     log.add(refused(BOT, "invalid_arguments", invalid)).await;
@@ -749,7 +903,6 @@ async fn the_text_form_has_every_section() {
     assert_eq!(code, 0, "{text}");
     for line in [
         "(14d; the log keeps 90 days)",
-        "note: the audit log starts at ",
         "calls by tool and outcome (ms):",
         "run_query / success",
         "  1x invalid_arguments: `…` must be at least 1",
@@ -770,43 +923,98 @@ async fn the_text_form_has_every_section() {
     assert!(empty_since.contains("whole days or hours"), "{empty_since}");
 }
 
-/// The report needs `SELECT` on five tables and no more, in a role whose every
-/// transaction is read-only.
+/// A role that may read `tables` and nothing else, in transactions that are all
+/// read-only.
+struct Reader {
+    role: String,
+    url: url::Url,
+    owner: PgConnection,
+}
+
+impl Reader {
+    async fn create(log: &Log, tables: &str) -> Self {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let role = format!("report_ro_{suffix}");
+        let mut owner = PgConnection::connect(&log.scratch.url).await.unwrap();
+        let setup = format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{suffix}'; \
+             ALTER ROLE {role} SET default_transaction_read_only = on; \
+             GRANT SELECT ON {tables} TO {role}"
+        );
+        owner.execute(sqlx::AssertSqlSafe(setup)).await.unwrap();
+        let mut url = url::Url::parse(&log.scratch.url).unwrap();
+        url.set_username(&role).unwrap();
+        url.set_password(Some(&suffix)).unwrap();
+        Self { role, url, owner }
+    }
+
+    async fn drop(mut self) {
+        let drop = format!("DROP OWNED BY {0}; DROP ROLE {0}", self.role);
+        self.owner.execute(sqlx::AssertSqlSafe(drop)).await.unwrap();
+        self.owner.close().await.unwrap();
+    }
+}
+
+/// The report needs `SELECT` on five tables and no more.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn a_role_that_may_only_read_can_run_it() {
     let log = Log::create().await;
+    log.reaches_back().await;
     log.add(ALICE).await;
-    let suffix = Uuid::new_v4().simple().to_string();
-    let role = format!("report_ro_{suffix}");
-    let mut owner = PgConnection::connect(&log.scratch.url).await.unwrap();
-    let setup = format!(
-        "CREATE ROLE {role} LOGIN PASSWORD '{suffix}'; \
-         ALTER ROLE {role} SET default_transaction_read_only = on; \
-         GRANT SELECT ON audit_calls, permissions_users, permissions_databases, \
-           permissions_grants TO {role}"
-    );
-    owner.execute(sqlx::AssertSqlSafe(setup)).await.unwrap();
-    let mut url = url::Url::parse(&log.scratch.url).unwrap();
-    url.set_username(&role).unwrap();
-    url.set_password(Some(&suffix)).unwrap();
-
-    let (short_code, short) = report(url.as_str(), CONFIG, &["--json"], &[]).await;
-    let rest = format!("GRANT SELECT ON audit_call_intents TO {role}");
-    owner.execute(sqlx::AssertSqlSafe(rest)).await.unwrap();
-    let found = json_report(url.as_str(), &[], &[]).await;
-    let drop = format!("DROP OWNED BY {role}; DROP ROLE {role}");
-    owner.execute(sqlx::AssertSqlSafe(drop)).await.unwrap();
-    owner.close().await.unwrap();
+    let store = "permissions_users, permissions_databases, permissions_grants";
+    let short = Reader::create(&log, &format!("audit_calls, {store}")).await;
+    let (short_code, said) = report(short.url.as_str(), CONFIG, &["--json"], &[]).await;
+    let password = short.url.password().unwrap().to_string();
+    short.drop().await;
+    let every = format!("audit_calls, audit_call_intents, {store}");
+    let reader = Reader::create(&log, &every).await;
+    let found = json_report(reader.url.as_str(), &[], &[]).await;
+    reader.drop().await;
     log.drop().await;
 
     assert_eq!(found["callers"]["total"], 1);
-    assert_eq!(short_code, 3, "{short}");
+    assert_eq!(found["grants"]["not_judged"], Value::Null);
+    assert_eq!(short_code, 3, "{said}");
     assert!(
-        short.contains("the role needs SELECT on audit_calls"),
-        "{short}"
+        said.contains("the role needs SELECT on audit_calls"),
+        "{said}"
     );
-    assert!(!short.contains(&suffix), "{short}");
+    assert!(!said.contains(&password), "{said}");
+}
+
+/// A log that begins inside the window, or holds nothing, as after a restore,
+/// proves no grant unused and no account silent.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn a_log_that_does_not_cover_the_window_judges_no_grant() {
+    let log = Log::create().await;
+    let empty = json_report(&log.scratch.url, &[], &[]).await;
+    log.add(ALICE).await;
+    let young = json_report(&log.scratch.url, &[], &[]).await;
+    let (_, text) = report(&log.scratch.url, CONFIG, &[], &[]).await;
+    log.reaches_back().await;
+    let covered = json_report(&log.scratch.url, &[], &[]).await;
+    log.drop().await;
+
+    for (found, reason) in [
+        (&empty, "the audit log is empty"),
+        (&young, "the audit log starts at "),
+    ] {
+        let grants = &found["grants"];
+        let why = grants["not_judged"].as_str().unwrap();
+        assert!(why.starts_with(reason), "{why}");
+        assert_eq!(grants["unneeded"]["total"], 0);
+        assert_eq!(grants["silent_service_accounts"], json!([]));
+    }
+    assert_eq!(young["calls"]["total"], 1, "the calls are still read");
+    for line in [
+        "note: the audit log starts at ",
+        "  not judged: the audit log starts at ",
+    ] {
+        assert!(text.contains(line), "no {line:?} in:\n{text}");
+    }
+    assert_eq!(covered["grants"]["not_judged"], Value::Null);
 }
 
 /// Past the retention a missing call proves nothing, so no grant is called
@@ -815,9 +1023,13 @@ async fn a_role_that_may_only_read_can_run_it() {
 #[serial_test::parallel(world)]
 async fn a_window_longer_than_the_retention_judges_no_grant() {
     let log = Log::create().await;
+    log.reaches_back().await;
     log.add(ALICE).await;
     let env = [("AUDIT_RETENTION_DAYS", "7")];
     let found = json_report(&log.scratch.url, &[], &env).await;
+    // Nor is the store asked for its grants: it may be out of reach.
+    let mysql = format!("{CONFIG}permissions_store: {{ driver: mysql }}\n");
+    let (unasked_code, unasked) = report(&log.scratch.url, &mysql, &[], &env).await;
     let covered = json_report(&log.scratch.url, &["--since", "7d"], &env).await;
     let (code, zero) = report(
         &log.scratch.url,
@@ -838,6 +1050,8 @@ async fn a_window_longer_than_the_retention_judges_no_grant() {
     assert_eq!(grants["silent_service_accounts"], json!([]));
     assert_eq!(found["callers"]["total"], 1, "the calls are still read");
     assert_eq!(covered["grants"]["not_judged"], Value::Null);
+    assert_eq!(unasked_code, 0, "{unasked}");
+    assert!(unasked.contains("  not judged: the window"), "{unasked}");
     assert_eq!(code, 1, "{zero}");
     assert!(zero.contains("AUDIT_RETENTION_DAYS"), "{zero}");
 }
@@ -893,28 +1107,38 @@ async fn a_state_db_it_cannot_use_exits_3_without_its_url() {
 }
 
 /// The same review over a MySQL store, which only the operator's tooling fills.
+/// The state DB's role then needs the audit tables alone, and the store is
+/// asked once, however many users it holds.
 #[tokio::test]
 #[serial_test::parallel(world)]
 async fn grants_of_a_mysql_store_are_judged() {
     let log = Log::create().await;
+    log.reaches_back().await;
     let mysql = mysql_pool().await;
     // First in the list, whatever other rows the shared store holds.
     let user_sub = format!("000-report-{}", Uuid::new_v4().simple());
     let repo = MysqlPermissionsRepo::new(mysql.clone());
     let [used, unused] = store_grants(&repo, &user_sub, &user_sub).await;
+    let mut users = vec![used.user_id];
+    for n in 0..20 {
+        let sub = format!("{user_sub}-{n}");
+        let user = repo.upsert_user(&sub, "a@example.com", &[]).await;
+        users.push(user.unwrap().id);
+    }
     sqlx::query(
         "INSERT INTO audit_calls (id, request_id, user_sub, user_email, tool, server_name, \
            database_name, outcome) \
-         VALUES (gen_random_uuid(), 'r', $1, 'x', 'run_query', 'prod', 'app' || $1, 'success')",
+         VALUES (gen_random_uuid(), 'r', $1, 'x', 'sample_table', 'prod', 'app' || $1, 'success')",
     )
     .bind(&user_sub)
     .execute(&log.pool)
     .await
     .unwrap();
     let config = format!("{CONFIG}permissions_store: {{ driver: mysql }}\n");
-    let dsn = mysql_dsn();
+    let reader = Reader::create(&log, "audit_calls, audit_call_intents").await;
+    let (dsn, sent) = counted(&mysql_dsn()).await;
     let env = [("PERMISSIONS_DB_DSN", dsn.as_str())];
-    let (code, text) = report(&log.scratch.url, &config, &["--json"], &env).await;
+    let (code, text) = report(reader.url.as_str(), &config, &["--json"], &env).await;
     let (no_dsn_code, no_dsn) = report(&log.scratch.url, &config, &[], &[]).await;
     for grant in [&used, &unused] {
         delete(&mysql, "permissions_grants", grant.id).await;
@@ -922,7 +1146,10 @@ async fn grants_of_a_mysql_store_are_judged() {
             delete(&mysql, "permissions_databases", database_id).await;
         }
     }
-    delete(&mysql, "permissions_users", used.user_id).await;
+    for user in &users {
+        delete(&mysql, "permissions_users", *user).await;
+    }
+    reader.drop().await;
     log.drop().await;
 
     assert_eq!(code, 0, "{text}");
@@ -930,6 +1157,40 @@ async fn grants_of_a_mysql_store_are_judged() {
     assert!(!text.contains(&used.id.to_string()), "{text}");
     assert_eq!(no_dsn_code, 1, "{no_dsn}");
     assert!(no_dsn.contains("requires PERMISSIONS_DB_DSN"), "{no_dsn}");
+    let sent = sent.load(Ordering::Relaxed);
+    assert!((1..users.len()).contains(&sent), "sent {sent} times");
+}
+
+/// `dsn` through a relay, and how many times its client has sent something.
+async fn counted(dsn: &str) -> (String, Arc<AtomicUsize>) {
+    let mut dsn = url::Url::parse(dsn).unwrap();
+    let store = (
+        dsn.host_str().unwrap().to_string(),
+        dsn.port().unwrap_or(3306),
+    );
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    dsn.set_host(Some("127.0.0.1")).unwrap();
+    dsn.set_port(Some(relay.local_addr().unwrap().port()))
+        .unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = relay.accept().await {
+            let server = TcpStream::connect(store.clone()).await.unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut bytes = [0; 8192];
+                while let Ok(n @ 1..) = from_client.read(&mut bytes).await {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    to_server.write_all(&bytes[..n]).await.unwrap();
+                }
+            });
+        }
+    });
+    (dsn.into(), sent)
 }
 
 async fn delete(pool: &MySqlPool, table: &str, id: Uuid) {

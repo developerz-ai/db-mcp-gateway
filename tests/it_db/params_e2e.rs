@@ -234,6 +234,90 @@ async fn a_json_array_binds_as_an_sql_array_where_one_is_asked_for() {
     assert_eq!(audit_of(&gw, &explained).await.0, "success");
 }
 
+/// An empty list of ids is what an agent has when nothing was found: it is one
+/// of whatever it is compared with, as is a list of NULLs, and no row is of it.
+/// Nor is any left out of `<> ALL`, which a NULL in its place would do.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_empty_list_is_one_of_what_it_is_compared_with() {
+    let gw = boot().await;
+    let uuid = "0b9c0000-0000-0000-0000-000000000001";
+    let at = "2026-01-02 03:04:05+00";
+    let mut calls = Vec::new();
+    for (column, value, bare) in [
+        ("int", json!(1), true),
+        ("bigint", json!(1), true),
+        ("text", json!("1"), true),
+        // The elements are strings, and those are text until cast.
+        ("uuid", json!(uuid), false),
+        ("timestamptz", json!(at), false),
+    ] {
+        let written = value.as_str().map_or("1".to_owned(), str::to_owned);
+        let rows = format!("FROM (VALUES ('{written}'::{column}), (NULL)) AS t(v)");
+        let count = |condition: &str| format!("SELECT count(*) {rows} WHERE {condition}");
+        for by in ["$1".to_owned(), format!("$1::{column}[]")] {
+            // In SQL a NULL is in no list but the empty one: `NULL <> ALL` of
+            // that holds.
+            for (condition, empty, of_null) in [
+                (format!("v = ANY ({by})"), 0, 0),
+                (format!("NOT v = ANY ({by})"), 2, 0),
+                (format!("v <> ALL ({by})"), 2, 0),
+                (format!("v < ANY ({by}) OR v IS NULL"), 1, 1),
+            ] {
+                calls.push((count(&condition), json!([[]]), empty));
+                calls.push((count(&condition), json!([[null]]), of_null));
+                calls.push((count(&condition), json!([[null, null]]), of_null));
+            }
+        }
+        let by = if bare {
+            "$1".to_owned()
+        } else {
+            format!("$1::{column}[]")
+        };
+        calls.push((count(&format!("v = ANY ({by})")), json!([[value, null]]), 1));
+    }
+    // Beside others, twice, and where more than one type is compared.
+    calls.push((
+        "SELECT count(*) FROM generate_series(1, 9) g \
+         WHERE g > $1 AND g <> ALL ($2) AND (g = $3 OR NOT g::bigint = ANY ($2))"
+            .to_owned(),
+        json!([3, [], 4]),
+        6,
+    ));
+    for (sql, params, want) in calls {
+        let resp = run_query(&gw, &sql, params.clone()).await;
+        let answered = resp.response["result"]["isError"] == false;
+        assert!(answered, "{sql} {params}: {}", resp.response);
+        assert_eq!(payload(&resp)["rows"], json!([[want]]), "{sql} {params}");
+        let (outcome, stored, _) = audit_of(&gw, &resp).await;
+        assert_eq!((outcome.as_str(), stored), ("success", Some(params)));
+    }
+
+    let arguments =
+        |sql: &str| json!({ "server": "target", "database": "app", "params": [[]], "sql": sql });
+    let sql = "SELECT relname FROM pg_class WHERE oid = any($1)";
+    let explained = call_tool(&gw, "explain", arguments(sql)).await;
+    let answered = explained.response["result"]["isError"] == false;
+    assert!(answered, "{}", explained.response);
+    assert_eq!(audit_of(&gw, &explained).await.0, "success");
+
+    // What is wrong with the statement is still said of it, and where.
+    let resp = run_query(
+        &gw,
+        "SELECT 1 FROM pg_class WHERE oidd = any($1)",
+        json!([[]]),
+    )
+    .await;
+    let body = payload(&resp);
+    assert_eq!(body["position"], 30, "{body}");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(
+        message.ends_with("42703 column does not exist: oidd"),
+        "{body}"
+    );
+    assert_eq!(audit_of(&gw, &resp).await.0, "undefined_object");
+}
+
 /// One that is no array where one has to stand is told so.
 #[tokio::test]
 #[serial_test::parallel(world)]

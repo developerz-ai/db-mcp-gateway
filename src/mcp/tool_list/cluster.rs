@@ -11,6 +11,10 @@ use crate::mcp::protocol::{
 
 pub(super) const NAMESPACE: &str =
     "One namespace your grant covers: see `capabilities` in list_servers.";
+/// Of the tools that take `matchers`.
+const NAMESPACE_OR_MATCHER: &str = "One namespace your grant covers: see `capabilities` in \
+                                    list_servers. Leave it out only if `matchers` names it, \
+                                    with label `namespace` and a plain `=`.";
 const NAMESPACE_OR_ALL: &str = "One namespace your grant covers: see `capabilities` in \
                                 list_servers. Without it the call spans the cluster, which \
                                 needs a cluster_wide grant.";
@@ -185,22 +189,33 @@ fn matchers() -> Value {
             "additionalProperties": false
         },
         "description": "Label matchers added to the namespace's, e.g. \
-                        [{\"label\": \"app\", \"value\": \"web\"}]. Not `namespace`, which \
-                        the gateway sets. Labels are the backend's: \
+                        [{\"label\": \"app\", \"value\": \"web\"}]. Labels are the backend's: \
                         `app_kubernetes_io_name`, not `app.kubernetes.io/name`."
     })
 }
 
-/// `tool` in either of its two modes: `query` alone, or `required` and the
-/// other `parts`. Not `oneOf`: some clients refuse one at the top of a schema.
+/// `tool` in either of its two modes: `query` alone, or a `namespace` and
+/// `parts`, of which it needs `required`. Not `oneOf`: some clients refuse one
+/// at the top of a schema.
+///
+/// A matcher may stand for the `namespace`, so `matchers` is enough here.
+/// Whether one of them does is for the gateway to judge: saying it takes
+/// `contains`, which fewer clients know.
 fn either_mode(mut tool: Tool, required: &[&str], parts: &[&str]) -> Tool {
-    let excluded = required.iter().chain(parts);
-    let excluded: Value = excluded
+    let excluded: Value = std::iter::once(&"namespace")
+        .chain(parts)
         .map(|name| (name.to_string(), json!(false)))
         .collect();
+    let mut by_parts = json!({
+        "if": { "required": ["matchers"] },
+        "else": { "required": ["namespace"] }
+    });
+    if !required.is_empty() {
+        by_parts["required"] = json!(required);
+    }
     tool.input_schema["if"] = json!({ "required": ["query"] });
     tool.input_schema["then"] = json!({ "properties": excluded });
-    tool.input_schema["else"] = json!({ "required": required });
+    tool.input_schema["else"] = by_parts;
     tool
 }
 
@@ -212,7 +227,7 @@ fn logs_query() -> Tool {
          `excludes` filter the lines. Range at most 24 h. Needs cluster_read.",
         &[],
         json!({
-            "namespace": { "type": "string", "description": NAMESPACE },
+            "namespace": { "type": "string", "description": NAMESPACE_OR_MATCHER },
             "matchers":  matchers(),
             "contains":  { "type": "array", "items": { "type": "string" },
                            "description": "Keep lines holding every one of these texts (plain \
@@ -226,7 +241,7 @@ fn logs_query() -> Tool {
             "limit":     { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100 }
         }),
     );
-    either_mode(tool, &["namespace"], &["matchers", "contains", "excludes"])
+    either_mode(tool, &[], &["matchers", "contains", "excludes"])
 }
 
 fn metrics_query() -> Tool {
@@ -238,7 +253,7 @@ fn metrics_query() -> Tool {
          most 7 days, 500 points a series. Needs cluster_read.",
         &[],
         json!({
-            "namespace": { "type": "string", "description": NAMESPACE },
+            "namespace": { "type": "string", "description": NAMESPACE_OR_MATCHER },
             "metric":    { "type": "string",
                            "description": "One bare name, e.g. \
                                            container_memory_working_set_bytes, never an \
@@ -267,6 +282,13 @@ fn metrics_query() -> Tool {
                            "description": "Series returned." }
         }),
     );
-    let parts = ["matchers", "function", "window_seconds", "aggregate", "by"];
-    either_mode(tool, &["namespace", "metric"], &parts)
+    let parts = [
+        "metric",
+        "matchers",
+        "function",
+        "window_seconds",
+        "aggregate",
+        "by",
+    ];
+    either_mode(tool, &["metric"], &parts)
 }

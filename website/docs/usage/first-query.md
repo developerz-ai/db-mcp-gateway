@@ -158,7 +158,7 @@ Answer it and the agent retries with `reason` set. Put the reason in your reques
 
 ### `timeout` on `run_query`
 
-The query exceeded the grant's `statement_timeout_ms`. The error names the budget in its message and in `limit` (`{"name": "statement_timeout_ms", "value": …}`). For a Postgres read it also says which table took the time and which indexes a filter there could use (from 2.11.0). Sending the same query again runs into the same limit: narrow it (a filter on an indexed column, a smaller window) or ask the agent to `explain` it first.
+The query exceeded the grant's `statement_timeout_ms`. The error names the budget in its message and in `limit` (`{"name": "statement_timeout_ms", "value": …}`). For a Postgres read the `hint` also says, where the plan shows it, which table took the time and which indexes a filter there could use (from 2.11.0). Sending the same query again runs into the same limit: narrow it (a filter on an indexed column, a smaller window) or ask the agent to `explain` it first.
 
 ### `truncated: true` in the response
 

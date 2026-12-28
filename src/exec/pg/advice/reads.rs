@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 
 use super::keywords::starts_query;
-use super::scan::Kind;
 use super::statement::Statement;
 
 /// Names of one statement the catalog is asked about, its keywords included.
@@ -12,16 +11,16 @@ const MAX_ASKED: usize = 256;
 
 impl Statement {
     /// Every name in it, the keywords among them, each behind the one it is
-    /// qualified by: a table it reads is one of these. `None` when one of them
-    /// is not known here, or they are too many.
+    /// qualified by: a table it reads is one of these. `None` when they are too
+    /// many.
     pub(super) fn every_name(&self) -> Option<BTreeSet<(Option<&str>, &str)>> {
         let name = |at: usize| Some(self.tokens.get(at)?.name()?.text.as_str());
         let mut names = BTreeSet::new();
-        for (at, token) in self.tokens.iter().enumerate() {
+        for at in 0..self.tokens.len() {
             let qualified = at >= 2 && self.is_symbol_at(at - 1, '.');
             let of = qualified.then(|| name(at - 2)).flatten();
             names.extend(name(at).map(|name| (of, name)));
-            if token.kind == Kind::Escaped || names.len() > MAX_ASKED {
+            if names.len() > MAX_ASKED {
                 return None;
             }
         }
@@ -80,10 +79,6 @@ mod tests {
         ] {
             assert_eq!(names(sql).as_deref(), Some(want), "{sql}");
         }
-        assert_eq!(
-            names(r#"SELECT (NULL::hr.U&"p\0061y").salary @= 'a'"#),
-            None
-        );
         let many = |many: usize| {
             let names: Vec<String> = (0..many).map(|at| format!("n{at}")).collect();
             refused_at_mark(&format!("SELECT @f({})", names.join(", ")))

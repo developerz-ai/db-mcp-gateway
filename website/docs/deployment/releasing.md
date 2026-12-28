@@ -40,10 +40,12 @@ git commit -am "chore(release): X.Y.Z"
 gh pr create --fill
 
 # 2. After the PR is merged
-bin/release tag                  # which commit gets the tag, and whether main's CI is green on it
+bin/release tag                  # which commit gets the tag, whether main's CI is green on it, and whether both registries have its image
 bin/release tag --apply          # creates the annotated tag and pushes it: this publishes
-bin/release watch                # follows release.yml and release-smoke.yml to one verdict
+bin/release watch                # follows release.yml and release-smoke.yml to one verdict, for the version main has
 ```
+
+`tag` says `NOT RUN` when it cannot tell yet: CI still runs, or a registry does not answer. `FAILED` with a missing image means that the release would be blocked: nothing was tagged. The DigitalOcean registry is private: without a login for it, `tag` goes by GHCR alone and says so. One CI job pushes to both, and `release.yml` looks in both before it publishes anything.
 
 A pull request with other changes may carry the version too: run `bin/release prepare` on its branch. `bin/release --help` has the details. When `watch` says `PASSED`:
 
@@ -64,7 +66,7 @@ Post-1.0:
 
 ## Prereleases
 
-`v1.2.3-rc1`, `v1.2.3-beta1` etc. push with the literal tag (`1.2.3-rc1`) and **do not** move `latest`, `X` or `X.Y`. `Cargo.toml` must carry the same prerelease version, or preflight fails. Use these for previews against a staging gateway.
+`v1.2.3-rc1`, `v1.2.3-beta1` etc. push with the literal tag (`1.2.3-rc1`) and **do not** move `latest`, `X` or `X.Y`. `Cargo.toml` must carry the same prerelease version, or preflight fails. Use these for previews against a staging gateway. The commands are the same, `bin/release prepare 1.2.3-rc1` first; `bin/release next` still counts from the last stable release.
 
 ## Image provenance
 

@@ -1,10 +1,9 @@
 use futures::FutureExt;
 use futures::future::join_all;
 
-use super::super::super::adapter::{TOKIO_TIMEOUT_SLACK_MS, for_caller};
+use super::super::super::adapter::for_caller;
 use super::*;
 use crate::config::Config;
-use crate::transport::MCP_TIMEOUT;
 
 fn pool(max_connections: u32) -> PoolSizing {
     PoolSizing {
@@ -119,15 +118,4 @@ async fn a_call_that_gives_up_waiting_passes_its_turn_on() {
     let share = slots.share_of(a()).await;
     assert_eq!(share.running.available_permits(), 1);
     assert_eq!(share.patient.available_permits(), PATIENT_CALLS);
-}
-
-/// The wait comes out of a request's own time: what follows it still fits, a
-/// connection, a statement up to the ceiling and the round trips around them.
-#[test]
-fn a_call_that_waited_its_longest_has_time_to_run() {
-    let connection = Duration::from_secs(5);
-    let statement =
-        Duration::from_millis(u64::from(DEFAULT_STATEMENT_TIMEOUT_MS) + TOKIO_TIMEOUT_SLACK_MS);
-    let around = Duration::from_secs(5);
-    assert!(SHARE_WAIT + connection + statement + around <= MCP_TIMEOUT);
 }

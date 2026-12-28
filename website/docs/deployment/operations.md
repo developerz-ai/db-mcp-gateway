@@ -55,7 +55,7 @@ kubectl exec deploy/db-mcp-gateway -- /usr/local/bin/db-mcp-gateway report --sin
 ```
 
 1. **Refusals whose next call rarely works.** The caller did not find its way: widen a grant, correct the agent's instructions, or open an issue if the message itself misleads.
-2. **Grants nobody needed.** Remove an unused one, and narrow one that was only used for a lesser action, by a reviewed change of the YAML or through the admin API. Leave what is there for a rare job, such as a quarterly export: compare with `--since 90d` first.
+2. **Grants nobody needed.** Remove nothing when the section says `not judged`: the log does not cover the window. After a restore, wait until it does; a gap in the middle of a restored log is one the report cannot see. Otherwise remove an unused grant, and narrow one that was only used for a lesser action, by a reviewed change of the YAML or through the admin API. Leave what is there for a rare job, such as a quarterly export: compare with a longer window first, such as `--since 80d` where the log keeps 90 days.
 3. **Service accounts without a call.** Remove the account and its token.
 4. **Abandoned calls.** One with `access: write` may have changed the target; look its `request_id` up in the audit log.
 5. **Slow calls.** Look at the plan with `explain`, or tighten the grant's `statement_timeout_ms`.

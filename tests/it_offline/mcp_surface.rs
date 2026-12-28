@@ -138,6 +138,17 @@ async fn list_of_a_caller_with(grants: &str) -> Value {
     post(&url, SERVICE_TOKEN, "tools/list").await
 }
 
+/// The matcher that stands for a missing `namespace` (spec 15 §Reading).
+fn on_web() -> Value {
+    json!({ "label": "namespace", "value": "web" })
+}
+
+/// Whether a client that checks its calls would send `args` to `name`.
+fn takes(tools: &[Value], name: &str, args: &Value) -> bool {
+    let tool = tools.iter().find(|tool| tool["name"] == name).expect(name);
+    accepts(&tool["inputSchema"], args)
+}
+
 /// Every byte of the list is in an agent's context for its whole session. This
 /// caller, reads on two databases and one namespace of a cluster, is a usual
 /// one. Raise the bound only for text that saves more than it costs.
@@ -149,6 +160,32 @@ async fn a_usual_callers_list_stays_small() {
          - { server: k, action: cluster_read, scope: { namespaces: [web] } }\n",
     )
     .await;
+    // Before the bound, so that a fall through the schema is not hidden by it.
+    let tools = list["tools"].as_array().expect("tools array");
+    for (args, for_logs, for_metrics) in [
+        (json!({ "server": "k" }), false, false),
+        (json!({ "server": "k", "metric": "up" }), false, false),
+        (json!({ "server": "k", "namespace": "web" }), true, false),
+        (
+            json!({ "server": "k", "namespace": "web", "metric": "up" }),
+            true,
+            true,
+        ),
+        (
+            json!({ "server": "k", "matchers": [on_web()] }),
+            true,
+            false,
+        ),
+        (
+            json!({ "server": "k", "matchers": [on_web()], "metric": "up" }),
+            true,
+            true,
+        ),
+    ] {
+        assert_eq!(takes(tools, "logs_query", &args), for_logs, "logs {args}");
+        let metrics = takes(tools, "metrics_query", &args);
+        assert_eq!(metrics, for_metrics, "metrics {args}");
+    }
     let size = list.to_string().len();
     assert_eq!(list["tools"].as_array().map(Vec::len), Some(19));
     assert!(size <= 23_000, "{size} bytes");
@@ -191,11 +228,6 @@ async fn cluster_caller_additions_match_fixture() {
             assert!(schema.get(keyword).is_none(), "{}", tool["name"]);
         }
     }
-    let modes = |name: &str| {
-        let tool = added.iter().find(|tool| tool["name"] == name).expect(name);
-        move |args: Value| accepts(&tool["inputSchema"], &args)
-    };
-    let (logs, metrics) = (modes("logs_query"), modes("metrics_query"));
     for (args, for_logs, for_metrics) in [
         (json!({ "server": "k" }), false, false),
         (json!({ "server": "k", "query": "q" }), true, true),
@@ -221,9 +253,20 @@ async fn cluster_caller_additions_match_fixture() {
             true,
             true,
         ),
+        (
+            json!({ "server": "k", "matchers": [on_web()] }),
+            true,
+            false,
+        ),
+        (
+            json!({ "server": "k", "matchers": [on_web()], "metric": "up" }),
+            true,
+            true,
+        ),
     ] {
-        assert_eq!(logs(args.clone()), for_logs, "logs_query {args}");
-        assert_eq!(metrics(args.clone()), for_metrics, "metrics_query {args}");
+        assert_eq!(takes(&added, "logs_query", &args), for_logs, "logs {args}");
+        let metrics = takes(&added, "metrics_query", &args);
+        assert_eq!(metrics, for_metrics, "metrics {args}");
     }
     assert_matches_fixture(
         "tools_list_cluster_additions.json",

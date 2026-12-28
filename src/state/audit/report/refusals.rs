@@ -1,28 +1,31 @@
 //! The calls that were refused or failed, by the shape of their message.
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::postgres::{PgArguments, PgRow};
-use sqlx::query::Query;
-use sqlx::{FromRow, Postgres, Row};
+use sqlx::postgres::PgRow;
+use sqlx::{FromRow, Row};
 
 use super::shapes;
 
 /// Of a message only the place of its shape in [`shapes::all`] leaves the
 /// database, `0` when it has none of them. Who refused the statement is cut off
 /// first: the shapes begin after it. `abandoned` has its own list.
-const REFUSALS_SQL: &str = concat!(
+///
+/// The next call is the next one to begin: a slow call that was under way when
+/// another was refused is no answer to that refusal, though its row is later.
+pub(super) const REFUSALS_SQL: &str = concat!(
     "WITH calls AS ( \
        SELECT user_sub, upstream_run_id, outcome, \
               regexp_replace(error_message, \
                 '^([\\w ]+ (rejected by gateway|rejected the SQL|was rejected)|`sql`): ', '') AS said, \
               lead(outcome) OVER following AS next_outcome, lead(tool) OVER following AS next_tool \
-       FROM audit_calls WHERE occurred_at >= $1 \
-       WINDOW following AS (PARTITION BY user_sub, upstream_run_id ORDER BY occurred_at, id) \
+       FROM audit_calls WHERE occurred_at BETWEEN $1 AND $2 \
+       WINDOW following AS (PARTITION BY user_sub, upstream_run_id ORDER BY ",
+    began!(),
+    ", id) \
      ), refused AS ( \
        SELECT outcome, ROW(user_sub, upstream_run_id) AS caller, next_outcome, next_tool, \
               CASE WHEN said IS NOT NULL THEN coalesce( \
-                (SELECT min(place) FROM unnest($3::text[]) WITH ORDINALITY AS shape(pattern, place) \
+                (SELECT min(place) FROM unnest($4::text[]) WITH ORDINALITY AS shape(pattern, place) \
                  WHERE said LIKE pattern), 0) END AS shape \
        FROM calls WHERE outcome <> 'abandoned' AND outcome NOT IN ",
     worked!(),
@@ -33,7 +36,7 @@ const REFUSALS_SQL: &str = concat!(
     " ) AS next_succeeded, \
             count(*) FILTER (WHERE next_outcome IS NULL) AS next_none, \
             mode() WITHIN GROUP (ORDER BY next_tool) AS next_tool, count(*) OVER () AS total \
-     FROM refused GROUP BY outcome, shape ORDER BY calls DESC, outcome, shape LIMIT $2"
+     FROM refused GROUP BY outcome, shape ORDER BY calls DESC, outcome, shape LIMIT $3"
 );
 
 /// One kind of refusal or error. A caller is a `user_sub` and the run it
@@ -46,9 +49,9 @@ pub struct Refusal {
     pub message: Option<&'static str>,
     pub calls: i64,
     pub callers: i64,
-    /// How often the same caller's next call, whatever its tool, worked.
+    /// How often the next call the same caller began, whatever its tool, worked.
     pub next_succeeded: i64,
-    /// How often the caller made no further call in the window.
+    /// How often the caller began no further call in the window.
     pub next_none: i64,
     /// The tool the same callers called next most often.
     pub next_tool: Option<String>,
@@ -75,13 +78,4 @@ fn shape_at(place: i64) -> &'static str {
     before
         .and_then(|before| shapes::all().nth(before))
         .unwrap_or(shapes::UNKNOWN)
-}
-
-/// The refusals since `from`, the most frequent `limit` of them.
-pub(super) fn query(from: DateTime<Utc>, limit: i64) -> Query<'static, Postgres, PgArguments> {
-    let patterns: Vec<String> = shapes::all().map(shapes::pattern).collect();
-    sqlx::query(REFUSALS_SQL)
-        .bind(from)
-        .bind(limit)
-        .bind(patterns)
 }

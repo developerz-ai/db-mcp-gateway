@@ -28,7 +28,7 @@ use super::run::open_transaction;
 use super::{POOL_ACQUIRE_TIMEOUT, PgAdapter};
 
 /// Connection included. The transport's bound on a call has room for it.
-const BUDGET: Duration = Duration::from_secs(1);
+pub(super) const BUDGET: Duration = Duration::from_secs(1);
 /// Each statement's on the target.
 const STATEMENT_TIMEOUT_MS: u32 = 800;
 

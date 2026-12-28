@@ -3,9 +3,13 @@
 //! A call needs one action on one target. It needed every live grant that
 //! covers both, since evaluation merges them all, and `authz` says which those
 //! are: `query_read` covers a `describe_schema`, a wildcard what its `except:`
-//! leaves. So a grant is unused when no call that worked fell under it, and
-//! wider than used when every one of them would have been allowed by a lesser
-//! action.
+//! leaves. So a grant is unused when no call a grant let through fell under it,
+//! and wider than used when every one of them would have been allowed by a
+//! lesser action.
+//!
+//! People remove grants on the strength of this. So a call whose row leaves
+//! open what it needed, or as whom, is credited to every grant that could have
+//! let it through.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +23,7 @@ use db_mcp_gateway::state::audit::report::{Top, Use};
 use db_mcp_gateway::tools::cluster::{ACT_TOOLS, MINT_TOOLS, READ_TOOLS};
 use db_mcp_gateway::tools::{
     ADVANCE_FENCE, CANCEL_QUERY, DB_ACTIVITY, DESCRIBE_SCHEMA, EXPLAIN, GET_QUERY_HISTORY,
-    RUN_QUERY, SAMPLE_TABLE, TABLE_STATS,
+    LIST_DATABASES, LIST_SERVERS, RUN_QUERY, SAMPLE_TABLE, TABLE_STATS, WHOAMI,
 };
 use serde::Serialize;
 
@@ -68,7 +72,8 @@ pub struct UnneededGrant {
     pub used_for: Option<&'static str>,
 }
 
-/// One grant, and the strongest action a call has needed it for so far.
+/// One grant, and the strongest action a call has, or may have, needed it for
+/// so far.
 #[derive(Debug)]
 struct Held<'c> {
     entry: String,
@@ -105,18 +110,35 @@ impl<'c> Review<'c> {
         }
     }
 
-    /// Credit every grant that covered `used`. Judged at its first call: a
-    /// grant that has expired since was needed by that one.
+    /// Credit every grant that covered `used`, or may have. Judged when the
+    /// first of the calls began: a grant that has expired since was needed by
+    /// that one.
     pub fn note(&mut self, used: &Use) {
-        let Some(action) = needed(&used.tool, used.wrote) else {
-            return;
+        let caller = caller(used, self.config);
+        let databases = match &used.database_name {
+            Some(database) => vec![database.as_str()],
+            None => databases_of(self.config, &used.server_name),
         };
-        let caller = caller(used);
-        let target = (used.server_name.as_str(), used.database_name.as_str());
-        let stored = self.stored.get(&used.user_sub);
+        for database in databases {
+            for action in may_need(used) {
+                let target = (used.server_name.as_str(), database);
+                self.credit(&caller, *action, target, used.first_at);
+            }
+        }
+    }
+
+    fn credit(
+        &mut self,
+        caller: &Identity,
+        action: Action,
+        target: (&str, &str),
+        at: DateTime<Utc>,
+    ) {
+        let user = &caller.user_sub;
+        let stored = self.stored.get(user);
         let stored = stored.map_or(&[][..], |held| held.grants.as_slice());
         let permissions = &self.config.permissions;
-        for held in matching_grants(&caller, action, target, permissions, stored, used.first_at) {
+        for held in matching_grants(caller, action, target, permissions, stored, at) {
             let credited = match held.source {
                 GrantSource::Yaml(_) => self
                     .yaml
@@ -125,7 +147,7 @@ impl<'c> Review<'c> {
                     .map(|yaml| &mut yaml.used_for),
                 GrantSource::Db(index) => self
                     .stored_used
-                    .get_mut(&used.user_sub)
+                    .get_mut(user)
                     .and_then(|grants| grants.get_mut(index)),
             };
             if let Some(used_for) = credited
@@ -195,13 +217,27 @@ fn unneeded(
     })
 }
 
-/// The caller as `authz` knew it: the groups are the ones the row recorded.
-fn caller(used: &Use) -> Identity {
+/// The caller as `authz` knew it. The groups are the ones the row recorded; one
+/// that recorded none may have been anybody's.
+fn caller(used: &Use, config: &ConfigFile) -> Identity {
+    let every_group = || {
+        let groups = config
+            .permissions
+            .iter()
+            .filter_map(|block| match &block.subject {
+                Subject::Group(name) => Some(name.clone()),
+                Subject::User(_) => None,
+            });
+        groups.collect()
+    };
     Identity {
         session_id: SessionId::new(),
         user_sub: used.user_sub.clone(),
         user_email: String::new(),
-        groups: used.groups.0.clone(),
+        groups: used
+            .groups
+            .as_ref()
+            .map_or_else(every_group, |groups| groups.0.clone()),
         issued_at: used.first_at,
         kind: if is_service_subject(&used.user_sub) {
             IdentityKind::Service
@@ -211,19 +247,43 @@ fn caller(used: &Use) -> Identity {
     }
 }
 
-/// The action a call of `tool` that worked was allowed by; `None` for the
-/// discovery tools, which answer without a grant.
-fn needed(tool: &str, wrote: bool) -> Option<Action> {
-    match tool {
-        DESCRIBE_SCHEMA | TABLE_STATS | DB_ACTIVITY => Some(Action::SchemaRead),
-        RUN_QUERY | EXPLAIN if wrote => Some(Action::QueryWrite),
-        RUN_QUERY | EXPLAIN | SAMPLE_TABLE | CANCEL_QUERY => Some(Action::QueryRead),
-        ADVANCE_FENCE => Some(Action::QueryWrite),
-        GET_QUERY_HISTORY => Some(Action::HistoryRead),
-        _ if READ_TOOLS.contains(&tool) => Some(Action::ClusterRead),
-        _ if ACT_TOOLS.contains(&tool) => Some(Action::ClusterAct),
-        _ if MINT_TOOLS.contains(&tool) => Some(Action::Mint),
-        _ => None,
+fn databases_of<'c>(config: &'c ConfigFile, server: &str) -> Vec<&'c str> {
+    let named = config.servers.iter().filter(|known| known.name == server);
+    let databases = named.flat_map(|server| &server.databases);
+    databases.map(|database| database.name.as_str()).collect()
+}
+
+/// The action the call was allowed by, or each it may have been when its row
+/// does not say which. None for a tool that answers whoever asks.
+fn may_need(used: &Use) -> &'static [Action] {
+    use Action::*;
+    match used.tool.as_str() {
+        WHOAMI | LIST_SERVERS => &[],
+        DESCRIBE_SCHEMA if used.sampled => &[QueryRead],
+        DESCRIBE_SCHEMA | TABLE_STATS | DB_ACTIVITY => &[SchemaRead],
+        // With a `server`, on which it shows what `schema_read` covers.
+        LIST_DATABASES => &[SchemaRead],
+        RUN_QUERY | EXPLAIN => match used.access.as_deref() {
+            Some("read") => &[QueryRead],
+            Some("write") => &[QueryWrite],
+            _ => &[QueryRead, QueryWrite],
+        },
+        SAMPLE_TABLE | CANCEL_QUERY => &[QueryRead],
+        ADVANCE_FENCE => &[QueryWrite],
+        GET_QUERY_HISTORY => &[HistoryRead],
+        tool if READ_TOOLS.contains(&tool) => &[ClusterRead],
+        tool if ACT_TOOLS.contains(&tool) => &[ClusterAct],
+        tool if MINT_TOOLS.contains(&tool) => &[Mint],
+        // A tool of another release.
+        _ => &[
+            SchemaRead,
+            QueryRead,
+            QueryWrite,
+            HistoryRead,
+            ClusterRead,
+            ClusterAct,
+            Mint,
+        ],
     }
 }
 

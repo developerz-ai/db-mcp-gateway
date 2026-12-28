@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::exec::{DEFAULT_STATEMENT_TIMEOUT_MS, ExecError};
+use crate::exec::{ExecError, LONGEST_READ};
 use crate::state::stall::is_transient;
 
 use super::{HitLimit, Outcome, OutcomeCode, Reply, error_outcome};
@@ -36,13 +36,13 @@ impl Later {
     }
 
     /// For the share: by then each call that held it when this one came has
-    /// ended, or has met the statement ceiling.
+    /// ended. Counted from the longest a call can hold it and not from the
+    /// statement ceiling: the share is taken before the connection.
     fn retry_after_s(self) -> u64 {
         match self {
             Self::Outage => OUTAGE_S,
             Self::ShareInUse { waited, .. } => {
-                let ceiling = Duration::from_millis(DEFAULT_STATEMENT_TIMEOUT_MS.into());
-                whole_seconds(ceiling.saturating_sub(waited)).max(OUTAGE_S)
+                whole_seconds(LONGEST_READ.saturating_sub(waited)).max(OUTAGE_S)
             }
         }
     }
@@ -177,12 +177,12 @@ mod tests {
             (
                 "the share, after the short wait",
                 after(OutcomeCode::Unavailable, share(5), Some(5_000)),
-                25,
+                34,
             ),
             (
                 "the share, after the long one",
-                after(OutcomeCode::Unavailable, share(32), Some(32_000)),
-                5,
+                after(OutcomeCode::Unavailable, share(20), Some(20_000)),
+                19,
             ),
         ] {
             assert_eq!(asked, expected, "{what}");

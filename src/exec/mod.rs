@@ -37,11 +37,12 @@ pub use adapter::{
 };
 pub use ident::{COLLECTION_PATTERN, IDENTIFIER_PATTERN, Identifier, InvalidIdentifier};
 pub use mongo::MongoAdapter;
+pub(crate) use pg::LONGEST_READ;
 pub use pg::PgAdapter;
+pub(crate) use pool_sizing::patient_until;
 pub use pool_sizing::{
     DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_CONNECTIONS, InvalidPoolSizing, PoolSizing,
 };
-pub(crate) use pool_sizing::{SHARE_WAIT, patient_until};
 pub use query::{
     ActivityQuery, ExecQuery, ExplainQuery, QueryParam, SampleQuery, SchemaDetail, SchemaQuery,
     TableStatsQuery,

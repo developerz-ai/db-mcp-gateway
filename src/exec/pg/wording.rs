@@ -129,12 +129,15 @@ const RAISED: &[Raised] = &[
         "a JSON value holds an escape that text cannot store (\\u0000)",
     )
     // `chr(92)` is the backslash: one written out is lost to an agent that
-    // forgets to escape it in its JSON.
+    // forgets to escape it in its JSON. Two of them are one in the value, and
+    // `u0000` behind those is only text: written `\u005c`, which is the same,
+    // they leave no backslash before it. What stays of such an escape is taken
+    // out, not replaced: not every encoding has a character to stand for it.
     .advised(
         "->, ->>, a cast to jsonb and the json functions fail on such a value whichever key they \
-         read. In place of the column write replace(col::text, chr(92) || 'u0000', chr(92) || \
-         'ufffd')::json, which keeps every row; or, to skip those rows, CASE WHEN \
-         strpos(col::text, chr(92) || 'u0000') = 0 THEN col END. A WHERE alone may run too late",
+         read. In place of the column write replace(replace(col::text, chr(92) || chr(92), chr(92) \
+         || 'u005c'), chr(92) || 'u0000', '')::json: it takes those escapes out and changes no \
+         other value. A WHERE alone may run too late",
     ),
     raised(
         "22023",

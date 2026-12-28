@@ -572,7 +572,21 @@
       "required": [
         "ca_file",
         "token_file"
-      ]
+      ],
+      "dependentRequired": {
+        "loki_tenant": [
+          "loki_url"
+        ],
+        "loki_selector": [
+          "loki_url"
+        ],
+        "prometheus_tenant": [
+          "prometheus_url"
+        ],
+        "prometheus_selector": [
+          "prometheus_url"
+        ]
+      }
     },
     "backend_tenant": {
       "type": "string",

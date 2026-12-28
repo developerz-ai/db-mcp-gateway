@@ -5,20 +5,30 @@ use super::*;
 /// The first shape `message` has, as the report's query finds it.
 fn shape_of(message: &str) -> Option<&'static str> {
     all().find(|shape| {
-        let mut rest = Some(message);
-        for (at, part) in shape.split('…').enumerate() {
-            rest = rest.and_then(|rest| match at {
-                0 => rest.strip_prefix(part),
-                _ => rest.split_once(part).map(|(_, after)| after),
-            });
+        let mut parts = shape.split('…');
+        let Some(mut rest) = message.strip_prefix(parts.next().unwrap()) else {
+            return false;
+        };
+        if WHOLE.contains(shape) {
+            return parts.all(|end| rest.ends_with(end));
         }
-        rest.is_some()
+        parts.all(|part| {
+            let found = rest.split_once(part);
+            rest = found.map_or("", |(_, after)| after);
+            found.is_some()
+        })
     })
 }
 
 #[test]
 fn a_pattern_takes_only_the_hole_for_a_wildcard() {
-    assert_eq!(pattern("`a_b` is …% \\n"), r"`a\_b` is %\% \\n%");
+    assert_eq!(like("`a_b` is …% \\n"), r"`a\_b` is %\% \\n");
+    let patterns = patterns();
+    let ends_there = patterns
+        .iter()
+        .take_while(|pattern| !pattern.ends_with('%'));
+    assert_eq!(ends_there.count(), WHOLE.len());
+    assert_eq!(patterns.len(), all().count());
 }
 
 #[test]

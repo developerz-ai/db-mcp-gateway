@@ -34,6 +34,19 @@ fn the_name_at_the_error_position_is_kept_as_the_caller_spelled_it() {
             "SELECT t.nöpe::int FROM t",
             "column does not exist: t.nöpe",
         ),
+        (
+            "42703",
+            8,
+            "SELECT o . sal🙂ary FROM t",
+            "column does not exist: o . sal🙂ary",
+        ),
+        // What it is to the server is not certain.
+        (
+            "42703",
+            8,
+            r#"SELECT o.U&"n\0061me" FROM t"#,
+            "column does not exist",
+        ),
     ] {
         assert_eq!(rejection_message(sqlstate, None, Some(position), sql), want);
     }
@@ -75,6 +88,24 @@ fn a_position_on_a_cast_names_nothing() {
     ] {
         let message = rejection_message("42P01", None, Some(position), sql);
         assert_eq!(message, "relation does not exist", "{sql} at {position}");
+    }
+}
+
+/// However the two are kept apart, and whatever the name is written in.
+#[test]
+fn a_cast_is_seen_behind_any_name() {
+    for sql in [
+        "SELECT email🙂::regclass FROM users",
+        "SELECT email\u{3000}::regclass FROM users",
+        "SELECT email /* the :: */ ::regclass FROM users",
+        "SELECT email -- of\n::regclass FROM users",
+        "SELECT o . email::regclass FROM users o",
+        r#"SELECT U&"em\0061il"::regclass FROM users"#,
+        "SELECT o.Émail::regclass FROM users o",
+    ] {
+        let message = rejection_message("42P01", None, Some(8), sql);
+        assert_eq!(message, "relation does not exist", "{sql}");
+        assert_eq!(safe_hint("42P01", Some(8), sql, Some("a hint")), None);
     }
 }
 

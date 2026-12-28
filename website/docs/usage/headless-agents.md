@@ -112,7 +112,7 @@ It lists `customers`, and `orders` for its `customer_id`, each with every column
 | `unsupported_backend` | The tool is not offered on this server | A tool from this server's own list |
 | `invalid_arguments` (JSON-RPC `-32602`) | An argument is unknown, missing or of the wrong type; the message names it | Fix that argument |
 | `reason_required` | The grant wants a reason | The same call with `reason`: the ticket or task it is for |
-| `timeout` | The statement hit its time budget and would again. For a Postgres read the message can name the table that took the time and its indexes | Filter on one of those, or on a shorter range; else `explain` it |
+| `timeout` | The statement hit its time budget and would again. For a Postgres read the `hint` can name the table that took the time and its indexes | Filter on one of those, or on a shorter range; else `explain` it |
 | `not_found` | The cluster has no such object | A name from `near_misses`, else the `k8s_get` list |
 | `unavailable`, `audit_unavailable`, `cancelled` | Transient, if `retryable` is true. The message says so when it was your own calls that held the connections | The same call after `retry_after_s`, or a backoff without it. If `write` is `unknown` or `applied`, read the row first |
 

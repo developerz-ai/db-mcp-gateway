@@ -20,7 +20,7 @@ use super::super::adapter::{ExecError, ExecResult, effective_timeout_ms};
 use super::super::query::ExecQuery;
 use super::super::sql_guard::Access;
 use super::cancel::{BackendTag, CancelOnDrop};
-use super::describe::{Described, Shape, describe_read};
+use super::describe::{Described, Shape, describe_read, typed};
 use super::ending::Ending;
 use super::error::{Origin, classify};
 use super::params::Param;
@@ -146,6 +146,7 @@ async fn answer(
 ) -> Result<(ExecResult, Ending), ExecError> {
     let Call { query, params, .. } = call;
     let origin = &ctx.origin;
+    let params = &*typed(tx, query, params, origin).await?;
     let reads = query.access == Access::ReadOnly;
     let mut described = match (reads, call.shape) {
         (true, Shape::Asked) => Some(describe_read(tx, query, params, origin).await?),

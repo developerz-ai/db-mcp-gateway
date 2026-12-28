@@ -2,7 +2,7 @@
 //! one it has, and none that can only fail on the rows.
 
 use super::super::super::rejection::Given;
-use super::sides::{EXPRESSION, Sides};
+use super::sides::{EXPRESSION, List, Sides};
 
 /// Told of two that had to be of one type, whatever those are.
 pub(super) const UNLIKE: &str = "cast one to the other's type, or both to text";
@@ -81,6 +81,9 @@ const READS_JSON: &[&str] = &["->", "->>", "#>", "#>>", "?", "?|", "?&", "@>", "
 fn operator(left: &str, symbol: &str, right: &str, sides: &Sides) -> Option<String> {
     use Family::{Boolean, Json, Number, Other, Text, Time, Unknown};
     let (of_left, of_right) = (family(left), family(right));
+    if sides.list == Some(List::Other) {
+        return None;
+    }
     if MATCHES.contains(&symbol) {
         return Some(match of_left {
             Text | Unknown => "a pattern is a string: put it in quotes".to_owned(),
@@ -117,7 +120,7 @@ fn operator(left: &str, symbol: &str, right: &str, sides: &Sides) -> Option<Stri
     }
     match (of_left, of_right) {
         (Json, Json | Unknown) | (Unknown, Json) => None,
-        (_, Json) if sides.in_param.is_some() => sides.in_param.as_ref().map(|param| {
+        (_, Json) if sides.list.is_some() => sides.right.as_ref().map(|param| {
             format!("an array in `params` is a list to = ANY ({param}), not to IN ({param})")
         }),
         (Json, _) => Some(json_value(right)),

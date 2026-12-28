@@ -8,13 +8,36 @@ use std::time::Duration;
 use futures::FutureExt;
 use sqlx::PgPool;
 
-use crate::exec::{SHARE_WAIT, patient_until};
+use crate::audit::AUDIT_WRITE_TIMEOUT;
+use crate::exec::{LONGEST_READ, patient_until};
 use crate::mcp::protocol::DB_ACTIVITY_TOOL;
 use crate::mcp::request_clock;
+use crate::transport::MCP_TIMEOUT;
 
 use super::cancel_guard::access_note;
 use super::metric_names::HANDLER_PANICS;
 use super::{Outcome, OutcomeCode, RequestContext, WriteEffect, WriteState, error_outcome};
+
+/// How far into its request a read may wait for its caller's share of a pool:
+/// what the request's own limit leaves when the longest read that can follow,
+/// its answer and its outcome row are set aside. One served later could run to
+/// its end and be cut off without its answer. 20 s, so not every read is
+/// served: one behind calls that run to the statement ceiling can be told to
+/// come back when they have ended.
+const SHARE_WAIT: Duration = MCP_TIMEOUT
+    .saturating_sub(LONGEST_READ)
+    .saturating_sub(MAKING_THE_ANSWER)
+    .saturating_sub(AUDIT_WRITE_TIMEOUT);
+/// The text made of the rows, and what the scheduler takes in between.
+const MAKING_THE_ANSWER: Duration = Duration::from_millis(1_500);
+/// The subtraction stops at zero: a limit too low for all of it shows here.
+const _: () = assert!(
+    SHARE_WAIT.as_millis()
+        + LONGEST_READ.as_millis()
+        + MAKING_THE_ANSWER.as_millis()
+        + AUDIT_WRITE_TIMEOUT.as_millis()
+        <= MCP_TIMEOUT.as_millis()
+);
 
 /// What the client and the row are told; the panic payload never is.
 const PANICKED: &str = "internal error";
@@ -64,5 +87,20 @@ where
             });
             outcome
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The docs name the 20 s, and each part of what follows them.
+    #[test]
+    fn a_read_served_last_has_time_for_its_answer_and_its_row() {
+        assert_eq!(SHARE_WAIT, Duration::from_secs(20));
+        let (dead, new) = (Duration::from_secs(2), Duration::from_secs(5));
+        let (statement, look) = (Duration::from_millis(30_500), Duration::from_secs(1));
+        assert_eq!(LONGEST_READ, dead + new + statement + look);
+        assert!(SHARE_WAIT + LONGEST_READ + AUDIT_WRITE_TIMEOUT < MCP_TIMEOUT);
     }
 }
