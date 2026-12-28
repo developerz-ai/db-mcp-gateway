@@ -484,16 +484,27 @@ async fn an_empty_list_of_no_type_that_fits_is_told_the_cast() {
 async fn a_list_of_two_types_makes_the_other_one_say_its_type() {
     let gw = boot().await;
     let sql = "SELECT $1::int[], 1 = ANY($1), $2::uuid[], 'x'::text = ANY($2)";
-    let resp = run_query(&gw, sql, json!([[], []])).await;
-    let body = payload(&resp);
-    let message = body["message"].as_str().unwrap_or_default();
-    assert!(message.contains("42883 operator does not exist"), "{body}");
-    assert_eq!(body["position"], 21, "{body}");
+    let mut hint = String::new();
+    // The catalog has 500 ms to say that no column is hidden.
+    for _ in 0..20 {
+        let resp = run_query(&gw, sql, json!([[], []])).await;
+        let body = payload(&resp);
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("42883 operator does not exist"), "{body}");
+        assert_eq!(body["position"], 21, "{body}");
+        assert_eq!(audit_of(&gw, &resp).await.0, "syntax_error");
+        hint = body["db_hint"].as_str().unwrap_or_default().to_owned();
+        if hint.contains("the types are") {
+            break;
+        }
+    }
+    assert!(hint.contains("cast the text: $1::numeric[]"), "{hint}");
 
-    let cast = sql.replacen("ANY($1)", "ANY($1::int[])", 1);
+    let cast = sql.replacen("ANY($1)", "ANY($1::numeric[])", 1);
     let resp = run_query(&gw, &cast, json!([[], []])).await;
     let rows = &payload(&resp)["rows"];
     assert_eq!(rows, &json!([[[], false, [], false]]), "{}", resp.response);
+    assert_eq!(audit_of(&gw, &resp).await.0, "success");
 }
 
 /// The optional filter of a write: an empty list changes nothing, and is not
