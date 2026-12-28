@@ -41,12 +41,12 @@ jobs:
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-audit@0.23.0
-      # Same command as ci.yml's `audit` job: no ignores. The report's tail
+      # Same script as ci.yml's `audit` job: no ignores. The report's tail
       # rides a job output (well under the 1 MB cap) to the `issue` job.
       - id: audit
         run: |
           rc=0
-          cargo audit > "$RUNNER_TEMP/audit.txt" 2>&1 || rc=$?
+          .github/scripts/cargo_audit.sh > "$RUNNER_TEMP/audit.txt" 2>&1 || rc=$?
           cat "$RUNNER_TEMP/audit.txt"
           delim="EOF_$(openssl rand -hex 16)"
           {

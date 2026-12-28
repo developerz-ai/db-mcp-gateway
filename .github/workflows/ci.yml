@@ -661,7 +661,7 @@ jobs:
         with:
           tool: cargo-audit@0.23.0
       # No ignores, here or in .cargo/audit.toml: a new one is a reviewed change.
-      - run: cargo audit
+      - run: .github/scripts/cargo_audit.sh
 
   # Spec 14 invariant: no literal dbmcp_svc_ service tokens in committed YAML.
   # The loader deliberately accepts Password::Literal for dev/test parity with
