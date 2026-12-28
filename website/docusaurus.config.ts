@@ -120,6 +120,10 @@ const config: Config = {
             },
             {label: 'llms.txt', href: 'pathname:///llms.txt'},
             {label: 'Made by developerz.ai', href: 'https://www.developerz.ai'},
+            {
+              label: 'More on sebyx07.com',
+              href: 'https://sebyx07.com/projects/db-mcp-gateway',
+            },
           ],
         },
       ],
