@@ -82,10 +82,10 @@ claude mcp add --transport http --scope project db-gateway https://db.internal.a
 
 ## 部署
 
-**v2.10.1 — 稳定版。** 一个镜像、一个 YAML 文件，再加一个存放网关自身状态的 Postgres：
+**v2.11.0 — 稳定版。** 一个镜像、一个 YAML 文件，再加一个存放网关自身状态的 Postgres：
 
 ```bash
-docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.10.1
+docker pull ghcr.io/developerz-ai/db-mcp-gateway:2.11.0
 ```
 
 镜像公开，支持 `linux/amd64` 和 `linux/arm64`。发布的就是 CI 构建并测试过的那个镜像，并用 cosign 签名。生产环境请固定版本号；`:latest` 始终指向最新版本（[版本与签名](website/docs/deployment/releasing.md)）。从 1.x 升级：[升级指南](website/docs/deployment/upgrading-to-2.md)。

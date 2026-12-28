@@ -84,7 +84,7 @@ The gateway prints the SQL for that role and never runs it. `app_owner` is the r
 
 ```bash
 docker run --rm --user "$(id -u)" -v "$PWD/gateway.yaml:/etc/gateway/config.yml:ro" \
-  ghcr.io/developerz-ai/db-mcp-gateway:2.10.1 roles --server mine --owner app_owner
+  ghcr.io/developerz-ai/db-mcp-gateway:2.11.0 roles --server mine --owner app_owner
 ```
 
 Hand the password to the container and restart it, with the same line after each later edit of `gateway.yaml`:
@@ -275,7 +275,7 @@ permissions:
           row_limit: 1000
 ```
 
-Check it before you deploy it: `docker run --rm --user "$(id -u)" -v "$PWD/config.yml:/etc/gateway/config.yml:ro" ghcr.io/developerz-ai/db-mcp-gateway:2.10.1 --check --no-secrets`. Every key: [config reference](config-reference.md).
+Check it before you deploy it: `docker run --rm --user "$(id -u)" -v "$PWD/config.yml:/etc/gateway/config.yml:ro" ghcr.io/developerz-ai/db-mcp-gateway:2.11.0 --check --no-secrets`. Every key: [config reference](config-reference.md).
 
 #### Permissions in a nutshell
 
@@ -289,7 +289,7 @@ A fuller version, with comments, is [`examples/docker-compose.yml`](https://gith
 # docker-compose.yml
 services:
   gateway:
-    image: ghcr.io/developerz-ai/db-mcp-gateway:2.10.1   # pin a release
+    image: ghcr.io/developerz-ai/db-mcp-gateway:2.11.0   # pin a release
     ports: ["8443:8443"]
     environment:
       DB_MCP_GATEWAY_CONFIG: /etc/gateway/config.yml
