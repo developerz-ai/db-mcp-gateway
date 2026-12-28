@@ -27,7 +27,7 @@ Each step is a round trip the caller waits for, so the distance to the target co
 | `describe_schema`, `explain`, `table_stats` (the gateway knows what they return) | 4, one more when there is no row |
 | `INSERT` / `UPDATE` / `DELETE` without `RETURNING` | 4 |
 | Any other write-tier statement | 5: its `money` scale is asked for |
-| A `run_query` with an array param that has no non-null element, in a bare `= ANY ($1)` | 1 more, to learn the element type |
+| A `run_query` or `explain` with an array param that has no non-null element, in a bare `= ANY ($1)` | 1 more, to learn its type. A refused question costs 2, for it aborts the transaction, in which nothing has run: `ROLLBACK; BEGIN …`, in one message, opens it again. With several such arrays a second question can follow the first |
 | A `run_query` read that ran out of its time | 4 more, within 1 s, to say why: open, parse and run an `EXPLAIN`, ask the catalog |
 
 The first read of a table on a connection adds 1 (the driver looks its columns up), a first-seen enum, domain or composite type at least 1 more, a `money` column 1, and a new connection its TCP, TLS and login exchanges. Keep the gateway, or the pooler, in the target's region.

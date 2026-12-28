@@ -11,12 +11,13 @@
 //! open what it asked for, or as whom, is credited to every grant that may have
 //! taken part.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ptr;
 
 use chrono::{DateTime, Utc};
 use db_mcp_gateway::auth::session::is_service_subject;
 use db_mcp_gateway::auth::{Identity, IdentityKind, SessionId};
-use db_mcp_gateway::authz::{GrantSource, matching_grants};
+use db_mcp_gateway::authz::matching_grants;
 use db_mcp_gateway::config::schema::Subject;
 use db_mcp_gateway::config::{Action, ConfigFile, Grant, GrantScope, shown};
 use db_mcp_gateway::state::audit::report::{Top, Use};
@@ -72,41 +73,22 @@ pub struct UnneededGrant {
     pub used_for: Option<&'static str>,
 }
 
-/// One grant, and the strongest action a call has, or may have, needed it for
-/// so far.
-#[derive(Debug)]
-struct Held<'c> {
-    entry: String,
-    subject: &'c Subject,
-    grant: &'c Grant,
-    used_for: Option<Action>,
-}
-
 #[derive(Debug)]
 pub struct Review<'c> {
     config: &'c ConfigFile,
-    yaml: Vec<Held<'c>>,
     stored: BTreeMap<String, Stored>,
-    /// Beside each user's `stored` grants, one for one.
-    stored_used: BTreeMap<String, Vec<Option<Action>>>,
+    /// The strongest action a call has, or may have, needed a grant for so far.
+    /// By the grant's address, since two may be equal: `authz` hands back the
+    /// very ones in `config` and `stored`, and neither changes under a review.
+    used_for: HashMap<*const Grant, Action>,
 }
 
 impl<'c> Review<'c> {
     pub fn of(config: &'c ConfigFile, stored: BTreeMap<String, Stored>) -> Self {
-        let yaml = config.yaml_grants().map(|(entry, subject, grant)| Held {
-            entry,
-            subject,
-            grant,
-            used_for: None,
-        });
-        let unused = stored
-            .iter()
-            .map(|(user, held)| (user.clone(), vec![None; held.grants.len()]));
         Self {
             config,
-            yaml: yaml.collect(),
-            stored_used: unused.collect(),
             stored,
+            used_for: HashMap::new(),
         }
     }
 
@@ -134,40 +116,31 @@ impl<'c> Review<'c> {
         target: (&str, &str),
         at: DateTime<Utc>,
     ) {
-        let user = &caller.user_sub;
-        let stored = self.stored.get(user);
+        let stored = self.stored.get(&caller.user_sub);
         let stored = stored.map_or(&[][..], |held| held.grants.as_slice());
         let permissions = &self.config.permissions;
         for held in matching_grants(caller, action, target, permissions, stored, at) {
-            let credited = match held.source {
-                GrantSource::Yaml(_) => self
-                    .yaml
-                    .iter_mut()
-                    .find(|yaml| std::ptr::eq(yaml.grant, held.grant))
-                    .map(|yaml| &mut yaml.used_for),
-                GrantSource::Db(index) => self
-                    .stored_used
-                    .get_mut(user)
-                    .and_then(|grants| grants.get_mut(index)),
-            };
-            if let Some(used_for) = credited
-                && used_for.is_none_or(|known| action.includes(known))
-            {
-                *used_for = Some(action);
+            let used_for = self.used_for.entry(held.grant).or_insert(action);
+            if action.includes(*used_for) {
+                *used_for = action;
             }
         }
     }
 
     pub fn finish(self, silent_service_accounts: Vec<String>) -> GrantReview {
-        let yaml = self.yaml.iter().filter_map(|held| {
-            unneeded(held.entry.clone(), held.subject, held.grant, held.used_for)
-        });
+        let used_for = |grant: &Grant| self.used_for.get(&ptr::from_ref(grant)).copied();
+        let yaml = self
+            .config
+            .yaml_grants()
+            .filter_map(|(entry, subject, grant)| unneeded(entry, subject, grant, used_for(grant)));
         let stored = self.stored.iter().flat_map(|(user, held)| {
             let subject = Subject::User(user.clone());
-            let used = self.stored_used.get(user).into_iter().flatten();
-            held.ids.iter().zip(&held.grants).zip(used).filter_map(
-                move |((id, grant), used_for)| unneeded(id.to_string(), &subject, grant, *used_for),
-            )
+            held.ids
+                .iter()
+                .zip(&held.grants)
+                .filter_map(move |(id, grant)| {
+                    unneeded(id.to_string(), &subject, grant, used_for(grant))
+                })
         });
         let mut grants: Vec<UnneededGrant> = yaml.chain(stored).collect();
         // Stable: within each half they stand as the config lists them.

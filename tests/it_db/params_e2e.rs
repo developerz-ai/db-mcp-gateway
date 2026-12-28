@@ -42,13 +42,39 @@ permissions:
       - { server: cache, database: "0", action: query_read }
 "#;
 
+/// The same target for one who may write to it.
+const WRITE_YAML: &str = r#"
+servers:
+  - name: target
+    kind: postgres
+    description: E2E target DB
+    host: localhost
+    port: __TARGET_PORT__
+    tls: insecure
+    databases:
+      - name: app
+        role: dbmcp_test_ro
+        password: ro-dev-only
+        write_role: app
+        write_password: app-dev-only
+
+permissions:
+  - group: engineers
+    grants:
+      - { server: target, database: app, action: query_write }
+"#;
+
 async fn boot() -> LoggedInGateway {
+    boot_with(YAML).await
+}
+
+async fn boot_with(yaml: &str) -> LoggedInGateway {
     let user = MockUser {
         sub: format!("params-{}", uuid::Uuid::new_v4().simple()),
         email: "params-e2e@example.com".to_string(),
         groups: vec!["engineers".to_string()],
     };
-    spawn_logged_in(&crate::common::pg_target::config_yaml(YAML), user).await
+    spawn_logged_in(&crate::common::pg_target::config_yaml(yaml), user).await
 }
 
 /// One tool call's JSON-RPC response and the gateway `request_id` the
@@ -284,20 +310,6 @@ async fn an_empty_list_is_one_of_what_it_is_compared_with() {
         json!([3, [], 4]),
         6,
     ));
-    // Cast to one type and compared with another: the cast is not to say what
-    // the comparison takes, whichever of the two Postgres reads first.
-    let found = "'x'::text = ANY ($1) AS found";
-    for by in ["$1::uuid[]", "CAST($1 AS uuid[])"] {
-        for selected in [
-            format!("pg_typeof({by}), {found}"),
-            format!("{found}, pg_typeof({by})"),
-        ] {
-            let sql = format!("SELECT count(*) FROM (SELECT {selected}) t WHERE found");
-            for (list, want) in [(json!([]), 0), (json!([null]), 0), (json!(["x"]), 1)] {
-                calls.push((sql.clone(), json!([list]), want));
-            }
-        }
-    }
     for (sql, params, want) in calls {
         let resp = run_query(&gw, &sql, params.clone()).await;
         let answered = resp.response["result"]["isError"] == false;
@@ -330,6 +342,188 @@ async fn an_empty_list_is_one_of_what_it_is_compared_with() {
         "{body}"
     );
     assert_eq!(audit_of(&gw, &resp).await.0, "undefined_object");
+}
+
+/// `$1::int[] IS NULL OR id = ANY ($1)` is how an optional filter is written,
+/// and with an empty list it lets no row through. The cast beside the
+/// comparison says its type, or another one: then the array is text, which can
+/// be cast to that.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_empty_list_can_be_cast_beside_the_comparison() {
+    let gw = boot().await;
+    let filter = "SELECT count(*) FROM (VALUES (1::bigint), (2)) t(id) WHERE";
+    let mut wrong = Vec::new();
+    for (sql, of_empty, of_null) in [
+        (
+            "SELECT $1::int[], 1 = ANY($1)".to_owned(),
+            json!([[], false]),
+            json!([[null], null]),
+        ),
+        (
+            "SELECT $1::uuid[], NULL::uuid = ANY($1)".to_owned(),
+            json!([[], false]),
+            json!([[null], null]),
+        ),
+        (
+            format!("{filter} $1::int[] IS NULL OR id = ANY($1)"),
+            json!([0]),
+            json!([0]),
+        ),
+        (
+            format!("{filter} id = ANY($1) OR CAST($1 AS int[]) IS NULL"),
+            json!([0]),
+            json!([0]),
+        ),
+        (
+            format!("{filter} id <> ALL($1) OR cardinality($1) = 0"),
+            json!([2]),
+            json!([0]),
+        ),
+        // Two types of one array, whichever of them Postgres reads first.
+        (
+            "SELECT $1::uuid[], 'x'::text = ANY($1)".to_owned(),
+            json!([[], false]),
+            json!([[null], null]),
+        ),
+        (
+            "SELECT 'x'::text = ANY($1), $1::uuid[]".to_owned(),
+            json!([false, []]),
+            json!([null, [null]]),
+        ),
+        // A string is read as what the array is of.
+        (
+            "SELECT $1::uuid[], 'x' = ANY($1)".to_owned(),
+            json!([[], false]),
+            json!([[null], null]),
+        ),
+        (
+            "SELECT $1 IS NULL, 'x'::text = ANY($1)".to_owned(),
+            json!([false, false]),
+            json!([false, null]),
+        ),
+    ] {
+        for (list, want) in [(json!([]), of_empty), (json!([null]), of_null)] {
+            let resp = run_query(&gw, &sql, json!([list])).await;
+            let rows = payload(&resp)["rows"].clone();
+            if rows != json!([want]) {
+                wrong.push(format!("{sql} {list}: {}", resp.response));
+            }
+            let explained = json!({ "server": "target", "database": "app", "sql": sql,
+                                    "params": [list] });
+            let explained = call_tool(&gw, "explain", explained).await;
+            if explained.response["result"]["isError"] != false {
+                wrong.push(format!("explain {sql} {list}: {}", explained.response));
+            }
+            for called in [&resp, &explained] {
+                let failed = called.response["result"]["isError"] != false;
+                let outcome = audit_of(&gw, called).await.0;
+                assert_eq!(outcome != "success", failed, "{sql}: {outcome}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // Two of them, and only the second is of two types: the first is not made
+    // text for it.
+    let sql = "SELECT 1 = ANY($1), $2::uuid[], 'x'::text = ANY($2)";
+    let resp = run_query(&gw, sql, json!([[], []])).await;
+    let rows = &payload(&resp)["rows"];
+    assert_eq!(rows, &json!([[false, [], false]]), "{}", resp.response);
+    assert_eq!(audit_of(&gw, &resp).await.0, "success");
+
+    // The filter still filters, and without a list it does not.
+    let optional = format!("{filter} $1::int[] IS NULL OR id = ANY($1)");
+    for (list, want) in [(json!([2, null]), 1), (json!(null), 2)] {
+        let resp = run_query(&gw, &optional, json!([list])).await;
+        assert_eq!(payload(&resp)["rows"], json!([[want]]), "{list}");
+        assert_eq!(audit_of(&gw, &resp).await.0, "success");
+    }
+}
+
+/// Neither type fits: the answer is the one about text, which says what to
+/// cast, and that done the statement runs.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_empty_list_of_no_type_that_fits_is_told_the_cast() {
+    let gw = boot().await;
+    let sql = "SELECT $1::uuid[], 1 = ANY($1)";
+    let mut hint = String::new();
+    // The catalog has 500 ms to say that no column is hidden.
+    for _ in 0..20 {
+        let resp = run_query(&gw, sql, json!([[]])).await;
+        let body = payload(&resp);
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("42883 operator does not exist"), "{body}");
+        assert_eq!(body["position"], 22, "{body}");
+        assert_eq!(audit_of(&gw, &resp).await.0, "syntax_error");
+        hint = body["db_hint"].as_str().unwrap_or_default().to_owned();
+        if hint.contains("the types are") {
+            break;
+        }
+    }
+    assert!(
+        hint.contains(
+            "the types are integer = text; put the number in quotes, or cast the text: \
+             $1::numeric[]"
+        ),
+        "{hint}"
+    );
+    for (what, by) in [("1 =", "'1' ="), ("ANY($1)", "ANY($1::numeric[])")] {
+        let resp = run_query(&gw, &sql.replace(what, by), json!([[]])).await;
+        assert_eq!(payload(&resp)["rows"], json!([[[], false]]), "{by}");
+        assert_eq!(audit_of(&gw, &resp).await.0, "success");
+    }
+}
+
+/// The optional filter of a write: an empty list changes nothing, and is not
+/// taken for no filter.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_empty_list_keeps_a_write_from_every_row() {
+    crate::common::pg_target::ensure_read_role().await;
+    let gw = boot_with(WRITE_YAML).await;
+    let owner = sqlx::PgPool::connect(&crate::common::pg_target::owner_url())
+        .await
+        .expect("target-db reachable; run `bin/dev up`");
+    let table = format!("dbmcp_params_{}", uuid::Uuid::new_v4().simple());
+    let setup = format!(
+        "CREATE TABLE {table} (id bigint, note text); \
+         INSERT INTO {table} VALUES (1, 'a'), (2, 'b')"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(setup))
+        .execute(&owner)
+        .await
+        .expect("fixture");
+    let mut wrong = Vec::new();
+    for (condition, list, want) in [
+        ("$1::int[] IS NULL OR id = ANY($1)", json!([]), 0),
+        ("$1::int[] IS NULL OR id = ANY($1)", json!([null]), 0),
+        ("$1::int[] IS NULL OR id = ANY($1)", json!([2]), 1),
+        // The question is refused, and the write runs all the same: once.
+        ("$1::uuid[] IS NULL OR note <> ALL($1)", json!([]), 2),
+    ] {
+        let sql = format!("UPDATE {table} SET note = note || '+' WHERE {condition}");
+        let resp = run_query(&gw, &sql, json!([list])).await;
+        let body = payload(&resp);
+        if body["rows_affected"] != want {
+            wrong.push(format!("{condition} {list}: {body}"));
+        }
+        let failed = resp.response["result"]["isError"] != false;
+        let outcome = audit_of(&gw, &resp).await.0;
+        assert_eq!(outcome != "success", failed, "{condition}: {outcome}");
+    }
+    let notes = format!("SELECT string_agg(note, ' ' ORDER BY id) FROM {table}");
+    let notes: String = sqlx::query_scalar(sqlx::AssertSqlSafe(notes))
+        .fetch_one(&owner)
+        .await
+        .expect("the notes");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
+        .execute(&owner)
+        .await
+        .expect("drop");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(notes, "a+ b++");
 }
 
 /// One that is no array where one has to stand is told so.

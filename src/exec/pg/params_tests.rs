@@ -6,7 +6,10 @@ use super::*;
 fn bound(sql: &str, param: Value) -> String {
     let params = [QueryParam::Json(param)];
     match params_of(sql, &params)[0] {
-        Asked::Nulls(count) => format!("Nulls({count})"),
+        Asked::Nulls {
+            count,
+            only_compared,
+        } => format!("Nulls({count}, {only_compared})"),
         known => format!("{:?}", known.bound(None)),
     }
 }
@@ -75,31 +78,35 @@ fn integers_stay_integers_and_the_rest_is_text() {
 }
 
 /// An empty list, or one of NULLs, is of the type of what it is compared with,
-/// and that is asked for: unless the statement casts it somewhere, which would
-/// be the answer, or has it where it does not have to be an array.
+/// and that is asked for, whatever else the statement does with it. Where every
+/// use of it casts it, there is nothing to ask.
 #[test]
-fn an_array_of_nothing_is_asked_about_where_nothing_says_its_type() {
+fn an_array_of_nothing_is_asked_about_where_it_is_compared() {
     for (sql, nothing, null) in [
-        ("SELECT 1 FROM t WHERE id = any($1)", "Nulls(0)", "Nulls(1)"),
         (
-            "SELECT 1 FROM t WHERE id = any($1) OR other <> ALL ($1)",
-            "Nulls(0)",
-            "Nulls(1)",
+            "SELECT 1 FROM t WHERE id = any($1) AND other <> ALL ($1)",
+            "Nulls(0, true)",
+            "Nulls(1, true)",
         ),
         (
-            "SELECT $1::uuid[], 'x'::text = ANY ($1)",
+            "SELECT 1 FROM t WHERE $1::int[] IS NULL OR id = ANY ($1)",
+            "Nulls(0, false)",
+            "Nulls(1, false)",
+        ),
+        (
+            "SELECT 1 FROM t WHERE id = any($1) OR cardinality($1) = 0",
+            "Nulls(0, false)",
+            "Nulls(1, false)",
+        ),
+        (
+            "SELECT 1 FROM t WHERE $1::uuid[] IS NULL OR id = any($1::uuid[])",
             "Texts([])",
             "Texts([None])",
         ),
         (
-            "SELECT 1 FROM t WHERE id = any($1::uuid[])",
-            "Texts([])",
-            "Texts([None])",
-        ),
-        (
-            "SELECT 1 FROM t WHERE cardinality($1) = 0 OR id = any($1)",
-            "Texts([])",
-            "Texts([None])",
+            "SELECT jsonb_array_length($1)",
+            "Plain(Json(Array []))",
+            "Plain(Json(Array [Null]))",
         ),
     ] {
         assert_eq!(bound(sql, json!([])), nothing, "{sql}");

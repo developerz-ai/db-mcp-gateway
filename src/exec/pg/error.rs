@@ -176,6 +176,17 @@ fn sqlstate(err: &sqlx::Error) -> Option<String> {
     }
 }
 
+/// Whether the server refuses to parse a statement for the types in it: it has
+/// no operator, function or cast for them, more than one, or no way to tell
+/// them, they do not match, or one of them does not read a literal (class
+/// `22`, which nothing else raises before a statement runs).
+pub(super) fn refuses_types(err: &sqlx::Error) -> bool {
+    const OF_TYPES: &[&str] = &[
+        "42725", "42804", "42809", "42846", "42883", "42P08", "42P18",
+    ];
+    sqlstate(err).is_some_and(|code| code.starts_with("22") || OF_TYPES.contains(&code.as_str()))
+}
+
 /// Why acquiring a connection failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AcquireFailure {

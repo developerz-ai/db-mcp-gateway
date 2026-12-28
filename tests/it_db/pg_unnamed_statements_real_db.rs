@@ -1239,6 +1239,23 @@ async fn every_target_statement_is_servable_by_a_transaction_mode_pooler() {
         .await
         .expect("params");
     assert_eq!(found.rows[0][1], json!("a"));
+    // An array with nothing in it, whose type is asked for: answered, and
+    // refused, which opens the transaction again.
+    let nothing = [QueryParam::Json(json!([]))];
+    for sql in [
+        format!("SELECT 1 FROM {name} WHERE $1::int[] IS NULL OR id = ANY ($1)"),
+        format!("SELECT 1 FROM {name} WHERE $1::uuid[] IS NULL OR 'x'::text = ANY ($1)"),
+    ] {
+        for access in [Access::ReadOnly, Access::ReadWrite] {
+            let found = a
+                .execute_with_params(statement(&sql, access), &nothing)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+            assert_eq!(found.rows.len(), 0, "{sql}");
+        }
+    }
+    assert!(wire.queried("ROLLBACK; BEGIN READ ONLY"));
+    assert!(wire.queried("ROLLBACK; BEGIN READ WRITE"));
     // A timeout, until one came in the statement itself, not before it.
     let timed_out = "SELECT pg_sleep(60), 'timed out'";
     let deadline = Instant::now() + PATIENCE;

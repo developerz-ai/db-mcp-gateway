@@ -35,7 +35,11 @@ pub(super) enum Asked<'a> {
     Array(&'a [Value]),
     /// So many NULLs and nothing else, or nothing at all, compared with what
     /// alone says of which type they are.
-    Nulls(usize),
+    Nulls {
+        count: usize,
+        /// Whether that is all the statement does with them.
+        only_compared: bool,
+    },
 }
 
 impl<'a> Asked<'a> {
@@ -45,7 +49,7 @@ impl<'a> Asked<'a> {
         match self {
             Self::Plain(param) => Param::Plain(param),
             Self::Array(elements) => array(elements),
-            Self::Nulls(count) => taken
+            Self::Nulls { count, .. } => taken
                 .and_then(|taken| NullArray::of(taken, count))
                 .map_or_else(|| Param::Texts(vec![None; count]), Param::Nulls),
         }
@@ -72,7 +76,7 @@ struct Places {
     cast: bool,
     /// Alone in `ANY`, `ALL` or `SOME`.
     compared: bool,
-    /// Where an array need not stand.
+    /// Any other.
     elsewhere: bool,
 }
 
@@ -88,13 +92,12 @@ pub(super) fn params_of<'a>(sql: &str, params: &'a [QueryParam]) -> Vec<Asked<'a
     numbered
         .map(|(param, number)| match (param, places.get(&number)) {
             (QueryParam::Json(Value::Array(elements)), Some(places)) => match places {
-                // With a cast beside it, that would say the type, and not what
-                // it is compared with: text is cast to any.
-                Places {
-                    compared: true,
-                    cast: false,
-                    elsewhere: false,
-                } if elements.iter().all(Value::is_null) => Asked::Nulls(elements.len()),
+                Places { compared: true, .. } if elements.iter().all(Value::is_null) => {
+                    Asked::Nulls {
+                        count: elements.len(),
+                        only_compared: !(places.cast || places.elsewhere),
+                    }
+                }
                 Places { compared: true, .. } | Places { cast: true, .. } => Asked::Array(elements),
                 _ => Asked::Plain(param),
             },
@@ -131,13 +134,10 @@ fn places_in(tokens: &[Token]) -> HashMap<usize, Places> {
     for (at, token) in tokens.iter().enumerate() {
         if let Kind::Param(number) = token.kind {
             let places = found.entry(number).or_default();
-            if is_compared(tokens, at) {
-                places.compared = true;
-            } else if is_cast_to_array(tokens, at) {
-                places.cast = true;
-            } else {
-                places.elsewhere = true;
-            }
+            let (compared, cast) = (is_compared(tokens, at), is_cast_to_array(tokens, at));
+            places.compared |= compared;
+            places.cast |= cast;
+            places.elsewhere |= !(compared || cast);
         }
     }
     found

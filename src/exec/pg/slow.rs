@@ -94,7 +94,7 @@ async fn look(
     tag: &BackendTag,
 ) -> Result<Option<Costliest>, sqlx::Error> {
     let mut tx = open_transaction(conn, explain, tag).await?;
-    let params = typed(&mut tx, explain, params).await?;
+    let params = typed(&mut tx, explain, tag, params).await?;
     let plan = bound_query(sqlx::AssertSqlSafe(explain.sql), &[], &params)
         .fetch_one(&mut *tx)
         .await?;

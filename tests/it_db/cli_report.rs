@@ -946,19 +946,24 @@ async fn a_grant_that_took_part_in_a_call_is_not_unused() {
     let found: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(found["grants"]["unneeded"]["cut"], false);
     let listed = unneeded(&found);
-    let is_unused = |block: usize, grant: usize| {
+    // What the report says of a grant, if it lists it.
+    let verdict = |block: usize, grant: usize| {
         let entry = format!("permissions[{block}].grants[{grant}]");
-        listed.contains(&(entry, Value::Null))
+        listed.iter().find(|(listed, _)| *listed == entry)
     };
-    let wrong = took_part.iter().enumerate().filter(|(block, probe)| {
-        // The first grant is the one that allows the call.
-        is_unused(*block, 0) || is_unused(*block, 1) == probe.1
-    });
-    let wrong: Vec<_> = wrong.map(|(_, probe)| probe).collect();
-    assert!(
-        wrong.is_empty(),
-        "took part or not, listed otherwise: {wrong:?}"
-    );
+    let mut wrong = Vec::new();
+    for (block, (account, took_part)) in took_part.iter().enumerate() {
+        // The first grant allowed the call, with no more than it takes: listed
+        // for a lesser action, it would be advice that takes the call away.
+        if let Some((_, used_for)) = verdict(block, 0) {
+            wrong.push(format!("{account}: allowed the call, used_for {used_for}"));
+        }
+        let unused = verdict(block, 1).is_some_and(|(_, used_for)| used_for.is_null());
+        if unused == *took_part {
+            wrong.push(format!("{account}: took part {took_part}, unused {unused}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A request of `subject` that it may cancel.

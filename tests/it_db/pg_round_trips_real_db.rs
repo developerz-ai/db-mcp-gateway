@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use db_mcp_gateway::audit::drain::DetachedTasks;
 use db_mcp_gateway::exec::{
     Access, DbAdapter, ExecError, ExecQuery, ExecResult, ExplainQuery, GuardedSql, Identifier,
-    PgAdapter, PoolSizing, SampleQuery, SchemaDetail, SchemaQuery, TableStatsQuery,
+    PgAdapter, PoolSizing, QueryParam, SampleQuery, SchemaDetail, SchemaQuery, TableStatsQuery,
 };
+use serde_json::json;
 use sqlx::postgres::PgListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -228,6 +229,40 @@ async fn a_statement_costs_the_round_trips_it_needs() {
     // Open, describe; the rollback, the lookup. The two of the release run
     // beside the wording of the answer, so they may be counted with them.
     assert!((4..=6).contains(&advised), "advice cost {advised}");
+}
+
+/// The type of an array with nothing in it is asked for in one round trip, and
+/// one more opens the transaction again where Postgres refuses the question.
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn an_array_of_nothing_costs_the_question_for_its_type() {
+    let relay = Relay::start().await;
+    let a = relay.adapter().await;
+    let filter = "SELECT relname FROM pg_class WHERE $1::int[] IS NULL OR oid::int = ANY ($1)";
+    let twice = "SELECT $1::uuid[], 'x'::text = ANY ($1)";
+    for (sql, access, list, trips) in [
+        (filter, Access::ReadOnly, json!([1]), 5),
+        (filter, Access::ReadOnly, json!([]), 6),
+        (filter, Access::ReadOnly, json!([null]), 6),
+        (twice, Access::ReadOnly, json!([]), 7),
+        // Of the write tier the `money` scale is asked for, and no description.
+        (filter, Access::ReadWrite, json!([1]), 5),
+        (filter, Access::ReadWrite, json!([]), 6),
+        (twice, Access::ReadWrite, json!([]), 7),
+    ] {
+        let params = [QueryParam::Json(list)];
+        let run = || a.execute_with_params(query(sql, access), &params);
+        let (answer, cost) = relay.cost(run).await;
+        answer.unwrap_or_else(|err| panic!("{sql} {params:?}: {err:?}"));
+        assert_eq!(cost, trips, "{sql} {access:?} {params:?}");
+    }
+    // Asked about both, then about the first alone.
+    let both = "SELECT 1 = ANY ($1), $2::uuid[], 'x'::text = ANY ($2)";
+    let params = [json!([]), json!([])].map(QueryParam::Json);
+    let run = || a.execute_with_params(query(both, Access::ReadOnly), &params);
+    let (answer, cost) = relay.cost(run).await;
+    answer.expect("both lists");
+    assert_eq!(cost, 8, "{both}");
 }
 
 /// What the gateway asks of the catalog it need not have described: open,

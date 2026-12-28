@@ -19,10 +19,12 @@ use sqlx::{Column, Either, Executor, Postgres, SqlSafeStr, Statement, Transactio
 
 use super::super::adapter::ExecError;
 use super::super::query::{ExecQuery, QueryParam};
+use super::cancel::BackendTag;
 use super::decode::ColumnDecoder;
-use super::error::{Origin, classify};
+use super::error::{Origin, classify, refuses_types};
 use super::params::{Asked, Param, bound_types};
 use super::recast;
+use super::run::{RunCtx, reopen_transaction};
 
 /// What is known of a read's columns before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,49 +48,84 @@ pub(super) struct Described {
 }
 
 /// `params` of `query` as they are bound: each array of NULLs or of nothing
-/// with the type of what it is compared with, so that an empty list of ids is
-/// one of ids. An array has to say of what type it is, and a NULL in its place
-/// would not do: `<> ALL` of an empty one holds for every row. One round trip,
-/// only when there is such an array.
+/// with the type Postgres takes it for, so that an empty list of ids is one of
+/// ids. An array has to say of what type it is, and a NULL in its place would
+/// not do: `<> ALL` of an empty one holds for every row.
+///
+/// A statement can take one array for two types that do not go together: in
+/// `$1::uuid[], 'x'::text = ANY ($1)` the cast settles it, and the comparison
+/// is refused. Then those it does more with than compare them are text, which
+/// is cast to any type, and only the others are asked about. Where that is
+/// refused too all are text, and what Postgres says of that is the answer, for
+/// its hint is the cast that is missing.
+///
+/// One round trip a question, only when there is such an array, and one more
+/// behind a refusal: that aborted the transaction, where nothing has run yet.
 pub(super) async fn typed<'a>(
     tx: &mut Transaction<'_, Postgres>,
     query: &ExecQuery<'_>,
+    tag: &BackendTag,
     params: &[Asked<'a>],
 ) -> Result<Vec<Param<'a>>, sqlx::Error> {
-    if !params.iter().any(|param| matches!(param, Asked::Nulls(_))) {
-        return Ok(untaken(params));
+    let questions: [fn(&Asked<'_>) -> bool; 2] = [
+        |param| matches!(param, Asked::Nulls { .. }),
+        |param| {
+            matches!(
+                param,
+                Asked::Nulls {
+                    only_compared: true,
+                    ..
+                }
+            )
+        },
+    ];
+    let mut asked = 0;
+    for is_asked in questions {
+        let asks = params.iter().filter(|param| is_asked(param)).count();
+        // Of none, or the same again.
+        if asks == 0 || asks == asked {
+            continue;
+        }
+        asked = asks;
+        // For one with no type Postgres answers which it takes.
+        let open = params.iter().map(|param| match param {
+            param if is_asked(param) => Param::Plain(&QueryParam::Null),
+            param => param.bound(None),
+        });
+        let types = bound_types(query.binds, &open.collect::<Vec<_>>());
+        let statement = match prepare(tx, query.sql, &types).await {
+            Err(err) if refuses_types(&err) => {
+                reopen_transaction(tx, query, tag).await?;
+                continue;
+            }
+            prepared => prepared?,
+        };
+        let taken = match statement.parameters() {
+            Some(Either::Left(types)) => types,
+            _ => &[],
+        };
+        let numbered = params.iter().zip(query.binds.len()..);
+        let bound = numbered.map(|(param, at)| param.bound(taken.get(at)));
+        return Ok(bound.collect());
     }
-    // For one with no type Postgres answers which it takes.
-    let asked = params.iter().map(|param| match param {
-        Asked::Nulls(_) => Param::Plain(&QueryParam::Null),
-        other => other.bound(None),
-    });
-    let types = bound_types(query.binds, &asked.collect::<Vec<_>>());
-    let statement = prepare(tx, query.sql, &types).await?;
-    let taken = match statement.parameters() {
-        Some(Either::Left(types)) => types,
-        _ => &[],
-    };
-    let numbered = params.iter().zip(query.binds.len()..);
-    let bound = numbered.map(|(param, at)| param.bound(taken.get(at)));
-    Ok(bound.collect())
+    Ok(untaken(params))
 }
 
 fn untaken<'a>(params: &[Asked<'a>]) -> Vec<Param<'a>> {
     params.iter().map(|param| param.bound(None)).collect()
 }
 
-/// [`typed`] of the statement that runs. What Postgres has against it is the
-/// answer to it.
+/// [`typed`] of the statement that runs. What else Postgres has against it is
+/// the answer to it.
 pub(super) async fn typed_to_run<'a>(
     tx: &mut Transaction<'_, Postgres>,
+    ctx: &RunCtx<'_>,
     query: &ExecQuery<'_>,
     params: &[Asked<'a>],
-    origin: &Origin<'_>,
 ) -> Result<Vec<Param<'a>>, ExecError> {
-    match typed(tx, query, params).await {
+    match typed(tx, query, &ctx.tag, params).await {
         Ok(typed) => Ok(typed),
-        Err(err) => match classify(err, origin, query.sql) {
+        Err(err) => match classify(err, &ctx.origin, query.sql) {
             // A type the driver cannot look up: `describe_read` sees to it.
             ExecError::Sql => Ok(untaken(params)),
             refused => Err(refused),

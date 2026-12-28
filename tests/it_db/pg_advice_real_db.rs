@@ -1337,7 +1337,18 @@ async fn a_slow_read_is_told_the_table_its_time_went_to() {
              the first of any of these: (id), (account_id, day) WHERE (account_id > 5), \
              (lower(note))",
         ),
-        // With its params bound as the read had them.
+        // With its params bound as the read had them, also where the first
+        // question for their type is refused.
+        (
+            "SELECT count(*) FROM events WHERE $1::int[] IS NULL OR id <> ALL ($1)",
+            &empty,
+            "it reads all of public.events (about 30 thousand rows); ",
+        ),
+        (
+            "SELECT count(*) FROM events WHERE $1::uuid[] IS NULL OR note <> ALL ($1)",
+            &empty,
+            "it reads all of public.events (about 30 thousand rows); ",
+        ),
         (
             "SELECT count(*) FROM events WHERE note LIKE '%x%' AND id <> ALL ($1)",
             &empty,
