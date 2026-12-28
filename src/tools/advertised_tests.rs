@@ -395,9 +395,13 @@ fn a_namespace_no_call_can_do_without_is_required() {
             // Free query text needs a cluster_wide grant.
             assert!(schema["properties"].get("query").is_none(), "{tool}");
             assert!(!schema.to_string().contains("cluster_wide"), "{tool}");
+            let a_matcher = json!({
+                "required": ["matchers"],
+                "properties": { "matchers": { "minItems": 1 } }
+            });
             let unless_matched = tool
                 .ends_with("_query")
-                .then(|| json!([{ "required": ["matchers"] }, { "required": ["namespace"] }]));
+                .then(|| json!([a_matcher, { "required": ["namespace"] }]));
             let conditional = schema
                 .get("if")
                 .map(|_| json!([schema["if"], schema["else"]]));

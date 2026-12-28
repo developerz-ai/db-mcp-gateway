@@ -814,14 +814,17 @@ async fn write_that_holds_the_key(fx: &Fixture, epoch: i64) -> JoinHandle<Value>
     let args = json!({ "sql": insert(fx, epoch), "fence": fence });
     let write = fx.spawn_call("run_query", args);
     eventually("the write holds its key", || async {
-        // Recorded by its first turn, and locked by its second.
+        // Recorded by its first turn, and locked by its second. In this order:
+        // a row its first turn has not committed yet is as absent from the
+        // probe as a locked one, and an advance would get in between the two.
+        let recorded = fx.recorded().await;
         let free =
             sqlx::query("SELECT 1 FROM write_fences WHERE fence_key = $1 FOR UPDATE SKIP LOCKED")
                 .bind(&fx.key)
                 .fetch_optional(&fx.gw.state_db)
                 .await
                 .unwrap();
-        fx.recorded().await == Some(epoch) && free.is_none()
+        recorded == Some(epoch) && free.is_none()
     })
     .await;
     write
@@ -857,7 +860,10 @@ async fn a_fenced_write_with_no_share_left_gives_its_key_back_soon() {
     let advance = fx.spawn_call("advance_fence", json!({ "fence": fence }));
 
     let body = refused_soon(&fx, write).await;
-    assert!(asked.elapsed() >= state::ACQUIRE_TIMEOUT, "it had its wait");
+    assert!(
+        asked.elapsed() >= state::ACQUIRE_TIMEOUT,
+        "it had its wait: {body}"
+    );
     assert_eq!(body["code"], "unavailable", "{body}");
     assert_eq!(body["retryable"], true, "{body}");
     let limit = json!({ "name": "concurrent_calls", "value": DEFAULT_POOL_MAX_CONNECTIONS - 1 });
