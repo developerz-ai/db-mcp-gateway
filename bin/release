@@ -126,7 +126,7 @@ release_prepare() {
   quoted=${old//./\\.}
   mapfile -t files < <(git grep -lE "developerz-ai/db-mcp-gateway:$quoted" -- README.md README.zh-CN.md examples website/docs)
   mapfile -t files < <(printf '%s\n' Cargo.toml Cargo.lock README.md README.zh-CN.md \
-    deploy/helm/db-mcp-gateway/Chart.yaml deploy/kustomize/base/kustomization.yaml "${files[@]}" | awk 'NF && !seen[$0]++')
+    deploy/helm/db-mcp-gateway/Chart.yaml deploy/kustomize/base/kustomization.yaml server.json "${files[@]}" | awk 'NF && !seen[$0]++')
   dirty=$(git status --porcelain -- "${files[@]}")
   [[ -z $dirty ]] || { echo "$dirty"; refuse 'these files have uncommitted changes, which would end up in the release: commit them first'; }
 
@@ -140,7 +140,7 @@ release_prepare() {
       Cargo.toml) sed -E "/^\[package\]/,/^\[/ s/^version = \"$quoted\"\$/version = \"$version\"/" "$file" ;;
       Cargo.lock) sed -E "/^name = \"db-mcp-gateway\"\$/ { n; s/^version = \"$quoted\"\$/version = \"$version\"/; }" "$file" ;;
       *) sed -E -e "s,(developerz-ai/db-mcp-gateway:)$quoted([^0-9A-Za-z.+-]|\$),\1$version\2,g" \
-        -e "s/\*\*v$quoted —/**v$version —/" -e "s/^(appVersion: |    newTag: )\"$quoted\"/\1\"$version\"/" "$file" ;;
+        -e "s/\*\*v$quoted —/**v$version —/" -e "s/^(appVersion: |    newTag: |  \"version\": )\"$quoted\"/\1\"$version\"/" "$file" ;;
     esac > "$staged/$i"
     ! cmp -s "$file" "$staged/$i" || refuse "$file has no pin of $old that this script knows; no file was changed"
   done

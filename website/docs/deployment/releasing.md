@@ -12,6 +12,7 @@ Releases are triggered by a `v*` git tag. The `.github/workflows/release.yml` wo
 4. Pushes the same tag set to two registries: `ghcr.io/developerz-ai/db-mcp-gateway` (the public artifact) and a DigitalOcean Container Registry mirror (the in-cluster source, which the project's own deployment pulls by release tag).
 5. Once the image is published and signed, packages `deploy/helm/db-mcp-gateway` at the release version (chart version and `appVersion`), pushes it to `oci://ghcr.io/developerz-ai/db-mcp-gateway/charts/db-mcp-gateway`, signs it (cosign keyless) and attests its provenance. If this job fails the image stays published and the GitHub Release is not created; re-run the job. A re-run reuses the chart the same commit already pushed. A version already published with other content fails instead of moving, and so does one the registry cannot say is absent.
 6. Creates a GitHub Release with auto-generated notes.
+7. Lists the release in the [official MCP registry](https://registry.modelcontextprotocol.io) as `io.github.developerz-ai/db-mcp-gateway`: `server.json` of the tagged commit, with the version from the tag. The registry accepts the image because the `Dockerfile` labels it with that name (`io.modelcontextprotocol.server.name`). This job (`mcp_registry`) comes last and nothing waits for it: when it fails, the release stands and the run stays green, but the job is red and the run's page shows an error. Re-run that job alone; an entry that is already there is accepted.
 
 GHCR is the public distribution channel because this is an open-source project — public images are free, unmetered for pulls, and don't have Docker Hub's rate limits.
 
@@ -35,7 +36,7 @@ The tagged commit must be on `main` (preflight refuses any other). So a `v1.6.1`
 # 1. The version, on a branch, and a PR
 bin/release next                 # the commits since the last tag, and the version they call for
 git switch -c release/X.Y.Z
-bin/release prepare X.Y.Z        # Cargo.toml, Cargo.lock and every pinned image tag, then the tests that compare them
+bin/release prepare X.Y.Z        # Cargo.toml, Cargo.lock, server.json and every pinned image tag, then the tests that compare them
 git commit -am "chore(release): X.Y.Z"
 gh pr create --fill
 
@@ -54,6 +55,8 @@ A pull request with other changes may carry the version too: run `bin/release pr
 - `helm show chart oci://ghcr.io/developerz-ai/db-mcp-gateway/charts/db-mcp-gateway --version X.Y.Z` answers. GHCR creates a new package private: after the first chart publish, an owner makes it public once in the package settings.
 - A GitHub Release exists with the changelog.
 
+`watch` does not look at the MCP registry. This does: `curl -s 'https://registry.modelcontextprotocol.io/v0/servers?search=io.github.developerz-ai/db-mcp-gateway' | jq -r '.servers[].server.version'`.
+
 ## Versioning
 
 Semver. Pre-1.0 we don't promise compat between minors — `0.x.y` to `0.(x+1).0` may break config schema, MCP tool surface, or audit log shape. The release notes will call out any break.
@@ -66,7 +69,7 @@ Post-1.0:
 
 ## Prereleases
 
-`v1.2.3-rc1`, `v1.2.3-beta1` etc. push with the literal tag (`1.2.3-rc1`) and **do not** move `latest`, `X` or `X.Y`. `Cargo.toml` must carry the same prerelease version, or preflight fails. Use these for previews against a staging gateway. The commands are the same, `bin/release prepare 1.2.3-rc1` first; `bin/release next` still counts from the last stable release.
+`v1.2.3-rc1`, `v1.2.3-beta1` etc. push with the literal tag (`1.2.3-rc1`) and **do not** move `latest`, `X` or `X.Y`, and the MCP registry does not list them. `Cargo.toml` must carry the same prerelease version, or preflight fails. Use these for previews against a staging gateway. The commands are the same, `bin/release prepare 1.2.3-rc1` first; `bin/release next` still counts from the last stable release.
 
 ## Image provenance
 

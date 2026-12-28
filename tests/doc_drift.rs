@@ -3,6 +3,9 @@
 //!
 //! - every numeric image tag in the docs (GHCR and DOCR) and in every example
 //!   compose file (including a `${VAR:-image:tag}` default) is `Cargo.toml`'s;
+//! - the MCP registry entry (`server.json`) is `Cargo.toml`'s version of the
+//!   image, under the name its label gives, and sets only env vars that shipped
+//!   code reads;
 //! - every env var in the quickstart table is read by shipped code, and every
 //!   env var shipped code reads is in that table;
 //! - every documented `METHOD /path` is mounted with that method, and every
@@ -339,6 +342,44 @@ fn documented_env_vars_match_the_code() {
         undocumented.is_empty(),
         "not in {QUICKSTART}: {undocumented:?}"
     );
+}
+
+/// What the MCP registry would refuse, or a client could not start. It takes an
+/// image only under the name in the image's label, and no `version` beside the
+/// tag. Our own servers are nobody's to connect to: no `remotes`.
+#[test]
+fn the_mcp_registry_entry_is_this_image() {
+    let entry: Value = serde_json::from_str(&read("server.json")).expect("server.json is JSON");
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(entry["version"], version, "server.json version");
+    assert!(entry.get("remotes").is_none(), "server.json lists a remote");
+    let [package] = entry["packages"].as_array().expect("packages").as_slice() else {
+        panic!("server.json lists more than the image");
+    };
+    assert_eq!(package["registryType"], "oci");
+    assert_eq!(
+        package["identifier"],
+        format!("ghcr.io/developerz-ai/db-mcp-gateway:{version}")
+    );
+    assert!(package.get("version").is_none(), "the tag is the version");
+
+    // The last stage is the image; a label on an earlier one is not in it.
+    let dockerfile = read("Dockerfile");
+    let image = dockerfile.rsplit("\nFROM ").next().unwrap();
+    let label = r#"(?m)^LABEL io\.modelcontextprotocol\.server\.name="([^"]+)"$"#;
+    let name = entry["name"].as_str().expect("name").to_string();
+    assert_eq!(captures(label, image), BTreeSet::from([name]));
+
+    let url = package["transport"]["url"].as_str().expect("url");
+    assert!(url.ends_with(MCP_PATH), "{url} is not the MCP endpoint");
+    let set: BTreeSet<String> = package["environmentVariables"]
+        .as_array()
+        .expect("environmentVariables")
+        .iter()
+        .map(|var| var["name"].as_str().expect("variable name").to_string())
+        .collect();
+    let never_read: Vec<_> = set.difference(&env_reads()).cloned().collect();
+    assert!(never_read.is_empty(), "set, never read: {never_read:?}");
 }
 
 /// Every env var name shipped code passes to a reader: a literal argument to

@@ -4,7 +4,8 @@ on:
   push:
     tags: ["v*"]
 
-# Per-job permissions below; only `merge` and `chart` ask for OIDC (keyless signing).
+# Per-job permissions below; only `merge` and `chart` (keyless signing) and
+# `mcp_registry` (its login) ask for OIDC.
 permissions:
   contents: read
 
@@ -395,3 +396,59 @@ jobs:
             ```
             oci://${{ env.CHART_PARENT }}/db-mcp-gateway --version ${{ steps.ver.outputs.version }}
             ```
+
+  # The release in the official MCP registry (server.json), where clients look
+  # for servers. The registry reads the image's label to see that the name is
+  # ours, so the image has to be public by now.
+  #
+  # Last, and nothing waits for it: whatever goes wrong here, the release is out.
+  # `continue-on-error` keeps the run green, because release-smoke.yml and
+  # `bin/release watch` take a red run for a release that did not publish; the
+  # job itself is red and leaves an error on the run's page. Re-run the job
+  # alone to try again: `--skip-existing` takes an entry that is already there.
+  #
+  # No prerelease: the registry would show it as the latest version, and an
+  # entry cannot be changed once it is published.
+  mcp_registry:
+    needs: [github_release]
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      # The login: the run's OIDC identity owns io.github.developerz-ai/*.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install mcp-publisher
+        env:
+          # Bump both together: the release's page shows the archive's digest.
+          VERSION: 1.8.28
+          SHA256: 8ba42ca239ce11eea875c006dd258e7992ee0bbac2ebc8adcb3a5aeeb9493943
+        run: |
+          set -euo pipefail
+          archive=$RUNNER_TEMP/mcp-publisher.tar.gz
+          curl -fsSL --retry 3 --max-time 60 -o "$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v$VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$RUNNER_TEMP" mcp-publisher
+      # The checkout's version is the same one (preflight, tests/doc_drift.rs);
+      # the tag decides all the same, as for the chart.
+      - name: set the version from the tag
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          jq --arg version "$version" --arg image "$REGISTRY/$IMAGE_NAME:$version" \
+            '.version = $version | .packages[0].identifier = $image' \
+            server.json > "$RUNNER_TEMP/server.json"
+      - name: publish to the MCP registry
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish --skip-existing "$RUNNER_TEMP/server.json"
+      - name: say that the entry is missing
+        if: failure()
+        run: echo "::error::$GITHUB_REF_NAME is released, but the MCP registry does not list it. Re-run this job alone."
