@@ -69,6 +69,9 @@ pub(super) fn scans(plan: &Value) -> Vec<Scan> {
         let (Some(schema), Some(relation)) = named else {
             continue;
         };
+        if is_cut_short(json, runs, whole_cost) {
+            continue;
+        }
         let repeated: f64 = children(json)
             .filter(|child| is_sub_plan(child))
             .map(|child| cost(child) * runs_under(json, child))
@@ -180,6 +183,13 @@ fn is_run_per_row(node: &Value, child: &Value) -> bool {
         |(key, value): (&String, &Value)| key != "Plans" && value.to_string().contains(&hashed);
     let fields = node.as_object();
     is_sub_plan(child) && !fields.is_some_and(|fields| fields.iter().any(says))
+}
+
+/// Whether a `LIMIT` stops the scan long before its end: the plan costs less
+/// than half of it. One with a filter is not taken for that, for the planner
+/// counts on rows that pass it, and where none does the table is read whole.
+fn is_cut_short(scan: &Value, runs: f64, whole_cost: f64) -> bool {
+    is_whole_scan(scan) && scan.get("Filter").is_none() && cost(scan) * runs > 2.0 * whole_cost
 }
 
 fn is_whole_scan(node: &Value) -> bool {

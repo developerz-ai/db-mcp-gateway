@@ -1069,6 +1069,8 @@ async fn a_slow_read_is_told_the_table_its_time_went_to() {
         ),
         // Too few to be why, and none that may be named.
         ("SELECT pg_sleep(1) FROM few", &[], ""),
+        // Not read whole: it stops at the first row.
+        ("SELECT pg_sleep(1), id FROM events LIMIT 1", &[], ""),
         ("SELECT pg_sleep(60)", &[], ""),
         ("SELECT max(id) FROM shown", &[], ""),
         // No plan to be had.

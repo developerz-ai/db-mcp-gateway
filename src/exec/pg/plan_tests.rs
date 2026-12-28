@@ -115,8 +115,7 @@ fn the_inner_side_of_a_loop_counts_for_every_row_of_the_outer() {
     );
 }
 
-/// What a relation is read for twice is one relation's work, and a `LIMIT`
-/// above can cost less than the scan it cuts short.
+/// What a relation is read for twice is one relation's work.
 #[test]
 fn scans_of_one_relation_are_added_up() {
     let scans = vec![
@@ -126,9 +125,14 @@ fn scans_of_one_relation_are_added_up() {
     ];
     let append = node("Append", "", 100.0, 30.0, scans);
     assert_eq!(costliest(append), ["events 1 0.80", "users 1 0.20"]);
-    let scan = node("Seq Scan", "events", 60.0, 10.0, vec![]);
-    assert_eq!(
-        costliest(node("Limit", "", 6.0, 1.0, vec![scan])),
-        ["events 1 1.00"]
-    );
+}
+
+/// The first rows of a table are had at once, but a filter can find none.
+#[test]
+fn a_scan_that_a_limit_cuts_short_is_not_named() {
+    let limited = |scan: Value| costliest(node("Limit", "", 6.0, 1.0, vec![scan]));
+    let mut scan = node("Seq Scan", "events", 60.0, 10.0, vec![]);
+    assert!(limited(scan.clone()).is_empty());
+    scan["Filter"] = json!("(events.note = 'x'::text)");
+    assert_eq!(limited(scan), ["events 1 1.00"]);
 }

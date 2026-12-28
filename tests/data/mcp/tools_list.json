@@ -181,7 +181,7 @@
             "type": "array",
             "maxItems": 100,
             "items": {},
-            "description": "Postgres only: values bound to $1..$n, in order — never parsed as SQL. JSON null, boolean, integer, number, string, array/object bind as an untyped NULL, bool, int8, float8, text, jsonb; cast in the SQL for any other type ($1::date). At most 100, each at most 64 KiB of JSON."
+            "description": "Postgres only: values bound to $1..$n, in order — never parsed as SQL. JSON null, boolean, integer, number, string, array/object bind as an untyped NULL, bool, int8, float8, text, jsonb; an array is an SQL array in = ANY ($1::uuid[]). Cast in the SQL for any other type ($1::date). At most 100, each at most 64 KiB of JSON."
           },
           "reason": {
             "type": "string",
@@ -227,7 +227,7 @@
             "type": "array",
             "maxItems": 100,
             "items": {},
-            "description": "Postgres only: values bound to $1..$n, in order — never parsed as SQL. JSON null, boolean, integer, number, string, array/object bind as an untyped NULL, bool, int8, float8, text, jsonb; cast in the SQL for any other type ($1::date). At most 100, each at most 64 KiB of JSON."
+            "description": "Postgres only: values bound to $1..$n, in order — never parsed as SQL. JSON null, boolean, integer, number, string, array/object bind as an untyped NULL, bool, int8, float8, text, jsonb; an array is an SQL array in = ANY ($1::uuid[]). Cast in the SQL for any other type ($1::date). At most 100, each at most 64 KiB of JSON."
           },
           "dry_run": {
             "type": "boolean",
