@@ -51,7 +51,10 @@ fn pki(san: &str) -> Pki {
 /// Serve TLS + minimal RESP on a free port; returns the port and the count
 /// of commands received after a completed handshake.
 fn serve(pki: Pki) -> (u16, Arc<AtomicUsize>) {
-    let config = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
         .with_no_client_auth()
         .with_single_cert(pki.chain, pki.key)
         .expect("server config");

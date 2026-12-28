@@ -34,7 +34,10 @@ const HOST: &str = "127.0.0.1";
 fn certificate() -> (TlsAcceptor, String) {
     let minted = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).expect("certificate");
     let key = PrivatePkcs8KeyDer::from(minted.signing_key.serialize_der());
-    let config = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
         .with_no_client_auth()
         .with_single_cert(vec![minted.cert.der().clone()], key.into())
         .expect("server config");

@@ -49,7 +49,10 @@ async fn tls_connections_send_every_write_at_once() {
     let rustls = RustlsConfig::from_pem(pem.0, pem.1).await.expect("loads");
     let mut roots = RootCertStore::empty();
     roots.add(cert.der().clone()).expect("a root");
-    let config = ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
 
