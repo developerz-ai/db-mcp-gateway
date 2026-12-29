@@ -366,8 +366,10 @@ pages_yml=.github/workflows/pages.yml
 asked=$(grep -nF 'actions/configure-pages@' "$pages_yml" | head -n 1 | cut -d: -f1)
 built=$(grep -nF 'run: npm run build' "$pages_yml" | head -n 1 | cut -d: -f1)
 if [[ -n $asked && -n $built && $asked -lt $built ]]; then ok; else bad 'workflow: configure-pages must run before the build'; fi
-assert_has 'workflow' "$pages_yml" 'PAGES_HOST: ${{ steps.pages.outputs.host }}'
-assert_has 'workflow' "$pages_yml" 'PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}'
+# Only the build step's own lines: the same env on another step does nothing.
+awk '/^ *- run: npm run build$/ { on = 1; next } on && /^ *- / { exit } on' "$pages_yml" > "$work/build-step.yml"
+assert_has 'workflow build step' "$work/build-step.yml" 'PAGES_HOST: ${{ steps.pages.outputs.host }}'
+assert_has 'workflow build step' "$work/build-step.yml" 'PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}'
 
 printf 'pages artifact-handoff: %s passed, %s failed\n' "$pass" "$failed"
 if (( failed > 0 )); then exit 1; fi
