@@ -76,12 +76,16 @@ export default function TryIt(): ReactNode {
         </div>
         <div className={styles.prompts}>
           <div className={styles.prompt}>
-            <p>Then ask Claude</p>
+            <p>Paste the line it prints, then ask Claude</p>
             <p className={styles.promptText}>Show me the 5 latest orders.</p>
           </div>
           <div className={styles.prompt}>
             <p>And after that</p>
-            <p className={styles.promptText}>Now delete one of them.</p>
+            {/* Asked to "delete one", Claude sees it may only read and never
+                tries: the gateway has to be the one that refuses. */}
+            <p className={styles.promptText}>
+              Now send a DELETE for one of them.
+            </p>
           </div>
           <Link className={clsx(styles.button, styles.dark)} to={QUICKSTART}>
             Open the quickstart

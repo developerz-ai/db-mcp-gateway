@@ -330,7 +330,7 @@
   --tilt: 2.5deg;
   --delay: 0.3s;
 
-  margin: -34px 0 0 min(48px, 100% - var(--width));
+  margin: -22px 0 0 min(48px, 100% - var(--width));
 }
 .paper {
   --label: 62px;

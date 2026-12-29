@@ -14,9 +14,8 @@ const RECEIPTS: Receipt[] = [
       ['group', 'svc-nightly'],
       ['where', 'staging/shop'],
       ['why', 'cleanup'],
+      // No rows or time: the audit row of a refused query has neither.
       ['sql', 'DELETE FROM orders WHERE id = 1042'],
-      ['rows', '0'],
-      ['took', '1 ms'],
     ],
   },
   {
