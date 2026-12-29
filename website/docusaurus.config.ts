@@ -3,12 +3,16 @@ import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
 
 // Docusaurus 3 (classic preset) — replaces the mdBook + hand-rolled landing
-// setup. Publishes at https://developerz-ai.github.io/db-mcp-gateway/.
+// setup.
 // Contract: docs/initial-idea/13-docs-site.md (moved into website/docs/).
 
 const GH_ORG = 'developerz-ai';
 const GH_REPO = 'db-mcp-gateway';
 const GH_URL = `https://github.com/${GH_ORG}/${GH_REPO}`;
+
+// Where GitHub Pages serves the site, from pages.yml's configure-pages step: a
+// custom domain serves it at the root. Unset or empty everywhere else.
+const PAGES_HOST = process.env.PAGES_HOST;
 
 const config: Config = {
   title: 'db-mcp-gateway',
@@ -20,8 +24,10 @@ const config: Config = {
     v4: true,
   },
 
-  url: 'https://developerz-ai.github.io',
-  baseUrl: '/db-mcp-gateway/',
+  url: `https://${PAGES_HOST || 'developerz-ai.github.io'}`,
+  baseUrl: PAGES_HOST
+    ? `${process.env.PAGES_BASE_PATH ?? ''}/`
+    : '/db-mcp-gateway/',
 
   organizationName: GH_ORG,
   projectName: GH_REPO,

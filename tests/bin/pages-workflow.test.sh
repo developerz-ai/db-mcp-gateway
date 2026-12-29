@@ -360,5 +360,14 @@ else
 fi
 check_contract 'workflow' .github/workflows/pages.yml
 
+# The build takes the site's address from configure-pages. Asked after the build,
+# or not passed on, a custom domain serves pages whose scripts and styles 404.
+pages_yml=.github/workflows/pages.yml
+asked=$(grep -nF 'actions/configure-pages@' "$pages_yml" | head -n 1 | cut -d: -f1)
+built=$(grep -nF 'run: npm run build' "$pages_yml" | head -n 1 | cut -d: -f1)
+if [[ -n $asked && -n $built && $asked -lt $built ]]; then ok; else bad 'workflow: configure-pages must run before the build'; fi
+assert_has 'workflow' "$pages_yml" 'PAGES_HOST: ${{ steps.pages.outputs.host }}'
+assert_has 'workflow' "$pages_yml" 'PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}'
+
 printf 'pages artifact-handoff: %s passed, %s failed\n' "$pass" "$failed"
 if (( failed > 0 )); then exit 1; fi

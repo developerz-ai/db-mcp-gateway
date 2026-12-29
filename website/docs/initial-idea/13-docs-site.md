@@ -19,6 +19,10 @@ from a single Pages artifact:
 - **Handbook** at `/docs/` — Docusaurus-rendered from Markdown under
   `website/docs/`, structured by `website/sidebars.ts`.
 
+The build takes its address from GitHub Pages (`actions/configure-pages`), so a
+custom domain is a repository setting plus a re-run of `pages.yml`. GitHub then
+redirects the `github.io` address to it.
+
 The uploaded artifact is the whole `website/build/` directory produced by
 `docusaurus build`. Docusaurus emits landing and docs together; no separate
 merge step.
