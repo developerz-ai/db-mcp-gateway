@@ -62,8 +62,9 @@ What must stay true:
   frame loop while it is off screen, paused or in a hidden tab. Under
   `prefers-reduced-motion` nothing plays, every result is already visible and
   Pause is not shown. Pause stops everything that moves on the page, not only
-  the stage. Without JavaScript the page is complete, with all three questions
-  and their results written out.
+  the stage; Play, or asking a sample question, starts it again. Without
+  JavaScript the page is complete, with all three questions and their results
+  written out.
 - **Fonts**: Chivo and Geist Mono, latin, self-hosted in `website/static/fonts/`
   beside their OFL texts, and loaded on this page only.
 - **No third-party requests**: no font host, no analytics, no remote image.

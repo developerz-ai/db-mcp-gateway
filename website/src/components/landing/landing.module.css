@@ -681,23 +681,23 @@
 /* Motion: each of these starts from what the page looks like without it. */
 
 @media (prefers-reduced-motion: no-preference) {
-  .receipts[data-seen] .receipt {
+  /* Not after Pause (Stage.tsx): everything then stands where it ends. */
+  :global(html:not([data-paused])) .receipts[data-seen] .receipt {
     animation: drop 0.8s cubic-bezier(0.2, 0.9, 0.25, 1) var(--delay) backwards;
   }
-  .limits[data-seen] .rowsFill {
+  :global(html:not([data-paused])) .limits[data-seen] .rowsFill {
     animation: fill-down 3.2s linear both;
   }
-  .limits[data-seen] .rowsCap {
+  :global(html:not([data-paused])) .limits[data-seen] .rowsCap {
     animation: cap 3.2s linear both;
   }
-  .limits[data-seen] .second {
+  :global(html:not([data-paused])) .limits[data-seen] .second {
     animation: light-up 3s linear calc(var(--n) * 0.16s) both;
   }
-  .limits[data-seen] .whyPoint {
+  :global(html:not([data-paused])) .limits[data-seen] .whyPoint {
     animation: ask 2.4s ease-in-out infinite;
   }
-  .limits[data-away] .whyPoint,
-  :global(html[data-paused]) .limits .whyPoint {
+  :global(html:not([data-paused])) .limits[data-away] .whyPoint {
     animation-play-state: paused;
   }
 }
