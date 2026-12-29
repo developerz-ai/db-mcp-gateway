@@ -1,68 +1,93 @@
 import type {ReactNode} from 'react';
-import clsx from 'clsx';
-import Link from '@docusaurus/Link';
 import useBaseUrl from '@docusaurus/useBaseUrl';
-import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
-import Layout from '@theme/Layout';
-import Heading from '@theme/Heading';
+import {
+  HtmlClassNameProvider,
+  PageMetadata,
+  SkipToContentFallbackId,
+} from '@docusaurus/theme-common';
+import LayoutProvider from '@theme/Layout/Provider';
+import SkipToContent from '@theme/SkipToContent';
 
-import HomepageFeatures from '@site/src/components/HomepageFeatures';
-import styles from './index.module.css';
+import Hero from '@site/src/components/landing/Hero';
+import Limits from '@site/src/components/landing/Limits';
+import Maintainer from '@site/src/components/landing/Maintainer';
+import PasswordHomes from '@site/src/components/landing/PasswordHomes';
+import Questions from '@site/src/components/landing/Questions';
+import Receipts from '@site/src/components/landing/Receipts';
+import SiteFooter from '@site/src/components/landing/SiteFooter';
+import SiteNav from '@site/src/components/landing/SiteNav';
+import TryIt from '@site/src/components/landing/TryIt';
+import WorksWith from '@site/src/components/landing/WorksWith';
+import styles from '@site/src/components/landing/landing.module.css';
 
-// Landing shape mirrors react-redux.js.org: centered hero + three feature
-// cards, nothing else. Everything else lives in the docs; the sidebar and
-// the "Get Started" CTA drive discovery. The hero uses Docusaurus's stock
-// `.hero` / `.hero__title` classes so light/dark surfaces come free from
-// Infima (no extra CSS needed for theme switching). Shape contract lives
-// in the "Landing shape" section of `docs/initial-idea/13-docs-site.md`.
+// The page has a nav, a footer and a palette of its own, so it takes the
+// theme's providers and leaves out `@theme/Layout`. What each section is for,
+// and the rules for changing them, is in "Landing shape" in
+// `docs/initial-idea/13-docs-site.md`.
 
-function HomepageHeader(): ReactNode {
-  const {siteConfig} = useDocusaurusContext();
-  const ghUrl = siteConfig.customFields?.ghUrl as string;
+const face = (family: string, weight: number, source: string) =>
+  `@font-face{font-family:'${family}';font-weight:${weight};font-display:swap;src:${source}}`;
+const woff2 = (url: string) => `url('${url}') format('woff2')`;
+
+/**
+ * Not in a stylesheet, because every page loads the stylesheets, and not in
+ * `<Head>`, which replaces the server's tags with its own once the scripts
+ * run: the page would lose its fonts for a moment.
+ */
+function Fonts(): ReactNode {
+  const chivo = useBaseUrl('/fonts/chivo-400.woff2');
+  const chivoMedium = useBaseUrl('/fonts/chivo-500.woff2');
+  const geistMono = useBaseUrl('/fonts/geist-mono-400.woff2');
+  const css =
+    face('Chivo', 400, woff2(chivo)) +
+    face('Chivo', 500, woff2(chivoMedium)) +
+    face('Geist Mono', 400, woff2(geistMono)) +
+    // Until Chivo is here: a system font at its width, so that no line breaks
+    // differently when it comes.
+    face(
+      'Chivo stand-in',
+      400,
+      "local('Arial'),local('Liberation Sans'),local('Roboto');size-adjust:107%",
+    );
   return (
-    <header className={clsx('hero', styles.heroBanner)}>
-      <div className="container">
-        <img
-          className={styles.heroLogo}
-          src={useBaseUrl('/img/logo.webp')}
-          alt=""
-          aria-hidden="true"
-          width={160}
-          height={135}
-        />
-        <Heading as="h1" className="hero__title">
-          db-mcp-gateway
-        </Heading>
-        <p className="hero__subtitle">
-          Give AI agents database access, without ever handing out a database
-          URL.
-        </p>
-        <div className={styles.buttons}>
-          <Link
-            className="button button--primary button--lg"
-            to="/docs/deployment/quickstart">
-            Get Started →
-          </Link>
-          <Link
-            className="button button--secondary button--lg"
-            to={ghUrl}>
-            View on GitHub
-          </Link>
-        </div>
-      </div>
-    </header>
+    <>
+      <link
+        rel="preload"
+        href={chivo}
+        as="font"
+        type="font/woff2"
+        crossOrigin="anonymous"
+      />
+      <style dangerouslySetInnerHTML={{__html: css}} />
+    </>
   );
 }
 
 export default function Home(): ReactNode {
   return (
-    <Layout
-      title="Audited database access for AI agents"
-      description="Self-hosted MCP gateway. Give AI agents audited, SSO-gated database access without ever handing out a database URL. Rust, single Docker image, YAML permissions reviewed by PR.">
-      <HomepageHeader />
-      <main>
-        <HomepageFeatures />
-      </main>
-    </Layout>
+    <HtmlClassNameProvider className={styles.root}>
+      <LayoutProvider>
+        <PageMetadata
+          title="Audited database access for AI agents"
+          description="Self-hosted MCP gateway. Give AI agents audited, SSO-gated database access without ever handing out a database URL. Rust, single Docker image, YAML permissions reviewed by PR."
+        />
+        <Fonts />
+        <SkipToContent />
+        <div className={styles.page}>
+          <SiteNav />
+          <main id={SkipToContentFallbackId}>
+            <Hero />
+            <PasswordHomes />
+            <Receipts />
+            <Limits />
+            <WorksWith />
+            <TryIt />
+            <Questions />
+            <Maintainer />
+          </main>
+          <SiteFooter />
+        </div>
+      </LayoutProvider>
+    </HtmlClassNameProvider>
   );
 }

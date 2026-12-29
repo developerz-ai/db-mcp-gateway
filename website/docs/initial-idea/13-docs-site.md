@@ -25,35 +25,53 @@ merge step.
 
 ## Landing shape
 
-The landing at `/` is intentionally minimal — hero + three feature cards,
-nothing else. Discovery is driven by the sidebar and the "Get Started"
-CTA that jumps to `/docs/deployment/quickstart`. Shape lifted from
-`react-redux.js.org`: single centered hero, three-column card row below.
+The landing at `/` is one page with its own nav and footer: it does not render
+the Docusaurus navbar and footer the docs pages have. `src/pages/index.tsx`
+puts the sections in order, one file each under
+`website/src/components/landing/`:
 
-- **Hero** (`website/src/pages/index.tsx`): the logo above the product name,
-  one-line subtitle, two CTAs — "Get Started" (primary,
-  → quickstart) and "View on GitHub" (secondary, → repo URL from
-  `customFields.ghUrl`).
-- **Feature cards** (`website/src/components/HomepageFeatures/`): exactly
-  three, chosen as the reader-facing summary of CLAUDE.md's five
-  Non-negotiables (MUST) — "Credentials never leave the gateway"
-  (MUST #1), "Identity, end-to-end" (MUST #2), and "Config-as-code"
-  (MUST #5). The remaining two MUSTs — read-only-by-default with no
-  gateway-provisioned write grants (MUST #3), and synchronous audit
-  where a failed audit write fails the request (MUST #4) — are
-  operator-side invariants rather than landing-page pitches; they live
-  in `docs/deployment/quickstart` and the audit spec, and the landing
-  intentionally does not repeat them. Each card leads with an emoji
-  icon (🔒 / 👤 / 📝) wrapped in `aria-hidden="true"` — emoji over an
-  icon-font/SVG bundle keeps zero extra asset weight and renders
-  consistently on every OS.
+1. **Nav** (`SiteNav`): Docs, Security, GitHub, developerz.ai.
+2. **Hero** (`Hero`): what it is in two lines, then "Try the demo" (→ the
+   demo section) and "View on GitHub".
+3. **Stage** (`Stage`): three sample questions, one allowed, one refused, one
+   asked for a reason first. Shows what the gateway does to each.
+4. **Where does the database password live?** (`PasswordHomes`): MUST #1.
+5. **Every query leaves a receipt** (`Receipts`): MUST #4, one refused and one
+   allowed audit row.
+6. **You set the limits** (`Limits`): `row_limit`, `statement_timeout_ms`,
+   `require_reason`. Config-as-code, MUST #5.
+7. **Fits what you already run** (`WorksWith`): agents, logins, databases.
+8. **Try to break in** (`TryIt`): the demo's commands with a Copy button, what
+   to ask next, and the quickstart (→ `/docs/deployment/quickstart`).
+9. **Fair questions** (`Questions`): what the gateway does not do.
+10. **Maintained by AI** (`Maintainer`): who looks after the repo.
+11. **Footer** (`SiteFooter`): links and the legal line, which comes from
+    `themeConfig.footer.copyright`.
 
-The site shows the logo as `logo.webp` (30 KB); `logo.png` (41 KB, 256 colours)
-is for the README and link previews, which do not all read WebP.
+What must stay true:
 
-Adding a fourth card, a testimonials strip, or any block that isn't in
-this section requires a spec update in the same PR — landing shape is a
-public surface and drifts silently otherwise.
+- **Facts match the docs.** A database, login, command, limit or error code
+  shown here is one the README and the handbook also state.
+- **Links are site-relative** (`/docs/...`) and assets go through `baseUrl`, so
+  the page works under `/db-mcp-gateway/` and at `/`. The repo URL comes from
+  `customFields.ghUrl`.
+- **Theme**: dark and light follow `[data-theme]`. The colours are custom
+  properties at the top of `landing.module.css`; both canvases read the same
+  properties and redraw when the theme changes. The page has no theme switch.
+- **Motion** is transform, opacity, clip-path and canvas only. A canvas runs no
+  frame loop while it is off screen, paused or in a hidden tab. Under
+  `prefers-reduced-motion` nothing plays, every result is already visible and
+  Pause is not shown. Without JavaScript the page is complete, with the first
+  question's result shown.
+- **Fonts**: Chivo and Geist Mono, latin, self-hosted in `website/static/fonts/`
+  beside their OFL texts, and loaded on this page only.
+- **No third-party requests**: no font host, no analytics, no remote image.
+
+The docs navbar shows the logo as `logo.webp` (30 KB); `logo.png` (41 KB, 256
+colours) is for the README and link previews, which do not all read WebP.
+
+Adding, removing or reordering a section requires an update here in the same
+PR — landing shape is a public surface and drifts silently otherwise.
 
 ## Source → output
 
@@ -62,6 +80,7 @@ public surface and drifts silently otherwise.
 | `website/src/pages/index.tsx` | `/` | hand-authored React |
 | `website/static/llms.txt` | `/llms.txt` | hand-authored |
 | `website/static/img/**` | `/img/**` | logo + favicon assets |
+| `website/static/fonts/**` | `/fonts/**` | landing fonts + their OFL texts |
 | `website/sidebars.ts` | sidebar structure | Docusaurus |
 | `website/docs/**/*.md` reachable from `sidebars.ts` | `/docs/**` | Docusaurus |
 | files under `website/static/**` | copied to site root verbatim | Docusaurus |
@@ -203,8 +222,9 @@ next build.
 
 ## Theme
 
-Docusaurus classic theme (stock Infima) with a small, enumerated set of
-overrides in `website/src/css/custom.css`:
+The docs pages use the Docusaurus classic theme (stock Infima) with a small,
+enumerated set of overrides in `website/src/css/custom.css`. The landing has its
+own look (see "Landing shape").
 
 1. **Brand color scale** — `--ifm-color-primary` and its six
    dark/light shades set to emerald-500 (`#10b981`) on dark and
@@ -215,15 +235,14 @@ overrides in `website/src/css/custom.css`:
    highlights without touching any other Infima surface.
 2. **Typography** — `--ifm-font-family-base` set to Inter (with a
    system-font fallback stack) and `--ifm-font-family-monospace` set to
-   JetBrains Mono (with `ui-monospace` fallback). So docs pages match the
-   landing.
+   JetBrains Mono (with `ui-monospace` fallback).
 3. **GitHub navbar icon** — `.header-github-link` replaces the "GitHub"
    text label with the mark, via a `mask-image` data-URL SVG that
    inherits `--ifm-navbar-link-color` so it themes cleanly in light and
    dark modes.
 
-Everything else — hero surfaces, feature-card layout, dark-mode
-palette — inherits from Docusaurus's default theme. Both light and dark
+Everything else, the dark-mode palette included, inherits from Docusaurus's
+default theme. Both light and dark
 modes ship; dark is the default so the initial render matches the
 brand. Same visual model as `react-redux.js.org`: stock Docusaurus,
 brand-color swap, nothing invasive on top.
