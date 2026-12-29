@@ -122,7 +122,8 @@ export default function Limits(): ReactNode {
       <h2 className={styles.title}>You set the limits.</h2>
       <p className={clsx(styles.text, styles.limitsNote)}>
         Access is a short YAML file in your repo. Giving someone more means a
-        pull request, so a teammate sees it first.
+        pull request, so a teammate sees it first. There is an admin API too:
+        it is off by default, and logs every change.
       </p>
       <div ref={useSeen()} className={styles.limits}>
         {LIMITS.map(({title, setting, picture}) => (

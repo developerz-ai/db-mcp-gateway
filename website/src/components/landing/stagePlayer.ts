@@ -11,7 +11,7 @@ import {
 } from './stageScene';
 import {QUESTION_SECONDS, momentAt} from './stageTimeline';
 
-export type StagePlayer = Pick<SceneRunner, 'setPlaying' | 'dispose'> & {
+export type StagePlayer = Pick<SceneRunner, 'dispose'> & {
   /** Starts this question from its beginning. */
   ask(question: number): void;
 };
@@ -73,12 +73,10 @@ export function createStagePlayer(
   });
 
   return {
-    setPlaying: runner.setPlaying,
     dispose: runner.dispose,
     ask(next) {
       question = next;
       seconds = 0;
-      runner.setPlaying(true);
       runner.redraw();
     },
   };

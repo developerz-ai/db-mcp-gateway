@@ -11,7 +11,6 @@ export type Scene = {
 };
 
 export type SceneRunner = {
-  setPlaying(playing: boolean): void;
   redraw(): void;
   dispose(): void;
 };
@@ -27,13 +26,15 @@ export function runScene(
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   // Kept from the event: Chrome drops a `change` that `.matches` was read before.
   let still = reducedMotion.matches;
-  let playing = true;
+  let disposed = false;
   let onScreen = false;
   let frame = 0;
   let last = 0;
 
   const redraw = () => scene.draw(still);
   const refresh = () => {
+    // On the way to another page the canvas goes before `dispose` runs.
+    if (!canvas.clientWidth) return;
     scene.refresh();
     redraw();
   };
@@ -45,7 +46,8 @@ export function runScene(
     redraw();
   };
   const sync = () => {
-    const run = playing && onScreen && !still && !document.hidden;
+    const paused = document.documentElement.hasAttribute('data-paused');
+    const run = !disposed && !paused && onScreen && !still && !document.hidden;
     if (run && !frame) {
       last = 0;
       frame = requestAnimationFrame(tick);
@@ -73,21 +75,21 @@ export function runScene(
   size.observe(canvas);
   const theme = new MutationObserver(refresh);
   theme.observe(document.documentElement, {attributeFilter: ['data-theme']});
+  // Set by the Pause button (Stage.tsx), which stops every scene at once.
+  const pause = new MutationObserver(sync);
+  pause.observe(document.documentElement, {attributeFilter: ['data-paused']});
   document.addEventListener('visibilitychange', sync);
   reducedMotion.addEventListener('change', onMotionPreference);
 
   return {
-    setPlaying(next) {
-      playing = next;
-      sync();
-    },
     redraw,
     dispose() {
-      playing = false;
+      disposed = true;
       sync();
       visibility.disconnect();
       size.disconnect();
       theme.disconnect();
+      pause.disconnect();
       document.removeEventListener('visibilitychange', sync);
       reducedMotion.removeEventListener('change', onMotionPreference);
     },

@@ -696,7 +696,8 @@
   .limits[data-seen] .whyPoint {
     animation: ask 2.4s ease-in-out infinite;
   }
-  .limits[data-away] .whyPoint {
+  .limits[data-away] .whyPoint,
+  :global(html[data-paused]) .limits .whyPoint {
     animation-play-state: paused;
   }
 }

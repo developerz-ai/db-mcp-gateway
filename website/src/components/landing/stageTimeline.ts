@@ -52,7 +52,7 @@ export function momentAt(
   const ramp = (start: number, length: number) => ease((time - start) / length);
 
   const open = still
-    ? 1
+    ? Number(allowed)
     : ramp(passesAt + 0.15, 0.5) * (1 - ramp(releasedAt + 0.9, 0.5));
   const ripple = time - stoppedAt - 0.85;
 

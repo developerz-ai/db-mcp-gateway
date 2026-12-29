@@ -40,7 +40,7 @@ export function startEndScene(
   let pointer: {x: number; y: number} | null = null;
   let time = 0;
 
-  const runner = runScene(canvas, section, {
+  const runner = runScene(canvas, canvas, {
     refresh() {
       const layout = readLayout(canvas);
       const {pitch, scale, centreX, centreY} = GEOMETRY[layout];

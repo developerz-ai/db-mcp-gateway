@@ -142,7 +142,8 @@
   text-underline-offset: 5px;
 }
 /* A button that would do nothing: without a script, or with motion off. */
-:global(html:not([data-theme])) .toggle {
+:global(html:not([data-theme])) .toggle,
+:global(html:not([data-theme])) .question[aria-pressed='false'] {
   display: none;
 }
 @media (prefers-reduced-motion: reduce) {
@@ -162,6 +163,22 @@
   :global(html[data-theme]) .stage:not([data-live]) [data-word] {
     opacity: 0;
   }
+}
+
+/* Without a script: the other two questions, written out. */
+.others {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 44px 24px;
+  margin-top: 64px;
+}
+.otherAsk {
+  margin-bottom: 14px;
+  font-size: clamp(18px, calc(16.88px + 0.287vw), 21px);
+  letter-spacing: -0.01em;
+}
+.otherResult {
+  margin-top: 20px;
 }
 
 /* Without a script: the wide drawing, moved so that its gate and database

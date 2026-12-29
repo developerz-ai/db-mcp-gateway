@@ -68,8 +68,8 @@ export default function TryIt(): ReactNode {
               break in.
             </h2>
             <p className={styles.tryNote}>
-              Docker is all you need, and it takes about a minute. The database
-              is a small fake shop, so nothing real is at risk.
+              You need Docker, Git and Claude Code, and about a minute. The
+              database is a small fake shop, so nothing real is at risk.
             </p>
           </div>
           <Terminal />
