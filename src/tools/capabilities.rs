@@ -33,6 +33,64 @@ pub(super) fn capabilities(identity: &Identity, config: &ConfigFile) -> Vec<Capa
         .collect()
 }
 
+/// Reachable scopes with the constraints a call there actually enforces.
+pub(super) fn reason_demands(identity: &Identity, config: &ConfigFile) -> Vec<Capability> {
+    let now = Utc::now();
+    let mut views = Vec::new();
+    for server in &config.servers {
+        for held in live_grants(identity, &config.permissions, &[], now) {
+            let grant = held.grant;
+            if grant.server != server.name || !grant.action.is_named_only() {
+                continue;
+            }
+            let mut targets: Vec<&str> = match &grant.scope {
+                Some(GrantScope::ClusterWide) => vec![crate::authz::CLUSTER_WIDE_TARGET],
+                Some(GrantScope::Namespaces(names)) => names.iter().map(String::as_str).collect(),
+                None => continue,
+            };
+            if let Some(target) = &server.kubernetes {
+                targets.extend(target.job_run.iter().map(|job| job.namespace.as_str()));
+                targets.extend(
+                    target
+                        .mint_service_accounts
+                        .iter()
+                        .map(|sa| sa.namespace.as_str()),
+                );
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            for namespace in targets {
+                let mut scoped = grant.clone();
+                if namespace != crate::authz::CLUSTER_WIDE_TARGET {
+                    scoped.scope = Some(GrantScope::Namespaces(vec![namespace.to_owned()]));
+                }
+                let Some(mut view) = capability(identity, server, &scoped) else {
+                    continue;
+                };
+                if namespace == crate::authz::CLUSTER_WIDE_TARGET {
+                    // Allowlisted tools only run in their configured namespaces.
+                    view.tools
+                        .retain(|tool| ![JOB_RUN_TOOL, MINT_KUBE_TOKEN_TOOL].contains(tool));
+                }
+                let decision = crate::authz::evaluate_effective_at(
+                    identity,
+                    grant.action,
+                    (&server.name, namespace),
+                    &config.permissions,
+                    &[],
+                    now,
+                );
+                if let crate::authz::Decision::Allow { constraints } = decision {
+                    view.require_reason =
+                        constraints.requires_reason() || grant.action == Action::ClusterAct;
+                    views.push(view);
+                }
+            }
+        }
+    }
+    views
+}
+
 pub(super) fn capabilities_on(
     identity: &Identity,
     config: &ConfigFile,

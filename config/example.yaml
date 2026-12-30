@@ -236,7 +236,7 @@ permissions:
   #       action: query_read
   #       profile: careful
   #       constraints:
-  #         reason_pattern: ': *[^[:space:]]'
+  #         reason_pattern: '^INC-[0-9]+:[[:space:]]*[^[:space:]]'
   #     - { server: prod, database: app, action: history_read }
 
   # One person, by SSO subject, for a grant that fits no group. `expires_at` (on

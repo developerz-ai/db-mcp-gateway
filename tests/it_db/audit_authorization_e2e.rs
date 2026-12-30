@@ -86,28 +86,29 @@ async fn reason_patterns_refuse_before_connecting_and_audit_the_decision() {
             }}}))
             .send()
     };
-    let reason = "INC-42 pending";
-    let reply: Value = call(reason).await.unwrap().json().await.unwrap();
-    assert_eq!(reply["result"]["isError"], true, "{reply}");
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-    let refusal: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(refusal["code"], "reason_required");
-    let hint = refusal["hint"].as_str().unwrap();
-    assert!(hint.contains("INC-") && hint.contains("approved$") && !hint.contains("HISTORY"));
-    assert!(!text.contains(reason));
-    let request_id = refusal["request_id"].as_str().unwrap();
-    let rows: Vec<(String, Option<Value>, Option<Value>)> = sqlx::query_as(
+    for reason in ["INC-42 pending", "JOB-42 approved"] {
+        let reply: Value = call(reason).await.unwrap().json().await.unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let refusal: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(refusal["code"], "reason_required");
+        let hint = refusal["hint"].as_str().unwrap();
+        assert!(hint.contains("INC-") && hint.contains("approved$") && !hint.contains("HISTORY"));
+        assert!(!text.contains(reason));
+        let request_id = refusal["request_id"].as_str().unwrap();
+        let rows: Vec<(String, Option<Value>, Option<Value>)> = sqlx::query_as(
         "SELECT outcome, authorization_grants, permissions_version FROM audit_calls WHERE request_id = $1",
     ).bind(request_id).fetch_all(&gateway.state_db).await.unwrap();
-    assert_eq!(rows, vec![("reason_required".to_owned(), None, None)]);
-    let intents: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_call_intents WHERE request_id = $1")
-            .bind(request_id)
-            .fetch_one(&gateway.state_db)
-            .await
-            .unwrap();
-    assert_eq!(intents, 0);
-    assert_eq!(connects.load(Ordering::Relaxed), 0);
+        assert_eq!(rows, vec![("reason_required".to_owned(), None, None)]);
+        let intents: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_call_intents WHERE request_id = $1")
+                .bind(request_id)
+                .fetch_one(&gateway.state_db)
+                .await
+                .unwrap();
+        assert_eq!(intents, 0);
+        assert_eq!(connects.load(Ordering::Relaxed), 0);
+    }
 
     let reply: Value = call("INC-42 approved").await.unwrap().json().await.unwrap();
     assert_eq!(reply["result"]["isError"], false, "{reply}");

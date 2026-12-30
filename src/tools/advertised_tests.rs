@@ -391,6 +391,57 @@ fn clusters(grants: &str) -> ConfigFile {
 
 const ON_WEB: &str = "      - { server: k, action: cluster_read, scope: { namespaces: [web] } }\n";
 
+#[test]
+fn allowlisted_tools_only_consider_the_namespaces_they_can_reach() {
+    for (namespace, required) in [("web", true), ("other", false)] {
+        let server = cluster("k").replace(
+            "token_file: /run/token,",
+            "token_file: /run/token, mint_service_accounts: [{ namespace: web, name: reader }],",
+        );
+        let yaml = format!(
+            "servers:\n{server}permissions:\n  - group: g\n    grants:\n      \
+             - {{ server: k, action: mint, scope: cluster_wide }}\n      \
+             - {{ server: k, action: mint, scope: {{ namespaces: [{namespace}] }}, constraints: {{ reason_pattern: '^INC-' }} }}\n"
+        );
+        let config = ConfigFile::from_yaml_str(&yaml).expect("yaml parses");
+        assert_eq!(
+            reason_for(&config, IdentityKind::Service, "mint_kube_token").0,
+            required
+        );
+    }
+}
+
+#[test]
+fn overlapping_cluster_scopes_cannot_waive_a_reason() {
+    for constraint in ["reason_pattern: '^INC-'", "require_reason: true"] {
+        for scope in ["cluster_wide", "{ namespaces: [web] }"] {
+            let strict = format!(
+                "      - {{ server: k, action: cluster_read, scope: {scope}, constraints: {{ {constraint} }} }}\n"
+            );
+            let config = clusters(&format!("{ON_WEB}{strict}"));
+            for kind in [IdentityKind::Sso, IdentityKind::Service] {
+                for tool in ["k8s_get", "k8s_logs", "logs_query", "metrics_query"] {
+                    assert!(reason_for(&config, kind, tool).0, "{scope}: {tool}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cluster_scope_with_an_unconstrained_namespace_can_waive_a_reason() {
+    let strict = "      - { server: k, action: cluster_read, scope: { namespaces: [web] }, constraints: { reason_pattern: '^INC-' } }\n";
+    let other = ON_WEB.replace("[web]", "[web, other]");
+    let wide = ON_WEB.replace("{ namespaces: [web] }", "cluster_wide");
+    for relaxed in [other, wide] {
+        let config = clusters(&format!("{strict}{relaxed}"));
+        assert_eq!(
+            reason_for(&config, IdentityKind::Service, "k8s_get"),
+            (false, "Why you call; required on: k.".into())
+        );
+    }
+}
+
 /// Cluster grants live in the YAML alone, so this holds for a person too.
 #[test]
 fn a_namespace_no_call_can_do_without_is_required() {

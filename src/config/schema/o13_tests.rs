@@ -133,6 +133,28 @@ fn policy_revision_tracks_the_folded_pattern_set() {
 }
 
 #[test]
+fn example_inline_pattern_accepts_whitespace_after_the_incident_prefix() {
+    let example = include_str!("../../../config/example.yaml");
+    let source = example
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("  #         reason_pattern: '")
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .expect("inline example pattern");
+    let pattern = regex::Regex::new(source).unwrap();
+    for reason in [
+        "INC-123: investigate timeout",
+        "INC-123:\tinvestigate timeout",
+    ] {
+        assert!(pattern.is_match(reason), "{reason:?}");
+    }
+    for reason in ["INC-123: \t", "other: explanation"] {
+        assert!(!pattern.is_match(reason), "{reason:?}");
+    }
+}
+
+#[test]
 fn except_narrows_a_wildcard_and_is_boot_checked() {
     let grant = |db: &str, except: &str| {
         with_dbs(

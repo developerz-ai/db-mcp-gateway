@@ -86,7 +86,19 @@ impl ReasonPatterns {
         if self.0.is_empty() {
             return other.clone();
         }
-        Self(Arc::new(self.0.union(&other.0).cloned().collect()))
+        Self::union_all([self, other])
+    }
+
+    pub(crate) fn union_all<'a>(sets: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut patterns = BTreeMap::new();
+        for set in sets {
+            for pattern in set.0.iter() {
+                patterns
+                    .entry(pattern.0.as_str())
+                    .or_insert_with(|| pattern.clone());
+            }
+        }
+        Self(Arc::new(patterns.into_values().collect()))
     }
 
     #[cfg(test)]
@@ -119,6 +131,8 @@ impl PartialOrd for ReasonPattern {
 
 impl Ord for ReasonPattern {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        #[cfg(test)]
+        tests::COMPARISONS.with(|count| count.set(count.get() + 1));
         self.0.as_str().cmp(other.0.as_str())
     }
 }
@@ -179,6 +193,38 @@ pub fn apply_constraint_profile(
 mod tests {
     use super::*;
     use crate::config::schema::Action;
+
+    thread_local! {
+        pub(super) static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn decision_accumulates_patterns_without_quadratic_copying() {
+        let grants: Vec<_> = (0..128)
+            .map(|n| {
+                Grant::new(
+                    "s",
+                    "d",
+                    Action::QueryRead,
+                    Constraints {
+                        reason_patterns: ReasonPatterns::from_sources([format!("^{n:03}$")]),
+                        ..Constraints::default()
+                    },
+                )
+            })
+            .collect();
+        COMPARISONS.with(|count| count.set(0));
+        let decision =
+            crate::authz::decide(grants.iter().map(|grant| crate::authz::MatchedGrant {
+                source: crate::authz::GrantSource::Db(0),
+                grant,
+            }));
+        let crate::authz::Decision::Allow { constraints } = decision else {
+            panic!("allowed")
+        };
+        assert_eq!(constraints.reason_patterns.sources().len(), 128);
+        COMPARISONS.with(|count| assert!(count.get() < 4096, "{} comparisons", count.get()));
+    }
 
     #[test]
     fn reason_pattern_requires_a_yaml_string_at_the_grant() {

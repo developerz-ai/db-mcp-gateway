@@ -179,6 +179,21 @@ pub fn merge(a: &Constraints, b: &Constraints) -> Constraints {
     }
 }
 
+fn merge_all<'a>(constraints: impl IntoIterator<Item = &'a Constraints>) -> Option<Constraints> {
+    let mut merged = Constraints::default();
+    let mut matched = false;
+    merged.reason_patterns =
+        crate::config::schema::ReasonPatterns::union_all(constraints.into_iter().map(|c| {
+            matched = true;
+            merged.require_reason |= c.require_reason;
+            merged.row_limit = min_option(merged.row_limit, c.row_limit);
+            merged.statement_timeout_ms =
+                min_option(merged.statement_timeout_ms, c.statement_timeout_ms);
+            &c.reason_patterns
+        }));
+    matched.then_some(merged)
+}
+
 fn min_option<T: Ord + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
