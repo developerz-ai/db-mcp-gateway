@@ -79,7 +79,7 @@ Who asked, why, and what happened. If the receipt can't be saved, the agent gets
 | **500 rows at most** | **10 seconds at most** | **A reason every time** |
 | `row_limit: 500` | `statement_timeout_ms: 10000` | `require_reason: true` |
 
-Access is a short YAML file in your repo. A change to it goes through a pull request, so a teammate sees it first:
+Access is a short YAML file in your repo. A change to it goes through a pull request, so a teammate sees it first. This is its permissions part, and `prod` stands for a server you declare under `servers`:
 
 ```yaml
 permissions:
@@ -124,7 +124,7 @@ A personal or throwaway database? A connection string is fine. MySQL or SQL Serv
 <summary>Every tool and guarantee</summary>
 
 - **MCP tool surface.** `list_servers`, `list_databases`, `describe_schema`, `sample_table`, `run_query`, `advance_fence`, `explain`, `get_query_history`, `table_stats`, `db_activity`, `cancel_query`, `whoami`; for clusters, under grants of their own, `k8s_get`, `k8s_logs`, `k8s_events`, `k8s_top`, `rollout_status`, `logs_query`, `metrics_query`, `job_run`, `k8s_restart`; and to mint credentials `mint_kube_token`, `mint_secret`. A refused or failed call says what to do next.
-- **Credentials never leave the gateway.** No tool, error, log line or admin endpoint returns one.
+- **Database credentials never leave the gateway.** No connection string, password or role secret in a response, error, log line or admin endpoint.
 - **A name on every query.** Any OIDC provider (Okta, Entra ID, Keycloak, Zitadel and others) for people, `service:<name>` for unattended agents.
 - **Read-only by default.** A least-privilege role per database, a read-only transaction and a statement guard. Writes need a grant and a second role; schema changes are never possible.
 - **Permissions as code.** Group × server × database × action in YAML, with `require_reason`, `row_limit` and `statement_timeout_ms` per grant. No admin web UI, by design.

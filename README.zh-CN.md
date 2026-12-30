@@ -79,7 +79,7 @@ claude mcp add --transport http --scope project db-gateway https://db.internal.a
 | **最多 500 行** | **最多 10 秒** | **每次都要说明理由** |
 | `row_limit: 500` | `statement_timeout_ms: 10000` | `require_reason: true` |
 
-访问权限是你们仓库里的一个简短 YAML 文件。改动要走 pull request，所以会有同事先看到：
+访问权限是你们仓库里的一个简短 YAML 文件。改动要走 pull request，所以会有同事先看到。下面是其中的权限部分，`prod` 代表你在 `servers` 下声明的服务器：
 
 ```yaml
 permissions:
@@ -124,7 +124,7 @@ permissions:
 <summary>全部工具和保证</summary>
 
 - **MCP 工具集**：`list_servers`、`list_databases`、`describe_schema`、`sample_table`、`run_query`、`advance_fence`、`explain`、`get_query_history`、`table_stats`、`db_activity`、`cancel_query`、`whoami`；集群相关、各自需要单独授权的有 `k8s_get`、`k8s_logs`、`k8s_events`、`k8s_top`、`rollout_status`、`logs_query`、`metrics_query`、`job_run`、`k8s_restart`；用于签发凭据的有 `mint_kube_token`、`mint_secret`。调用被拒绝或失败时，会说明下一步该怎么做。
-- **凭据永远不离开网关**：没有任何工具、错误信息、日志或管理端点会返回它。
+- **数据库凭据永远不离开网关**：响应、错误信息、日志和管理端点里都不会出现连接串、密码或角色密钥。
 - **每条查询都有归属**：人通过任何 OIDC 身份提供商登录（Okta、Entra ID、Keycloak、Zitadel 等），无人值守的 agent 记为 `service:<name>`。
 - **默认只读**：每个数据库一个最小权限角色、只读事务和语句检查。写入需要授权和第二个角色；schema 永远不能修改。
 - **权限即代码**：在 YAML 里按 组 × 服务器 × 数据库 × 操作 配置，每条授权可以带 `require_reason`、`row_limit` 和 `statement_timeout_ms`。刻意不提供网页管理界面。
