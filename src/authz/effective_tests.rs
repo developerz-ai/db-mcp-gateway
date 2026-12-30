@@ -145,6 +145,7 @@ fn yaml_and_db_grants_merge_constraints() {
                 require_reason: false,
                 row_limit: Some(10_000),
                 statement_timeout_ms: None,
+                reason_patterns: crate::config::schema::ReasonPatterns::from_sources(["^INC-"]),
             },
         )],
     }];
@@ -156,6 +157,7 @@ fn yaml_and_db_grants_merge_constraints() {
             require_reason: true,
             row_limit: Some(1_000),
             statement_timeout_ms: Some(5_000),
+            reason_patterns: Default::default(),
         },
     )];
     let decision = evaluate_effective(
@@ -173,6 +175,7 @@ fn yaml_and_db_grants_merge_constraints() {
                 require_reason: true,
                 row_limit: Some(1_000),
                 statement_timeout_ms: Some(5_000),
+                reason_patterns: crate::config::schema::ReasonPatterns::from_sources(["^INC-"]),
             }
         }
     );
@@ -191,6 +194,7 @@ fn evaluate_merges_yaml_and_db_most_restrictive() {
                 require_reason: false,
                 row_limit: Some(50_000),
                 statement_timeout_ms: Some(30_000),
+                reason_patterns: Default::default(),
             },
         )],
     }];
@@ -202,6 +206,7 @@ fn evaluate_merges_yaml_and_db_most_restrictive() {
             require_reason: false,
             row_limit: Some(100),
             statement_timeout_ms: Some(1_000),
+            reason_patterns: Default::default(),
         },
     )];
     let decision = evaluate_effective(
@@ -219,6 +224,7 @@ fn evaluate_merges_yaml_and_db_most_restrictive() {
                 require_reason: false,
                 row_limit: Some(100),              // most restrictive
                 statement_timeout_ms: Some(1_000), // most restrictive
+                reason_patterns: Default::default(),
             }
         }
     );

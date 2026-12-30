@@ -34,7 +34,7 @@ use crate::transport::admin::grants::{
     BatchRequest, CreateGrantRequest, GrantResponse, ListGrantsQuery, UpdateGrantRequest,
 };
 use crate::transport::admin::page_query::PageQuery;
-use crate::transport::admin::permissions_diff::{DocGrant, SubjectDoc};
+use crate::transport::admin::permissions_diff::{DocGrant, DocumentConstraints, SubjectDoc};
 use crate::transport::admin::permissions_doc::DiffRequest;
 use crate::transport::admin::users::{CreateUserRequest, UpdateUserRequest, UserResponse};
 use crate::transport::app_state::offline_for_tests;
@@ -83,6 +83,7 @@ fn every_request_body_reads_exactly_the_documented_fields() {
         ("ExplainRequest", body_fields::<ExplainRequest>()),
         ("PermissionsDocument", body_fields::<DiffRequest>()),
         ("DocumentGrant", body_fields::<DocGrant>()),
+        ("DocumentConstraints", body_fields::<DocumentConstraints>()),
         ("Subject", body_fields::<SubjectDoc>()),
         ("Constraints", body_fields::<Constraints>()),
         ("ConstraintsPatch", body_fields::<ConstraintsPatch>()),

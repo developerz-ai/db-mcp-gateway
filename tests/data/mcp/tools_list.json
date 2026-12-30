@@ -81,7 +81,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you call; required when the grant sets require_reason."
+            "description": "Why you call; a grant can require a reason and specify its format."
           }
         },
         "required": [
@@ -141,7 +141,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you call; required when the grant sets require_reason."
+            "description": "Why you call; a grant can require a reason and specify its format."
           }
         },
         "required": [
@@ -185,7 +185,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you call; required when the grant sets require_reason."
+            "description": "Why you call; a grant can require a reason and specify its format."
           }
         },
         "required": [
@@ -267,7 +267,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you call; required when the grant sets require_reason."
+            "description": "Why you call; a grant can require a reason and specify its format."
           }
         },
         "required": [
@@ -320,7 +320,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you call; required when the grant sets require_reason."
+            "description": "Why you call; a grant can require a reason and specify its format."
           }
         },
         "required": [
@@ -372,7 +372,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you call; required when the grant sets require_reason."
+            "description": "Why you call; a grant can require a reason and specify its format."
           }
         },
         "required": [
@@ -407,7 +407,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you call; required when the grant sets require_reason."
+            "description": "Why you call; a grant can require a reason and specify its format."
           }
         },
         "required": [
@@ -436,7 +436,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you call; required when the grant sets require_reason."
+            "description": "Why you call; a grant can require a reason and specify its format."
           },
           "run_scoped": {
             "type": "boolean",
@@ -474,7 +474,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why you call; required when the grant sets require_reason."
+            "description": "Why you call; a grant can require a reason and specify its format."
           },
           "run_scoped": {
             "type": "boolean",

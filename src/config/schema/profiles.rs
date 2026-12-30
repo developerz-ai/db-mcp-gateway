@@ -1,13 +1,155 @@
 //! `constraint_profiles:` — named constraint sets a grant references with
 //! `profile: <name>`, folded into the grant when the config is parsed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Deserializer, de};
 
 use super::super::shown::Name;
 use super::{Constraints, Grant, Subject};
 
 /// `constraint_profiles:` as written: name → constraints.
 pub type ConstraintProfiles = BTreeMap<String, Constraints>;
+
+pub(crate) fn deserialize_yaml_profiles<'de, D: Deserializer<'de>>(
+    de: D,
+) -> Result<ConstraintProfiles, D::Error> {
+    BTreeMap::<String, YamlConstraints>::deserialize(de).map(|profiles| {
+        profiles
+            .into_iter()
+            .map(|(name, profile)| (name, profile.into()))
+            .collect()
+    })
+}
+
+pub(super) fn deserialize_yaml_constraints<'de, D: Deserializer<'de>>(
+    de: D,
+) -> Result<Constraints, D::Error> {
+    YamlConstraints::deserialize(de).map(Into::into)
+}
+
+/// Only YAML grants and profiles use this closed shape. Dynamic grants decode
+/// `Constraints` directly and therefore reject both pattern keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct YamlConstraints {
+    #[serde(default)]
+    require_reason: bool,
+    row_limit: Option<u32>,
+    statement_timeout_ms: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_reason_pattern")]
+    reason_pattern: ReasonPatterns,
+}
+
+impl From<YamlConstraints> for Constraints {
+    fn from(yaml: YamlConstraints) -> Self {
+        Self {
+            require_reason: yaml.require_reason,
+            row_limit: yaml.row_limit,
+            statement_timeout_ms: yaml.statement_timeout_ms,
+            reason_patterns: yaml.reason_pattern,
+        }
+    }
+}
+
+/// A canonical conjunction. Cloning shares the set and the compiled regexes.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ReasonPatterns(Arc<BTreeSet<ReasonPattern>>);
+
+impl std::fmt::Debug for ReasonPatterns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReasonPatterns")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
+impl ReasonPatterns {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn sources(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.0.iter().map(|pattern| pattern.0.as_str())
+    }
+
+    pub(crate) fn matches(&self, reason: &str) -> bool {
+        self.0.iter().all(|pattern| pattern.0.is_match(reason))
+    }
+
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        if other.0.is_empty() || Arc::ptr_eq(&self.0, &other.0) {
+            return self.clone();
+        }
+        if self.0.is_empty() {
+            return other.clone();
+        }
+        Self(Arc::new(self.0.union(&other.0).cloned().collect()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_sources(sources: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        Self(Arc::new(
+            sources
+                .into_iter()
+                .map(|source| ReasonPattern::compile(source.as_ref()).expect("valid test pattern"))
+                .collect(),
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct ReasonPattern(Arc<Regex>);
+
+impl PartialEq for ReasonPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for ReasonPattern {}
+
+impl PartialOrd for ReasonPattern {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ReasonPattern {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.as_str().cmp(other.0.as_str())
+    }
+}
+
+pub(crate) const REASON_PATTERN_FORMAT: &str =
+    "`reason_pattern` must be a nonblank Rust regex of at most 256 bytes within the compile limit";
+
+impl ReasonPattern {
+    fn compile(source: &str) -> Result<Self, &'static str> {
+        if source.len() > 256 || source.trim().is_empty() {
+            return Err(REASON_PATTERN_FORMAT);
+        }
+        RegexBuilder::new(source)
+            .size_limit(256 * 1024)
+            .dfa_size_limit(64 * 1024)
+            .build()
+            .map(|regex| Self(Arc::new(regex)))
+            .map_err(|_| REASON_PATTERN_FORMAT)
+    }
+}
+
+fn deserialize_reason_pattern<'de, D: Deserializer<'de>>(
+    de: D,
+) -> Result<ReasonPatterns, D::Error> {
+    // The YAML parser coerces plain scalars when asked for a String directly.
+    let serde_json::Value::String(source) = serde_json::Value::deserialize(de)? else {
+        return Err(de::Error::custom(REASON_PATTERN_FORMAT));
+    };
+    let pattern = ReasonPattern::compile(&source).map_err(de::Error::custom)?;
+    Ok(ReasonPatterns(Arc::new(BTreeSet::from([pattern]))))
+}
 
 /// Fold the grant's `profile:` into its `constraints` with the authz merge,
 /// so the most restrictive of the profile and the grant's own values wins —
@@ -38,6 +180,38 @@ mod tests {
     use super::*;
     use crate::config::schema::Action;
 
+    #[test]
+    fn reason_pattern_requires_a_yaml_string_at_the_grant() {
+        let yaml = |value| {
+            format!(
+                "servers: []
+permissions:
+  - group: g
+    grants:
+      - server: '*'
+        database: '*'
+        action: query_read
+        constraints:
+          reason_pattern: {value}
+"
+            )
+        };
+        let path = std::path::Path::new("policy.yaml");
+        for scalar in ["17", "true"] {
+            let error = crate::config::ConfigFile::check_text(&yaml(scalar), path)
+                .expect_err("a non-string reason_pattern must stop boot")
+                .to_string();
+            assert!(error.starts_with("policy.yaml:9:"), "{error}");
+            assert!(error.contains("reason_pattern"), "{error}");
+        }
+        for (value, source) in [("'17'", "17"), ("'true'", "true"), ("^INC-", "^INC-")] {
+            let config = crate::config::ConfigFile::from_yaml_str(&yaml(value))
+                .expect("a YAML string is a valid regex");
+            let patterns = &config.permissions[0].grants[0].constraints.reason_patterns;
+            assert_eq!(patterns.sources().collect::<Vec<_>>(), [source]);
+        }
+    }
+
     fn folded(
         profiles: &ConstraintProfiles,
         profile: Option<&str>,
@@ -57,6 +231,7 @@ mod tests {
                 require_reason: true,
                 row_limit: Some(100),
                 statement_timeout_ms: Some(5_000),
+                reason_patterns: ReasonPatterns::from_sources(["^INC-"]),
             },
         )]);
         let merged = folded(
@@ -65,6 +240,7 @@ mod tests {
             Constraints {
                 row_limit: Some(10),
                 statement_timeout_ms: Some(60_000),
+                reason_patterns: ReasonPatterns::from_sources(["approved$"]),
                 ..Constraints::default()
             },
         );
@@ -74,6 +250,7 @@ mod tests {
                 require_reason: true,
                 row_limit: Some(10),
                 statement_timeout_ms: Some(5_000),
+                reason_patterns: ReasonPatterns::from_sources(["^INC-", "approved$"]),
             }
         );
     }

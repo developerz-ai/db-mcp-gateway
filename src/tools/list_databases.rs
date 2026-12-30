@@ -258,7 +258,7 @@ fn action_limits(kind: ServerKind, held: &HeldAction) -> ActionLimits {
     ActionLimits {
         action: action_label(held.action),
         tools: tools_for(kind, held.action).to_vec(),
-        require_reason: constraints.require_reason,
+        require_reason: constraints.requires_reason(),
         // The same clamp `run_query`/`sample_table` apply to an unbounded ask.
         row_limit: (held.action == Action::QueryRead)
             .then(|| effective_row_limit(Some(u32::MAX), constraints.row_limit, u32::MAX)),

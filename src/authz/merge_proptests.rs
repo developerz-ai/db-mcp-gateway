@@ -54,10 +54,14 @@ proptest! {
             .map(|g| g.statement_timeout_ms)
             .fold(None, min_option_naive);
         let expected_reason = grants.iter().any(|g| g.require_reason);
+        let expected_patterns = grants.iter().flat_map(|g| g.reason_patterns.sources())
+            .collect::<std::collections::BTreeSet<_>>();
 
         prop_assert_eq!(merged.row_limit, expected_row_limit);
         prop_assert_eq!(merged.statement_timeout_ms, expected_timeout);
         prop_assert_eq!(merged.require_reason, expected_reason);
+        prop_assert_eq!(merged.reason_patterns.sources().collect::<Vec<_>>(),
+            expected_patterns.into_iter().collect::<Vec<_>>());
     }
 
     /// The headline safety property: adding a permissive grant to a set of

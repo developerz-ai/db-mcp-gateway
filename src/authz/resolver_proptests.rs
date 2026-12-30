@@ -65,6 +65,7 @@ proptest! {
             require_reason: false,
             row_limit: zero_rows.then_some(0),
             statement_timeout_ms: (!zero_rows).then_some(0),
+            reason_patterns: Default::default(),
         };
         let grants = vec![grant(Action::QueryRead, zero), grant(Action::QueryRead, other)];
         let Decision::Allow { constraints } = decide(grants, &[], Action::QueryRead) else {

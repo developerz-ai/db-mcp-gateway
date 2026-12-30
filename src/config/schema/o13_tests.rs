@@ -106,6 +106,33 @@ fn constraint_profiles_fold_into_grants_most_restrictive() {
 }
 
 #[test]
+fn policy_revision_tracks_the_folded_pattern_set() {
+    let load = |profile, inline| {
+        parse(&with_dbs("[app]", &format!(
+            "constraint_profiles:\n  strict: {{ reason_pattern: '{profile}' }}\n\
+             permissions:\n  - group: g\n    grants:\n      - {{ server: s, database: app, \
+             action: query_read, profile: strict, constraints: {{ reason_pattern: '{inline}' }} }}\n"
+        ))).unwrap()
+    };
+    let both = load("^INC-", "approved$");
+    let patterns = &both.permissions[0].grants[0].constraints.reason_patterns;
+    assert!(patterns.matches("INC-42 approved"));
+    assert!(!patterns.matches("INC-42 pending") && !patterns.matches("JOB-42 approved"));
+    assert_eq!(
+        both.permissions_revision,
+        load("approved$", "^INC-").permissions_revision
+    );
+    assert_ne!(
+        both.permissions_revision,
+        load("^JOB-", "approved$").permissions_revision
+    );
+    assert_ne!(
+        both.permissions_revision,
+        load("^INC-", "closed$").permissions_revision
+    );
+}
+
+#[test]
 fn except_narrows_a_wildcard_and_is_boot_checked() {
     let grant = |db: &str, except: &str| {
         with_dbs(

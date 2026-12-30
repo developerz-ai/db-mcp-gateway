@@ -76,9 +76,14 @@ impl ConfigFile {
                         json!({"namespaces":names.iter().map(|name| super::shown(name)).collect::<Vec<_>>()})
                     }
                 };
-                json!([super::shown(&g.server), super::shown(&g.database), g.action.as_str(),
+                let mut grant = json!([super::shown(&g.server), super::shown(&g.database), g.action.as_str(),
                     g.constraints.require_reason, g.constraints.row_limit,
-                    g.constraints.statement_timeout_ms, except, scope, g.expires_at])
+                    g.constraints.statement_timeout_ms, except, scope, g.expires_at]);
+                let patterns = g.constraints.reason_patterns.sources();
+                if !g.constraints.reason_patterns.is_empty() && let Some(fields) = grant.as_array_mut() {
+                    fields.push(json!(patterns.collect::<Vec<_>>()));
+                }
+                grant
             }).collect();
             json!([kind, super::shown(p.subject.name()), grants])
         }).collect();

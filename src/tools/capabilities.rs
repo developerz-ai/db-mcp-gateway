@@ -86,6 +86,6 @@ fn capability(identity: &Identity, server: &Server, grant: &Grant) -> Option<Cap
         scope: scope.clone(),
         tools: tools.iter().copied().filter(offered).collect(),
         // An act needs one whatever the grant says.
-        require_reason: grant.constraints.require_reason || grant.action == Action::ClusterAct,
+        require_reason: grant.constraints.requires_reason() || grant.action == Action::ClusterAct,
     })
 }

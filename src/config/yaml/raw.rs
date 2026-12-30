@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use crate::config::schema::{
     ConstraintProfiles, LoggingBlock, Permission, PermissionSpec, Server, ServerSpec,
-    ServiceAccountSpec, apply_constraint_profile,
+    ServiceAccountSpec, apply_constraint_profile, deserialize_yaml_profiles,
 };
 
 use super::admin::AdminBlock;
@@ -23,7 +23,7 @@ pub(super) struct RawConfigFile {
     permissions: Vec<PermissionSpec>,
     /// Named constraint sets grants reference by `profile:`; folded into the
     /// grants here, so `ConfigFile` carries only resolved constraints.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_yaml_profiles")]
     constraint_profiles: ConstraintProfiles,
     #[serde(default)]
     admin: Option<AdminBlock>,

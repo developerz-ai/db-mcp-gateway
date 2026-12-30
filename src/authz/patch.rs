@@ -40,6 +40,7 @@ impl ConstraintsPatch {
             statement_timeout_ms: self
                 .statement_timeout_ms
                 .unwrap_or(current.statement_timeout_ms),
+            reason_patterns: current.reason_patterns.clone(),
         }
     }
 }

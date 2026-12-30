@@ -63,6 +63,7 @@ proptest! {
     #[test]
     fn unnamed_keys_are_untouched(current in any_constraints(), p in any_patch()) {
         let out = p.apply(&current);
+        prop_assert_eq!(out.reason_patterns, current.reason_patterns);
         if p.require_reason.is_none() {
             prop_assert_eq!(out.require_reason, current.require_reason);
         }
@@ -95,6 +96,7 @@ proptest! {
             require_reason: current.require_reason || target.require_reason,
             row_limit: super::merge(&current, &target).row_limit,
             statement_timeout_ms: super::merge(&current, &target).statement_timeout_ms,
+            reason_patterns: current.reason_patterns.clone(),
         };
         let p = ConstraintsPatch {
             require_reason: Some(Some(tighter.require_reason)),

@@ -264,7 +264,22 @@ fn reason_for(config: &ConfigFile, kind: IdentityKind, tool: &str) -> (bool, Str
     reason_of(&schema_for(config, kind, tool))
 }
 
-const LISTED: &str = "Why you call; required when the grant sets require_reason.";
+const LISTED: &str = "Why you call; a grant can require a reason and specify its format.";
+
+#[test]
+fn pattern_only_discovery_requires_a_reason_where_the_pattern_applies() {
+    let patterned = "      - { server: prod, database: app, action: query_read, constraints: { reason_pattern: '^INC-' } }\n";
+    let always = granted(patterned, "");
+    assert!(reason_for(&always, IdentityKind::Service, "run_query").0);
+    let mixed = granted(
+        &(patterned.to_owned() + &grant("lab", "one", "query_read", false)),
+        "",
+    );
+    assert_eq!(
+        reason_for(&mixed, IdentityKind::Service, "run_query"),
+        (false, "Why you call; required on: prod.".into())
+    );
+}
 
 #[test]
 fn a_reason_every_grant_demands_is_required_in_the_schema() {

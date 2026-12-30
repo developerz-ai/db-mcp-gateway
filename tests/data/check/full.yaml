@@ -54,6 +54,7 @@ servers:
 constraint_profiles:
   careful:
     require_reason: true
+    reason_pattern: '^(INC|JOB)-[0-9]+'
     row_limit: 1000
     statement_timeout_ms: 5000
 permissions:
@@ -65,6 +66,7 @@ permissions:
         profile: careful
         constraints:
           require_reason: true
+          reason_pattern: 'approved$'
           row_limit: 1000
           statement_timeout_ms: 5000
       - server: prod

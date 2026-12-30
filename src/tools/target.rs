@@ -8,7 +8,7 @@ use crate::exec::sql_guard::Access;
 
 use super::ToolCtx;
 use super::audit_dispatch::decision;
-use super::audit_dispatch::{AuditHeader, Outcome, OutcomeCode, error_outcome};
+use super::audit_dispatch::{AuditHeader, Outcome, OutcomeCode, Reply, error_outcome};
 use super::refusal::{Asked, refuse};
 
 /// A configured target the caller holds a grant on, with the merged
@@ -173,17 +173,44 @@ pub(super) fn ensure_run_scoped(run_scoped: bool, scope: Option<&str>) -> Result
 }
 
 /// `Err` with the `reason_required` outcome when the grant demands a reason
-/// and the caller gave none (or a blank one). Applies to every tool that
+/// and the caller gave none (or a blank one), or violates a required format.
+/// Applies to every tool that
 /// reaches the target DB, so no tool is a reason-free side door.
 pub(super) fn ensure_reason(
     constraints: &Constraints,
     reason: Option<&str>,
 ) -> Result<(), Box<Outcome>> {
-    if constraints.require_reason && reason.is_none_or(|reason| reason.trim().is_empty()) {
+    if !constraints.requires_reason() {
+        return Ok(());
+    }
+    let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) else {
         return Err(Box::new(error_outcome(
             OutcomeCode::ReasonRequired,
             "policy requires a `reason` for this server/database",
         )));
+    };
+    if !constraints.reason_patterns.matches(reason) {
+        let mut outcome = error_outcome(
+            OutcomeCode::ReasonRequired,
+            "the `reason` does not match the format required by policy",
+        );
+        const SHOWN_PATTERNS: usize = 4;
+        let sources = constraints.reason_patterns.sources();
+        let remaining = sources.len().saturating_sub(SHOWN_PATTERNS);
+        let examples = sources
+            .take(SHOWN_PATTERNS)
+            .map(|source| format!("{:?}", crate::config::shown(source)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if remaining == 0 {
+            String::new()
+        } else {
+            format!("; ask the operator for the other {remaining} patterns")
+        };
+        outcome.reply = Reply::Directed(format!(
+            "call again with a `reason` matching every required pattern: {examples}{more}"
+        ));
+        return Err(Box::new(outcome));
     }
     Ok(())
 }
@@ -285,5 +312,40 @@ mod tests {
         }
         assert!(ensure_reason(&required, Some("incident-42")).is_ok());
         assert!(ensure_reason(&Constraints::default(), None).is_ok());
+    }
+
+    #[test]
+    fn format_requires_nonblank_untrimmed_text_matching_every_pattern() {
+        use crate::config::schema::ReasonPatterns;
+
+        let constraints = Constraints {
+            reason_patterns: ReasonPatterns::from_sources(["^INC-[0-9]+", "approved$"]),
+            ..Constraints::default()
+        };
+        let blank = ensure_reason(&constraints, Some(" \n")).unwrap_err();
+        assert!(matches!(blank.reply, Reply::ToolError));
+        assert!(ensure_reason(&constraints, None).is_err());
+        for reason in ["INC-42 pending", "not approved", " INC-42 approved"] {
+            let rejected = ensure_reason(&constraints, Some(reason)).unwrap_err();
+            assert_eq!(rejected.code, OutcomeCode::ReasonRequired);
+            let Reply::Directed(hint) = rejected.reply else {
+                panic!("the pattern refusal must give a directed hint");
+            };
+            assert!(hint.contains("^INC-") && hint.contains("approved$"));
+            assert!(!hint.contains(reason));
+        }
+        assert!(ensure_reason(&constraints, Some("INC-42 approved")).is_ok());
+
+        let hidden = "dbmcp_svc_example";
+        let constraints = Constraints {
+            reason_patterns: ReasonPatterns::from_sources([hidden, "first\nsecond"]),
+            ..Constraints::default()
+        };
+        let rejected = ensure_reason(&constraints, Some("other")).unwrap_err();
+        let Reply::Directed(hint) = rejected.reply else {
+            panic!("the pattern refusal must give a directed hint");
+        };
+        assert!(!hint.contains(hidden) && !hint.contains('\n'));
+        assert!(hint.contains("first\\nsecond"));
     }
 }

@@ -190,9 +190,13 @@ servers:
 
 # Named constraint sets for `profile:` on a grant. The profile and the grant's
 # own `constraints:` merge, the tighter value of each winning.
+# YAML-only `reason_pattern` requires a nonblank reason even without
+# `require_reason`. The original reason must match every pattern from the
+# applicable grants, including their profiles. Use anchors where needed.
 # constraint_profiles:
 #   careful:
 #     require_reason: true
+#     reason_pattern: '^INC-[0-9]+:'
 #     row_limit: 500
 #     statement_timeout_ms: 5000
 
@@ -222,10 +226,17 @@ permissions:
 
   # `except:` takes databases out of a `"*"` grant; `history_read` (the caller's
   # own past calls) is implied by no other action. Needs the `careful` profile
-  # above.
+  # above. The inline pattern also requires an explanation after the colon,
+  # so a reason such as `INC-123: investigate timeout` satisfies both.
   # - group: support
   #   grants:
-  #     - { server: prod, database: "*", except: [billing], action: query_read, profile: careful }
+  #     - server: prod
+  #       database: "*"
+  #       except: [billing]
+  #       action: query_read
+  #       profile: careful
+  #       constraints:
+  #         reason_pattern: ': *[^[:space:]]'
   #     - { server: prod, database: app, action: history_read }
 
   # One person, by SSO subject, for a grant that fits no group. `expires_at` (on

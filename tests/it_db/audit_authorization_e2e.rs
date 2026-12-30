@@ -31,6 +31,111 @@ permissions:
 
 #[tokio::test]
 #[serial_test::parallel(world)]
+async fn reason_patterns_refuse_before_connecting_and_audit_the_decision() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let count = connects.clone();
+    let proxy = tokio::spawn(async move {
+        let mut forwards = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (mut client, _) = accepted.unwrap();
+                    count.fetch_add(1, Ordering::Relaxed);
+                    forwards.spawn(async move {
+                        let mut target = TcpStream::connect((
+                            "127.0.0.1", crate::common::pg_target::target_port(),
+                        )).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+                    });
+                }
+                _ = forwards.join_next(), if !forwards.is_empty() => {}
+            }
+        }
+    });
+    let yaml = YAML
+        .replace("localhost", "127.0.0.1")
+        .replace("__TARGET_PORT__", &port.to_string())
+        + r"        constraints: { reason_pattern: '^INC-[0-9]+' }
+      - { server: target, database: '*', action: query_read, constraints: { reason_pattern: 'approved$' } }
+      - { server: target, database: app, action: query_read }
+      - { server: target, database: app, action: history_read, constraints: { reason_pattern: '^HISTORY$' } }
+";
+    let revision = config_file(&yaml).permissions_revision;
+    let gateway = spawn_logged_in(
+        &yaml,
+        MockUser {
+            sub: format!("reason-policy-{}", uuid::Uuid::new_v4()),
+            email: "reason-policy@example.invalid".into(),
+            groups: vec!["engineers".into()],
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let call = |reason: &str| {
+        client
+            .post(format!("{}/mcp", gateway.url))
+            .bearer_auth(&gateway.bearer)
+            .json(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"run_query", "arguments":{
+                "server":"target", "database":"app", "sql":"SELECT 1", "reason":reason
+            }}}))
+            .send()
+    };
+    let reason = "INC-42 pending";
+    let reply: Value = call(reason).await.unwrap().json().await.unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let refusal: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(refusal["code"], "reason_required");
+    let hint = refusal["hint"].as_str().unwrap();
+    assert!(hint.contains("INC-") && hint.contains("approved$") && !hint.contains("HISTORY"));
+    assert!(!text.contains(reason));
+    let request_id = refusal["request_id"].as_str().unwrap();
+    let rows: Vec<(String, Option<Value>, Option<Value>)> = sqlx::query_as(
+        "SELECT outcome, authorization_grants, permissions_version FROM audit_calls WHERE request_id = $1",
+    ).bind(request_id).fetch_all(&gateway.state_db).await.unwrap();
+    assert_eq!(rows, vec![("reason_required".to_owned(), None, None)]);
+    let intents: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_call_intents WHERE request_id = $1")
+            .bind(request_id)
+            .fetch_one(&gateway.state_db)
+            .await
+            .unwrap();
+    assert_eq!(intents, 0);
+    assert_eq!(connects.load(Ordering::Relaxed), 0);
+
+    let reply: Value = call("INC-42 approved").await.unwrap().json().await.unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(connects.load(Ordering::Relaxed) > 0);
+    let row = crate::common::audit::latest_audit(
+        &gateway.state_db,
+        &gateway.user_sub,
+        "run_query",
+        "accepted reason",
+    )
+    .await;
+    assert_eq!(row.outcome, "success");
+    let grants = row.authorization_grants.unwrap();
+    let mut positions: Vec<_> = grants
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["position"].as_u64().unwrap())
+        .collect();
+    positions.sort_unstable();
+    assert_eq!(positions, [0, 1, 2]);
+    assert_eq!(row.permissions_version.unwrap()["yaml"], revision);
+    proxy.abort();
+    let _ = proxy.await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
 async fn discovery_audit_records_the_yaml_grant() {
     let yaml = crate::common::pg_target::config_yaml(YAML);
     let yaml_revision = config_file(&yaml).permissions_revision;

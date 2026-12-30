@@ -4,6 +4,47 @@ use std::io::Write as _;
 
 use crate::config::yaml::{ConfigFile, ConfigFileError};
 
+#[test]
+fn invalid_reason_patterns_locate_their_value_without_printing_it() {
+    let file = tempfile::NamedTempFile::new().expect("temp config");
+    let bad = "(example-sensitive-text";
+    let long = "x".repeat(257);
+    for (before, line, invalid) in [
+        (
+            "permissions:\n  - group: g\n    grants:\n      - server: s\n        database: app\n        action: query_read\n        constraints:\n          reason_pattern:",
+            8,
+            bad,
+        ),
+        (
+            "constraint_profiles:\n  unused:\n    reason_pattern:",
+            3,
+            bad,
+        ),
+        (
+            "constraint_profiles:\n  unused:\n    reason_pattern:",
+            3,
+            long.as_str(),
+        ),
+        (
+            "constraint_profiles:\n  unused:\n    reason_pattern:",
+            3,
+            "",
+        ),
+    ] {
+        let yaml = format!("{before} '{invalid}'\n");
+        std::fs::write(file.path(), yaml).expect("write config");
+        let error = ConfigFile::from_file(file.path()).expect_err("bad pattern must stop boot");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(&format!("{}:{line}:", file.path().display())),
+            "{text}"
+        );
+        assert!(text.contains("reason_pattern"), "{text}");
+        assert!(!format!("{error:?}").contains(bad));
+        assert!(!text.contains(&long));
+    }
+}
+
 /// The rendered failures, their file's path cut off, in the order reported.
 fn failures(yaml: &str) -> Vec<String> {
     let mut file = tempfile::NamedTempFile::new().expect("temp config");

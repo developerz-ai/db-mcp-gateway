@@ -226,6 +226,8 @@ Every admin mutation runs one shape (`src/transport/admin/audited_tx.rs`): begin
 
 `constraints` on `PATCH /admin/v1/grants/:id` is a per-key patch onto the stored object, never a replacement: an absent key keeps its value, `null` clears it (`require_reason` clears to `false`), a value sets it. A PATCH naming only `row_limit` therefore keeps `require_reason` and `statement_timeout_ms` — no admin call can loosen a constraint it did not name. Proven by `src/authz/patch_proptests.rs`.
 
+Reason patterns are authored only as `reason_pattern` in YAML grants or profiles. Dynamic create, patch and batch requests, and stored grant constraints, reject both pattern keys. The read-only explain and permissions export/diff documents use the optional `reason_patterns` array for the folded rule. Export redacts credential-looking text. Diff compares the reported strings as a set and does not compile, store or enforce posted patterns.
+
 ### PATCH cannot change the target
 
 `PATCH /admin/v1/grants/:id` changes `action`, `constraints` and `expires_at` only. The owner and the XOR target (`Specific` vs `Wildcard`) are the grant's identity — re-targeting is DELETE + POST. A body may repeat `id`, `user_id`, `database_id`, `server` and `db_name_wildcard` as they are, so that what `GET` answers can be edited and sent back; one that names another, or `null` where the grant has a value, is `invalid_request` (400), and nothing is written. `PATCH /admin/v1/users/:id` holds `id` and `user_sub` to the same rule: ignoring another user's would give the groups to the wrong person. So does `PATCH /admin/v1/databases/:id` with `id`. Every admin body is closed (`deny_unknown_fields`): a field no `GET` answers and no write reads is 400.

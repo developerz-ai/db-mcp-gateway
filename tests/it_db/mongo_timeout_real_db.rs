@@ -245,6 +245,7 @@ fn config_with_timeout(statement_timeout_ms: Option<u32>) -> ConfigFile {
                 require_reason: false,
                 row_limit: None,
                 statement_timeout_ms,
+                reason_patterns: Default::default(),
             },
         }],
     }];

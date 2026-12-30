@@ -175,6 +175,11 @@ fn expected(matching: &[&Grant]) -> Decision {
             require_reason: all().any(|c| c.require_reason),
             row_limit: all().filter_map(|c| c.row_limit).min(),
             statement_timeout_ms: all().filter_map(|c| c.statement_timeout_ms).min(),
+            reason_patterns: crate::config::schema::ReasonPatterns::from_sources(
+                all()
+                    .flat_map(|c| c.reason_patterns.sources())
+                    .collect::<std::collections::BTreeSet<_>>(),
+            ),
         },
     }
 }
