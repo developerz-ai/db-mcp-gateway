@@ -13,6 +13,7 @@ use crate::auth::Identity;
 use crate::authz::{self, CLUSTER_WIDE_TARGET, Decision};
 use crate::config::{Action, ConfigFile, Constraints, GrantScope, KubernetesTarget, Server};
 use crate::tools::audit_dispatch::OutcomeCode;
+use crate::tools::audit_dispatch::decision;
 use crate::tools::capabilities::{Capability, capabilities};
 use crate::tools::target::{ensure_reason, run_scope};
 
@@ -60,6 +61,7 @@ pub(super) struct Cluster<'a> {
     pub server: &'a Server,
     pub target: &'a KubernetesTarget,
     pub constraints: Constraints,
+    pub authorization: decision::Decision,
 }
 
 impl<'a> Call<'a> {
@@ -122,20 +124,25 @@ impl<'a> Call<'a> {
     ) -> Result<Cluster<'a>, Refused> {
         let (config, identity) = (self.ctx.config, self.ctx.identity);
         let found = config.servers.iter().find(|s| s.name == server);
+        let mut references = Vec::new();
         if let Some((server, target)) = found.and_then(|s| Some((s, s.kubernetes.as_ref()?)))
-            && let Decision::Allow { constraints } = authz::evaluate_effective(
-                identity,
-                action,
-                &server.name,
-                scope,
-                &config.permissions,
-                &[],
+            && let Decision::Allow { constraints } = authz::decide(
+                authz::matching_grants(
+                    identity,
+                    action,
+                    (&server.name, scope),
+                    &config.permissions,
+                    &[],
+                    chrono::Utc::now(),
+                )
+                .inspect(|grant| references.extend(decision::reference(config, &[], *grant))),
             )
         {
             return Ok(Cluster {
                 server,
                 target,
                 constraints,
+                authorization: decision::evaluated(config, references),
             });
         }
         let (message, hint) = denial(identity, config, action, server, reach);

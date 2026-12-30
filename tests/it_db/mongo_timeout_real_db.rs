@@ -231,26 +231,28 @@ fn identity(user_sub: &str) -> Identity {
 }
 
 fn config_with_timeout(statement_timeout_ms: Option<u32>) -> ConfigFile {
+    let permissions = vec![Permission {
+        subject: db_mcp_gateway::config::schema::Subject::Group(GROUP.to_string()),
+        grants: vec![Grant {
+            except: Vec::new(),
+            profile: None,
+            expires_at: None,
+            scope: None,
+            server: SERVER_NAME.to_string(),
+            database: TARGET_DB.to_string(),
+            action: Action::QueryRead,
+            constraints: Constraints {
+                require_reason: false,
+                row_limit: None,
+                statement_timeout_ms,
+            },
+        }],
+    }];
     ConfigFile {
         gateway: Default::default(),
         servers: vec![server(SERVER_NAME)],
-        permissions: vec![Permission {
-            subject: db_mcp_gateway::config::schema::Subject::Group(GROUP.to_string()),
-            grants: vec![Grant {
-                except: Vec::new(),
-                profile: None,
-                expires_at: None,
-                scope: None,
-                server: SERVER_NAME.to_string(),
-                database: TARGET_DB.to_string(),
-                action: Action::QueryRead,
-                constraints: Constraints {
-                    require_reason: false,
-                    row_limit: None,
-                    statement_timeout_ms,
-                },
-            }],
-        }],
+        permissions_revision: ConfigFile::fingerprint_permissions(&permissions),
+        permissions,
         admin: Default::default(),
         permissions_store: None,
         service_accounts: Vec::new(),

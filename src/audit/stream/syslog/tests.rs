@@ -45,6 +45,8 @@ fn row(request_id: &str) -> AuditRow {
         rows_affected: None,
         sql_truncated: false,
         params: None,
+        authorization_grants: None,
+        permissions_version: None,
     }
 }
 

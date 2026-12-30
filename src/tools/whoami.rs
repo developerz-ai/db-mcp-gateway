@@ -23,7 +23,7 @@ use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, elapsed_ms_since, error_outcome, reject_arguments,
     run_audited, success_outcome,
 };
-use super::capabilities::{Capability, capabilities};
+use super::capabilities::{Capability, capabilities_on_with};
 use super::list_databases::{SafeDatabaseView, database_view};
 
 const TOOL_NAME: &str = "whoami";
@@ -131,8 +131,13 @@ fn compute_outcome(
         groups: &identity.groups,
         session_expires_at,
         grants,
-        capabilities: capabilities(identity, config),
+        capabilities: config
+            .servers
+            .iter()
+            .flat_map(|server| capabilities_on_with(identity, config, server, true))
+            .collect(),
     };
+    super::audit_dispatch::decision::approve_discovery(config);
     let Ok(text) = serde_json::to_string(&result) else {
         return error_outcome(OutcomeCode::Internal, "failed to serialize result");
     };

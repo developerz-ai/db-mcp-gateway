@@ -194,7 +194,7 @@ async fn compute(
     }
     let grant = &cluster.constraints;
     let limit = call.limit("limit", args.limit, DEFAULT_SERIES, grant, MAX_SERIES)? as usize;
-    call.intent(cluster.server, Access::ReadOnly).await?;
+    call.intent(&cluster, Access::ReadOnly).await?;
     let wait = budget(&cluster.constraints);
     // Prometheus stops the query itself when the gateway stops waiting.
     let timeout = format!("{}ms", wait.as_millis());

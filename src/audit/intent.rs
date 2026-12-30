@@ -50,9 +50,31 @@ pub async fn record_with_params(
     intent: &CallIntent<'_>,
     params: Option<&[serde_json::Value]>,
 ) -> Result<(), AuditError> {
+    record_authorized(pool, intent, params, None).await
+}
+
+pub(crate) async fn record_fence_decision(
+    pool: &PgPool,
+    request_id: Uuid,
+    step: i32,
+    grants: &serde_json::Value,
+    version: &serde_json::Value,
+) -> Result<(), AuditError> {
+    super::write::commit_intent(|| {
+        crate::state::audit::insert_fence_decision(pool, request_id, step, grants, version)
+    })
+    .await
+}
+
+pub(crate) async fn record_authorized(
+    pool: &PgPool,
+    intent: &CallIntent<'_>,
+    params: Option<&[serde_json::Value]>,
+    authorization: Option<(&serde_json::Value, &serde_json::Value)>,
+) -> Result<(), AuditError> {
     let params = params.map(super::cap_stored_params);
     super::write::commit_intent(|| {
-        crate::state::audit::insert_intent(pool, intent, params.as_ref())
+        crate::state::audit::insert_authorized_intent(pool, intent, params.as_ref(), authorization)
     })
     .await
 }

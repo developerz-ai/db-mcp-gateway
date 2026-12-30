@@ -32,7 +32,7 @@ use crate::auth::{Identity, IdentityKind};
 use crate::config::Grant;
 use crate::state::permissions::{PermissionsChange, PermissionsRepo};
 
-use super::loader::{LoadError, load_db_grants_for};
+use super::loader::{GrantSnapshot, LoadError, load_snapshot};
 
 /// Loads per cold miss before the newest result is returned uncached. Each
 /// retry means this subject was invalidated mid-load, which can go on.
@@ -44,7 +44,7 @@ const MAX_LOAD_ATTEMPTS: u32 = 3;
 const RETRY_WITHIN: Duration = Duration::from_secs(1);
 
 /// Shared by every caller that waited for one load, hence the [`Arc`]s.
-type Grants = Result<Arc<Vec<Grant>>, Arc<LoadError>>;
+type Grants = Result<Arc<GrantSnapshot>, Arc<LoadError>>;
 
 #[derive(Debug, Default)]
 struct Slot {
@@ -84,7 +84,7 @@ struct CacheEntry {
     /// When the load *began*: the seconds a stalled store held it do not come
     /// on top of the TTL.
     loaded_at: Instant,
-    grants: Arc<Vec<Grant>>,
+    grants: Arc<GrantSnapshot>,
 }
 
 #[derive(Clone)]
@@ -138,12 +138,18 @@ impl PermissionsCache {
     /// A service identity's authority is exactly its YAML group (spec 14),
     /// so it never reads the store — a DB grant seeded for `service:<name>`
     /// is inert.
-    pub async fn get_for(&self, identity: &Identity) -> Grants {
+    pub async fn get_for(&self, identity: &Identity) -> Result<Arc<Vec<Grant>>, Arc<LoadError>> {
+        self.snapshot_for(identity)
+            .await
+            .map(|snapshot| snapshot.grants.clone())
+    }
+
+    pub(crate) async fn snapshot_for(&self, identity: &Identity) -> Grants {
         if identity.kind == IdentityKind::Service {
-            return Ok(Arc::new(Vec::new()));
+            return Ok(Arc::default());
         }
         let Some(repo) = self.repo.clone() else {
-            return Ok(Arc::new(Vec::new()));
+            return Ok(Arc::default());
         };
         let sub = identity.user_sub.as_str();
         let arrived = Instant::now();
@@ -183,7 +189,7 @@ impl PermissionsCache {
         loop {
             let revision = self.revision(sub).await;
             let began = Instant::now();
-            let grants = load_db_grants_for(repo, sub).await;
+            let grants = load_snapshot(repo, sub).await;
             let grants = grants.map(Arc::new).map_err(Arc::new);
             let settled = match &grants {
                 Ok(grants) => {
@@ -239,7 +245,7 @@ impl PermissionsCache {
             .spawn(async move { cache.apply(&change).await });
     }
 
-    async fn fresh(&self, sub: &str) -> Option<Arc<Vec<Grant>>> {
+    async fn fresh(&self, sub: &str) -> Option<Arc<GrantSnapshot>> {
         let slots = self.slots.read().await;
         let entry = slots.get(sub)?.entry.as_ref()?;
         (entry.loaded_at.elapsed() < self.ttl).then(|| entry.grants.clone())

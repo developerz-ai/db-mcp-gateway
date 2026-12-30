@@ -166,12 +166,14 @@ async fn compute_outcome(
     // Whether Mongo's `full` samples documents is the grants' to decide, and
     // every audit row of the call must say so, from the intent row on.
     let sampling = document_sampling(ctx, db_grants, args);
-    let sampled = sampling.map(|s| sampled_read(header.sql.unwrap_or_default(), s));
+    let sampled = sampling
+        .as_ref()
+        .map(|s| sampled_read(header.sql.unwrap_or_default(), s));
     let header = AuditHeader {
         sql: sampled.map(|sampled| read.name(sampled)).or(header.sql),
         ..header
     };
-    let Some(target) = resolve_target(
+    let Some(mut target) = resolve_target(
         ctx,
         db_grants,
         Action::SchemaRead,
@@ -184,6 +186,9 @@ async fn compute_outcome(
         return *rejected;
     }
 
+    if let Some(sampling) = &sampling {
+        target.authorization.merge(&sampling.authorization);
+    }
     if let Err(refused) = record_intent(ctx, &header, &target, Access::ReadOnly, None).await {
         return *refused;
     }
@@ -201,7 +206,7 @@ async fn compute_outcome(
     };
 
     let mongo = target.server.kind == ServerKind::Mongo;
-    let detail = match (args.detail, sampling) {
+    let detail = match (args.detail, sampling.as_ref()) {
         // Without a grant to read documents, Mongo's `full` is `columns`.
         (Detail::Full, None) if mongo => Detail::Columns,
         (detail, _) => detail,
@@ -217,10 +222,10 @@ async fn compute_outcome(
         detail: detail.schema_detail(),
         statement_timeout_ms: tightest(
             target.constraints.statement_timeout_ms,
-            sampling.and_then(|s| s.statement_timeout_ms),
+            sampling.as_ref().and_then(|s| s.statement_timeout_ms),
         ),
         row_limit,
-        sample_limit: sampling.map_or(0, |s| s.documents),
+        sample_limit: sampling.as_ref().map_or(0, |s| s.documents),
         request_id: ctx.request.request_id,
     };
     let list = list_schemas(target.server.kind, args);

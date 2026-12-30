@@ -43,6 +43,7 @@ pub(super) struct CancelledAuditGuard {
     /// The row the fallback writes. Starts as the `cancelled` row; the
     /// recorders overwrite it as the dispatch progresses.
     pub(super) row: AuditRow,
+    pub(super) authorization: std::sync::Arc<std::sync::Mutex<Option<super::decision::Decision>>>,
     /// Replaces the row's `sql` once the work has named what it reads.
     pub(super) read: LateRead,
     /// `false` while the work is still running — the only state in which
@@ -77,6 +78,7 @@ impl CancelledAuditGuard {
         Self {
             labels,
             row,
+            authorization: Default::default(),
             read,
             completed: false,
             state_db: Some(state_db),
@@ -96,6 +98,14 @@ impl CancelledAuditGuard {
     pub(super) fn record_outcome(&mut self, outcome: &Outcome) -> AuditRow {
         let row = &mut self.row;
         self.read.apply(row);
+        if let Some(decision) = self
+            .authorization
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            decision.apply(row);
+        }
         row.outcome = outcome.code;
         row.elapsed_ms = outcome.elapsed_ms;
         row.row_count = outcome.row_count;
@@ -138,6 +148,15 @@ impl Drop for CancelledAuditGuard {
         }
         let mut row = self.row.clone();
         self.read.apply(&mut row);
+        if !self.completed
+            && let Some(decision) = self
+                .authorization
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+        {
+            decision.apply(&mut row);
+        }
         let sinks = self.sinks.clone();
         let tasks = self.tasks.clone();
         let dropped_mid_work = !self.completed;

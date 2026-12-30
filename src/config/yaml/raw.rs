@@ -56,6 +56,7 @@ impl RawConfigFile {
             Some(admin) if faults.is_empty() => Ok(ConfigFile {
                 gateway: self.gateway,
                 servers,
+                permissions_revision: ConfigFile::fingerprint_permissions(&permissions),
                 permissions,
                 admin,
                 permissions_store: self.permissions_store,

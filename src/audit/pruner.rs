@@ -47,13 +47,14 @@ fn effective_ttl_days(ttl: u32) -> u32 {
     ttl.max(1)
 }
 
-/// Tables in prune order. Every expired intent goes before any completion: a
+/// Tables in prune order. Expired intents eligible for deletion go first: a
 /// completion is kept while its intent is there, so that the reaper never
 /// records a call that finished as `abandoned`, and this way both go in one
 /// run. Revoked grants go before the users and databases they reference, so a
 /// parent's FK children are gone by the time it is reached.
-const PRUNE_ORDER: [RetentionTable; 6] = [
+const PRUNE_ORDER: [RetentionTable; 7] = [
     RetentionTable::Intents,
+    RetentionTable::FenceDecisions,
     RetentionTable::Calls,
     RetentionTable::PermissionsChanges,
     RetentionTable::RevokedGrants,
@@ -179,7 +180,8 @@ mod tests {
     #[test]
     fn intents_are_pruned_before_their_completions() {
         assert_eq!(PRUNE_ORDER[0], RetentionTable::Intents);
-        assert_eq!(PRUNE_ORDER[1], RetentionTable::Calls);
+        assert_eq!(PRUNE_ORDER[1], RetentionTable::FenceDecisions);
+        assert_eq!(PRUNE_ORDER[2], RetentionTable::Calls);
     }
 
     #[test]

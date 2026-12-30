@@ -16,6 +16,16 @@ pub async fn insert_intent(
     intent: &CallIntent<'_>,
     params: Option<&serde_json::Value>,
 ) -> Result<(), sqlx::Error> {
+    insert_authorized_intent(pool, intent, params, None).await
+}
+
+pub(crate) async fn insert_authorized_intent(
+    pool: &PgPool,
+    intent: &CallIntent<'_>,
+    params: Option<&serde_json::Value>,
+    authorization: Option<(&serde_json::Value, &serde_json::Value)>,
+) -> Result<(), sqlx::Error> {
+    let (grants, version) = authorization.unzip();
     let (sql, sql_truncated) = match intent.sql.map(crate::audit::cap_stored_sql) {
         Some((sql, truncated)) => (Some(sql), truncated),
         None => (None, false),
@@ -23,8 +33,9 @@ pub async fn insert_intent(
     let insert = sqlx::query(
         "INSERT INTO audit_call_intents \
          (request_id, user_sub, user_email, tool, server_name, database_name, db_type, access, \
-          upstream_actor, upstream_run_id, sql, sql_truncated, reason, params) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+          upstream_actor, upstream_run_id, sql, sql_truncated, reason, params, \
+          authorization_grants, permissions_version) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
     )
     .bind(intent.request_id.to_string())
     .bind(intent.user_sub)
@@ -39,7 +50,28 @@ pub async fn insert_intent(
     .bind(sql)
     .bind(sql_truncated)
     .bind(intent.reason)
-    .bind(params);
+    .bind(params)
+    .bind(grants)
+    .bind(version);
+    execute_or_drop(pool, insert).await
+}
+
+pub(crate) async fn insert_fence_decision(
+    pool: &PgPool,
+    request_id: uuid::Uuid,
+    step: i32,
+    grants: &serde_json::Value,
+    version: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    let insert = sqlx::query(
+        "INSERT INTO audit_fence_decisions \
+         (request_id, step, authorization_grants, permissions_version) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (request_id, step) DO NOTHING",
+    )
+    .bind(request_id.to_string())
+    .bind(step)
+    .bind(grants)
+    .bind(version);
     execute_or_drop(pool, insert).await
 }
 

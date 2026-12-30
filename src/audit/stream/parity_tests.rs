@@ -43,6 +43,8 @@ fn full_row() -> AuditRow {
         rows_affected: Some(3),
         sql_truncated: true,
         params: Some(serde_json::json!([1, "x", null])),
+        authorization_grants: Some(serde_json::json!([])),
+        permissions_version: Some(serde_json::json!({"yaml":"v1:fixture"})),
     }
 }
 
@@ -89,6 +91,8 @@ fn stdout_carries_every_audit_row_field() {
     assert_eq!(event["rows_affected"], 3);
     assert_eq!(event["sql_truncated"], true);
     assert_eq!(event["params"], r#"[1,"x",null]"#);
+    assert_eq!(event["authorization_grants"], "[]");
+    assert_eq!(event["permissions_version"], r#"{"yaml":"v1:fixture"}"#);
 }
 
 /// A read has no `rows_affected`; stdout leaves the field out rather than
@@ -109,4 +113,9 @@ fn syslog_body_carries_every_audit_row_field() {
         assert!(body.get(&field).is_some(), "syslog body lacks `{field}`");
     }
     assert_eq!(body["params"], serde_json::json!([1, "x", null]));
+    assert_eq!(body["authorization_grants"], serde_json::json!([]));
+    assert_eq!(
+        body["permissions_version"],
+        serde_json::json!({"yaml":"v1:fixture"})
+    );
 }

@@ -258,6 +258,8 @@ fn row_json(row: &PgRow) -> Result<JsonValue, sqlx::Error> {
         "db_type": row.try_get::<Option<String>, _>("db_type")?,
         "upstream_actor": row.try_get::<Option<String>, _>("upstream_actor")?,
         "upstream_run_id": row.try_get::<Option<String>, _>("upstream_run_id")?,
+        "authorization_grants": row.try_get::<Option<JsonValue>, _>("authorization_grants")?,
+        "permissions_version": row.try_get::<Option<JsonValue>, _>("permissions_version")?,
     });
     // `sql_truncated` is NULL exactly when the statement was not asked for.
     if let Some(truncated) = row.try_get::<Option<bool>, _>("sql_truncated")?

@@ -92,6 +92,8 @@ async fn write_audit_row(
         rows_affected: None,
         sql_truncated: false,
         params: None,
+        authorization_grants: None,
+        permissions_version: None,
     };
     log(pool, &row).await.expect("audit insert");
     // Bump occurred_at backwards so the test is deterministic regardless of
@@ -205,6 +207,78 @@ async fn history_returns_only_callers_own_rows() {
     }
 
     assert_dispatch_audited(pool, sub, "success").await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn history_records_only_the_dynamic_history_read_grant() {
+    use std::sync::Arc;
+
+    use crate::common::gateway::{GatewayBuilder, config_file};
+    use db_mcp_gateway::auth::jwt;
+    use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
+    use db_mcp_gateway::state::permissions::{GrantAction, GrantTarget, PermissionsSeed};
+
+    let pool = common::env::state_pool().await;
+    let sub = format!("dynamic-history-{}", Uuid::new_v4().simple());
+    let email = format!("{sub}@example.invalid");
+    let repo = Arc::new(PgPermissionsRepo::new(pool.clone()));
+    let user = repo.upsert_user(&sub, &email, &[]).await.unwrap();
+    let target = || GrantTarget::Wildcard {
+        server: "target".into(),
+    };
+    let history = repo
+        .create_grant(user.id, target(), GrantAction::HistoryRead, json!({}))
+        .await
+        .unwrap();
+    let query = repo
+        .create_grant(user.id, target(), GrantAction::QueryRead, json!({}))
+        .await
+        .unwrap();
+    let yaml = common::pg_target::config_yaml(E2E_YAML);
+    let yaml_revision = config_file(&yaml).permissions_revision;
+    let gateway = GatewayBuilder::new(&yaml)
+        .repo(repo.clone())
+        .spawn(pool.clone())
+        .await;
+    // No YAML group matches this identity, so only the stored grant can authorize it.
+    let ttl = Duration::from_secs(600);
+    let session = gateway
+        .sessions
+        .create(&sub, &email, &[], ttl, None)
+        .await
+        .unwrap();
+    let bearer = jwt::issue(
+        &gateway.auth_config.session_signing_key,
+        session.id,
+        &sub,
+        ttl,
+    )
+    .unwrap();
+    write_audit_row(&pool, &sub, "SELECT dynamic_history", 1).await;
+    let response = call_history(
+        &gateway.url,
+        &bearer,
+        json!({"server":"target", "database":"app"}),
+    )
+    .await;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert_eq!(
+        payload(&response)["entries"][0]["sql"],
+        "SELECT dynamic_history"
+    );
+    assert_dispatch_audited(&pool, &sub, "success").await;
+    let row = latest_audit(&pool, &sub, "get_query_history", "dynamic history").await;
+    assert_eq!(
+        row.authorization_grants,
+        Some(json!([{"source":"dynamic", "grant_id":history.id}]))
+    );
+    let version = row.permissions_version.unwrap();
+    assert_eq!(version["yaml"], yaml_revision);
+    assert!(version["dynamic"].as_str().unwrap().starts_with("v1:"));
+    repo.revoke_grant(history.id).await.unwrap();
+    repo.revoke_grant(query.id).await.unwrap();
+    repo.soft_delete_user(user.id).await.unwrap();
 }
 
 /// THE SECURITY TEST at the integration boundary. A caller smuggles a

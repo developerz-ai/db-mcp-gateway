@@ -8,6 +8,7 @@
 
 mod answer;
 mod cancel_guard;
+pub(in crate::tools) mod decision;
 mod error_body;
 pub mod failure_hold;
 mod late_read;
@@ -148,6 +149,7 @@ where
 {
     let (identity, request_ctx, header, labels) = call;
     let state_db = store.pool;
+    let capture = decision::Capture::default();
     // Armed BEFORE awaiting the work: if `work.await` is dropped (agent
     // disconnect), the guard's `Drop` writes a `cancelled` row. It stays
     // armed until the primary write lands, so a failed or dropped primary
@@ -160,7 +162,10 @@ where
         store.sinks.clone(),
         store.tasks.clone(),
     );
-    let outcome = run_work(work, request_ctx, header.tool, state_db).await;
+    guard.authorization = capture.approved.clone();
+    let outcome = decision::CAPTURE
+        .scope(capture, run_work(work, request_ctx, header.tool, state_db))
+        .await;
     let row = guard.record_outcome(&outcome);
     let duration_ms = outcome.elapsed_ms.unwrap_or(0);
     if let Some(elapsed_ms) = outcome.elapsed_ms {
@@ -271,5 +276,7 @@ fn pending_row(
         rows_affected: None,
         sql_truncated,
         params: params.map(audit::cap_stored_params),
+        authorization_grants: None,
+        permissions_version: None,
     }
 }

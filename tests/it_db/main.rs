@@ -33,6 +33,7 @@ mod admin_o10_support;
 mod admin_users_e2e;
 mod agent_walk_e2e;
 mod agent_walk_support;
+mod audit_authorization_e2e;
 mod audit_dispatch_cancellation_real_db;
 mod audit_dispatch_panic_real_db;
 mod audit_history_digest_real_db;

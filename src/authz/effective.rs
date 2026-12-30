@@ -195,17 +195,38 @@ pub fn held_actions(
     yaml_permissions: &[Permission],
     db_grants_for_identity: &[Grant],
 ) -> Vec<HeldAction> {
+    held_actions_with(
+        identity,
+        server,
+        database,
+        yaml_permissions,
+        db_grants_for_identity,
+        |_| {},
+    )
+}
+
+pub(crate) fn held_actions_with<'a>(
+    identity: &'a Identity,
+    server: &'a str,
+    database: &'a str,
+    yaml_permissions: &'a [Permission],
+    db_grants_for_identity: &'a [Grant],
+    mut matched: impl FnMut(MatchedGrant<'a>),
+) -> Vec<HeldAction> {
     let now = Utc::now();
     ALL_ACTIONS
         .into_iter()
         .filter_map(|action| {
-            match evaluate_effective_at(
-                identity,
-                action,
-                (server, database),
-                yaml_permissions,
-                db_grants_for_identity,
-                now,
+            match decide(
+                matching_grants(
+                    identity,
+                    action,
+                    (server, database),
+                    yaml_permissions,
+                    db_grants_for_identity,
+                    now,
+                )
+                .inspect(|held| matched(*held)),
             ) {
                 Decision::Allow { constraints } => Some(HeldAction {
                     action,

@@ -7,6 +7,7 @@ use crate::config::{Action, Constraints, Database, Grant, Server};
 use crate::exec::sql_guard::Access;
 
 use super::ToolCtx;
+use super::audit_dispatch::decision;
 use super::audit_dispatch::{AuditHeader, Outcome, OutcomeCode, error_outcome};
 use super::refusal::{Asked, refuse};
 
@@ -17,6 +18,7 @@ pub(super) struct Target<'a> {
     pub server: &'a Server,
     pub database: &'a Database,
     pub constraints: Constraints,
+    pub authorization: decision::Decision,
 }
 
 /// Resolve `(server, database)` and authorize `action` on it. An unknown
@@ -31,19 +33,24 @@ pub(super) fn resolve_target<'a>(
 ) -> Option<Target<'a>> {
     let server = ctx.config.servers.iter().find(|s| s.name == server_name)?;
     let database = server.databases.iter().find(|d| d.name == database_name)?;
-    let decision = authz::evaluate_effective(
-        ctx.identity,
-        action,
-        &server.name,
-        &database.name,
-        &ctx.config.permissions,
-        db_grants,
+    let mut references = Vec::new();
+    let result = authz::decide(
+        authz::matching_grants(
+            ctx.identity,
+            action,
+            (&server.name, &database.name),
+            &ctx.config.permissions,
+            db_grants,
+            chrono::Utc::now(),
+        )
+        .inspect(|held| references.extend(decision::reference(ctx.config, db_grants, *held))),
     );
-    match decision {
+    match result {
         Decision::Allow { constraints } => Some(Target {
             server,
             database,
             constraints,
+            authorization: decision::evaluated(ctx.config, references),
         }),
         Decision::Deny => None,
     }
@@ -77,26 +84,27 @@ pub(super) async fn record_intent(
     access: Access,
     params: Option<&[serde_json::Value]>,
 ) -> Result<(), Box<Outcome>> {
-    record_intent_on(
+    record_authorized_intent_on(
         ctx,
         header,
         target.server,
         &target.database.name,
         access,
         params,
+        Some(target.authorization.clone()),
     )
     .await
 }
 
-/// [`record_intent`] for a target that is not a configured database:
-/// `scope` (a cluster's namespace) takes the database column.
-pub(super) async fn record_intent_on(
+/// Record a database or cluster target. A cluster's scope takes the database column.
+pub(super) async fn record_authorized_intent_on(
     ctx: ToolCtx<'_>,
     header: &AuditHeader<'_>,
     server: &Server,
     scope: &str,
     access: Access,
     params: Option<&[serde_json::Value]>,
+    authorization: Option<decision::Decision>,
 ) -> Result<(), Box<Outcome>> {
     let tool = header.tool;
     let intent = CallIntent {
@@ -113,21 +121,32 @@ pub(super) async fn record_intent_on(
         upstream_actor: ctx.request.upstream.actor(),
         upstream_run_id: ctx.request.upstream.run_id(),
     };
-    audit::intent::record_with_params(ctx.state_db, &intent, params)
-        .await
-        .map_err(|err| {
-            tracing::error!(
-                %err,
-                class = %err.class(),
-                request_id = %ctx.request.request_id,
-                tool,
-                "audit intent write failed; refusing target call"
-            );
-            Box::new(error_outcome(
-                OutcomeCode::AuditUnavailable,
-                "audit log unavailable; request refused",
-            ))
-        })
+    audit::intent::record_authorized(
+        ctx.state_db,
+        &intent,
+        params,
+        authorization
+            .as_ref()
+            .map(|decision| (&decision.grants, &decision.version)),
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(
+            %err,
+            class = %err.class(),
+            request_id = %ctx.request.request_id,
+            tool,
+            "audit intent write failed; refusing target call"
+        );
+        Box::new(error_outcome(
+            OutcomeCode::AuditUnavailable,
+            "audit log unavailable; request refused",
+        ))
+    })?;
+    if let Some(authorization) = authorization {
+        decision::approve(authorization);
+    }
+    Ok(())
 }
 
 /// The upstream run a service-token call claimed, which narrows what

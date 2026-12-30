@@ -60,6 +60,8 @@ pub(super) async fn audit_read(
         database: scope.database.map(str::to_string),
         sql: None,
         params: scope.request.cloned(),
+        authorization_grants: None,
+        permissions_version: None,
         reason: None,
         outcome: OutcomeCode::Success,
         elapsed_ms: None,

@@ -38,6 +38,8 @@ fn row(sub: &str, tool: &str, outcome: OutcomeCode) -> AuditRow {
         database: Some("app".into()),
         sql: Some("SELECT secret_column FROM t WHERE id = $1".into()),
         params: Some(serde_json::json!([42])),
+        authorization_grants: Some(serde_json::json!([])),
+        permissions_version: Some(serde_json::json!({"yaml":"v1:fixture"})),
         reason: None,
         outcome,
         elapsed_ms: Some(3),
@@ -90,6 +92,10 @@ async fn audit_stream_filters_hides_sql_by_default_and_is_itself_audited() {
     let (status, all) = lines(&h, &format!("user={caller}")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(all.len(), 3);
+    assert!(all.iter().any(|line| {
+        line["authorization_grants"] == serde_json::json!([])
+            && line["permissions_version"]["yaml"] == "v1:fixture"
+    }));
     assert!(
         all.iter()
             .all(|l| l.get("sql").is_none() && l.get("params").is_none()),

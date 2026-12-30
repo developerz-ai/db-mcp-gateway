@@ -201,6 +201,15 @@ async fn a_run_sends_its_one_change() {
         let row = latest_audit(&agent.gw.state_db, &agent.subject, "job_run", "job_run").await;
         assert_eq!(row.outcome, if dry_run { "dry_run" } else { "success" });
         assert_eq!(row.upstream_run_id.as_deref(), RUN);
+        assert_eq!(
+            row.authorization_grants,
+            Some(json!([{
+                "source":"yaml", "subject_kind":"group", "subject_name":"svc-agents",
+                "server":"k", "database":"", "action":"cluster_act",
+                "block":0, "position":0
+            }]))
+        );
+        assert!(row.permissions_version.unwrap()["yaml"].is_string());
     }
     delete_audit_calls(&agent.gw.state_db, &agent.subject).await;
 }

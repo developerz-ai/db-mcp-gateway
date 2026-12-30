@@ -17,6 +17,118 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn approved_call_dropped_mid_work_keeps_both_authorization_columns() {
+    use std::sync::Arc;
+
+    use db_mcp_gateway::auth::{Identity, IdentityKind, SessionId};
+    use db_mcp_gateway::authz::PermissionsCache;
+    use db_mcp_gateway::exec::AdapterRegistry;
+    use db_mcp_gateway::state::permissions::pg::PgPermissionsRepo;
+    use db_mcp_gateway::tools::{RequestContext, ToolCtx, Upstream, dispatch_call};
+    use serde_json::json;
+
+    let pool = state_pool().await;
+    let identity = Identity {
+        session_id: SessionId::new(),
+        user_sub: format!("approved-cancel-{}", Uuid::new_v4().simple()),
+        user_email: "approved-cancel@example.invalid".into(),
+        groups: vec!["engineers".into()],
+        issued_at: chrono::Utc::now(),
+        kind: IdentityKind::Sso,
+    };
+    let config = crate::common::gateway::config_file(&crate::common::pg_target::config_yaml(
+        r#"
+servers:
+  - name: target
+    kind: postgres
+    host: localhost
+    port: __TARGET_PORT__
+    tls: insecure
+    databases:
+      - name: app
+        role: app
+        password: app-dev-only
+permissions:
+  - group: engineers
+    grants:
+      - {server: target, database: app, action: query_read}
+"#,
+    ));
+    let registry = AdapterRegistry::new();
+    let cache = PermissionsCache::new(
+        Arc::new(PgPermissionsRepo::new(pool.clone())),
+        Duration::from_secs(30),
+    );
+    let sinks = StreamSinks::default();
+    let tasks = DetachedTasks::new();
+    let request = RequestContext {
+        ip: None,
+        agent_client: None,
+        request_id: Uuid::new_v4(),
+        upstream: Upstream::Absent,
+    };
+    let ctx = ToolCtx {
+        identity: &identity,
+        config: &config,
+        registry: &registry,
+        permissions_cache: &cache,
+        state_db: &pool,
+        fence_db: &pool,
+        audit_sinks: &sinks,
+        detached: &tasks,
+        request: &request,
+    };
+    let mut call = Box::pin(dispatch_call(
+        json!(1),
+        ctx,
+        Some(json!({"name":"run_query", "arguments":{
+            "server":"target", "database":"app", "sql":"SELECT pg_sleep(20)"
+        }})),
+    ));
+    let request_id = request.request_id.to_string();
+    let approved = crate::permissions_listener_liveness_real_db::eventually(
+        "approved intent is durable before cancellation",
+        || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM audit_call_intents WHERE request_id = $1 AND authorization_grants IS NOT NULL AND permissions_version IS NOT NULL)",
+            )
+            .bind(&request_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        },
+    );
+    tokio::select! {
+        response = &mut call => panic!("call completed before cancellation: {response:?}"),
+        () = approved => {}
+    }
+    let expected: (Value, Value) = sqlx::query_as(
+        "SELECT authorization_grants, permissions_version FROM audit_call_intents WHERE request_id = $1",
+    )
+    .bind(&request_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!expected.0.as_array().unwrap().is_empty());
+    assert_eq!(expected.1["yaml"], config.permissions_revision);
+    drop(call);
+    tasks.drain(Duration::from_secs(10)).await.unwrap();
+    let row = crate::common::audit::latest_audit(
+        &pool,
+        &identity.user_sub,
+        "run_query",
+        "approved call dropped mid-work",
+    )
+    .await;
+    assert_eq!(row.outcome, "cancelled");
+    assert_eq!(row.request_id, request_id);
+    assert_eq!(row.authorization_grants, Some(expected.0));
+    assert_eq!(row.permissions_version, Some(expected.1));
+    delete_audit_calls(&pool, &identity.user_sub).await;
+}
+
 /// Read RFC 5425 frames until one carries `request_id`; its JSON body.
 async fn body_for(reader: &mut BufReader<tokio::net::TcpStream>, request_id: &str) -> Value {
     loop {
@@ -42,6 +154,12 @@ async fn body_for(reader: &mut BufReader<tokio::net::TcpStream>, request_id: &st
 #[tokio::test]
 #[serial_test::serial(world, state)]
 async fn reaped_row_reaches_the_stream_sink() {
+    for fenced in [false, true] {
+        reaped_authorized_row_reaches_the_stream_sink(fenced).await;
+    }
+}
+
+async fn reaped_authorized_row_reaches_the_stream_sink(fenced: bool) {
     let p = state_pool().await;
     let user = format!("reaper-stream-{}", Uuid::new_v4().simple());
     let orphan = Uuid::new_v4();
@@ -64,6 +182,16 @@ async fn reaped_row_reaches_the_stream_sink() {
     )
     .await
     .expect("intent written");
+    let mut grants = serde_json::json!([{"source":"dynamic", "grant_id":Uuid::new_v4()}]);
+    let mut version = serde_json::json!({"yaml":"v1:fixture", "dynamic":"v1:intent"});
+    sqlx::query("UPDATE audit_call_intents SET authorization_grants = $2, permissions_version = $3 WHERE request_id = $1")
+        .bind(orphan.to_string()).bind(&grants).bind(&version).execute(&p).await.unwrap();
+    if fenced {
+        grants = serde_json::json!([{"source":"dynamic", "grant_id":Uuid::new_v4()}]);
+        version["phases"] = serde_json::json!([{"phase":"fence", "grants":grants}]);
+        sqlx::query("INSERT INTO audit_fence_decisions (request_id, step, authorization_grants, permissions_version) VALUES ($1, 1, $2, $3)")
+            .bind(orphan.to_string()).bind(&grants).bind(&version).execute(&p).await.unwrap();
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -95,7 +223,17 @@ async fn reaped_row_reaches_the_stream_sink() {
 
     let durable = calls_for_request(&p, &orphan.to_string()).await;
     assert_eq!(durable.len(), 1, "{durable:?}");
+    let authorization: (Value, Value) = sqlx::query_as(
+        "SELECT authorization_grants, permissions_version FROM audit_calls WHERE request_id = $1",
+    )
+    .bind(orphan.to_string())
+    .fetch_one(&p)
+    .await
+    .unwrap();
+    assert_eq!(authorization, (grants.clone(), version.clone()));
     assert_eq!(body["outcome"], "abandoned");
+    assert_eq!(body["authorization_grants"], grants);
+    assert_eq!(body["permissions_version"], version);
     assert_eq!(body["user_sub"], user.as_str());
     assert_eq!(body["sql"], "UPDATE t SET x = 1");
     assert_eq!(body["reason"], "backfill");

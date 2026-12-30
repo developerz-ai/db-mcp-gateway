@@ -8,7 +8,7 @@ use std::path::Path;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 
-use super::schema::{Grant, LoggingBlock, Permission, Server, ServiceAccount, Subject};
+use super::schema::{Grant, GrantScope, LoggingBlock, Permission, Server, ServiceAccount, Subject};
 use super::secret::SecretError;
 use super::shown_path;
 use outline::Outline;
@@ -42,6 +42,7 @@ pub struct ConfigFile {
     pub gateway: GatewayBlock,
     pub servers: Vec<Server>,
     pub permissions: Vec<Permission>,
+    pub permissions_revision: String,
     /// Spec 12 §"Admin API". Belt-and-suspenders for YAML-only installs.
     pub admin: AdminConfig,
     /// Spec 12 §"Storage backends" (#59). Absent → use the state DB
@@ -56,6 +57,38 @@ pub struct ConfigFile {
     pub service_accounts: Vec<ServiceAccount>,
     /// Spec 07 §Storage. Absent → no stream sinks, the pre-#218 behavior.
     pub logging: LoggingBlock,
+}
+
+impl ConfigFile {
+    /// Fingerprint only normalized policy, in source order.
+    pub fn fingerprint_permissions(permissions: &[Permission]) -> String {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let policy: Vec<_> = permissions.iter().map(|p| {
+            let kind = if p.group().is_some() { "group" } else { "user" };
+            let grants: Vec<_> = p.grants.iter().map(|g| {
+                let except: Vec<_> = g.except.iter().map(|name| super::shown(name)).collect();
+                let scope = match &g.scope {
+                    None => serde_json::Value::Null,
+                    Some(GrantScope::ClusterWide) => json!("cluster_wide"),
+                    Some(GrantScope::Namespaces(names)) => {
+                        json!({"namespaces":names.iter().map(|name| super::shown(name)).collect::<Vec<_>>()})
+                    }
+                };
+                json!([super::shown(&g.server), super::shown(&g.database), g.action.as_str(),
+                    g.constraints.require_reason, g.constraints.row_limit,
+                    g.constraints.statement_timeout_ms, except, scope, g.expires_at])
+            }).collect();
+            json!([kind, super::shown(p.subject.name()), grants])
+        }).collect();
+        let bytes = json!(["yaml-permissions-v1", policy]).to_string();
+        let hex: String = Sha256::digest(bytes.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("v1:{hex}")
+    }
 }
 
 /// Permissions storage backend selection. The DSN is **not** in YAML — it

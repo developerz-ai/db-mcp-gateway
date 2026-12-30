@@ -135,7 +135,7 @@ async fn compute(
     }
     let grant = &cluster.constraints;
     let limit = call.limit("limit", args.limit, DEFAULT_LINES, grant, MAX_LINES)?;
-    call.intent(cluster.server, Access::ReadOnly).await?;
+    call.intent(&cluster, Access::ReadOnly).await?;
     let tenant = cluster.target.loki_tenant.as_deref();
     let backend = call.open_backend(&LOKI, &cluster, base, tenant).await?;
     let (answer, limit) = newest(&backend, query, since, limit)

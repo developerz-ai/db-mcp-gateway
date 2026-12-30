@@ -135,17 +135,21 @@ fn a_malformed_mongo_command_is_invalid_arguments() {
     }
 }
 
-/// A well-formed command the policy refuses is left to the adapter, which
-/// refuses it `forbidden_sql`; an allowed one reads.
 #[test]
-fn a_well_formed_mongo_command_passes_the_edge() {
-    for command in [r#"{"find": "users"}"#, r#"{"insert": "users"}"#] {
-        assert_eq!(
-            mongo_access(Value::from(1), command).ok(),
-            Some(Access::ReadOnly),
-            "{command}"
-        );
-    }
+fn an_allowed_mongo_command_reads() {
+    assert_eq!(
+        mongo_access(Value::from(1), r#"{"find": "users"}"#).ok(),
+        Some(Access::ReadOnly)
+    );
+}
+
+#[test]
+fn a_mongo_write_is_forbidden_sql_at_the_edge() {
+    let command = r#"{"insert": "users", "documents": [{"name": "test"}]}"#;
+    let outcome = *mongo_access(Value::from(1), command).expect_err("MongoDB is read-only");
+    assert_eq!(outcome.code, OutcomeCode::ForbiddenSql);
+    let message = outcome.error_message.unwrap_or_default();
+    assert!(message.contains("mongo command `insert`"), "{message}");
 }
 
 #[tokio::test]

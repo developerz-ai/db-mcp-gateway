@@ -133,6 +133,8 @@ fn send_stdout(row: &AuditRow) {
     let groups = serde_json::to_string(&row.groups).unwrap_or_default();
     // The JSONB `audit_calls.params` holds, as JSON text; `""` without params.
     let params = row.params.as_ref().map(ToString::to_string);
+    let authorization_grants = row.authorization_grants.as_ref().map(ToString::to_string);
+    let permissions_version = row.permissions_version.as_ref().map(ToString::to_string);
     tracing::info!(
         target: "audit_stream",
         audit_id = %row.id,
@@ -158,6 +160,8 @@ fn send_stdout(row: &AuditRow) {
         rows_affected = row.rows_affected,
         sql_truncated = row.sql_truncated,
         params = params.as_deref().unwrap_or(""),
+        authorization_grants = authorization_grants.as_deref().unwrap_or("null"),
+        permissions_version = permissions_version.as_deref().unwrap_or("null"),
         "audit row streamed"
     );
 }
