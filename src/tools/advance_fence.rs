@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{Action, Grant};
+use crate::exec::Access;
 use crate::mcp::jsonrpc::Response;
 use crate::state::fences::Fence;
 
@@ -24,7 +25,7 @@ use super::audit_dispatch::{
     invalid_arguments, reject_arguments, run_audited, success_outcome,
 };
 use super::fence::{self, FenceArg};
-use super::target::{ensure_reason, refuse_target, resolve_target};
+use super::target::{ensure_reason, record_authorized_intent_on, refuse_target, resolve_target};
 
 const TOOL_NAME: &str = super::ADVANCE_FENCE;
 
@@ -73,7 +74,7 @@ pub async fn run(ctx: ToolCtx<'_>, id: Value, arguments: Option<Value>) -> Respo
     };
     let (args, fence) = (&args, &fence);
     run_audited(ctx, id, header, |id, grants| async move {
-        compute_outcome(ctx, id, &grants, args, fence).await
+        compute_outcome(ctx, id, &grants, &header, args, fence).await
     })
     .await
 }
@@ -82,6 +83,7 @@ async fn compute_outcome(
     ctx: ToolCtx<'_>,
     id: Value,
     db_grants: &[Grant],
+    header: &AuditHeader<'_>,
     args: &Arguments,
     fence: &Fence,
 ) -> Outcome {
@@ -98,6 +100,22 @@ async fn compute_outcome(
         return *rejected;
     }
     let started = Instant::now();
+    // The initial lookup is provisional. `advance` records the authorization
+    // from the snapshot checked under the fence turn, before releasing it.
+    // The reaper needs an intent to find that checkpoint if completion is lost.
+    if let Err(refused) = record_authorized_intent_on(
+        ctx,
+        header,
+        target.server,
+        &target.database.name,
+        Access::ReadOnly,
+        None,
+        None,
+    )
+    .await
+    {
+        return fence::timed(*refused, started);
+    }
     if let Err(refused) = fence::advance(ctx, &target, fence).await {
         return fence::timed(*refused, started);
     }

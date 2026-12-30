@@ -36,7 +36,39 @@ fn audit_row(user_sub: &str, request_id: &str) -> AuditRow {
         rows_affected: None,
         sql_truncated: false,
         params: None,
+        authorization_grants: None,
+        permissions_version: None,
     }
+}
+
+/// An orphaned fence decision stays recoverable past the ordinary TTL.
+#[tokio::test]
+#[serial_test::serial(world, state)]
+async fn pruner_preserves_checkpoints_until_the_intent_has_a_completion() {
+    let pool = state_pool().await;
+    let request = Uuid::new_v4().to_string();
+    let subject = format!("pruner-fence-{request}");
+    sqlx::query("INSERT INTO audit_call_intents (request_id, occurred_at, user_sub, user_email, tool, server_name, database_name, access) VALUES ($1, now() - interval '100 days', $2, 'p@example.com', 'run_query', 'target', 'app', 'write')")
+        .bind(&request).bind(&subject).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO audit_fence_decisions (request_id, step, occurred_at, authorization_grants, permissions_version) VALUES ($1, 1, now() - interval '100 days', '[]', '{}')")
+        .bind(&request).execute(&pool).await.unwrap();
+    let checkpoint = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM audit_fence_decisions WHERE request_id = $1)",
+        )
+        .bind(&request)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    audit::pruner::run_once(&pool, 90).await.unwrap();
+    assert!(checkpoint().await);
+    audit::log(&pool, &audit_row(&subject, &request))
+        .await
+        .unwrap();
+    audit::pruner::run_once(&pool, 90).await.unwrap();
+    assert!(!checkpoint().await);
+    delete_audit_calls(&pool, &subject).await;
 }
 
 /// The acceptance test: an old row gets deleted; a fresh one stays.

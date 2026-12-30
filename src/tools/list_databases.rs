@@ -18,8 +18,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::audit_dispatch::decision;
 use crate::auth::Identity;
-use crate::authz::effective::{HeldAction, held_actions};
+use crate::authz::effective::{HeldAction, held_actions, held_actions_with};
 use crate::config::{Action, ConfigFile, Database, Grant, Server, ServerKind};
 use crate::exec::adapter::effective_timeout_ms;
 use crate::mcp::jsonrpc::Response;
@@ -142,6 +143,7 @@ fn compute_outcome(
     };
 
     let row_count = i64::try_from(databases.len()).unwrap_or(i64::MAX);
+    decision::approve_discovery(config);
     let Ok(text) = serde_json::to_string(&ListDatabasesResult { databases }) else {
         return error_outcome(OutcomeCode::Internal, "failed to serialize result");
     };
@@ -161,8 +163,7 @@ pub(super) fn visible_databases(
     server
         .databases
         .iter()
-        .filter_map(|db| database_view(identity, config, db_grants, server, db))
-        .filter(|view| view.actions.contains(&action_label(Action::SchemaRead)))
+        .filter_map(|db| database_view_inner(identity, config, db_grants, server, db, true))
         .collect()
 }
 
@@ -174,16 +175,30 @@ pub(super) fn database_view(
     server: &Server,
     database: &Database,
 ) -> Option<SafeDatabaseView> {
-    let held = held_actions(
+    database_view_inner(identity, config, db_grants, server, database, false)
+}
+
+fn database_view_inner(
+    identity: &Identity,
+    config: &ConfigFile,
+    db_grants: &[Grant],
+    server: &Server,
+    database: &Database,
+    needs_schema: bool,
+) -> Option<SafeDatabaseView> {
+    let mut references = Vec::new();
+    let held = held_actions_with(
         identity,
         &server.name,
         &database.name,
         &config.permissions,
         db_grants,
+        |grant| references.extend(decision::reference(config, db_grants, grant)),
     );
-    if held.is_empty() {
+    if held.is_empty() || (needs_schema && !held.iter().any(|h| h.action == Action::SchemaRead)) {
         return None;
     }
+    decision::contribute(references);
     let holds = |action| held.iter().any(|h| h.action == action);
     let writes = holds(Action::QueryWrite) && accepts_writes(server, database);
     let limits: Vec<ActionLimits> = held

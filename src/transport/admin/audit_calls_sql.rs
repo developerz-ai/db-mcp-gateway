@@ -28,7 +28,8 @@ pub(super) const SELECT: &str = "WITH page AS (SELECT id, request_id, occurred_a
         CASE WHEN $9::bool THEN sql_truncated END AS sql_truncated, \
         CASE WHEN $9::bool THEN params END AS params, \
         reason, outcome, elapsed_ms, row_count, truncated, rows_affected, error_message, \
-        agent_client, ip, db_type, upstream_actor, upstream_run_id \
+        agent_client, ip, db_type, upstream_actor, upstream_run_id, \
+        authorization_grants, permissions_version \
      FROM audit_calls \
      WHERE ($1::text IS NULL OR user_sub = $1 OR user_email = $1) \
        AND ($2::text IS NULL OR server_name = $2) \
@@ -48,7 +49,9 @@ pub(super) const SELECT: &str = "WITH page AS (SELECT id, request_id, occurred_a
           + coalesce(octet_length(agent_client), 0) + coalesce(octet_length(ip), 0) \
           + coalesce(octet_length(db_type), 0) + coalesce(octet_length(upstream_actor), 0) \
           + coalesce(octet_length(upstream_run_id), 0)) \
-        + coalesce(octet_length(params::text), 0) + coalesce(octet_length(groups::text), 0) AS width \
+        + coalesce(octet_length(params::text), 0) + coalesce(octet_length(groups::text), 0) \
+        + coalesce(octet_length(authorization_grants::text), 0) \
+        + coalesce(octet_length(permissions_version::text), 0) AS width \
         FROM page), \
      framed AS (SELECT sized.*, count(*) OVER () AS page_rows, \
         coalesce(sum(width) OVER (ORDER BY occurred_at DESC, id DESC \

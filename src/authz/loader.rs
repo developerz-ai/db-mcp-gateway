@@ -10,6 +10,8 @@
 //! `(server, db_name)` never silently inherits old grants.
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 use crate::config::{Action, Constraints, Grant};
 use crate::state::permissions::{GrantAction, LiveGrant, PermissionsRepo, RepoError};
@@ -57,6 +59,22 @@ pub async fn load_db_grants_for(
     repo: &dyn PermissionsRepo,
     user_sub: &str,
 ) -> Result<Vec<Grant>, LoadError> {
+    load_snapshot(repo, user_sub)
+        .await
+        .map(|snapshot| Arc::unwrap_or_clone(snapshot.grants))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GrantSnapshot {
+    pub grants: Arc<Vec<Grant>>,
+    pub ids: Vec<uuid::Uuid>,
+    pub revision: Option<String>,
+}
+
+pub(crate) async fn load_snapshot(
+    repo: &dyn PermissionsRepo,
+    user_sub: &str,
+) -> Result<GrantSnapshot, LoadError> {
     let mut live = repo.live_grants_for_sub(user_sub).await?;
     let now = Utc::now();
     live.retain(|row| !has_expired(row, now));
@@ -71,7 +89,38 @@ pub async fn load_db_grants_for(
              grant per server"
         );
     }
-    live.into_iter().map(to_config_grant).collect()
+    let mut rows = Vec::with_capacity(live.len());
+    let mut ids = Vec::with_capacity(live.len());
+    let mut grants = Vec::with_capacity(live.len());
+    for row in live {
+        let id = row.id;
+        let grant = to_config_grant(row)?;
+        rows.push((
+            id,
+            serde_json::json!([
+                crate::config::shown(&grant.server),
+                crate::config::shown(&grant.database),
+                grant.action.as_str(),
+                grant.constraints.require_reason,
+                grant.constraints.row_limit,
+                grant.constraints.statement_timeout_ms,
+                grant.expires_at
+            ]),
+        ));
+        ids.push(id);
+        grants.push(grant);
+    }
+    rows.sort_unstable_by_key(|(id, _)| *id);
+    let encoded = serde_json::json!(["dynamic-permissions-v1", rows]).to_string();
+    let hex: String = Sha256::digest(encoded.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(GrantSnapshot {
+        grants: Arc::new(grants),
+        ids,
+        revision: Some(format!("v1:{hex}")),
+    })
 }
 
 /// Whether `row` decides nothing any more at `now`, as [`Grant::is_live_at`]

@@ -11,10 +11,11 @@ use super::{Arguments, Detail, MAX_SAMPLE_DOCUMENTS};
 /// grant, its reason rule and its constraints, at most
 /// [`MAX_SAMPLE_DOCUMENTS`] per collection. `system.*` collections are never
 /// sampled (the adapter withholds them).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Sampling {
     pub(super) documents: u32,
     pub(super) statement_timeout_ms: Option<u32>,
+    pub(super) authorization: super::super::audit_dispatch::decision::Decision,
 }
 
 pub(super) fn document_sampling(
@@ -44,6 +45,7 @@ pub(super) fn document_sampling(
                 limit.min(MAX_SAMPLE_DOCUMENTS)
             }),
         statement_timeout_ms: read.constraints.statement_timeout_ms,
+        authorization: read.authorization,
     })
 }
 
@@ -56,7 +58,7 @@ pub(super) fn tightest(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 }
 
 /// The audited read of a `full` call that samples documents.
-pub(super) fn sampled_read(read: &str, sampling: Sampling) -> String {
+pub(super) fn sampled_read(read: &str, sampling: &Sampling) -> String {
     format!(
         "{read} [detail=full, sampled ≤ {} docs per collection]",
         sampling.documents

@@ -78,6 +78,8 @@ async fn write_completion(pool: &PgPool, request_id: Uuid, user_sub: &str) -> Re
         rows_affected: None,
         sql_truncated: false,
         params: None,
+        authorization_grants: None,
+        permissions_version: None,
     };
     timeout(SOON, audit::log(pool, &row))
         .await

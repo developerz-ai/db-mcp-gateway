@@ -107,6 +107,8 @@ pub struct AuditRow {
     /// The positional `params` of `run_query` / `explain`, as stored by
     /// [`cap_stored_params`]. `None` without params. Migration 0024.
     pub params: Option<serde_json::Value>,
+    pub authorization_grants: Option<serde_json::Value>,
+    pub permissions_version: Option<serde_json::Value>,
 }
 
 /// Bytes of `sql` one audit row stores. The SIEM export and the history read

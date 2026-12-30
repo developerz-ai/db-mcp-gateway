@@ -7,6 +7,20 @@ use uuid::Uuid;
 use super::*;
 use crate::audit::OutcomeCode;
 
+#[test]
+fn oversized_authorization_is_never_presented_as_complete() {
+    let mut row = row();
+    row.authorization_grants = Some(json!(["x".repeat(MAX_MESSAGE_BYTES)]));
+    row.permissions_version = Some(json!({"yaml":"v1:fixture"}));
+    let rendered = message(&row);
+    assert!(rendered.len() <= MAX_MESSAGE_BYTES);
+    let (_, body) = rendered.split_once(" audit - ").unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["authorization_truncated"], true);
+    assert!(body.get("authorization_grants").is_none());
+    assert!(body.get("permissions_version").is_none());
+}
+
 fn row() -> AuditRow {
     AuditRow {
         id: Uuid::new_v4(),
@@ -32,6 +46,8 @@ fn row() -> AuditRow {
         rows_affected: None,
         sql_truncated: false,
         params: None,
+        authorization_grants: None,
+        permissions_version: None,
     }
 }
 
@@ -142,11 +158,13 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     /// Whatever the row: one message within the cap, its body an object, and
-    /// each text field whole or a marked prefix.
+    /// each text field whole or a marked prefix. Authorization remains exact
+    /// or is omitted as a pair with an explicit marker.
     #[test]
     fn every_message_fits_and_every_cut_is_marked(
         sql in text(), params in text(), reason in text(), error in text(),
         agent in text(), actor in text(), run in text(), groups in 0..10_000_usize,
+        authorization in text(),
     ) {
         let mut row = row();
         row.groups = vec!["g".repeat(groups)];
@@ -157,11 +175,26 @@ proptest! {
         row.agent_client = agent;
         row.upstream_actor = actor;
         row.upstream_run_id = run;
+        if let Some(subject) = authorization {
+            row.authorization_grants = Some(json!([{"subject": subject}]));
+            row.permissions_version = Some(json!({"yaml": "v1:fixture"}));
+        }
 
         let body = body(&message(&row));
         let whole = serde_json::to_value(&row).unwrap();
+        if body["message_truncated"] == true {
+            prop_assert_eq!(&body["authorization_truncated"], &json!(row.authorization_grants.is_some()));
+            prop_assert!(!body.as_object().unwrap().contains_key("authorization_grants"));
+            prop_assert!(!body.as_object().unwrap().contains_key("permissions_version"));
+        } else {
+            prop_assert!(body.get("authorization_truncated").is_none());
+            prop_assert_eq!(body.get("authorization_grants"), whole.get("authorization_grants"));
+            prop_assert_eq!(body.get("permissions_version"), whole.get("permissions_version"));
+        }
         for (field, sent) in body.as_object().unwrap() {
-            if field == "message_truncated" || *sent == whole[field] {
+            if matches!(field.as_str(), "message_truncated" | "authorization_truncated")
+                || *sent == whole[field]
+            {
                 continue;
             }
             let full = match &whole[field] {

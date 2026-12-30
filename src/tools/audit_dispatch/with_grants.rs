@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::authz::LoadError;
+use crate::authz::{LoadError, loader::GrantSnapshot};
 use crate::config::Grant;
 use crate::mcp::jsonrpc::Response;
 use crate::state::permissions::RepoError;
@@ -75,17 +75,25 @@ where
     W: FnOnce(Value, Arc<Vec<Grant>>) -> Fut,
     Fut: Future<Output = Outcome>,
 {
-    match load_grants(ctx).await {
-        Ok(grants) => work(id, grants).await,
-        Err(outcome) => *outcome,
+    match ctx.permissions_cache.snapshot_for(ctx.identity).await {
+        Ok(snapshot) => {
+            let grants = snapshot.grants.clone();
+            super::decision::SNAPSHOT
+                .scope(snapshot, work(id, grants))
+                .await
+        }
+        Err(err) => {
+            tracing::error!(%err, "permissions cache load failed");
+            load_failed(&err)
+        }
     }
 }
 
 pub(in crate::tools) async fn load_grants(
     ctx: ToolCtx<'_>,
-) -> Result<Arc<Vec<Grant>>, Box<Outcome>> {
+) -> Result<Arc<GrantSnapshot>, Box<Outcome>> {
     ctx.permissions_cache
-        .get_for(ctx.identity)
+        .snapshot_for(ctx.identity)
         .await
         .map_err(|err| {
             tracing::error!(%err, "permissions cache load failed");

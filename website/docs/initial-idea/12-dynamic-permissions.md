@@ -20,6 +20,12 @@ Same direction also asks for multi-database query targets (Postgres + MongoDB in
 | Query target | Postgres only | Postgres, MongoDB **or** Redis, dispatched on `db_type` |
 | Permission storage backend | n/a | Postgres first; MySQL as a second backend behind the same trait |
 
+## Historical call decisions
+
+The [call audit](07-logging-retention.md#authorization-provenance) stores the UUID of each contributing dynamic grant and a revision of the exact per-subject snapshot loaded by the resolver. It is not a store counter, a notification count, or a timestamp. The revision is `v1:` plus the SHA-256 digest of compact JSON containing the `dynamic-permissions-v1` domain and the projected rows sorted by grant UUID. A row includes its UUID, safe server and database names, action, reason requirement, row limit, statement timeout and expiry. An empty store lookup still gets a fingerprint. Service accounts and YAML-only decisions do not consult this store.
+
+The YAML fingerprint uses the `yaml-permissions-v1` domain and the normalized policy in source order after profile folding, not the source file bytes or connection settings. For PostgreSQL grants use the UUID to correlate with retained grant history in `permissions_audit`. For an externally managed MySQL source use external policy history; no MySQL change log is consulted. Call audit rows live in state PostgreSQL either way. Older rows without recorded provenance cannot be reconstructed by evaluating current policy.
+
 ## Two sources, one engine
 
 A request `(user, groups, server, db, action)` resolves grants from:

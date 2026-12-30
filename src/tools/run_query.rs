@@ -246,7 +246,10 @@ async fn compute_outcome(
     let mut hold = match fence {
         Some(fence) => match fence::hold_for_write(ctx, &target, fence).await {
             Ok(hold) => Some(hold),
-            Err(refused) => return fence::timed(*refused, asked),
+            Err(refused) => {
+                super::audit_dispatch::decision::clear();
+                return fence::timed(*refused, asked);
+            }
         },
         None => None,
     };
@@ -254,6 +257,7 @@ async fn compute_outcome(
     sent.started += opened.elapsed();
     // Dropping `hold` on a refusal rolls it back.
     if let Err(refused) = fence::confirm(ctx, &target, hold.as_mut()).await {
+        super::audit_dispatch::decision::clear();
         return fence::timed(*refused, asked);
     }
     let query = || ExecQuery {

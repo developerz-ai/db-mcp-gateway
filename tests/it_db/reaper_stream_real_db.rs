@@ -64,6 +64,11 @@ async fn reaped_row_reaches_the_stream_sink() {
     )
     .await
     .expect("intent written");
+    let grants = serde_json::json!([{"source":"dynamic", "grant_id":Uuid::new_v4()}]);
+    let version =
+        serde_json::json!({"yaml":"v1:fixture", "phases":[{"phase":"fence", "grants":grants}]});
+    sqlx::query("INSERT INTO audit_fence_decisions (request_id, step, authorization_grants, permissions_version) VALUES ($1, 1, $2, $3)")
+        .bind(orphan.to_string()).bind(&grants).bind(&version).execute(&p).await.unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -96,6 +101,8 @@ async fn reaped_row_reaches_the_stream_sink() {
     let durable = calls_for_request(&p, &orphan.to_string()).await;
     assert_eq!(durable.len(), 1, "{durable:?}");
     assert_eq!(body["outcome"], "abandoned");
+    assert_eq!(body["authorization_grants"], grants);
+    assert_eq!(body["permissions_version"], version);
     assert_eq!(body["user_sub"], user.as_str());
     assert_eq!(body["sql"], "UPDATE t SET x = 1");
     assert_eq!(body["reason"], "backfill");

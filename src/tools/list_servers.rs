@@ -27,7 +27,7 @@ use super::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, elapsed_ms_since, error_outcome, reject_arguments,
     run_audited, success_outcome,
 };
-use super::capabilities::{Capability, capabilities_on};
+use super::capabilities::{Capability, capabilities_on_with};
 use super::list_databases::{SafeDatabaseView, visible_databases};
 
 const TOOL_NAME: &str = "list_servers";
@@ -82,16 +82,30 @@ fn compute_outcome(
     let servers: Vec<SafeServerView> = config
         .servers
         .iter()
-        .filter(|s| authz::can_see_server_effective(identity, s, &config.permissions, db_grants))
+        .filter(|server| {
+            let mut visible = false;
+            for grant in
+                authz::live_grants(identity, &config.permissions, db_grants, chrono::Utc::now())
+            {
+                if authz::grant_can_see(grant.grant, server) {
+                    visible = true;
+                    super::audit_dispatch::decision::contribute(
+                        super::audit_dispatch::decision::reference(config, db_grants, grant),
+                    );
+                }
+            }
+            visible
+        })
         .map(|server| SafeServerView {
             name: server.name.clone(),
             kind: super::db_type_label(server.kind),
             description: server.description.clone(),
             databases: visible_databases(identity, config, db_grants, server),
-            capabilities: capabilities_on(identity, config, server),
+            capabilities: capabilities_on_with(identity, config, server, true),
         })
         .collect();
     let row_count = i64::try_from(servers.len()).unwrap_or(i64::MAX);
+    super::audit_dispatch::decision::approve_discovery(config);
 
     let payload = match serde_json::to_string(&ListServersResult { servers }) {
         Ok(t) => t,

@@ -310,6 +310,7 @@ async fn a_stale_epoch_is_refused_and_the_target_sees_no_statement() {
     assert!(fx.landed().await.is_empty());
     assert_eq!(fx.recorded().await, Some(5), "a stale fence moves nothing");
     let row = fx.latest("run_query", "stale write").await;
+    assert!(row.authorization_grants.is_none() && row.permissions_version.is_none());
     assert_eq!(row.outcome, "stale_fence");
     assert_eq!(row.rows_affected, None);
     fx.finish().await;
@@ -430,6 +431,7 @@ async fn a_stale_advance_leaves_the_retention_clock_alone() {
         "a stale fence moved touched_at"
     );
     let row = fx.latest("advance_fence", "stale advance").await;
+    assert!(row.authorization_grants.is_none() && row.permissions_version.is_none());
     assert_eq!(row.outcome, "stale_fence");
 
     assert_success(&fx.advance(5).await);
@@ -627,6 +629,64 @@ fn assert_ended_while_waiting(refused: &Value) {
     assert!(message.contains("ended while the call waited"), "{message}");
 }
 
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn replacement_with_equal_limits_is_the_grant_at_send() {
+    let proxy = StallProxy::start().await;
+    let (fx, repo, old, cache) = writer_by_store_grant(&proxy).await;
+    let user = repo
+        .get_user_by_sub(&fx.gw.user_sub)
+        .await
+        .unwrap()
+        .unwrap();
+    let holder = hold_the_key(&fx).await;
+    let sql = format!("INSERT INTO \"{}\" (epoch) VALUES (1)", fx.table);
+    let write = fx.spawn_call(
+        "run_query",
+        json!({ "sql": sql, "fence": { "key": fx.key, "epoch": 1 } }),
+    );
+    proxy.until_a_fenced_call_is_turned_away().await;
+    assert!(repo.revoke_grant(old).await.unwrap());
+    let new = repo
+        .create_grant(
+            user.id,
+            GrantTarget::Wildcard {
+                server: "target".into(),
+            },
+            GrantAction::QueryWrite,
+            json!({}),
+        )
+        .await
+        .unwrap();
+    cache
+        .apply(&PermissionsChange::User(fx.gw.user_sub.clone()))
+        .await;
+    holder.close().await.unwrap();
+    assert_success(&write.await.unwrap());
+    let row = fx.latest("run_query", "equal-limits replacement").await;
+    let version = row.permissions_version.unwrap();
+    let selected = version["send_approval_index"].as_u64().unwrap() as usize;
+    let has = |grants: &Value, id| {
+        grants
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|grant| grant["grant_id"] == json!(id))
+    };
+    assert!(has(&version["phases"][0]["grants"], old));
+    assert_eq!(version["phases"][selected]["phase"], "send_candidate");
+    assert!(has(&version["phases"][selected]["grants"], new.id));
+    assert_ne!(
+        version["phases"][0]["version"]["dynamic"],
+        version["dynamic"]
+    );
+    let final_grants = row.authorization_grants.unwrap();
+    assert!(has(&final_grants, new.id));
+    assert!(!has(&final_grants, old));
+    forget_store_user(&fx, user.id).await;
+    fx.finish().await;
+}
+
 async fn revoke_grant(
     fx: &Fixture,
     repo: &PgPermissionsRepo,
@@ -708,6 +768,7 @@ async fn a_grant_revoked_while_advance_fence_waits_leaves_the_epoch() {
     assert_eq!(fx.recorded().await, Some(0), "the epoch moved: {resp}");
     assert_ended_while_waiting(&resp);
     let row = fx.latest("advance_fence", "revoked").await;
+    assert!(row.authorization_grants.is_none() && row.permissions_version.is_none());
     assert_eq!(row.outcome, "forbidden");
     let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
     forget_store_user(&fx, user.unwrap().id).await;

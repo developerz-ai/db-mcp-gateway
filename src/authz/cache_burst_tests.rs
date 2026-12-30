@@ -3,7 +3,7 @@
 
 use super::*;
 
-type Call = tokio::task::JoinHandle<Grants>;
+type Call = tokio::task::JoinHandle<Result<Arc<Vec<Grant>>, Arc<LoadError>>>;
 
 /// Far beyond what any wait here takes, so a broken cache fails, not hangs.
 const PATIENCE: Duration = Duration::from_secs(20);

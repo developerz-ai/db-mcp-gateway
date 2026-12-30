@@ -165,18 +165,25 @@ fn authorize(
     if !target_exists {
         return Err(Box::new(refused()));
     }
-    let decision = authz::evaluate_effective(
-        identity,
-        Action::HistoryRead,
-        &args.server,
-        &args.database,
-        &config.permissions,
-        db_grants,
+    use super::audit_dispatch::decision;
+    let mut references = Vec::new();
+    let result = authz::decide(
+        authz::matching_grants(
+            identity,
+            Action::HistoryRead,
+            (&args.server, &args.database),
+            &config.permissions,
+            db_grants,
+            Utc::now(),
+        )
+        .inspect(|grant| references.extend(decision::reference(config, db_grants, *grant))),
     );
-    let Decision::Allow { constraints } = decision else {
+    let Decision::Allow { constraints } = result else {
         return Err(Box::new(refused()));
     };
-    ensure_reason(&constraints, args.reason.as_deref())
+    ensure_reason(&constraints, args.reason.as_deref())?;
+    decision::approve(decision::evaluated(config, references));
+    Ok(())
 }
 
 async fn compute_outcome(

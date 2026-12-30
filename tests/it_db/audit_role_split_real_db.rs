@@ -68,6 +68,8 @@ fn row(user_sub: &str) -> AuditRow {
         rows_affected: None,
         sql_truncated: false,
         params: None,
+        authorization_grants: None,
+        permissions_version: None,
     }
 }
 
@@ -186,8 +188,11 @@ async fn runtime_role_appends_and_prunes_but_cannot_rewrite_audit_rows() {
             .expect("read");
     assert_eq!(ancient, 0);
 
+    sqlx::query("INSERT INTO audit_fence_decisions (request_id, step, authorization_grants, permissions_version) VALUES ('test-approval', 0, '[]', '{}')")
+        .execute(&app_pool).await.expect("runtime can append an approval");
     for sql in [
         "UPDATE audit_calls SET outcome = 'success'",
+        "UPDATE audit_fence_decisions SET authorization_grants = '[]'",
         "UPDATE audit_call_intents SET sql = NULL",
         "UPDATE permissions_audit SET actor_email = 'x'",
         "TRUNCATE audit_calls",

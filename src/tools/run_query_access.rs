@@ -45,14 +45,20 @@ pub(super) fn redis_access(id: Value, argv: &str) -> Result<Access, Box<Outcome>
     }
 }
 
-/// A Mongo command that is not a JSON object naming a command is the
-/// caller's argument error. A well-formed command the policy refuses is left
-/// to `MongoAdapter::execute`, which refuses it `forbidden_sql`.
+/// Reject Mongo commands at the edge, before recording an authorized intent.
+/// The adapter still enforces the same read-only policy before execution.
 pub(super) fn mongo_access(id: Value, command: &str) -> Result<Access, Box<Outcome>> {
     match mongo_rejector::validate_command(command) {
+        Ok(()) => Ok(Access::ReadOnly),
         Err(err) if err.is_malformed() => {
             Err(Box::new(invalid_arguments(id, &format!("`sql`: {err}"))))
         }
-        _ => Ok(Access::ReadOnly),
+        Err(err) => Err(Box::new(error_outcome(
+            OutcomeCode::ForbiddenSql,
+            &format!(
+                "{} rejected by gateway: {err}",
+                super::ERROR_MESSAGES.forbidden_prefix
+            ),
+        ))),
     }
 }

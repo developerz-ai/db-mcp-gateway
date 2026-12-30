@@ -38,10 +38,25 @@ pub(super) fn capabilities_on(
     config: &ConfigFile,
     server: &Server,
 ) -> Vec<Capability> {
+    capabilities_on_with(identity, config, server, false)
+}
+
+pub(super) fn capabilities_on_with(
+    identity: &Identity,
+    config: &ConfigFile,
+    server: &Server,
+    capture: bool,
+) -> Vec<Capability> {
+    use super::audit_dispatch::decision;
     live_grants(identity, &config.permissions, &[], Utc::now())
-        .map(|held| held.grant)
-        .filter(|grant| grant.action.is_named_only() && grant.server == server.name)
-        .filter_map(|grant| capability(identity, server, grant))
+        .filter(|held| held.grant.action.is_named_only() && held.grant.server == server.name)
+        .filter_map(|held| {
+            let view = capability(identity, server, held.grant)?;
+            if capture {
+                decision::contribute(decision::reference(config, &[], held));
+            }
+            Some(view)
+        })
         .collect()
 }
 

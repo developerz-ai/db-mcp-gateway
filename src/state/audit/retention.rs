@@ -13,6 +13,7 @@ use sqlx::PgPool;
 pub enum RetentionTable {
     Calls,
     Intents,
+    FenceDecisions,
     /// The admin API's change trail; timestamped by `ts`, not `occurred_at`.
     PermissionsChanges,
     /// `permissions_grants` rows revoked before the cutoff.
@@ -49,9 +50,20 @@ impl RetentionTable {
             }
             Self::Intents => {
                 "DELETE FROM audit_call_intents WHERE ctid = ANY (ARRAY( \
-                   SELECT ctid FROM audit_call_intents \
-                   WHERE occurred_at < $1 \
-                   ORDER BY occurred_at LIMIT $2))"
+                   SELECT i.ctid FROM audit_call_intents i \
+                   WHERE i.occurred_at < $1 \
+                     AND ((SELECT f.request_id FROM audit_fence_decisions f \
+                           WHERE f.request_id = i.request_id LIMIT 1) IS NULL \
+                          OR EXISTS (SELECT 1 FROM audit_calls c WHERE c.request_id = i.request_id)) \
+                   ORDER BY i.occurred_at LIMIT $2))"
+            }
+            Self::FenceDecisions => {
+                "DELETE FROM audit_fence_decisions WHERE ctid = ANY (ARRAY( \
+                   SELECT f.ctid FROM audit_fence_decisions f \
+                   WHERE f.occurred_at < $1 \
+                     AND (SELECT i.request_id FROM audit_call_intents i \
+                          WHERE i.request_id = f.request_id) IS NULL \
+                   ORDER BY f.occurred_at LIMIT $2))"
             }
             Self::PermissionsChanges => {
                 "DELETE FROM permissions_audit WHERE ctid = ANY (ARRAY( \

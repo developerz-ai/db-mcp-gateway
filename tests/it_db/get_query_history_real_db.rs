@@ -92,6 +92,8 @@ async fn write_audit_row(
         rows_affected: None,
         sql_truncated: false,
         params: None,
+        authorization_grants: None,
+        permissions_version: None,
     };
     log(pool, &row).await.expect("audit insert");
     // Bump occurred_at backwards so the test is deterministic regardless of

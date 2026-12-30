@@ -94,17 +94,21 @@ pub async fn reap_abandoned_batch(
            INSERT INTO audit_calls \
            (id, request_id, user_sub, user_email, tool, server_name, database_name, db_type, \
             outcome, error_message, occurred_at, upstream_actor, upstream_run_id, \
-            sql, sql_truncated, reason, params) \
+            sql, sql_truncated, reason, params, authorization_grants, permissions_version) \
            SELECT gen_random_uuid(), i.request_id, i.user_sub, i.user_email, i.tool, \
                   i.server_name, i.database_name, i.db_type, $1, \
                   'no completion recorded before the gateway stopped (access: ' || i.access || ')', \
                   i.occurred_at, i.upstream_actor, i.upstream_run_id, \
-                  i.sql, i.sql_truncated, i.reason, i.params \
+                  i.sql, i.sql_truncated, i.reason, i.params, \
+                  coalesce(f.authorization_grants, i.authorization_grants), \
+                  coalesce(f.permissions_version, i.permissions_version) \
            FROM audit_call_intents i \
+           LEFT JOIN LATERAL (SELECT authorization_grants, permissions_version \
+             FROM audit_fence_decisions WHERE request_id = i.request_id ORDER BY step DESC LIMIT 1) f ON true \
            WHERE i.request_id = ANY (ARRAY(SELECT request_id FROM orphaned)) \
            RETURNING id, request_id, user_sub, user_email, tool, server_name, \
                      database_name, db_type, error_message, upstream_actor, \
-                     upstream_run_id, sql, sql_truncated, reason, params \
+                     upstream_run_id, sql, sql_truncated, reason, params, authorization_grants, permissions_version \
          ), last AS ( \
            SELECT occurred_at, request_id FROM scanned \
            ORDER BY occurred_at DESC, request_id DESC LIMIT 1 \
@@ -220,5 +224,7 @@ fn abandoned_row(row: &PgRow) -> Result<Option<AuditRow>, sqlx::Error> {
         rows_affected: None,
         sql_truncated: row.try_get("sql_truncated")?,
         params: row.try_get("params")?,
+        authorization_grants: row.try_get("authorization_grants")?,
+        permissions_version: row.try_get("permissions_version")?,
     }))
 }

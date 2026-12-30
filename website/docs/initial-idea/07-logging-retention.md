@@ -15,6 +15,14 @@ Append-only record of every tool invocation, written synchronously **before** re
 
 Every `tools/call` gets one `audit_calls` row — including calls rejected before a tool ran (unknown tool, arguments that do not parse: `outcome = invalid_arguments`, `server_name`/`database_name` NULL). The one carve-out: a request shed at the concurrency caps (`429 rate_limited`, `503 service_overloaded`) is a log line and a metric only, so overload never adds a state-DB write per rejected request (spec [03](03-mcp-tools.md) §Errors). A read that ran and was refused for want of memory answers with the same codes and has its row, `unavailable`.
 
+### Authorization provenance
+
+`audit_calls.authorization_grants` is a JSON array of the matching grants that made the evaluated decision or contributed to its limits. YAML entries carry `source: yaml`, `subject_kind`, `subject_name`, configured `server`, `database`, `action`, and zero-based `block` and `position` indexes in the loaded policy. Credential-looking names are withheld. Dynamic entries carry `source: dynamic` and `grant_id`.
+
+`permissions_version` identifies the evaluated policy with `yaml` and `dynamic` fingerprints. `dynamic` is null when no dynamic source was consulted. The two columns are null together for gateway refusals, pre-upgrade rows, and operations that do not evaluate grants, such as an SSO admin audit export. A successful empty discovery view has an empty array and a version. A target failure after approval does not erase the decision.
+
+The two-phase intent carries the initial decision. Fenced operations append approval checkpoints to `audit_fence_decisions` before proceeding. Their completion version includes `phases`, with each phase's grants and version, and `send_approval_index` when a fenced write selects a final approval for send. An approval is not proof of target execution. The reaper uses the latest durable checkpoint or the original intent, not current policy. Retention removes old checkpoints after their intents are gone. Syslog identity-only records indicate when they omitted the decisions; the stored row remains complete. No results, result digests or credentials are recorded in these fields.
+
 ### Intent and completion (two-phase)
 
 A call that reaches a target database is written twice:

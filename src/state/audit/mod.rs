@@ -13,6 +13,7 @@ mod retention;
 #[cfg(any(test, debug_assertions))]
 pub use history::HISTORY_BY_DIGEST_SQL;
 pub use history::select_user_history;
+pub(crate) use intents::{insert_authorized_intent, insert_fence_decision};
 pub use intents::{insert_intent, select_intent_access, select_owned_request_ids};
 pub use permissions::insert_permissions_change;
 #[cfg(any(test, debug_assertions))]
@@ -44,9 +45,9 @@ pub async fn insert_call(pool: &PgPool, row: &AuditRow) -> Result<(), sqlx::Erro
          (id, request_id, user_sub, user_email, groups, tool, server_name, database_name, \
           sql, reason, outcome, elapsed_ms, row_count, truncated, error_message, \
           agent_client, ip, db_type, upstream_actor, upstream_run_id, rows_affected, \
-          sql_truncated, params) \
+          sql_truncated, params, authorization_grants, permissions_version) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-                 $19, $20, $21, $22, $23) \
+                 $19, $20, $21, $22, $23, $24, $25) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(row.id)
@@ -71,7 +72,9 @@ pub async fn insert_call(pool: &PgPool, row: &AuditRow) -> Result<(), sqlx::Erro
     .bind(&row.upstream_run_id)
     .bind(row.rows_affected)
     .bind(row.sql_truncated)
-    .bind(&row.params);
+    .bind(&row.params)
+    .bind(&row.authorization_grants)
+    .bind(&row.permissions_version);
     execute_or_drop(pool, insert).await
 }
 
@@ -86,7 +89,7 @@ pub async fn latest_call_for_user_tool(
         "SELECT id, request_id, user_sub, user_email, groups, tool, server_name, database_name, \
                 sql, reason, outcome, elapsed_ms, row_count, truncated, error_message, \
                 agent_client, ip, db_type, upstream_actor, upstream_run_id, rows_affected, \
-                sql_truncated, params, occurred_at \
+                sql_truncated, params, authorization_grants, permissions_version, occurred_at \
          FROM audit_calls WHERE user_sub = $1 AND tool = $2 \
          ORDER BY occurred_at DESC LIMIT 1",
     )
@@ -130,5 +133,7 @@ pub async fn latest_call_for_user_tool(
         rows_affected: r.try_get("rows_affected")?,
         sql_truncated: r.try_get("sql_truncated")?,
         params: r.try_get("params")?,
+        authorization_grants: r.try_get("authorization_grants")?,
+        permissions_version: r.try_get("permissions_version")?,
     }))
 }

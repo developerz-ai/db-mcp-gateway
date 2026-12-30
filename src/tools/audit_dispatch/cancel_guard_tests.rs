@@ -35,6 +35,8 @@ fn row() -> AuditRow {
         rows_affected: None,
         sql_truncated: false,
         params: None,
+        authorization_grants: None,
+        permissions_version: None,
     }
 }
 
@@ -43,6 +45,7 @@ fn row() -> AuditRow {
 fn unarmed_guard() -> CancelledAuditGuard {
     CancelledAuditGuard {
         row: row(),
+        authorization: Default::default(),
         read: LateRead::default(),
         completed: false,
         state_db: None,

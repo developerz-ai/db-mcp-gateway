@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::authz::CLUSTER_WIDE_TARGET;
-use crate::config::{Constraints, KubernetesTarget, Server};
+use crate::config::{Constraints, KubernetesTarget};
 use crate::exec::Access;
 use crate::exec::adapter::effective_timeout_ms;
 use crate::exec::k8s::ClusterClient;
@@ -18,7 +18,7 @@ use crate::tools::audit_dispatch::{
     AuditHeader, Outcome, OutcomeCode, WriteState, elapsed_ms_since, invalid_arguments,
     run_with_grants, success_outcome, written_outcome,
 };
-use crate::tools::target::record_intent_on;
+use crate::tools::target::record_authorized_intent_on;
 use crate::tools::{DATA_NOTICE, ToolCtx};
 
 use super::failure::with_state;
@@ -95,9 +95,18 @@ where
 
 impl Call<'_> {
     /// Commit the intent row. On `Err` the cluster MUST NOT be called.
-    pub async fn intent(&self, server: &Server, access: Access) -> Result<(), Refused> {
+    pub async fn intent(&self, cluster: &Cluster<'_>, access: Access) -> Result<(), Refused> {
         let scope = self.header.database.unwrap_or(CLUSTER_WIDE_TARGET);
-        let written = record_intent_on(self.ctx, &self.header, server, scope, access, None).await;
+        let written = record_authorized_intent_on(
+            self.ctx,
+            &self.header,
+            cluster.server,
+            scope,
+            access,
+            None,
+            Some(cluster.authorization.clone()),
+        )
+        .await;
         written.map_err(|mut refused| {
             if matches!(access, Access::ReadWrite) {
                 with_state(&mut refused, WriteState::NotApplied);
@@ -112,7 +121,7 @@ impl Call<'_> {
         cluster: &Cluster<'_>,
         access: Access,
     ) -> Result<ClusterClient, Refused> {
-        self.intent(cluster.server, access).await?;
+        self.intent(cluster, access).await?;
         ClusterClient::open(cluster.server, budget(&cluster.constraints))
             .await
             .map_err(|err| match access {

@@ -15,7 +15,7 @@ Backup, restore, upgrade and rollback. The gateway itself is stateless: everythi
 
 ## State DB roles
 
-The audit tables are append-only by convention: the gateway never issues an `UPDATE` against `audit_calls`, `audit_call_intents` or `permissions_audit`. To have Postgres enforce that, run the gateway under a role that does not own the schema:
+The audit tables are append-only by convention: the gateway never issues an `UPDATE` against `audit_calls`, `audit_call_intents`, `audit_fence_decisions` or `permissions_audit`. To have Postgres enforce that, run the gateway under a role that does not own the schema:
 
 | Role | Used by | Audit tables |
 |---|---|---|
@@ -34,11 +34,13 @@ GRANT USAGE, CREATE ON SCHEMA public TO gateway_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO gateway_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO gateway_app;
 -- Audit trail: append and read. DELETE stays for the built-in retention pruner.
-REVOKE UPDATE ON audit_calls, audit_call_intents, permissions_audit FROM gateway_app;
+REVOKE UPDATE ON audit_calls, audit_call_intents, audit_fence_decisions, permissions_audit FROM gateway_app;
 -- Migration history is read-only, so only gateway_owner can migrate.
 REVOKE INSERT, UPDATE, DELETE ON _sqlx_migrations FROM gateway_app;
 ```
 {/* state-db-role-grants:end */}
+
+On upgrade, after the owner applies migration 0029 and before starting the runtime, grant `SELECT`, `INSERT` and `DELETE` on `audit_fence_decisions` to `gateway_app`. Do not grant `UPDATE` or `TRUNCATE`.
 
 `tests/it_db/audit_role_split_real_db.rs` runs this block against a fresh database and checks that `gateway_app` boots, writes audit rows, and runs the pruner and the reaper, and that an `UPDATE` or `TRUNCATE` on `audit_calls` is refused.
 

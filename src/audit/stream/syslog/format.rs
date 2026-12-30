@@ -182,6 +182,7 @@ fn identity_only(row: &AuditRow) -> String {
         "outcome": row.outcome,
         "error_message": error_message,
         "message_truncated": true,
+        "authorization_truncated": row.authorization_grants.is_some(),
     });
     envelope(&body.to_string())
 }

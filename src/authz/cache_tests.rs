@@ -96,7 +96,7 @@ async fn hit_skips_the_store_and_invalidation_reloads() {
     let cache = cache_over(&repo, Duration::from_secs(60));
     let alice = identity("alice");
 
-    cache.get_for(&alice).await.unwrap();
+    let old = cache.snapshot_for(&alice).await.unwrap();
     cache.get_for(&alice).await.unwrap();
     assert_eq!(repo.loads.load(Ordering::SeqCst), 1);
 
@@ -109,7 +109,12 @@ async fn hit_skips_the_store_and_invalidation_reloads() {
     );
 
     cache.apply(&PermissionsChange::User("alice".into())).await;
-    cache.get_for(&alice).await.unwrap();
+    let new = cache.snapshot_for(&alice).await.unwrap();
+    assert_eq!(old.ids, vec![Uuid::nil()]);
+    assert_eq!(old.ids, new.ids);
+    assert_eq!(old.grants[0].constraints.row_limit, Some(1));
+    assert_eq!(new.grants[0].constraints.row_limit, Some(2));
+    assert_ne!(old.revision, new.revision);
     assert_eq!(repo.loads.load(Ordering::SeqCst), 2);
 
     cache.apply(&PermissionsChange::All).await;
