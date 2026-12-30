@@ -101,3 +101,13 @@ pub async fn access_of(pool: &PgPool, request_id: &str) -> Result<Option<Access>
     })
     .await
 }
+
+pub(crate) async fn details_of(
+    pool: &PgPool,
+    request_id: &str,
+) -> Result<Option<crate::state::audit::IntentDetails>, AuditError> {
+    super::write::persist("intent_access", || {
+        crate::state::audit::select_intent_details(pool, request_id)
+    })
+    .await
+}

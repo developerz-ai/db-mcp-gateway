@@ -1,6 +1,7 @@
 //! `audit_call_intents` — phase one of the two-phase audit write. The reaper's
 //! walk over what never got a completion is `super::reap`.
 
+use serde_json::Value;
 use sqlx::PgPool;
 
 use super::super::stall::{execute_or_drop, fetch_or_drop, read};
@@ -113,18 +114,42 @@ pub async fn select_intent_access(
     pool: &PgPool,
     request_id: &str,
 ) -> Result<Option<Access>, sqlx::Error> {
-    let access = sqlx::query_scalar("SELECT access FROM audit_call_intents WHERE request_id = $1")
-        .bind(request_id);
-    let label: Option<String> = fetch_or_drop(pool, access).await?;
-    label
-        .map(|label| match label.as_str() {
-            "read" => Ok(Access::ReadOnly),
-            "write" => Ok(Access::ReadWrite),
-            other => Err(sqlx::Error::Decode(
+    Ok(select_intent_details(pool, request_id)
+        .await?
+        .map(|intent| intent.access))
+}
+
+#[derive(Debug)]
+pub(crate) struct IntentDetails {
+    pub(crate) access: Access,
+    pub(crate) authorization: Option<(Value, Value)>,
+}
+
+pub(crate) async fn select_intent_details(
+    pool: &PgPool,
+    request_id: &str,
+) -> Result<Option<IntentDetails>, sqlx::Error> {
+    let read = sqlx::query_as::<_, (String, Option<Value>, Option<Value>)>(
+        "SELECT access, authorization_grants, permissions_version \
+         FROM audit_call_intents WHERE request_id = $1",
+    )
+    .bind(request_id);
+    let Some((label, grants, version)) = fetch_or_drop(pool, read).await? else {
+        return Ok(None);
+    };
+    let access = match label.as_str() {
+        "read" => Access::ReadOnly,
+        "write" => Access::ReadWrite,
+        other => {
+            return Err(sqlx::Error::Decode(
                 format!("unknown intent access `{other}`").into(),
-            )),
-        })
-        .transpose()
+            ));
+        }
+    };
+    Ok(Some(IntentDetails {
+        access,
+        authorization: grants.zip(version),
+    }))
 }
 
 fn access_label(access: Access) -> &'static str {

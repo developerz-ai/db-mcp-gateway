@@ -13,7 +13,9 @@ mod retention;
 #[cfg(any(test, debug_assertions))]
 pub use history::HISTORY_BY_DIGEST_SQL;
 pub use history::select_user_history;
-pub(crate) use intents::{insert_authorized_intent, insert_fence_decision};
+pub(crate) use intents::{
+    IntentDetails, insert_authorized_intent, insert_fence_decision, select_intent_details,
+};
 pub use intents::{insert_intent, select_intent_access, select_owned_request_ids};
 pub use permissions::insert_permissions_change;
 #[cfg(any(test, debug_assertions))]

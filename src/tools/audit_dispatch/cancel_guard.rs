@@ -19,7 +19,7 @@ use super::{LateRead, Outcome, WriteState};
 
 const DISCONNECTED: &str = "client disconnected before completion";
 
-/// What a fallback may spend on asking for the call's access: at shutdown the
+/// What a fallback may spend on reading the call's intent: at shutdown the
 /// other half of the drain is for its row.
 const ACCESS_LOOKUP: Duration = Duration::from_secs(DRAIN_TIMEOUT.as_secs() / 2);
 
@@ -201,11 +201,31 @@ pub(super) fn write_note(write: Option<WriteState>, said: &str) -> Option<&'stat
     }
 }
 
-/// A dispatch dropped mid-work may have been dropped mid-commit. The work
-/// that knew its access is gone, so ask the intent it committed.
+/// A dispatch can disappear after the intent commits but before the work
+/// publishes the decision in memory. Recover that decision along with access.
 async fn note_write_access(pool: &PgPool, row: &mut AuditRow) {
-    let asked = tokio::time::timeout(ACCESS_LOOKUP, access_note(pool, &row.request_id)).await;
-    let Some(note) = asked.unwrap_or(Some(ACCESS_NOT_KNOWN)) else {
+    let asked = tokio::time::timeout(
+        ACCESS_LOOKUP,
+        audit::intent::details_of(pool, &row.request_id),
+    )
+    .await;
+    let note = match asked {
+        Ok(Ok(Some(intent))) => {
+            // A captured decision can include later fence checkpoints.
+            if row.authorization_grants.is_none()
+                && row.permissions_version.is_none()
+                && let Some((grants, version)) = intent.authorization
+            {
+                row.authorization_grants = Some(grants);
+                row.permissions_version = Some(version);
+            }
+            note_for_access(Ok(Some(intent.access)), &row.request_id)
+        }
+        Ok(Ok(None)) => None,
+        Ok(Err(err)) => note_for_access(Err(err), &row.request_id),
+        Err(_) => Some(ACCESS_NOT_KNOWN),
+    };
+    let Some(note) = note else {
         return;
     };
     let message = row.error_message.as_deref().unwrap_or(DISCONNECTED);
@@ -216,7 +236,14 @@ async fn note_write_access(pool: &PgPool, row: &mut AuditRow) {
 /// about its access. Nothing for a read, or a call that never reached its
 /// target.
 pub(super) async fn access_note(pool: &PgPool, request_id: &str) -> Option<&'static str> {
-    match audit::intent::access_of(pool, request_id).await {
+    note_for_access(audit::intent::access_of(pool, request_id).await, request_id)
+}
+
+fn note_for_access(
+    access: Result<Option<Access>, audit::AuditError>,
+    request_id: &str,
+) -> Option<&'static str> {
+    match access {
         Ok(Some(Access::ReadWrite)) => Some(WRITE_MAY_HAVE_COMMITTED),
         Ok(Some(Access::ReadOnly) | None) => None,
         Err(err) => {
