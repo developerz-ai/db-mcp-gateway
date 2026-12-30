@@ -129,6 +129,87 @@ permissions:
     delete_audit_calls(&pool, &identity.user_sub).await;
 }
 
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn committed_intent_recovers_approval_when_capture_is_empty() {
+    use db_mcp_gateway::auth::{Identity, IdentityKind, SessionId};
+    use db_mcp_gateway::tools::audit_dispatch::{
+        AuditHeader, Outcome, RequestContext, audit_dispatch,
+    };
+    use serde_json::json;
+
+    let pool = state_pool().await;
+    let identity = Identity {
+        session_id: SessionId::new(),
+        user_sub: format!("durable-approval-{}", Uuid::new_v4().simple()),
+        user_email: "durable-approval@example.invalid".into(),
+        groups: vec![],
+        issued_at: chrono::Utc::now(),
+        kind: IdentityKind::Sso,
+    };
+    let request = RequestContext {
+        ip: None,
+        agent_client: None,
+        request_id: Uuid::new_v4(),
+        upstream: Default::default(),
+    };
+    let request_id = request.request_id.to_string();
+    let grants = json!([{"source":"dynamic", "grant_id":Uuid::new_v4()}]);
+    let version = json!({"yaml":"v1:fixture", "dynamic":"v1:committed"});
+    let sinks = crate::common::audit::DispatchSinks::new(&[]);
+    let (committed, wait_for_commit) = tokio::sync::oneshot::channel();
+    let work = async {
+        sqlx::query(
+            "INSERT INTO audit_call_intents \
+             (request_id, user_sub, user_email, tool, server_name, database_name, db_type, access, \
+              authorization_grants, permissions_version) \
+             VALUES ($1, $2, $3, 'run_query', 'target', 'app', 'postgres', 'write', $4, $5)",
+        )
+        .bind(&request_id)
+        .bind(&identity.user_sub)
+        .bind(&identity.user_email)
+        .bind(&grants)
+        .bind(&version)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The approval is durable, but the work never publishes it to the capture.
+        committed.send(()).unwrap();
+        std::future::pending::<Outcome>().await
+    };
+    let mut call = Box::pin(audit_dispatch(
+        json!(1),
+        &identity,
+        &request,
+        AuditHeader::untargeted("run_query"),
+        sinks.store(&pool),
+        work,
+    ));
+    tokio::select! {
+        response = &mut call => panic!("call completed before cancellation: {response:?}"),
+        signal = tokio::time::timeout(Duration::from_secs(10), wait_for_commit) => {
+            signal.expect("fixture intent committed in time").unwrap();
+        }
+    }
+    drop(call);
+    sinks.settle().await;
+
+    let row = crate::common::audit::latest_audit(
+        &pool,
+        &identity.user_sub,
+        "run_query",
+        "cancelled after committing approval without capture",
+    )
+    .await;
+    delete_audit_calls(&pool, &identity.user_sub).await;
+    assert_eq!(row.outcome, "cancelled");
+    assert_eq!(row.request_id, request_id);
+    assert_eq!(row.authorization_grants, Some(grants));
+    assert_eq!(row.permissions_version, Some(version));
+    let write_note = format!("({})", audit::intent::WRITE_MAY_HAVE_COMMITTED);
+    assert!(row.error_message.unwrap().ends_with(&write_note));
+}
+
 /// Read RFC 5425 frames until one carries `request_id`; its JSON body.
 async fn body_for(reader: &mut BufReader<tokio::net::TcpStream>, request_id: &str) -> Value {
     loop {

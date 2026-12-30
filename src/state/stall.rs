@@ -9,7 +9,7 @@ use std::time::Duration;
 use sqlx::error::DatabaseError;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgArguments;
-use sqlx::query::{Query, QueryScalar};
+use sqlx::query::{Query, QueryAs};
 use sqlx::{Database, PgPool, Pool, Postgres};
 use tokio::time::Instant;
 
@@ -88,15 +88,14 @@ pub(crate) async fn execute_or_drop(
     keep_unless_lost(pool, conn, done).map(drop)
 }
 
-/// Read one value of the row an audit write is about, as [`execute_or_drop`]
+/// Read the row an audit write is about, as [`execute_or_drop`]
 /// writes it.
 pub(crate) async fn fetch_or_drop<T>(
     pool: &PgPool,
-    read: QueryScalar<'_, Postgres, T, PgArguments>,
+    read: QueryAs<'_, Postgres, T, PgArguments>,
 ) -> Result<Option<T>, sqlx::Error>
 where
-    T: Send + Unpin,
-    (T,): for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow>,
+    T: Send + Unpin + for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow>,
 {
     let mut conn = pool.acquire().await?;
     let found = within(WRITE_DEADLINE, read.fetch_optional(&mut *conn)).await;
