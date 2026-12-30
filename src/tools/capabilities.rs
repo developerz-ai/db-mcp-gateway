@@ -3,7 +3,7 @@
 //! namespace list reads as the operator wrote it, and only tools this caller
 //! could get an answer from. Discovery only; a call is judged by `authz` alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
 use serde::Serialize;
@@ -63,24 +63,15 @@ pub(super) fn reason_demands(identity: &Identity, config: &ConfigFile) -> Vec<Ca
     }
     let mut views = Vec::new();
     for server in &config.servers {
+        let allowlists = AllowlistNamespaces::new(server);
         for action in [Action::ClusterRead, Action::ClusterAct, Action::Mint] {
             let Some(mut reasons) = indexed.remove(&(server.name.as_str(), action.as_str())) else {
                 continue;
             };
-            if let (Some(_), Some(target)) = (reasons.wide, &server.kubernetes) {
+            if reasons.wide.is_some() {
                 // A wide grant also reaches allowlisted tools, but only in
                 // their configured namespaces, where narrower grants merge.
-                for name in target
-                    .job_run
-                    .iter()
-                    .map(|job| job.namespace.as_str())
-                    .chain(
-                        target
-                            .mint_service_accounts
-                            .iter()
-                            .map(|sa| sa.namespace.as_str()),
-                    )
-                {
+                for name in allowlists.jobs.iter().chain(&allowlists.tokens) {
                     reasons.namespaces.entry(name).or_default();
                 }
             }
@@ -102,7 +93,7 @@ pub(super) fn reason_demands(identity: &Identity, config: &ConfigFile) -> Vec<Ca
                 } else {
                     GrantScope::Namespaces(vec![namespace.to_owned()])
                 });
-                let Some(mut view) = capability(identity, server, &scoped) else {
+                let Some(mut view) = capability(identity, server, &scoped, &allowlists) else {
                     continue;
                 };
                 if namespace == crate::authz::CLUSTER_WIDE_TARGET {
@@ -125,6 +116,41 @@ struct ScopeReasons<'a> {
     namespaces: BTreeMap<&'a str, bool>,
 }
 
+#[derive(Default)]
+struct AllowlistNamespaces<'a> {
+    jobs: BTreeSet<&'a str>,
+    tokens: BTreeSet<&'a str>,
+}
+
+impl<'a> AllowlistNamespaces<'a> {
+    fn new(server: &'a Server) -> Self {
+        let Some(target) = &server.kubernetes else {
+            return Self::default();
+        };
+        Self {
+            jobs: target
+                .job_run
+                .iter()
+                .map(|job| job.namespace.as_str())
+                .collect(),
+            tokens: target
+                .mint_service_accounts
+                .iter()
+                .map(|sa| sa.namespace.as_str())
+                .collect(),
+        }
+    }
+
+    fn reaches(scope: &GrantScope, namespaces: &BTreeSet<&str>) -> bool {
+        match scope {
+            GrantScope::ClusterWide => !namespaces.is_empty(),
+            GrantScope::Namespaces(names) => names.iter().any(|name| {
+                name != crate::authz::CLUSTER_WIDE_TARGET && namespaces.contains(name.as_str())
+            }),
+        }
+    }
+}
+
 pub(super) fn capabilities_on(
     identity: &Identity,
     config: &ConfigFile,
@@ -140,10 +166,11 @@ pub(super) fn capabilities_on_with(
     capture: bool,
 ) -> Vec<Capability> {
     use super::audit_dispatch::decision;
+    let allowlists = AllowlistNamespaces::new(server);
     live_grants(identity, &config.permissions, &[], Utc::now())
         .filter(|held| held.grant.action.is_named_only() && held.grant.server == server.name)
         .filter_map(|held| {
-            let view = capability(identity, server, held.grant)?;
+            let view = capability(identity, server, held.grant, &allowlists)?;
             if capture {
                 decision::contribute(decision::reference(config, &[], held));
             }
@@ -152,7 +179,12 @@ pub(super) fn capabilities_on_with(
         .collect()
 }
 
-fn capability(identity: &Identity, server: &Server, grant: &Grant) -> Option<Capability> {
+fn capability(
+    identity: &Identity,
+    server: &Server,
+    grant: &Grant,
+    allowlists: &AllowlistNamespaces<'_>,
+) -> Option<Capability> {
     let (scope, target) = (grant.scope.as_ref()?, server.kubernetes.as_ref()?);
     let tools: &[&'static str] = match grant.action {
         Action::ClusterRead => &READ_TOOLS,
@@ -161,15 +193,11 @@ fn capability(identity: &Identity, server: &Server, grant: &Grant) -> Option<Cap
         Action::ClusterAct => &ACT_TOOLS,
         _ => &MINT_TOOLS,
     };
-    let within = |namespace: &String| scope.covers_namespace(namespace);
     let offered = |tool: &&'static str| match *tool {
         LOGS_QUERY_TOOL => target.loki_url.is_some(),
         METRICS_QUERY_TOOL => target.prometheus_url.is_some(),
-        JOB_RUN_TOOL => target.job_run.iter().any(|job| within(&job.namespace)),
-        MINT_KUBE_TOKEN_TOOL => {
-            let accounts = &target.mint_service_accounts;
-            accounts.iter().any(|sa| within(&sa.namespace))
-        }
+        JOB_RUN_TOOL => AllowlistNamespaces::reaches(scope, &allowlists.jobs),
+        MINT_KUBE_TOKEN_TOOL => AllowlistNamespaces::reaches(scope, &allowlists.tokens),
         _ => true,
     };
     Some(Capability {

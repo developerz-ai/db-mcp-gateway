@@ -421,6 +421,52 @@ fn ten_thousand_namespace_grants_are_listed_once_without_quadratic_work() {
 }
 
 #[test]
+fn ten_thousand_allowlisted_namespaces_do_not_rescan_the_allowlists() {
+    let mut config = clusters(ON_WEB);
+    let target = config.servers[0].kubernetes.as_mut().unwrap();
+    target.mint_service_accounts = serde_json::from_value(json!(
+        (0..10_000)
+            .map(|i| json!({ "namespace": format!("ns-{i}"), "name": "reader" }))
+            .collect::<Vec<_>>()
+    ))
+    .unwrap();
+    target.job_run = serde_json::from_value(json!(
+        (0..10_000)
+            .map(|i| json!({ "namespace": format!("ns-{i}"), "cronjob": "report" }))
+            .collect::<Vec<_>>()
+    ))
+    .unwrap();
+    let template = config.permissions[0].grants[0].clone();
+    config.permissions[0].grants = [Action::Mint, Action::ClusterAct]
+        .into_iter()
+        .map(|action| {
+            let mut grant = template.clone();
+            grant.action = action;
+            grant.scope = Some(GrantScope::ClusterWide);
+            grant.constraints.require_reason = true;
+            grant
+        })
+        .collect();
+    let identity = caller(&["g"], IdentityKind::Service);
+    let start = std::time::Instant::now();
+    let list = advertised_extra(Some(&identity), &config);
+    for name in ["mint_kube_token", "job_run"] {
+        let tool = list
+            .tools
+            .iter()
+            .find(|tool| tool.tool.name == name)
+            .unwrap();
+        let schema = serde_json::to_value(tool).unwrap();
+        assert!(reason_of(&schema["inputSchema"]).0, "{name}");
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "tools/list took {:?}, allowlists must not be scanned per namespace",
+        start.elapsed()
+    );
+}
+
+#[test]
 fn allowlisted_tools_only_consider_the_namespaces_they_can_reach() {
     for (namespace, required) in [("web", true), ("other", false)] {
         let server = cluster("k").replace(
