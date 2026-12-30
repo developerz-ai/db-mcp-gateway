@@ -223,6 +223,8 @@ fn evaluate_allows_when_grant_action_includes() {
 
 #[test]
 fn evaluate_merges_constraints_most_restrictive() {
+    use crate::config::schema::ReasonPatterns;
+
     let id = identity(&["engineers", "oncall"]);
     let perms = vec![
         permission_with(
@@ -234,6 +236,7 @@ fn evaluate_merges_constraints_most_restrictive() {
                 require_reason: false,
                 row_limit: Some(10_000),
                 statement_timeout_ms: None,
+                reason_patterns: ReasonPatterns::from_sources(["^INC-"]),
             },
         ),
         permission_with(
@@ -245,6 +248,27 @@ fn evaluate_merges_constraints_most_restrictive() {
                 require_reason: true,
                 row_limit: Some(1_000),
                 statement_timeout_ms: Some(5_000),
+                reason_patterns: ReasonPatterns::from_sources(["approved$"]),
+            },
+        ),
+        permission_with(
+            "oncall",
+            "prod",
+            "app",
+            Action::HistoryRead,
+            Constraints {
+                reason_patterns: ReasonPatterns::from_sources(["^history$"]),
+                ..Constraints::default()
+            },
+        ),
+        permission_with(
+            "oncall",
+            "prod",
+            "other",
+            Action::QueryRead,
+            Constraints {
+                reason_patterns: ReasonPatterns::from_sources(["^other$"]),
+                ..Constraints::default()
             },
         ),
     ];
@@ -256,6 +280,7 @@ fn evaluate_merges_constraints_most_restrictive() {
                 require_reason: true,
                 row_limit: Some(1_000),
                 statement_timeout_ms: Some(5_000),
+                reason_patterns: ReasonPatterns::from_sources(["^INC-", "approved$"]),
             }
         }
     );

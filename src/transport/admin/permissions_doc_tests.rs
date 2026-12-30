@@ -129,6 +129,11 @@ fn a_posted_document_is_not_read_past_what_there_is_memory_for() {
         vec![grant("database", json!("d")); 10_000],
         vec![grant("except", json!(names))],
         vec![grant("scope", json!({ "namespaces": names }))],
+        vec![grant("constraints", json!({ "reason_patterns": names }))],
+        vec![grant(
+            "constraints",
+            json!({ "reason_patterns": [format!("({long}")] }),
+        )],
         vec![grant("except", json!([long]))],
         vec![grant("server", json!(long))],
         vec![grant("subject", json!({ "group": long }))],

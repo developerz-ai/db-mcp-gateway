@@ -87,6 +87,39 @@ fn desired_subject_must_be_exactly_one() {
     assert!(desired_entry(doc).is_err());
 }
 
+#[test]
+fn a_pattern_set_round_trips_only_in_the_policy_document() {
+    let subject = Subject::Group("ops".into());
+    let constraints = Constraints {
+        reason_patterns: crate::config::schema::ReasonPatterns::from_sources([
+            "^INC-",
+            "approved$",
+            "dbmcp_svc_example",
+        ]),
+        ..Constraints::default()
+    };
+    let grant = Grant::new("s", "app", Action::QueryRead, constraints);
+    let mut exported = grant_json(Origin::Yaml, &subject, &grant, Utc::now());
+    assert!(!exported.to_string().contains("dbmcp_svc_example"));
+    let compare = |posted| {
+        let doc = serde_json::from_value(posted).unwrap();
+        diff(
+            vec![entry(subject.clone(), grant.clone())],
+            vec![desired_entry(doc).unwrap()],
+        )
+    };
+    assert_eq!(compare(exported.clone())["unchanged"], 1);
+    exported["constraints"]["reason_patterns"][1] = json!("^JOB-");
+    assert_eq!(compare(exported)["change"].as_array().unwrap().len(), 1);
+    for value in [
+        json!({"reason_pattern": "^INC-"}),
+        json!({"reason_patterns": ["^INC-"]}),
+    ] {
+        assert!(serde_json::from_value::<Constraints>(value.clone()).is_err());
+        assert!(serde_json::from_value::<crate::authz::ConstraintsPatch>(value).is_err());
+    }
+}
+
 /// Against the allocator, not against another calculation.
 #[test]
 fn a_comparison_is_charged_what_it_takes() {

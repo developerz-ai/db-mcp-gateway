@@ -32,7 +32,8 @@ pub(crate) use service_account::{ServiceAccountSpec, is_service_name};
 
 pub(crate) use permission::{EXPIRY_FORMAT, PermissionSpec};
 pub use permission::{Grant, Permission, Subject};
-pub use profiles::{ConstraintProfiles, apply_constraint_profile};
+pub use profiles::{ConstraintProfiles, ReasonPatterns, apply_constraint_profile};
+pub(crate) use profiles::{REASON_PATTERN_FORMAT, deserialize_yaml_profiles};
 pub(crate) use target::ServerSpec;
 pub use target::{Database, Server, ServerKind, Tls};
 
@@ -87,6 +88,15 @@ pub struct Constraints {
     /// Postgres-side `statement_timeout` for queries executed under this grant.
     #[serde(default)]
     pub statement_timeout_ms: Option<u32>,
+    /// Compiled at the YAML boundary, never decoded from the dynamic store.
+    #[serde(skip)]
+    pub reason_patterns: ReasonPatterns,
+}
+
+impl Constraints {
+    pub(crate) fn requires_reason(&self) -> bool {
+        self.require_reason || !self.reason_patterns.is_empty()
+    }
 }
 
 /// Hierarchical: `query_write` implies `query_read` implies `schema_read`.

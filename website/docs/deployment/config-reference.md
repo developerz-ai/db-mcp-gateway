@@ -406,8 +406,11 @@ now they abort boot.
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `require_reason` | bool | no | `false` | Caller must pass a non-empty `reason` arg. |
+| `reason_pattern` | string | no | none | Requires a nonblank `reason` matching this Rust regex, even without `require_reason`. Matches the original text, including whitespace, anywhere unless anchored. Example: `'^(INC\|JOB)-[0-9]+'`. |
 | `row_limit` | u32 | no | none | Truncate cap. Combined with caller's `limit`, most-restrictive wins. `0` aborts boot. |
 | `statement_timeout_ms` | u32 | no | none | Postgres-side `SET LOCAL statement_timeout` for queries under this grant. `0` aborts boot (Postgres reads it as no timeout). |
+
+Patterns must be nonblank and at most 256 UTF-8 bytes. The gateway compiles them when it loads YAML and rejects invalid or over-budget patterns, including in unused profiles. If an inline constraint, its profile or other live grants matching the same target and authorization action supply different patterns, the reason must match all of them.
 
 ## Secret references
 

@@ -167,14 +167,31 @@ pub fn subject_matches(subject: &Subject, identity: &Identity) -> bool {
 /// output — so property tests can hammer it freely.
 ///
 /// Rule per spec 06: lowest `row_limit` wins, lowest `statement_timeout_ms`
-/// wins, `require_reason: true` always wins. `None` on either side means
+/// wins, `require_reason: true` always wins, and each distinct reason pattern
+/// must match. `None` on either side means
 /// "no constraint from this side" — the other side's value carries through.
 pub fn merge(a: &Constraints, b: &Constraints) -> Constraints {
     Constraints {
         require_reason: a.require_reason || b.require_reason,
         row_limit: min_option(a.row_limit, b.row_limit),
         statement_timeout_ms: min_option(a.statement_timeout_ms, b.statement_timeout_ms),
+        reason_patterns: a.reason_patterns.union(&b.reason_patterns),
     }
+}
+
+fn merge_all<'a>(constraints: impl IntoIterator<Item = &'a Constraints>) -> Option<Constraints> {
+    let mut merged = Constraints::default();
+    let mut matched = false;
+    merged.reason_patterns =
+        crate::config::schema::ReasonPatterns::union_all(constraints.into_iter().map(|c| {
+            matched = true;
+            merged.require_reason |= c.require_reason;
+            merged.row_limit = min_option(merged.row_limit, c.row_limit);
+            merged.statement_timeout_ms =
+                min_option(merged.statement_timeout_ms, c.statement_timeout_ms);
+            &c.reason_patterns
+        }));
+    matched.then_some(merged)
 }
 
 fn min_option<T: Ord + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {

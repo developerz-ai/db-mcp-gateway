@@ -20,11 +20,37 @@ pub(super) fn subject_json(subject: &Subject) -> JsonValue {
 }
 
 pub(super) fn constraints_json(c: &Constraints) -> JsonValue {
-    json!({
-        "require_reason": c.require_reason,
-        "row_limit": c.row_limit,
-        "statement_timeout_ms": c.statement_timeout_ms,
-    })
+    policy_constraints_json(
+        c.requires_reason(),
+        c.row_limit,
+        c.statement_timeout_ms,
+        policy_pattern_sources(c),
+    )
+}
+
+pub(super) fn policy_pattern_sources(c: &Constraints) -> std::collections::BTreeSet<&str> {
+    c.reason_patterns
+        .sources()
+        .map(crate::config::shown)
+        .collect()
+}
+
+pub(super) fn policy_constraints_json<'a>(
+    require_reason: bool,
+    row_limit: Option<u32>,
+    statement_timeout_ms: Option<u32>,
+    patterns: impl IntoIterator<Item = &'a str>,
+) -> JsonValue {
+    let mut value = json!({
+        "require_reason": require_reason,
+        "row_limit": row_limit,
+        "statement_timeout_ms": statement_timeout_ms,
+    });
+    let patterns: Vec<_> = patterns.into_iter().map(crate::config::shown).collect();
+    if !patterns.is_empty() {
+        value["reason_patterns"] = json!(patterns);
+    }
+    value
 }
 
 /// A list whose items are made as they are written, one at a time: in memory

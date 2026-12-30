@@ -264,7 +264,22 @@ fn reason_for(config: &ConfigFile, kind: IdentityKind, tool: &str) -> (bool, Str
     reason_of(&schema_for(config, kind, tool))
 }
 
-const LISTED: &str = "Why you call; required when the grant sets require_reason.";
+const LISTED: &str = "Why you call; a grant can require a reason and specify its format.";
+
+#[test]
+fn pattern_only_discovery_requires_a_reason_where_the_pattern_applies() {
+    let patterned = "      - { server: prod, database: app, action: query_read, constraints: { reason_pattern: '^INC-' } }\n";
+    let always = granted(patterned, "");
+    assert!(reason_for(&always, IdentityKind::Service, "run_query").0);
+    let mixed = granted(
+        &(patterned.to_owned() + &grant("lab", "one", "query_read", false)),
+        "",
+    );
+    assert_eq!(
+        reason_for(&mixed, IdentityKind::Service, "run_query"),
+        (false, "Why you call; required on: prod.".into())
+    );
+}
 
 #[test]
 fn a_reason_every_grant_demands_is_required_in_the_schema() {
@@ -375,6 +390,188 @@ fn clusters(grants: &str) -> ConfigFile {
 }
 
 const ON_WEB: &str = "      - { server: k, action: cluster_read, scope: { namespaces: [web] } }\n";
+
+#[test]
+fn ten_thousand_namespace_grants_are_listed_once_without_quadratic_work() {
+    let mut config = clusters(ON_WEB);
+    let template = config.permissions[0].grants[0].clone();
+    config.permissions[0].grants = (0..10_000)
+        .map(|i| {
+            let mut grant = template.clone();
+            grant.scope = Some(GrantScope::Namespaces(vec![format!("ns-{i}")]));
+            grant.constraints.require_reason = true;
+            grant
+        })
+        .collect();
+    let duplicate = config.permissions[0].grants[0].clone();
+    config.permissions[0].grants.push(duplicate);
+    let identity = caller(&["g"], IdentityKind::Service);
+    let start = std::time::Instant::now();
+    let list = advertised_extra(Some(&identity), &config);
+    assert!(list.tools.iter().any(|tool| tool.tool.name == "k8s_get"));
+    // Generous even for debug builds, but not for 100 million grant visits.
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    let scopes = reason_demands(&identity, &config);
+    assert_eq!(
+        scopes.len(),
+        10_000,
+        "one merged demand per reachable scope"
+    );
+    assert!(scopes.iter().all(|scope| scope.require_reason));
+}
+
+#[test]
+fn ten_thousand_allowlisted_namespaces_do_not_rescan_the_allowlists() {
+    let mut config = clusters(ON_WEB);
+    let target = config.servers[0].kubernetes.as_mut().unwrap();
+    target.mint_service_accounts = serde_json::from_value(json!(
+        (0..10_000)
+            .map(|i| json!({ "namespace": format!("ns-{i}"), "name": "reader" }))
+            .collect::<Vec<_>>()
+    ))
+    .unwrap();
+    target.job_run = serde_json::from_value(json!(
+        (0..10_000)
+            .map(|i| json!({ "namespace": format!("ns-{i}"), "cronjob": "report" }))
+            .collect::<Vec<_>>()
+    ))
+    .unwrap();
+    let template = config.permissions[0].grants[0].clone();
+    config.permissions[0].grants = [Action::Mint, Action::ClusterAct]
+        .into_iter()
+        .map(|action| {
+            let mut grant = template.clone();
+            grant.action = action;
+            grant.scope = Some(GrantScope::ClusterWide);
+            grant.constraints.require_reason = true;
+            grant
+        })
+        .collect();
+    let identity = caller(&["g"], IdentityKind::Service);
+    let start = std::time::Instant::now();
+    let list = advertised_extra(Some(&identity), &config);
+    for name in ["mint_kube_token", "job_run"] {
+        let tool = list
+            .tools
+            .iter()
+            .find(|tool| tool.tool.name == name)
+            .unwrap();
+        let schema = serde_json::to_value(tool).unwrap();
+        assert!(reason_of(&schema["inputSchema"]).0, "{name}");
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "tools/list took {:?}, allowlists must not be scanned per namespace",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn allowlisted_tools_only_consider_the_namespaces_they_can_reach() {
+    for (namespace, required) in [("web", true), ("other", false)] {
+        let server = cluster("k").replace(
+            "token_file: /run/token,",
+            "token_file: /run/token, mint_service_accounts: [{ namespace: web, name: reader }],",
+        );
+        let yaml = format!(
+            "servers:\n{server}permissions:\n  - group: g\n    grants:\n      \
+             - {{ server: k, action: mint, scope: cluster_wide }}\n      \
+             - {{ server: k, action: mint, scope: {{ namespaces: [{namespace}] }}, constraints: {{ reason_pattern: '^INC-' }} }}\n"
+        );
+        let config = ConfigFile::from_yaml_str(&yaml).expect("yaml parses");
+        assert_eq!(
+            reason_for(&config, IdentityKind::Service, "mint_kube_token").0,
+            required
+        );
+    }
+}
+
+#[test]
+fn indexed_scope_reasons_match_authorization_for_live_matching_grants() {
+    let mut config = clusters(ON_WEB);
+    let template = config.permissions[0].grants[0].clone();
+    for action in [Action::ClusterRead, Action::ClusterAct, Action::Mint] {
+        for (scope, needed, expired) in [
+            (GrantScope::ClusterWide, false, false),
+            (GrantScope::Namespaces(vec!["web".into()]), true, false),
+            (GrantScope::Namespaces(vec!["other".into()]), true, true),
+        ] {
+            let mut grant = template.clone();
+            grant.action = action;
+            grant.scope = Some(scope);
+            grant.constraints.require_reason = needed;
+            grant.expires_at = expired.then(|| Utc::now() - chrono::Duration::seconds(1));
+            config.permissions[0].grants.push(grant);
+        }
+    }
+    let mut unheld = config.permissions[0].clone();
+    unheld.subject = crate::config::schema::Subject::Group("not-held".into());
+    for grant in &mut unheld.grants {
+        grant.constraints.require_reason = true;
+    }
+    config.permissions.push(unheld);
+    for kind in [IdentityKind::Sso, IdentityKind::Service] {
+        let identity = caller(&["g"], kind);
+        let scopes = reason_demands(&identity, &config);
+        assert_eq!(scopes.len(), if kind == IdentityKind::Sso { 2 } else { 6 });
+        for scope in scopes {
+            let action = match scope.action {
+                "cluster_read" => Action::ClusterRead,
+                "cluster_act" => Action::ClusterAct,
+                "mint" => Action::Mint,
+                _ => panic!("not a cluster action"),
+            };
+            let namespace = match &scope.scope {
+                GrantScope::ClusterWide => crate::authz::CLUSTER_WIDE_TARGET,
+                GrantScope::Namespaces(names) => &names[0],
+            };
+            let crate::authz::Decision::Allow { constraints } = crate::authz::evaluate(
+                &identity,
+                action,
+                &scope.server,
+                namespace,
+                &config.permissions,
+            ) else {
+                panic!("advertised scope must be allowed");
+            };
+            assert_eq!(
+                scope.require_reason,
+                constraints.requires_reason() || action == Action::ClusterAct
+            );
+        }
+    }
+}
+
+#[test]
+fn overlapping_cluster_scopes_cannot_waive_a_reason() {
+    for constraint in ["reason_pattern: '^INC-'", "require_reason: true"] {
+        for scope in ["cluster_wide", "{ namespaces: [web] }"] {
+            let strict = format!(
+                "      - {{ server: k, action: cluster_read, scope: {scope}, constraints: {{ {constraint} }} }}\n"
+            );
+            let config = clusters(&format!("{ON_WEB}{strict}"));
+            for kind in [IdentityKind::Sso, IdentityKind::Service] {
+                for tool in ["k8s_get", "k8s_logs", "logs_query", "metrics_query"] {
+                    assert!(reason_for(&config, kind, tool).0, "{scope}: {tool}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cluster_scope_with_an_unconstrained_namespace_can_waive_a_reason() {
+    let strict = "      - { server: k, action: cluster_read, scope: { namespaces: [web] }, constraints: { reason_pattern: '^INC-' } }\n";
+    let other = ON_WEB.replace("[web]", "[web, other]");
+    let wide = ON_WEB.replace("{ namespaces: [web] }", "cluster_wide");
+    for relaxed in [other, wide] {
+        let config = clusters(&format!("{strict}{relaxed}"));
+        assert_eq!(
+            reason_for(&config, IdentityKind::Service, "k8s_get"),
+            (false, "Why you call; required on: k.".into())
+        );
+    }
+}
 
 /// Cluster grants live in the YAML alone, so this holds for a person too.
 #[test]

@@ -14,7 +14,7 @@ use crate::auth::Identity;
 use crate::config::schema::Subject;
 use crate::config::{Action, Constraints, Grant, Permission, Server};
 
-use super::{Decision, grant_applies, merge, subject_matches};
+use super::{Decision, grant_applies, merge_all, subject_matches};
 
 /// `can_see_server` extended with a per-identity DB-grant slice (#49).
 /// Symmetric merge: a server is visible if YAML *or* DB grants make it so.
@@ -112,15 +112,7 @@ pub fn matching_grants<'a>(
 /// Fold matched grants into a decision: allowed iff at least one matched,
 /// constraints merged most-restrictively.
 pub fn decide<'a>(matches: impl IntoIterator<Item = MatchedGrant<'a>>) -> Decision {
-    let mut merged: Option<Constraints> = None;
-    for m in matches {
-        let c = &m.grant.constraints;
-        merged = Some(match merged {
-            Some(acc) => merge(&acc, c),
-            None => merge(&Constraints::default(), c),
-        });
-    }
-    match merged {
+    match merge_all(matches.into_iter().map(|m| &m.grant.constraints)) {
         Some(constraints) => Decision::Allow { constraints },
         None => Decision::Deny,
     }

@@ -1552,6 +1552,28 @@
           }
         }
       },
+      "DocumentConstraints": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "require_reason": {
+            "type": "boolean"
+          },
+          "row_limit": {
+            "type": ["integer", "null"],
+            "minimum": 1
+          },
+          "statement_timeout_ms": {
+            "type": ["integer", "null"],
+            "minimum": 1
+          },
+          "reason_patterns": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Effective YAML patterns, omitted when empty. Diff compares the reported strings as a set and never installs them."
+          }
+        }
+      },
       "ConstraintsPatch": {
         "type": "object",
         "additionalProperties": false,
@@ -2162,7 +2184,7 @@
             ]
           },
           "constraints": {
-            "$ref": "#/components/schemas/Constraints"
+            "$ref": "#/components/schemas/DocumentConstraints"
           },
           "except": {
             "type": "array",
@@ -2219,7 +2241,7 @@
           "constraints": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/Constraints"
+                "$ref": "#/components/schemas/DocumentConstraints"
               },
               {
                 "type": "null"

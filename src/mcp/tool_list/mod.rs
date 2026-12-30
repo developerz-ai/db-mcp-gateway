@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use super::protocol::{EXPLAIN_TOOL, RUN_QUERY_TOOL, ToolAnnotations, ToolsListResult};
 
 /// `listed` puts what a caller's grants say in its place, where that is known.
-const REASON_DESCRIPTION: &str = "Why you call; required when the grant sets require_reason.";
+const REASON_DESCRIPTION: &str =
+    "Why you call; a grant can require a reason and specify its format.";
 /// `db_activity` and `cancel_query`.
 const RUN_SCOPED_DESCRIPTION: &str = "Service accounts only: true refuses the call \
                                       (invalid_arguments) unless it carries x-dbmcp-run-id, so \

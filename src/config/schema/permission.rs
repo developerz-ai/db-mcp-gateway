@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, de};
 
 use super::super::shown::Name;
+use super::profiles::deserialize_yaml_constraints;
 use super::{Action, Constraints, GrantScope};
 
 /// Who a `permissions:` block applies to. YAML names exactly one of `group:`
@@ -106,7 +107,7 @@ pub struct Grant {
     /// Per-grant constraints layered on top of the action. Optional in YAML;
     /// `authz::evaluate` merges these most-restrictively across all matching
     /// grants (spec 06 §Evaluation). A `profile:` is folded in at parse time.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_yaml_constraints")]
     pub constraints: Constraints,
     /// Databases a `database: "*"` grant does not cover. Boot rejects it on
     /// a grant naming one database.

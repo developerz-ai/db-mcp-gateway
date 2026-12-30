@@ -21,7 +21,7 @@ use crate::mcp::protocol::{
 };
 
 use super::ADVANCE_FENCE;
-use super::capabilities::{Capability, capabilities};
+use super::capabilities::{Capability, capabilities, reason_demands};
 use super::list_databases::{accepts_writes, can_write, tools_for};
 use super::refusal::first_of;
 
@@ -36,7 +36,7 @@ const SERVERS_NAMED: usize = 5;
 pub fn advertised_extra(identity: Option<&Identity>, config: &ConfigFile) -> ToolsListView {
     let held = identity.map(|caller| capabilities(caller, config));
     let held = held.unwrap_or_default();
-    let demands = identity.map(|caller| demands(caller, config, &held));
+    let demands = identity.map(|caller| demands(caller, config));
     let demands = demands.unwrap_or_default();
     let listed = |tool: &'static Tool| {
         let rule = demands
@@ -98,11 +98,7 @@ impl Demand<'_> {
 
 /// The [`Demand`] of every tool whose grants are certain: the cluster and
 /// minting tools always, the database tools when the YAML is everything.
-fn demands<'a>(
-    caller: &Identity,
-    config: &'a ConfigFile,
-    held: &'a [Capability],
-) -> HashMap<&'static str, Demand<'a>> {
+fn demands<'a>(caller: &Identity, config: &'a ConfigFile) -> HashMap<&'static str, Demand<'a>> {
     let mut demands: HashMap<&'static str, Demand<'a>> = HashMap::new();
     let mut note = |tools: &[&'static str], server: &'a str, needed: bool| {
         for tool in tools {
@@ -113,8 +109,14 @@ fn demands<'a>(
             }
         }
     };
-    for held in held {
-        note(&held.tools, &held.server, held.require_reason);
+    for held in reason_demands(caller, config) {
+        if let Some(server) = config
+            .servers
+            .iter()
+            .find(|server| server.name == held.server)
+        {
+            note(&held.tools, &server.name, held.require_reason);
+        }
     }
     if !yaml_is_everything(caller, config) {
         return demands;
@@ -127,7 +129,7 @@ fn demands<'a>(
                     Action::QueryWrite if accepts_writes(server, database) => &[ADVANCE_FENCE],
                     action => tools_for(server.kind, action),
                 };
-                note(tools, target.0, held.constraints.require_reason);
+                note(tools, target.0, held.constraints.requires_reason());
             }
         }
     }

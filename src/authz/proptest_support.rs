@@ -3,6 +3,7 @@
 use proptest::prelude::*;
 
 use crate::auth::{Identity, SessionId};
+use crate::config::schema::ReasonPatterns;
 use crate::config::{Action, Constraints, Grant, Permission};
 
 pub(super) const TEST_GROUP: &str = "g";
@@ -22,12 +23,17 @@ pub(super) fn any_constraints() -> impl Strategy<Value = Constraints> {
         any::<bool>(),
         proptest::option::of(0u32..=1_000_000),
         proptest::option::of(0u32..=600_000),
+        proptest::collection::vec(
+            proptest::sample::select(vec!["^INC-", "^JOB-", "approved$"]),
+            0..4,
+        ),
     )
         .prop_map(
-            |(require_reason, row_limit, statement_timeout_ms)| Constraints {
+            |(require_reason, row_limit, statement_timeout_ms, patterns)| Constraints {
                 require_reason,
                 row_limit,
                 statement_timeout_ms,
+                reason_patterns: ReasonPatterns::from_sources(patterns),
             },
         )
 }
@@ -112,6 +118,9 @@ pub(super) fn no_more_permissive_than(a: &Constraints, b: &Constraints) -> bool 
     bound_ok(a.row_limit, b.row_limit)
         && bound_ok(a.statement_timeout_ms, b.statement_timeout_ms)
         && reason_ok
+        && b.reason_patterns
+            .sources()
+            .all(|source| a.reason_patterns.sources().any(|a| a == source))
 }
 
 fn bound_ok(a: Option<u32>, b: Option<u32>) -> bool {

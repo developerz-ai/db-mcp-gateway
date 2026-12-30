@@ -16,7 +16,9 @@ use crate::config::schema::{GrantScope, Subject};
 use crate::config::{Action, Constraints, Grant};
 use crate::exec::weight::buffer;
 
-use super::grant_view::{Each, Unusable, constraints_json, subject_json};
+use super::grant_view::{
+    Each, Unusable, policy_constraints_json, policy_pattern_sources, subject_json,
+};
 use super::name::{Name, distinct};
 
 /// `{"group": …}` or `{"user": …}`.
@@ -27,6 +29,33 @@ pub struct SubjectDoc {
     pub group: Option<Name>,
     #[serde(default)]
     pub user: Option<Name>,
+}
+
+/// Constraint shape of the read-only permission document. Posted patterns
+/// are compared as strings, not compiled or installed as authorization.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentConstraints {
+    #[serde(default)]
+    require_reason: bool,
+    row_limit: Option<u32>,
+    statement_timeout_ms: Option<u32>,
+    #[serde(default, deserialize_with = "distinct")]
+    reason_patterns: BTreeSet<Name>,
+}
+
+impl From<&Constraints> for DocumentConstraints {
+    fn from(c: &Constraints) -> Self {
+        Self {
+            require_reason: c.requires_reason(),
+            row_limit: c.row_limit,
+            statement_timeout_ms: c.statement_timeout_ms,
+            reason_patterns: policy_pattern_sources(c)
+                .into_iter()
+                .map(|text| Name(text.to_owned()))
+                .collect(),
+        }
+    }
 }
 
 /// One grant of a desired document — the export's own shape, so an export
@@ -41,7 +70,7 @@ pub struct DocGrant {
     pub database: Name,
     pub action: Action,
     #[serde(default)]
-    pub constraints: Constraints,
+    pub constraints: DocumentConstraints,
     #[serde(default)]
     pub except: Vec<Name>,
     /// How far a cluster grant reaches; its `database` is empty.
@@ -69,9 +98,7 @@ pub(super) struct Key {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Body {
-    require_reason: bool,
-    row_limit: Option<u32>,
-    statement_timeout_ms: Option<u32>,
+    constraints: DocumentConstraints,
     except: Vec<Name>,
     scope: Option<Scope>,
     expires_at: Option<DateTime<Utc>>,
@@ -102,7 +129,7 @@ pub(super) fn entry(subject: Subject, grant: Grant) -> Entry {
     let except = grant.except.into_iter().map(Name).collect();
     (
         key,
-        body(&grant.constraints, except, scope, grant.expires_at),
+        body((&grant.constraints).into(), except, scope, grant.expires_at),
     )
 }
 
@@ -121,22 +148,21 @@ pub(super) fn desired_entry(doc: DocGrant) -> Result<Entry, &'static str> {
     };
     Ok((
         key,
-        body(&doc.constraints, doc.except, doc.scope, doc.expires_at),
+        body(doc.constraints, doc.except, doc.scope, doc.expires_at),
     ))
 }
 
 fn body(
-    constraints: &Constraints,
+    mut constraints: DocumentConstraints,
     mut except: Vec<Name>,
     scope: Option<Scope>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Body {
     // A stable sort would take half the list again.
     except.sort_unstable();
+    constraints.require_reason |= !constraints.reason_patterns.is_empty();
     Body {
-        require_reason: constraints.require_reason,
-        row_limit: constraints.row_limit,
-        statement_timeout_ms: constraints.statement_timeout_ms,
+        constraints,
         except,
         scope,
         expires_at,
@@ -144,8 +170,10 @@ fn body(
 }
 
 /// What an entry takes beside its names, in a list and then among the
-/// [`Grouped`], by the allocator.
-const ENTRY_BYTES: usize = 720;
+/// [`Grouped`], by the allocator. The inline pattern set is present even when
+/// empty. Count three copies because a growing entry list holds its old and
+/// new buffers together; the pattern names themselves are charged separately.
+const ENTRY_BYTES: usize = 720 + 3 * size_of::<BTreeSet<Name>>();
 /// What is left to charge of a posted one, whose names were charged as they were
 /// read ([`Name`]): with the places of the three in its [`Key`].
 pub(super) const POSTED_BYTES: usize = ENTRY_BYTES - 3 * Name::PLACES;
@@ -163,7 +191,13 @@ pub(super) fn entry_bytes((key, body): &Entry) -> usize {
         _ => 0,
     };
     let except = body.except.iter().map(Name::bytes).sum::<usize>();
-    bare_bytes(&key.subject, &key.server, &key.database) + except + namespaces
+    let patterns = body
+        .constraints
+        .reason_patterns
+        .iter()
+        .map(Name::bytes)
+        .sum::<usize>();
+    bare_bytes(&key.subject, &key.server, &key.database) + except + namespaces + patterns
 }
 
 type Grouped = BTreeMap<Key, Vec<Body>>;
@@ -249,11 +283,12 @@ fn render_key(key: &Key) -> JsonValue {
 
 fn render_body(body: &Body) -> JsonValue {
     let mut out = json!({
-        "constraints": constraints_json(&Constraints {
-            require_reason: body.require_reason,
-            row_limit: body.row_limit,
-            statement_timeout_ms: body.statement_timeout_ms,
-        }),
+        "constraints": policy_constraints_json(
+            body.constraints.require_reason,
+            body.constraints.row_limit,
+            body.constraints.statement_timeout_ms,
+            body.constraints.reason_patterns.iter().map(|name| name.0.as_str()),
+        ),
         "except": body.except,
         "expires_at": body.expires_at,
     });
