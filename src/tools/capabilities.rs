@@ -3,6 +3,8 @@
 //! namespace list reads as the operator wrote it, and only tools this caller
 //! could get an answer from. Discovery only; a call is judged by `authz` alone.
 
+use std::collections::BTreeMap;
+
 use chrono::Utc;
 use serde::Serialize;
 
@@ -35,35 +37,71 @@ pub(super) fn capabilities(identity: &Identity, config: &ConfigFile) -> Vec<Capa
 
 /// Reachable scopes with the constraints a call there actually enforces.
 pub(super) fn reason_demands(identity: &Identity, config: &ConfigFile) -> Vec<Capability> {
-    let now = Utc::now();
+    let mut indexed = BTreeMap::<_, ScopeReasons<'_>>::new();
+    for held in live_grants(identity, &config.permissions, &[], Utc::now()) {
+        let grant = held.grant;
+        if !grant.action.is_named_only() || grant.server == "*" {
+            continue;
+        }
+        let reasons = indexed
+            .entry((grant.server.as_str(), grant.action.as_str()))
+            .or_default();
+        let needed = grant.constraints.requires_reason();
+        match &grant.scope {
+            Some(GrantScope::ClusterWide) => {
+                *reasons.wide.get_or_insert(false) |= needed;
+            }
+            Some(GrantScope::Namespaces(names)) => {
+                for name in names {
+                    if name != crate::authz::CLUSTER_WIDE_TARGET {
+                        *reasons.namespaces.entry(name).or_default() |= needed;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
     let mut views = Vec::new();
     for server in &config.servers {
-        for held in live_grants(identity, &config.permissions, &[], now) {
-            let grant = held.grant;
-            if grant.server != server.name || !grant.action.is_named_only() {
+        for action in [Action::ClusterRead, Action::ClusterAct, Action::Mint] {
+            let Some(mut reasons) = indexed.remove(&(server.name.as_str(), action.as_str())) else {
                 continue;
-            }
-            let mut targets: Vec<&str> = match &grant.scope {
-                Some(GrantScope::ClusterWide) => vec![crate::authz::CLUSTER_WIDE_TARGET],
-                Some(GrantScope::Namespaces(names)) => names.iter().map(String::as_str).collect(),
-                None => continue,
             };
-            if let Some(target) = &server.kubernetes {
-                targets.extend(target.job_run.iter().map(|job| job.namespace.as_str()));
-                targets.extend(
-                    target
-                        .mint_service_accounts
-                        .iter()
-                        .map(|sa| sa.namespace.as_str()),
-                );
-            }
-            targets.sort_unstable();
-            targets.dedup();
-            for namespace in targets {
-                let mut scoped = grant.clone();
-                if namespace != crate::authz::CLUSTER_WIDE_TARGET {
-                    scoped.scope = Some(GrantScope::Namespaces(vec![namespace.to_owned()]));
+            if let (Some(_), Some(target)) = (reasons.wide, &server.kubernetes) {
+                // A wide grant also reaches allowlisted tools, but only in
+                // their configured namespaces, where narrower grants merge.
+                for name in target
+                    .job_run
+                    .iter()
+                    .map(|job| job.namespace.as_str())
+                    .chain(
+                        target
+                            .mint_service_accounts
+                            .iter()
+                            .map(|sa| sa.namespace.as_str()),
+                    )
+                {
+                    reasons.namespaces.entry(name).or_default();
                 }
+            }
+            let wide = reasons.wide;
+            let scopes = wide
+                .map(|needed| (crate::authz::CLUSTER_WIDE_TARGET, needed))
+                .into_iter()
+                .chain(
+                    reasons
+                        .namespaces
+                        .into_iter()
+                        .map(|(name, needed)| (name, needed || wide.unwrap_or(false))),
+                );
+            for (namespace, needed) in scopes {
+                let mut scoped = Grant::new(&server.name, "", action, Default::default());
+                scoped.constraints.require_reason = needed;
+                scoped.scope = Some(if namespace == crate::authz::CLUSTER_WIDE_TARGET {
+                    GrantScope::ClusterWide
+                } else {
+                    GrantScope::Namespaces(vec![namespace.to_owned()])
+                });
                 let Some(mut view) = capability(identity, server, &scoped) else {
                     continue;
                 };
@@ -72,23 +110,19 @@ pub(super) fn reason_demands(identity: &Identity, config: &ConfigFile) -> Vec<Ca
                     view.tools
                         .retain(|tool| ![JOB_RUN_TOOL, MINT_KUBE_TOKEN_TOOL].contains(tool));
                 }
-                let decision = crate::authz::evaluate_effective_at(
-                    identity,
-                    grant.action,
-                    (&server.name, namespace),
-                    &config.permissions,
-                    &[],
-                    now,
-                );
-                if let crate::authz::Decision::Allow { constraints } = decision {
-                    view.require_reason =
-                        constraints.requires_reason() || grant.action == Action::ClusterAct;
-                    views.push(view);
-                }
+                views.push(view);
             }
         }
     }
     views
+}
+
+/// Reason requirements merge by OR, independently of the other constraints.
+/// Index each live grant once, then visit each reachable scope once.
+#[derive(Default)]
+struct ScopeReasons<'a> {
+    wide: Option<bool>,
+    namespaces: BTreeMap<&'a str, bool>,
 }
 
 pub(super) fn capabilities_on(

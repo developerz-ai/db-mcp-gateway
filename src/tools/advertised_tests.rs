@@ -392,6 +392,35 @@ fn clusters(grants: &str) -> ConfigFile {
 const ON_WEB: &str = "      - { server: k, action: cluster_read, scope: { namespaces: [web] } }\n";
 
 #[test]
+fn ten_thousand_namespace_grants_are_listed_once_without_quadratic_work() {
+    let mut config = clusters(ON_WEB);
+    let template = config.permissions[0].grants[0].clone();
+    config.permissions[0].grants = (0..10_000)
+        .map(|i| {
+            let mut grant = template.clone();
+            grant.scope = Some(GrantScope::Namespaces(vec![format!("ns-{i}")]));
+            grant.constraints.require_reason = true;
+            grant
+        })
+        .collect();
+    let duplicate = config.permissions[0].grants[0].clone();
+    config.permissions[0].grants.push(duplicate);
+    let identity = caller(&["g"], IdentityKind::Service);
+    let start = std::time::Instant::now();
+    let list = advertised_extra(Some(&identity), &config);
+    assert!(list.tools.iter().any(|tool| tool.tool.name == "k8s_get"));
+    // Generous even for debug builds, but not for 100 million grant visits.
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    let scopes = reason_demands(&identity, &config);
+    assert_eq!(
+        scopes.len(),
+        10_000,
+        "one merged demand per reachable scope"
+    );
+    assert!(scopes.iter().all(|scope| scope.require_reason));
+}
+
+#[test]
 fn allowlisted_tools_only_consider_the_namespaces_they_can_reach() {
     for (namespace, required) in [("web", true), ("other", false)] {
         let server = cluster("k").replace(
@@ -408,6 +437,62 @@ fn allowlisted_tools_only_consider_the_namespaces_they_can_reach() {
             reason_for(&config, IdentityKind::Service, "mint_kube_token").0,
             required
         );
+    }
+}
+
+#[test]
+fn indexed_scope_reasons_match_authorization_for_live_matching_grants() {
+    let mut config = clusters(ON_WEB);
+    let template = config.permissions[0].grants[0].clone();
+    for action in [Action::ClusterRead, Action::ClusterAct, Action::Mint] {
+        for (scope, needed, expired) in [
+            (GrantScope::ClusterWide, false, false),
+            (GrantScope::Namespaces(vec!["web".into()]), true, false),
+            (GrantScope::Namespaces(vec!["other".into()]), true, true),
+        ] {
+            let mut grant = template.clone();
+            grant.action = action;
+            grant.scope = Some(scope);
+            grant.constraints.require_reason = needed;
+            grant.expires_at = expired.then(|| Utc::now() - chrono::Duration::seconds(1));
+            config.permissions[0].grants.push(grant);
+        }
+    }
+    let mut unheld = config.permissions[0].clone();
+    unheld.subject = crate::config::schema::Subject::Group("not-held".into());
+    for grant in &mut unheld.grants {
+        grant.constraints.require_reason = true;
+    }
+    config.permissions.push(unheld);
+    for kind in [IdentityKind::Sso, IdentityKind::Service] {
+        let identity = caller(&["g"], kind);
+        let scopes = reason_demands(&identity, &config);
+        assert_eq!(scopes.len(), if kind == IdentityKind::Sso { 2 } else { 6 });
+        for scope in scopes {
+            let action = match scope.action {
+                "cluster_read" => Action::ClusterRead,
+                "cluster_act" => Action::ClusterAct,
+                "mint" => Action::Mint,
+                _ => panic!("not a cluster action"),
+            };
+            let namespace = match &scope.scope {
+                GrantScope::ClusterWide => crate::authz::CLUSTER_WIDE_TARGET,
+                GrantScope::Namespaces(names) => &names[0],
+            };
+            let crate::authz::Decision::Allow { constraints } = crate::authz::evaluate(
+                &identity,
+                action,
+                &scope.server,
+                namespace,
+                &config.permissions,
+            ) else {
+                panic!("advertised scope must be allowed");
+            };
+            assert_eq!(
+                scope.require_reason,
+                constraints.requires_reason() || action == Action::ClusterAct
+            );
+        }
     }
 }
 
