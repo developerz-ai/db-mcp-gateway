@@ -25,6 +25,8 @@ async fn batch_creates_updates_and_deletes_with_one_audit_row_each() {
     let (a, _) = h.user("o10-batch-a", &[]).await;
     let (b, _) = h.user("o10-batch-b", &[]).await;
     let doomed = h.wildcard_grant(b, json!({})).await;
+    let mut patterned = wildcard_upsert(a, 5);
+    patterned["constraints"]["reason_pattern"] = json!("TASK-[0-9]+");
     let existing = h
         .wildcard_grant(
             a,
@@ -37,7 +39,7 @@ async fn batch_creates_updates_and_deletes_with_one_audit_row_each() {
         .post(
             "/admin/v1/grants/batch",
             &json!({ "changes": [
-                wildcard_upsert(a, 5),
+                patterned,
                 { "op": "delete", "id": doomed.id },
                 { "op": "upsert", "user_id": b, "server": "prod", "db_name_wildcard": true,
                   "action": "schema_read" },
@@ -58,6 +60,9 @@ async fn batch_creates_updates_and_deletes_with_one_audit_row_each() {
         "upsert keyed in place"
     );
     assert_eq!(body["results"][0]["grant"]["constraints"]["row_limit"], 5);
+    let persisted: serde_json::Value = sqlx::query_scalar("SELECT constraints FROM permissions_grants WHERE id = $1")
+        .bind(existing.id).fetch_one(&h.pool).await.unwrap();
+    assert_eq!(persisted["reason_pattern"], "TASK-[0-9]+");
 
     assert_eq!(h.audit_actions(existing.id).await, ["update"]);
     assert_eq!(h.audit_actions(doomed.id).await, ["delete"]);
@@ -73,7 +78,7 @@ async fn batch_creates_updates_and_deletes_with_one_audit_row_each() {
     let (_, again) = h
         .post(
             "/admin/v1/grants/batch",
-            &json!({ "changes": [wildcard_upsert(a, 5)] }),
+            &json!({ "changes": [patterned] }),
         )
         .await;
     assert_eq!(again["results"][0]["op"], "unchanged");
@@ -98,6 +103,11 @@ async fn a_failing_change_rolls_back_the_whole_batch() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let message = body["error"]["message"].as_str().unwrap_or_default();
     assert!(message.starts_with("changes[1]: "), "{message}");
+    let mut invalid = wildcard_upsert(a, 7);
+    invalid["constraints"]["reason_pattern"] = json!("[private-invalid-pattern");
+    let (status, body) = h.post("/admin/v1/grants/batch", &json!({ "changes": [wildcard_upsert(a, 7), invalid] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(!body.to_string().contains("private-invalid-pattern"));
     assert!(
         live_grants(&h, a).await.is_empty(),
         "first change rolled back"

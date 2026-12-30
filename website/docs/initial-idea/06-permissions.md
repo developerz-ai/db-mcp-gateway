@@ -17,7 +17,7 @@ subject  ⨯  (server, database)  ⨯  action  ⨯  constraints  →  allowed
 | **Server / database** | Logical names from the config — never raw hosts. On a `redis` server the database is the numeric logical DB index (`prod-cache/0`). |
 | **Action** | `schema_read`, `query_read`, `query_write`, `history_read`; by name only: `cluster_read`, `cluster_act`, `mint` ([15](15-clusters-and-minting.md)). |
 | **`scope:`** | On those three only, and required there: `cluster_wide` or `{ namespaces: [..] }`. |
-| **Constraint** | Per-grant overrides: `require_reason`, `row_limit`, `statement_timeout_ms`. A grant may name a `profile:` from top-level `constraint_profiles:`; the profile is merged into the grant's own values most-restrictively at parse time, so a profile can tighten a grant, never loosen it. A business-hours `time_window` is roadmap ([11](11-roadmap.md)). |
+| **Constraint** | Per-grant overrides: `require_reason`, `reason_pattern`, `row_limit`, `statement_timeout_ms`. A grant may name a `profile:` from top-level `constraint_profiles:`; the profile is merged into the grant's own values most-restrictively at parse time, so a profile can tighten a grant, never loosen it. A business-hours `time_window` is roadmap ([11](11-roadmap.md)). |
 | **`except:`** | On a `database: "*"` grant only: databases the wildcard does not cover. Each entry must name a declared database (boot error otherwise). |
 | **Expiry** | Any grant may carry `expires_at`: a YAML one here, a DB-backed one through the admin API ([12](12-dynamic-permissions.md)). From that instant on (inclusive) the grant gives nothing. Absent, it never expires. See [§Expiry](#expiry). |
 
@@ -37,7 +37,7 @@ The same holds for keys on a Redis target: there is no `allowed_keys` constraint
 | `history_read` | Read your *own* query history via the `get_query_history` tool ([#169](https://github.com/developerz-ai/db-mcp-gateway/issues/169)). Scoping is on the SSO-verified identity, never a client-supplied user field. Admin-only history access remains via the state DB. |
 | `cluster_read` | The read tools of a `kubernetes` server, inside `scope` |
 | `cluster_act` | `job_run`: start a listed CronJob's Job now; a run id and a `reason` on every call |
-| `mint` | Short-lived cluster tokens and new Secret values; a run id on every call, a `reason` where the grant sets `require_reason` |
+| `mint` | Short-lived cluster tokens and new Secret values; a run id on every call, a `reason` where matching constraints require one |
 
 `query_read` implies `schema_read`. `query_write` implies `query_read`. `cluster_read`, `cluster_act` and `mint` imply nothing and nothing implies them. **No wildcard covers them**: `server: "*"` or a database server with one of them fails boot, and an existing `"*"` grant gives none of them when a cluster is added to the config.
 
@@ -57,7 +57,7 @@ The same holds for keys on a Redis target: there is no `allowed_keys` constraint
       action: schema_read
 ```
 
-**Oncall with audited prod access:** query on prod, but reason required and short timeouts.
+**Oncall with audited prod access:** query on prod with an incident ticket prefix and short timeouts.
 ```yaml
 - group: oncall
   grants:
@@ -65,7 +65,7 @@ The same holds for keys on a Redis target: there is no `allowed_keys` constraint
       database: "*"
       action: query_read
       constraints:
-        require_reason: true
+        reason_pattern: '^INC-[0-9]+\b'
         statement_timeout_ms: 5000
         row_limit: 1000
 ```
@@ -111,6 +111,14 @@ The same holds for keys on a Redis target: there is no `allowed_keys` constraint
 | Shared constraints | `statement_timeout_ms: 30000`, `row_limit: 10000` |
 | Deferred scope | Per-dev DB ownership (requires IdP group-per-app mapping) |
 
+## Reason patterns
+
+Set `reason_pattern` to one quoted Rust regex string on a grant or in a constraint profile. A pattern alone requires a nonblank `reason`, even if `require_reason` is absent or `false`.
+
+After checking that the reason is nonblank, the gateway searches the original text without trimming it. There is no implicit anchoring. Use `^` for a prefix, or `\A` and `\z` for a full-string match. The oncall example accepts `INC-311 stuck order`, but not `Look at INC-311` or ` INC-311 stuck order`.
+
+A pattern source must be nonblank and at most 128 UTF-8 bytes. The regex compiler also enforces a size limit. Invalid or credential-like patterns fail startup, including in unused profiles. The diagnostic identifies `reason_pattern` without repeating the rejected text or compiler output.
+
 ## Evaluation
 
 For a request `(user, groups, server, db, action)`:
@@ -118,8 +126,8 @@ For a request `(user, groups, server, db, action)`:
 1. Resolve groups from the session.
 2. Collect every grant the caller holds on the target `(server, db)`: the YAML grants of each of the user's groups and of a `user:` block naming the caller's SSO `sub`, plus the subject's live DB-backed grants ([12](12-dynamic-permissions.md)) — none of the last two for a `service:<name>` identity, whose authority is exactly its YAML group. A `database: "*"` grant matches every database the config declares on that server, minus its `except:` list. A grant of either source at or past its `expires_at` is left out. Server, database, namespace and group names compare byte for byte: no case folding, trimming or Unicode normalisation at a call.
 3. Keep only the grants whose action **includes the requested action** (`query_write ⊇ query_read ⊇ schema_read`; a grant includes its own action). These are the *matching* grants. None left → `forbidden`. `history_read`, `cluster_read`, `cluster_act` and `mint` are outside the chain: none grants or is granted by another. For the last three the target is the namespace (or the whole cluster, which only `scope: cluster_wide` matches).
-4. Merge constraints across the matching grants, and only those: take the **most restrictive** value for each (lowest `row_limit`, lowest `statement_timeout_ms`, `require_reason` = true wins). Zero is a bound, the tightest one — never "unset". The merge scope is therefore the requested action, not the caller's whole grant set:
-   - a grant that does not include the requested action contributes nothing. A `query_read` grant's `row_limit` or `require_reason` never binds a `query_write` call — cap the write grant itself;
+4. Merge constraints across the live matching grants, and only those: take the lowest `row_limit` and `statement_timeout_ms`, keep `require_reason` if any grant sets it, and require the same reason to match **every** `reason_pattern`, including patterns contributed by profiles and DB-backed grants. An unconstrained grant cannot waive another grant's pattern. The merge scope is the requested authorization action, not the caller's whole grant set:
+   - a grant that does not include the action being evaluated contributes nothing. `run_query` checks `query_read` constraints for both reads and writes, and additionally requires `query_write` for a write;
    - the inclusion runs one way. A `query_write` grant includes `query_read`, so it is a matching grant for a read and its constraints do merge into that read (and into a `schema_read` call).
 5. Apply constraints to the call.
 
@@ -133,7 +141,7 @@ The whole evaluation is checked against a second, plain reading of the steps abo
 
 - **Judged at every call**, against the replica's clock, so a grant ends by itself: no reload, and no cache delay, since the per-replica cache holds grants and never decisions. A call already running finishes, and a token `mint_kube_token` issued before then lives out its own few minutes.
 - **Everything that answers the caller reads `authz::live_grants`**, which judges subject and expiry in one place. An expired grant authorizes nothing, shows no server and is not named in a refusal.
-- **It never allows a call by itself**: an expired grant matches nothing, as if it were not in the file (proptested). Its constraints end with it: where another grant matches too, a call its `require_reason` refused can now pass, and one its `row_limit` capped can return more. So put the tighter limit on the grant that stays.
+- **It never allows a call by itself**: an expired grant matches nothing, as if it were not in the file (proptested). Its constraints end with it: where another grant still matches, a reason refused by the expired grant's `require_reason` or `reason_pattern` can now pass if it satisfies every remaining constraint. A call its `row_limit` capped can return more. Put any constraint that must stay on a grant that outlives the expiry.
 - **Bad and past values differ.** One that does not parse, has no offset or is empty fails boot at its line. One already past is a `WARN` at boot and at each reload, naming its place in the file, subject, action, target and time: an old grant left in the file must not stop the gateway, not even when its server, database or cluster has been removed.
 
 ### Refusals

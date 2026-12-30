@@ -237,6 +237,33 @@ fn a_pasted_token_is_in_no_output() {
     }
 }
 
+#[test]
+fn reason_patterns_are_validated_without_disclosing_the_source() {
+    const SERVER: &str = "servers:\n  - name: pg\n    kind: postgres\n    host: localhost\n    databases:\n      - { name: app, role: ro, password: fixture }\n";
+    let location = regex::Regex::new(r":\d+:\d+").unwrap();
+    for section in [
+        "permissions:\n  - group: ops\n    grants:\n      - { server: pg, database: app, action: query_read, constraints: { reason_pattern: 'PATTERN' } }\n",
+        "constraint_profiles:\n  unused: { reason_pattern: 'PATTERN' }\n",
+    ] {
+        let y = format!("{SERVER}{section}");
+        let good = check_stdin(y.replace("PATTERN", "TASK-[0-9]+").as_bytes(), &["--no-secrets"]);
+        assert!(good.status.success(), "{}", stdout(&good));
+        let bad = y.replace("PATTERN", "[private-invalid-pattern");
+        let output = check_stdin(bad.as_bytes(), &["--no-secrets"]);
+        assert_eq!(output.status.code(), Some(1));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &bad).unwrap();
+        let boot = gateway(&["--config", file.path().to_str().unwrap()], &[("TLS_DISABLED", "true")]);
+        assert_eq!(boot.status.code(), Some(1));
+        for output in [output, boot] {
+            let text = format!("{}{}", stdout(&output), String::from_utf8_lossy(&output.stderr));
+            assert!(text.contains("reason_pattern must be"), "{text}");
+            assert!(location.is_match(&text), "{text}");
+            assert!(!text.contains("private-invalid-pattern"));
+        }
+    }
+}
+
 /// The boot path aggregates the same way: one abort lists every error.
 #[test]
 fn boot_reports_every_config_error_at_once() {

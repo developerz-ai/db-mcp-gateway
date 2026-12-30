@@ -1536,6 +1536,7 @@
           "require_reason": {
             "type": "boolean"
           },
+          "reason_pattern": { "$ref": "#/components/schemas/ReasonPattern" },
           "row_limit": {
             "type": [
               "integer",
@@ -1552,6 +1553,28 @@
           }
         }
       },
+      "ReasonPattern": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "description": "Nonblank Rust regex searched within the supplied reason. The gateway enforces a 128 UTF-8 byte limit, a compiled size limit and the absence of credential-like text."
+      },
+      "EffectiveConstraints": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "require_reason": { "type": "boolean" },
+          "row_limit": { "type": ["integer", "null"], "minimum": 1 },
+          "statement_timeout_ms": { "type": ["integer", "null"], "minimum": 1 },
+          "reason_pattern": {
+            "description": "Omitted if none, scalar for one, or a sorted array of distinct sources. Every pattern must match. Arrays are accepted by document diff only, not grant writes.",
+            "oneOf": [
+              { "$ref": "#/components/schemas/ReasonPattern" },
+              { "type": "array", "items": { "$ref": "#/components/schemas/ReasonPattern" } }
+            ]
+          }
+        }
+      },
       "ConstraintsPatch": {
         "type": "object",
         "additionalProperties": false,
@@ -1560,6 +1583,12 @@
             "type": [
               "boolean",
               "null"
+            ]
+          },
+          "reason_pattern": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/ReasonPattern" },
+              { "type": "null" }
             ]
           },
           "row_limit": {
@@ -2162,7 +2191,7 @@
             ]
           },
           "constraints": {
-            "$ref": "#/components/schemas/Constraints"
+            "$ref": "#/components/schemas/EffectiveConstraints"
           },
           "except": {
             "type": "array",
@@ -2219,7 +2248,7 @@
           "constraints": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/Constraints"
+                "$ref": "#/components/schemas/EffectiveConstraints"
               },
               {
                 "type": "null"

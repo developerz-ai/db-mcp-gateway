@@ -65,7 +65,7 @@ The config parser knows `kind: mysql` and `kind: mssql`, but boot validation rej
 ## Phase 6 — Reason capture + policy hooks ✅ done (v0.2.0)
 
 - `require_reason` enforcement end-to-end (tool returns `reason_required` error; agent prompts user; retries with reason).
-- Per-grant constraints: `row_limit`, `statement_timeout_ms` and `require_reason` are wired; `time_window` (business hours only) is still to come. `allowed_schemas` / `denied_tables` are dropped — table scoping is the target-DB role's job ([06](06-permissions.md)).
+- Per-grant constraints: `row_limit`, `statement_timeout_ms`, `require_reason` and `reason_pattern` are implemented. See [spec 06 for reason pattern enforcement](06-permissions.md#reason-patterns). `time_window` (business hours only) is still to come. `allowed_schemas` / `denied_tables` are dropped because table scoping is the target-DB role's job ([06](06-permissions.md)).
 - Dynamic permissions admin API — SSO-gated `/admin/*` endpoints for grant CRUD; all mutations audited synchronously to `permissions_audit`. See [12-dynamic-permissions](12-dynamic-permissions.md).
 
 ## Phase 7 — HA + multi-replica (partial)

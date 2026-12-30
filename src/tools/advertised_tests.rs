@@ -243,6 +243,10 @@ fn grant(server: &str, database: &str, action: &str, needs_reason: bool) -> Stri
     )
 }
 
+fn patterned(grant: &str) -> String {
+    grant.replace("require_reason: true", "reason_pattern: 'TASK-[0-9]+'")
+}
+
 /// `tool`'s `inputSchema` as a member of `g` gets it over the wire.
 fn schema_for(config: &ConfigFile, kind: IdentityKind, tool: &str) -> Value {
     let list = advertised_extra(Some(&caller(&["g"], kind)), config);
@@ -310,7 +314,7 @@ fn a_reason_some_grants_demand_names_their_servers_and_no_other() {
 fn a_tool_follows_the_merged_constraints_of_its_action() {
     let grants = [
         grant("lab", "one", "query_read", false),
-        grant("lab", "one", "query_read", true),
+        patterned(&grant("lab", "one", "query_read", true)),
         grant("lab", "one", "query_write", false),
         grant("lab", "one", "history_read", false),
     ]
@@ -330,7 +334,7 @@ fn a_tool_follows_the_merged_constraints_of_its_action() {
 /// another database. Without a store there are none.
 #[test]
 fn a_person_who_may_hold_store_grants_is_told_nothing_for_certain() {
-    let grants = grant("*", "*", "query_read", true);
+    let grants = patterned(&grant("*", "*", "query_read", true));
     let said = reason_for(&granted(&grants, ""), IdentityKind::Sso, "run_query");
     assert_eq!(said, (false, LISTED.into()));
 
@@ -423,7 +427,7 @@ fn one_cluster_wide_grant_keeps_the_namespace_optional() {
 
 #[test]
 fn a_cluster_grants_reason_is_told_a_person_too() {
-    let strict = ON_WEB.replace(" }\n", ", constraints: { require_reason: true } }\n");
+    let strict = ON_WEB.replace(" }\n", ", constraints: { reason_pattern: 'TASK-[0-9]+' } }\n");
     let config = clusters(&strict);
     for kind in [IdentityKind::Sso, IdentityKind::Service] {
         let (required, _) = reason_for(&config, kind, "k8s_logs");

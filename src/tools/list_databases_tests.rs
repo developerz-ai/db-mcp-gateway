@@ -46,7 +46,7 @@ permissions:
       - server: prod
         database: analytics
         action: query_read
-        constraints: { row_limit: 500, statement_timeout_ms: 5000, require_reason: true }
+        constraints: { row_limit: 500, statement_timeout_ms: 5000, reason_pattern: 'TASK-[0-9]+' }
   - group: ops
     grants:
       - { server: prod, database: "*", action: schema_read }

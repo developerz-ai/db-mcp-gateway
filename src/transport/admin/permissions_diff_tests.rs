@@ -1,5 +1,6 @@
 use super::super::grant_view::{Origin, grant_json};
 use super::*;
+use crate::config::{ConfigFile, Constraints};
 use crate::exec::counting_allocator::measure;
 
 fn diff(current: Vec<Entry>, desired: Vec<Entry>) -> JsonValue {
@@ -87,9 +88,38 @@ fn desired_subject_must_be_exactly_one() {
     assert!(desired_entry(doc).is_err());
 }
 
+#[test]
+fn a_profile_and_inline_pattern_round_trip_in_canonical_order() {
+    let config = ConfigFile::from_yaml_str(r#"
+servers: []
+constraint_profiles:
+  review: { reason_pattern: 'approved$' }
+permissions:
+  - group: ops
+    grants:
+      - { server: '*', database: '*', action: query_read, profile: review, constraints: { reason_pattern: 'TASK-[0-9]+' } }
+"#).unwrap();
+    let (_, subject, grant) = config.yaml_grants().next().unwrap();
+    let mut exported = grant_json(Origin::Yaml, subject, grant, Utc::now());
+    assert_eq!(exported["constraints"]["reason_pattern"], json!(["TASK-[0-9]+", "approved$"]));
+    assert_eq!(exported["constraints"]["require_reason"], false);
+    let compare = |posted| {
+        let doc: DocGrant = serde_json::from_value(posted).unwrap();
+        diff(vec![entry(subject.clone(), grant.clone())], vec![desired_entry(doc).unwrap()])
+    };
+    assert_eq!(compare(exported.clone())["unchanged"], 1);
+    exported["constraints"]["reason_pattern"] = json!(["approved$", "TASK-[0-9]+", "approved$"]);
+    assert_eq!(compare(exported.clone())["unchanged"], 1);
+    exported["constraints"]["reason_pattern"] = json!("TASK-[0-9]+");
+    assert_eq!(compare(exported)["change"][0]["desired"][0]["constraints"]["reason_pattern"], "TASK-[0-9]+");
+}
+
 /// Against the allocator, not against another calculation.
 #[test]
 fn a_comparison_is_charged_what_it_takes() {
+    let patterns = ["^review", "TASK-[0-9]+"].into_iter()
+        .map(|text| crate::config::schema::ReasonPattern::parse(text).unwrap())
+        .collect::<crate::config::schema::ReasonPatterns>();
     let named = |listed: usize| (0..listed).map(|n| n.to_string()).collect::<Vec<_>>();
     for (listed, scoped) in [(0, false), (300, false), (300, true)] {
         let grant = |n: usize| {
@@ -102,6 +132,9 @@ fn a_comparison_is_charged_what_it_takes() {
             match scoped {
                 true => grant.scope = Some(GrantScope::Namespaces(named(listed))),
                 false => grant.except = named(listed),
+            }
+            if scoped {
+                grant.constraints.reason_patterns = patterns.clone();
             }
             entry(Subject::User("u".into()), grant)
         };

@@ -39,8 +39,8 @@ pub const MAX_BATCH_CHANGES: usize = 500;
 
 /// Body bound of this route, where every other admin body gets 64 KiB save
 /// `permissions/diff` (16 MiB):
-/// [`MAX_BATCH_CHANGES`] maximal upserts (255-byte server name),
-/// pretty-printed, take about 310 KiB (the unit test below computes it).
+/// Fits [`MAX_BATCH_CHANGES`] maximal upserts, including a 255-byte server
+/// name and a 128-byte pattern with six JSON bytes per source byte.
 pub const BATCH_BODY_LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -263,6 +263,7 @@ mod tests {
             "action": "history_read",
             "constraints": {
                 "require_reason": false,
+                "reason_pattern": "\u{0001}".repeat(crate::config::schema::REASON_PATTERN_MAX_BYTES),
                 "row_limit": u32::MAX,
                 "statement_timeout_ms": u32::MAX,
             },

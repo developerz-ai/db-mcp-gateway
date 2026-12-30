@@ -18,7 +18,7 @@ What the gateway does today, with a pointer to the page that specifies each part
 
 - **A grant is group × server × database × action**, in YAML that goes through review, or through the SSO-gated, audited [admin API](deployment/admin-api.md). There is no web UI for it. Nothing granted means nothing visible.
 - **Four database actions.** `schema_read`, `query_read` and `query_write`, each including the one before it, and `history_read` on its own. Three more, `cluster_read`, `cluster_act` and `mint`, exist for Kubernetes and are never covered by a wildcard.
-- **Three constraints.** `require_reason`, `row_limit` and `statement_timeout_ms`. Where several grants match, the strictest value of each wins ([permissions](initial-idea/06-permissions.md)).
+- **Four constraints.** `require_reason`, `reason_pattern`, `row_limit` and `statement_timeout_ms`. Where several grants match, the strictest limits win and the reason must match every applicable pattern ([permissions](initial-idea/06-permissions.md)).
 - **A grant can end by itself.** `expires_at` is judged at every call, so access lent for one incident needs no second change.
 - **Tables and schemas are the database role's job.** The gateway has no table filter: a SQL parser cannot see through views, functions or `search_path`, and the database can. Give each role exactly the tables it may read ([target roles](deployment/target-roles.md)).
 
@@ -34,7 +34,7 @@ What the gateway does today, with a pointer to the page that specifies each part
 
 - **An error says what to do next.** A stable `code`, a `hint`, whether the same call is worth sending again (`retryable`) and when. A name that does not exist is answered with those that are close, a syntax error with its position ([reading an error](usage/headless-agents.md#reading-an-error)).
 - **A timeout says why.** When a Postgres read runs out of time, the `hint` names the table that took it and the indexes a filter there could use, where the plan shows it within a second. From 2.11.0.
-- **A needed reason is asked for before the call.** Where every grant demands a `reason`, the tool list shows it as required, so an agent sends it the first time and is not refused first. For a person whose grants may also come from the permissions store it says that some need one. From 2.11.0.
+- **A needed reason is advertised when known.** Where every use of a tool requires a `reason`, the tool list marks it required. For a person whose grants may also come from the permissions store, the tool list gives a conditional hint. The call checks any required format for its target.
 - **The gateway comes first.** It tells every client that connects to use it before `psql`, `kubectl exec` or a DSN, and a [Claude Code plugin](usage/prefer-the-gateway.md#2-the-claude-code-plugin) teaches the same to each project. From 2.11.0.
 
 ## Audit

@@ -8,12 +8,15 @@
 use serde::{Deserialize, Deserializer};
 
 use crate::config::Constraints;
+use crate::config::schema::ReasonPattern;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConstraintsPatch {
     #[serde(default, deserialize_with = "present")]
     pub require_reason: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    pub reason_pattern: Option<Option<ReasonPattern>>,
     #[serde(default, deserialize_with = "present")]
     pub row_limit: Option<Option<u32>>,
     #[serde(default, deserialize_with = "present")]
@@ -24,6 +27,7 @@ impl ConstraintsPatch {
     /// Names no key — applying it changes nothing.
     pub fn is_empty(&self) -> bool {
         self.require_reason.is_none()
+            && self.reason_pattern.is_none()
             && self.row_limit.is_none()
             && self.statement_timeout_ms.is_none()
     }
@@ -35,6 +39,10 @@ impl ConstraintsPatch {
             require_reason: match self.require_reason {
                 Some(value) => value.unwrap_or(false),
                 None => current.require_reason,
+            },
+            reason_patterns: match &self.reason_pattern {
+                Some(pattern) => pattern.iter().cloned().collect(),
+                None => current.reason_patterns.clone(),
             },
             row_limit: self.row_limit.unwrap_or(current.row_limit),
             statement_timeout_ms: self

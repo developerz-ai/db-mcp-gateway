@@ -21,6 +21,7 @@ mod kubernetes;
 mod o13_tests;
 mod permission;
 mod profiles;
+mod reason_pattern;
 mod scope;
 mod service_account;
 mod target;
@@ -33,6 +34,8 @@ pub(crate) use service_account::{ServiceAccountSpec, is_service_name};
 pub(crate) use permission::{EXPIRY_FORMAT, PermissionSpec};
 pub use permission::{Grant, Permission, Subject};
 pub use profiles::{ConstraintProfiles, apply_constraint_profile};
+pub(crate) use reason_pattern::REASON_PATTERN_INVALID;
+pub use reason_pattern::{REASON_PATTERN_MAX_BYTES, ReasonPattern, ReasonPatterns};
 pub(crate) use target::ServerSpec;
 pub use target::{Database, Server, ServerKind, Tls};
 
@@ -81,12 +84,20 @@ pub struct ServiceAccount {
 pub struct Constraints {
     #[serde(default)]
     pub require_reason: bool,
+    #[serde(default, rename = "reason_pattern")]
+    pub reason_patterns: ReasonPatterns,
     /// Cap on rows returned to the agent (gateway truncates beyond this).
     #[serde(default)]
     pub row_limit: Option<u32>,
     /// Postgres-side `statement_timeout` for queries executed under this grant.
     #[serde(default)]
     pub statement_timeout_ms: Option<u32>,
+}
+
+impl Constraints {
+    pub fn requires_reason(&self) -> bool {
+        self.require_reason || !self.reason_patterns.as_slice().is_empty()
+    }
 }
 
 /// Hierarchical: `query_write` implies `query_read` implies `schema_read`.

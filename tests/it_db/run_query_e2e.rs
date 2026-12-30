@@ -738,6 +738,57 @@ async fn error_response_request_id_matches_the_audit_row() {
     assert_eq!(header.as_deref(), Some(row.request_id.as_str()));
 }
 
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn reason_pattern_partial_match_is_refused_and_audited() {
+    use crate::common::{audit::{calls_for_request, find_intent}, pg_target};
+
+    let proxy = crate::blackhole_proxy::Proxy::start((
+        pg_target::TARGET_HOST.to_owned(), pg_target::target_port(),
+    )).await;
+    let yaml = E2E_YAML
+        .replace("__TARGET_PORT__", &proxy.addr.port().to_string())
+        .replace("host: localhost", "host: 127.0.0.1")
+        + r#"          reason_pattern: 'TICKET-[0-9]+'
+      - server: target
+        database: app
+        action: query_read
+        constraints:
+          reason_pattern: 'approved$'
+      - server: target
+        database: app
+        action: query_read
+"#;
+    let gateway = boot_gateway_with(&yaml, vec!["engineers".into()]).await;
+    let call = async |reason: &str| -> Value {
+        client().post(format!("{}/mcp", gateway.url))
+            .bearer_auth(&gateway.bearer)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                "params": { "name": "run_query", "arguments": {
+                    "server": "target", "database": "app", "sql": "SELECT 1 AS value",
+                    "reason": reason,
+                } },
+            }))
+            .send().await.unwrap().json().await.unwrap()
+    };
+    let refused = call("TICKET-123 pending").await;
+    let body = payload(&refused);
+    assert_eq!(body["code"], "reason_required", "{body}");
+    assert!(!body.to_string().contains("TICKET-123 pending"));
+    let request_id = body["request_id"].as_str().unwrap();
+    let rows = calls_for_request(&gateway.state_db, request_id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "reason_required");
+    assert_eq!(find_intent(&gateway.state_db, request_id).await, None);
+    assert_eq!(proxy.accepted_connections(), 0);
+
+    let allowed = call("TICKET-123 approved").await;
+    assert_eq!(payload(&allowed)["rows"][0][0], 1, "{allowed}");
+    assert!(proxy.accepted_connections() > 0);
+    assert_audit_outcome(&gateway.state_db, &gateway.user_sub, "run_query", "success", "all patterns match").await;
+}
+
 /// A `tools/call` sent as a JSON-RPC notification (no `id`) must NOT execute
 /// the tool: the caller can never observe the result, so running the query
 /// anyway just means work nobody can see the outcome of (#136 audit — this

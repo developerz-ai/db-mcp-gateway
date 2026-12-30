@@ -7,7 +7,7 @@
 
 use serde_saphyr::Error;
 
-use crate::config::schema::EXPIRY_FORMAT;
+use crate::config::schema::{EXPIRY_FORMAT, REASON_PATTERN_INVALID};
 use crate::config::secret::SecretError;
 
 /// Appended to `invalid configuration`; empty when nothing safe is known.
@@ -44,6 +44,7 @@ fn our_message(message: &str) -> String {
     [
         SecretError::Malformed.to_string(),
         EXPIRY_FORMAT.to_string(),
+        REASON_PATTERN_INVALID.to_string(),
     ]
     .into_iter()
     .find(|ours| ours == message)

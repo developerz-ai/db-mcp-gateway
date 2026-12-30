@@ -43,6 +43,7 @@ fn a_document_is_charged_what_its_grants_take() {
             Effective::new(config, rows, &Checkpoint::here())
         };
         let (effective, held, most) = measure(read);
+        let effective = effective.unwrap();
         assert!(
             most <= charged,
             "{db_name:?}: {most} held, {charged} charged"
@@ -87,7 +88,7 @@ fn the_grants_a_document_may_have_are_those_of_the_spec() {
                 .map(|row| AnswerMemory::charge(owned_grant_bytes(&row)).map(|()| row))
                 .collect::<Result<_, _>>()
                 .ok()?;
-            let effective = Effective::new(config(), rows, &before);
+            let effective = Effective::new(config(), rows, &before).ok()?;
             let now = Utc::now();
             let Some(desired) = desired else {
                 return charged(Export { effective, now }, "r").ok();
@@ -146,6 +147,36 @@ fn a_posted_document_is_not_read_past_what_there_is_memory_for() {
         let charged: usize = entries.iter().map(entry_bytes).sum();
         assert!(most <= charged + 1024, "{most} held, {charged} charged");
     }
+}
+
+#[test]
+fn patterned_documents_charge_compiled_and_posted_patterns() {
+    let make = || {
+        let before = Checkpoint::here();
+        let rows = (0..64).map(|_| {
+            let mut row = owned_grant(Some("app"));
+            row.1.constraints["reason_pattern"] = json!("TASK-[0-9]+");
+            AnswerMemory::charge(owned_grant_bytes(&row))?;
+            Ok(row)
+        }).collect::<Result<_, Full>>()?;
+        Effective::new(config(), rows, &before)
+    };
+    let (loaded, refused, _) = in_a_call(MIB, make);
+    assert!(matches!(loaded, Err(Full::Caller)));
+    assert_eq!(refused, Some(Full::Caller));
+    let (loaded, _, most) = in_a_call(16 * MIB, make);
+    assert!(most <= loaded.unwrap().stored_bytes());
+
+    let reason_pattern: Vec<_> = (0..2000).map(|n| format!("TASK-{n:04}-{}", "x".repeat(90))).collect();
+    let body = json!({ "grants": [{ "subject": { "user": "u" }, "server": "s", "database": "d",
+        "action": "query_read", "constraints": { "reason_pattern": reason_pattern } }] }).to_string();
+    let parse = || serde_json::from_str::<DiffRequest>(&body);
+    let (read, refused, _) = in_a_call(64 * 1024, parse);
+    assert!(read.is_err());
+    assert_eq!(refused, Some(Full::Caller));
+    let (read, held, _) = measure(|| parse().unwrap());
+    let entries = read.grants.0.unwrap();
+    assert!(held <= entry_bytes(&entries[0]));
 }
 
 /// A namespace counts once, however often it is posted, and where there is no

@@ -229,11 +229,13 @@ Foreign-key violations (`user_id` or `database_id` not in the tables) and CHECK 
 
 `PATCH /admin/v1/grants/:id` — partial update of `action` / `constraints` / `expires_at`. **The target is the grant's identity and is NOT mutable** — re-target via DELETE + POST. A body may repeat `user_id`, `database_id`, `server` and `db_name_wildcard` as `GET` answers them; one that names another value is `400 invalid_request` and changes nothing.
 
+Grant writes accept `constraints.reason_pattern` as one validated regex string, not an array. See spec 12 for the [grant write format](../initial-idea/12-dynamic-permissions.md#request-shapes) and [how to keep, clear or replace a pattern with PATCH](../initial-idea/12-dynamic-permissions.md#patch-merges-per-key).
+
 **Expiry.** `POST` (and `PATCH`) take an optional `"expires_at": "2026-12-31T00:00:00Z"`, which must be in the future; `PATCH` with `"expires_at": null` removes it, and one that repeats the stored value keeps it, also when that is past. From that instant on the grant no longer authorizes anything, but it stays a live row: `GET` responses keep showing it with `"expired": true` (and `expires_at`) until you `DELETE` it. A YAML grant takes the same key ([config reference](config-reference.md)).
 
 `DELETE /admin/v1/grants/:id` — revoke. Sets `revoked_at`; the cache invalidates for the affected user post-commit (`tests/it_db/admin_grants_e2e.rs::live_grant_change_invalidates_cache_for_user`).
 
-`POST /admin/v1/grants/batch` — apply up to 500 changes in **one** transaction, all or nothing. The body may be up to 1 MiB (500 maximal changes take about 310 KiB pretty-printed); past that it is `413 payload_too_large`:
+`POST /admin/v1/grants/batch` applies up to 500 changes in **one** transaction, all or nothing. The body is limited to 1 MiB, including JSON escaping and whitespace. Larger bodies return `413 payload_too_large`:
 
 ```json
 { "changes": [
@@ -256,6 +258,8 @@ An `upsert` carries the `POST /admin/v1/grants` fields and is keyed by `(user_id
 Exactly one of `user` (SSO subject) or `group`. With `user`, `groups` (optional) overrides the group claims assumed; by default the groups cached on the user's `permissions_users` row are used. Response: `decision` (`allow` / `deny`), merged `constraints` (or `null`), `matched` (each grant with `source: yaml` + its `subject`, or `source: db` + `grant_id`), `expired` (grants of either source that would match but for their expiry), `unusable` (see [export](#export-and-diff); any entry makes the decision `deny`, because it denies every call of that user that reads the store; the cluster actions, which YAML alone grants, are decided without it), `groups`, `groups_source`, and `target_declared` (whether the config declares that database at all). Explain never reads a live session, so for a `user` it is a simulation: `groups_source` is `stored` (the groups on the user's `permissions_users` row, as the [users API](#users) or an admin's first audited write last set them — not necessarily the user's current SSO claims), `none` (the user has no `permissions_users` row, so no groups) or `assumed` (the `groups` you sent), and a session whose current IdP claims differ can be decided differently; `group` for a group question.
 
 ### Export and diff
+
+Export and explain show multiple `reason_pattern` values as an array. Only the read-only diff accepts that array as input. See spec 12 for the [document forms](../initial-idea/12-dynamic-permissions.md#export-and-diff).
 
 `GET /admin/v1/permissions/export` — every grant evaluation can use, YAML ∪ DB, as `{"generated_at", "grants": [{source, subject, server, database, action, constraints, except?, profile?, scope?, expires_at?, expired?, grant_id?}], "unusable": [{grant_id, subject, server, database, action, problem}]}`. `unusable` lists the stored grants evaluation cannot read, such as one on a database row named `*` that other tooling wrote: until it is mended or deleted or has expired, every call of its user that reads the store is refused (all but the cluster tools). Once expired it decides nothing and is not listed here; `GET /admin/v1/grants` still has it. A grant whose stored constraints cannot be read is one too: `PATCH` has nothing to merge into and answers `400 invalid_request`, so `DELETE` it and create it again. DB grants appear with `subject: {"user": "<sub>"}`. The read writes its `audit_calls` row (`admin.permissions_export`) before answering.
 

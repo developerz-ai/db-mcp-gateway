@@ -36,7 +36,7 @@ pub fn apply_constraint_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::schema::Action;
+    use crate::config::schema::{Action, ReasonPattern};
 
     fn folded(
         profiles: &ConstraintProfiles,
@@ -51,11 +51,13 @@ mod tests {
 
     #[test]
     fn profile_merges_most_restrictive_with_inline_values() {
+        let pattern = |source| ReasonPattern::parse(source).unwrap();
         let profiles = ConstraintProfiles::from([(
             "strict".to_string(),
             Constraints {
                 require_reason: true,
                 row_limit: Some(100),
+                reason_patterns: [pattern("TICKET-")].into_iter().collect(),
                 statement_timeout_ms: Some(5_000),
             },
         )]);
@@ -65,6 +67,7 @@ mod tests {
             Constraints {
                 row_limit: Some(10),
                 statement_timeout_ms: Some(60_000),
+                reason_patterns: [pattern("approved$")].into_iter().collect(),
                 ..Constraints::default()
             },
         );
@@ -74,8 +77,10 @@ mod tests {
                 require_reason: true,
                 row_limit: Some(10),
                 statement_timeout_ms: Some(5_000),
+                reason_patterns: [pattern("approved$"), pattern("TICKET-")].into_iter().collect(),
             }
         );
+        assert_eq!(folded(&profiles, Some("strict"), Constraints::default()).unwrap(), profiles["strict"]);
     }
 
     #[test]

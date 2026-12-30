@@ -246,6 +246,7 @@ fn config_with_timeout(statement_timeout_ms: Option<u32>) -> ConfigFile {
                 action: Action::QueryRead,
                 constraints: Constraints {
                     require_reason: false,
+                    reason_patterns: Default::default(),
                     row_limit: None,
                     statement_timeout_ms,
                 },

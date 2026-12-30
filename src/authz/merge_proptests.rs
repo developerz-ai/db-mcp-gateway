@@ -5,7 +5,7 @@
 
 use proptest::prelude::*;
 
-use super::proptest_support::any_constraints;
+use super::proptest_support::{any_constraints, no_more_permissive_than};
 use super::*;
 
 /// `min_option` is the meaning of "most restrictive" for `Option<u32>`:
@@ -54,6 +54,12 @@ proptest! {
             .map(|g| g.statement_timeout_ms)
             .fold(None, min_option_naive);
         let expected_reason = grants.iter().any(|g| g.require_reason);
+        let expected_sources: std::collections::BTreeSet<_> = grants.iter()
+            .flat_map(|g| g.reason_patterns.as_slice())
+            .map(|p| p.source()).collect();
+        let actual_sources: Vec<_> = merged.reason_patterns.as_slice().iter()
+            .map(|p| p.source()).collect();
+        prop_assert_eq!(actual_sources, expected_sources.into_iter().collect::<Vec<_>>());
 
         prop_assert_eq!(merged.row_limit, expected_row_limit);
         prop_assert_eq!(merged.statement_timeout_ms, expected_timeout);
@@ -67,6 +73,7 @@ proptest! {
     #[test]
     fn adding_a_grant_never_relaxes(initial in any_constraints(), extra in any_constraints()) {
         let with_extra = merge(&initial, &extra);
+        prop_assert!(no_more_permissive_than(&with_extra, &initial));
         // row_limit / timeout: with_extra ≤ initial (when both set);
         // if initial was None, any value is "more restrictive" so the
         // invariant is trivially satisfied.

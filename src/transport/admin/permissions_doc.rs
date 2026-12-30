@@ -16,14 +16,14 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value as JsonValue;
 
-use crate::config::schema::Subject;
+use crate::config::schema::{REASON_PATTERN_MAX_BYTES, ReasonPattern, Subject};
 use crate::config::{ConfigFile, Grant};
 use crate::exec::answer_memory::{AnswerMemory, Checkpoint, Full};
 use crate::state::permissions::LiveGrant;
 use crate::state::permissions::pg::export::{all_live_grants, owned_grant_bytes};
 
 use super::error::AdminError;
-use super::grant_view::{Each, Origin, Unusable, grant_json, usable_grants};
+use super::grant_view::{Each, Origin, Unusable, grant_json, source_bytes, usable_grants};
 use super::middleware::AdminActor;
 use super::permissions_diff::{Diff, Entry, POSTED_BYTES, bare_bytes};
 use super::permissions_diff::{desired_entry, entry, entry_bytes};
@@ -56,12 +56,23 @@ async fn load_effective(state: &ReadState, rid: &str) -> Result<Effective, Admin
     let rows = all_live_grants(&state.state_db)
         .await
         .map_err(|err| store_error("export grants", err, rid))?;
-    Ok(Effective::new(config, rows, &before))
+    Effective::new(config, rows, &before)
+        .map_err(|full| AdminError::no_memory(full).with_request_id(rid))
 }
 
 impl Effective {
     /// Of `rows`, charged since `before`, only what is left stays charged.
-    fn new(config: Arc<ConfigFile>, rows: Vec<(String, LiveGrant)>, before: &Checkpoint) -> Self {
+    fn new(
+        config: Arc<ConfigFile>, rows: Vec<(String, LiveGrant)>, before: &Checkpoint,
+    ) -> Result<Self, Full> {
+        // Reserve space before decoding, while the stored JSON is still held.
+        for (_, row) in &rows {
+            if let Some(source) = row.constraints.get("reason_pattern").and_then(JsonValue::as_str)
+                && source.len() <= REASON_PATTERN_MAX_BYTES
+            {
+                AnswerMemory::charge(ReasonPattern::RETAINED_BYTES + source_bytes(source))?;
+            }
+        }
         let (db, unusable) = usable_grants(rows, Utc::now());
         let db = db.into_iter();
         let effective = Self {
@@ -69,15 +80,18 @@ impl Effective {
             db: db.map(|(id, sub, g)| (id, Subject::User(sub), g)).collect(),
             unusable,
         };
-        // Never refused: the rows were charged more.
-        let _ = before.keep(effective.stored_bytes());
-        effective
+        before.keep(effective.stored_bytes())?;
+        Ok(effective)
     }
 
     /// What is left of the rows, also once they are entries.
     fn stored_bytes(&self) -> usize {
         let db = self.db.iter();
-        let db = db.map(|(_, subject, g)| bare_bytes(subject, &g.server, &g.database));
+        let db = db.map(|(_, subject, g)| {
+            bare_bytes(subject, &g.server, &g.database) + g.constraints.reason_patterns.as_slice()
+                .iter().map(|pattern| ReasonPattern::RETAINED_BYTES + source_bytes(pattern.source()))
+                .sum::<usize>()
+        });
         let unusable = self
             .unusable
             .iter()
@@ -188,6 +202,7 @@ impl<'de> Deserialize<'de> for Desired {
                             return Ok(Desired(Err(wrong)));
                         }
                     };
+                    // Names and reason sources were charged as each was read.
                     AnswerMemory::charge(POSTED_BYTES)
                         .map_err(|_| de::Error::custom("no memory for the grants"))?;
                     entries.push(entry);

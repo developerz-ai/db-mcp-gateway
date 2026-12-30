@@ -166,7 +166,7 @@ A read-tier token cannot write even if the SQL guard had a bug: its statements n
   ```
 
 - **Plan first with `explain`.** Plain `EXPLAIN` of a write never executes it. `analyze: true` executes, so it is allowed only for reads.
-- **Reasons.** If the grant sets `require_reason`, every call needs a non-empty `reason`; it is stored with the audit row.
+- **Reasons.** An effective `require_reason` in the database's `limits` means you need a nonblank `reason`. A grant may also require a format, such as an incident ticket prefix. If you get `reason_required`, use the reference format named in the refusal, or ask the operator if it gives no format. Use the actual ticket or other reference for the work. The reason is stored with the audit row.
 
 ## Find and stop your own queries
 
@@ -188,7 +188,7 @@ With `x-dbmcp-run-id` both cover only that run. Without it they cover every run 
 
 `list_servers` shows a `capabilities` entry for each cluster or mint grant your token holds: the server, the namespaces (`scope`) and the tools. `tools/list` offers those tools only if you hold the grant and the server is set up for them. They are never part of a `"*"` grant, so ask your platform team for each by name.
 
-- **Send `x-dbmcp-run-id`.** Every tool that changes a cluster or mints a credential refuses a call without it. Acting also always needs a `reason`; minting does where the grant says so (`require_reason` in `capabilities`).
+- **Send `x-dbmcp-run-id`.** Every cluster act or mint tool refuses a call without it. Cluster act always needs a nonblank `reason`; minting needs one only when policy requires it. `require_reason` in `capabilities` can reflect a pattern, not just a boolean on the grant. For either action, follow any reference format named in the refusal.
 - **Look before you act.** `k8s_events`, `k8s_logs` with `previous: true` and `rollout_status` usually name the cause; `k8s_get` and `k8s_events` show reasons and counts, never free-text messages, so the log is where the words are. Stop waiting on `rollout_status` at `complete` or at `failed`. Then rehearse with `dry_run: true`.
 
   ```json

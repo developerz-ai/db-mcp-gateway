@@ -2,13 +2,14 @@
 //! cross-entity helpers live in [`super::super::validation`].
 
 use chrono::{DateTime, Utc};
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 
 use crate::authz::ConstraintsPatch;
 use crate::config::Constraints;
 use crate::state::permissions::{GrantAction, GrantTarget, PermissionsGrant, RepoError};
 
 use super::super::error::AdminError;
+use super::super::grant_view::constraints_json;
 use super::super::validation::{declared_server, store_error, trimmed_non_empty};
 use super::dto::{CreateGrantRequest, UpdateGrantRequest};
 
@@ -153,12 +154,11 @@ pub(super) fn readable_constraints(
 
 /// The JSONB layout the resolver reads back — identical whether the grant
 /// came from a POST or a merged PATCH, so symmetric merge can rely on it.
+/// These inputs come only from scalar grant deserialization and scalar patches,
+/// not from profile folding or evaluation.
 pub(super) fn constraints_to_json(c: &Constraints) -> JsonValue {
-    json!({
-        "require_reason": c.require_reason,
-        "row_limit": c.row_limit,
-        "statement_timeout_ms": c.statement_timeout_ms,
-    })
+    assert!(c.reason_patterns.as_slice().len() <= 1, "stored constraints must be scalar");
+    constraints_json(c)
 }
 
 /// Map `tx_create_grant` failures so a DB-level CHECK violation comes back
@@ -178,6 +178,7 @@ pub(super) fn map_create_grant_error(err: RepoError, request_id: &str) -> AdminE
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use uuid::Uuid;
 
     use super::*;

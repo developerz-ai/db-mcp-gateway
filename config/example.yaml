@@ -189,7 +189,8 @@ servers:
 #   driver: pg
 
 # Named constraint sets for `profile:` on a grant. The profile and the grant's
-# own `constraints:` merge, the tighter value of each winning.
+# own `constraints:` merge, the tighter value of each winning. All patterns
+# from matching grants apply, including those contributed by profiles.
 # constraint_profiles:
 #   careful:
 #     require_reason: true
@@ -209,6 +210,8 @@ permissions:
         action: query_read
         constraints:
           require_reason: true
+          # Opt in to an incident ticket prefix, for example `INC-311 stuck order`.
+          # reason_pattern: '^INC-[0-9]+\b'
           statement_timeout_ms: 5000
           row_limit: 1000
 

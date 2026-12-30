@@ -34,7 +34,7 @@ Config keys: [config reference §Kubernetes](../deployment/config-reference.md#k
 | `cluster_wide` | Every namespace, and objects that belong to none (nodes, namespaces) |
 | `{ namespaces: [web] }` | Those namespaces. Nothing cluster-scoped, no call that spans namespaces |
 
-Constraints work as for any grant: `row_limit` caps items, lines and series, `statement_timeout_ms` the time of the whole call, `require_reason` the reason.
+Constraints work as for any grant: `row_limit` caps items, lines and series, and `statement_timeout_ms` caps the time of the whole call. `require_reason` and `reason_pattern` apply to `cluster_read`, `cluster_act` and `mint`. A pattern requires a nonblank reason, and that reason must match every pattern from live grants for the exact action, server and requested scope. A pattern does not extend a grant's namespace scope. See [permissions](06-permissions.md#reason-patterns).
 
 ## Order of checks
 
@@ -42,7 +42,7 @@ Every tool runs the same steps, and each failure is audited:
 
 1. The grant, on the named server and namespace, else `forbidden`. A namespace given as a matcher ([below](#reading)) is that namespace already here. The refusal says what the caller's own grants for that action reach: the namespaces it covers on that server, or, where it holds nothing there, the servers it does hold one on. It is built from the caller's `capabilities`, which `list_servers` and `whoami` already show it. So an unknown server, a server that is no cluster and one without a grant answer alike, and nothing says whether a namespace exists or that others are granted.
 2. For `cluster_act` and `mint`, the run: the call must carry `x-dbmcp-run-id` ([14 §Upstream attribution](14-service-tokens.md#upstream-attribution)), else `invalid_arguments`. Only a service token can claim one, so a signed-in person cannot use these tools.
-3. The reason: always for `cluster_act`, and where the grant requires it otherwise (`reason_required`).
+3. The reason: nonblank on every `cluster_act` call, and on reads or mints when matching constraints require it. In all three cases it must match every applicable pattern. A failure returns `reason_required` after the refusal is audited, without sending a request to the cluster or its backends.
 4. The operator's lists (`job_run`, `mint_service_accounts`), else `forbidden`. `k8s_restart` needs no entry in any list: a named grant is enough.
 5. **The intent row commits.** If it cannot, the call answers `audit_unavailable` and nothing is sent to the cluster.
 6. The call itself, then the completion row, then the answer.
@@ -146,7 +146,7 @@ Sets `kubectl.kubernetes.io/restartedAt` on a Deployment's pod template, as `kub
 | `mint_kube_token` | A token for a service account named in `mint_service_accounts`, asked for 10 to 15 minutes (`ttl_seconds` 600 to 900, default 600) and usable for at most 16: 900 s plus the API server's 60 s leeway | By itself, at `expires_at`; an operator can end it sooner, with every other token of its account |
 | `mint_secret` | 32 random bytes written into a key of a Secret. The answer is the name and a fingerprint | Never: it is a stored value |
 
-**The audit row** of a mint holds the service account or Secret key, the namespace and the life asked for (`mint kube_token subject=deployer scope=web ttl_seconds=600`). The value is in no row, log line or error; tests search for it. The reason is required where the grant sets `require_reason`.
+**The audit row** of a mint holds the service account or Secret key, the namespace and the life asked for (`mint kube_token subject=deployer scope=web ttl_seconds=600`). The value is in no row, log line or error; tests search for it. Minting needs a reason only where the matching grants set `require_reason` or `reason_pattern`; the upstream run id is always required.
 
 ### `mint_kube_token`
 

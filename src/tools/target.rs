@@ -7,7 +7,7 @@ use crate::config::{Action, Constraints, Database, Grant, Server};
 use crate::exec::sql_guard::Access;
 
 use super::ToolCtx;
-use super::audit_dispatch::{AuditHeader, Outcome, OutcomeCode, error_outcome};
+use super::audit_dispatch::{AuditHeader, Outcome, OutcomeCode, Reply, error_outcome};
 use super::refusal::{Asked, refuse};
 
 /// A configured target the caller holds a grant on, with the merged
@@ -154,19 +154,36 @@ pub(super) fn ensure_run_scoped(run_scoped: bool, scope: Option<&str>) -> Result
 }
 
 /// `Err` with the `reason_required` outcome when the grant demands a reason
-/// and the caller gave none (or a blank one). Applies to every tool that
+/// and the caller gave none, a blank one or one that does not match. Applies to every tool that
 /// reaches the target DB, so no tool is a reason-free side door.
 pub(super) fn ensure_reason(
     constraints: &Constraints,
     reason: Option<&str>,
 ) -> Result<(), Box<Outcome>> {
-    if constraints.require_reason && reason.is_none_or(|reason| reason.trim().is_empty()) {
-        return Err(Box::new(error_outcome(
+    let patterns = constraints.reason_patterns.as_slice();
+    if !constraints.requires_reason()
+        || reason.is_some_and(|text| {
+            !text.trim().is_empty() && patterns.iter().all(|pattern| pattern.is_match(text))
+        })
+    {
+        return Ok(());
+    }
+    if patterns.is_empty() {
+        Err(Box::new(error_outcome(
             OutcomeCode::ReasonRequired,
             "policy requires a `reason` for this server/database",
-        )));
+        )))
+    } else {
+        let expected = patterns.iter().take(3).map(|pattern| {
+            format!("\"{}\"", crate::config::shown(pattern.source()).escape_default())
+        }).collect::<Vec<_>>().join(", ");
+        let more = if patterns.len() > 3 { ", and other policy patterns" } else { "" };
+        let mut outcome = error_outcome(OutcomeCode::ReasonRequired, &format!(
+            "policy requires a nonblank `reason` matching all configured patterns: {expected}{more}"
+        ));
+        outcome.reply = Reply::Hinted("Supply a reason in the expected format, or ask the policy owner for the full requirements.");
+        Err(Box::new(outcome))
     }
-    Ok(())
 }
 
 /// `min(caller.unwrap_or(default), grant.unwrap_or(CEILING), CEILING)`.
@@ -266,5 +283,24 @@ mod tests {
         }
         assert!(ensure_reason(&required, Some("incident-42")).is_ok());
         assert!(ensure_reason(&Constraints::default(), None).is_ok());
+    }
+
+    #[test]
+    fn every_pattern_must_match_the_untrimmed_reason() {
+        use crate::config::schema::ReasonPattern;
+
+        let required = Constraints {
+            reason_patterns: ["^ TASK-[0-9]+", "approved$"].map(|source| ReasonPattern::parse(source).unwrap()).into_iter().collect(),
+            ..Constraints::default()
+        };
+        for reason in [None, Some("  "), Some(" TASK-1 pending"), Some("TASK-1 approved")] {
+            let refusal = ensure_reason(&required, reason).unwrap_err();
+            assert_eq!(refusal.code, OutcomeCode::ReasonRequired);
+            assert!(matches!(refusal.reply, Reply::Hinted(_)));
+            let message = refusal.error_message.unwrap();
+            assert!(message.contains("approved$"));
+            assert!(!message.contains("TASK-1"));
+        }
+        assert!(ensure_reason(&required, Some(" TASK-1 approved")).is_ok());
     }
 }

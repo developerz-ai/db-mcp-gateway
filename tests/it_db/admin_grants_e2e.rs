@@ -30,7 +30,7 @@ use crate::common::cleanup::{
 use crate::common::env::state_pool;
 use crate::common::gateway::GatewayBuilder;
 use db_mcp_gateway::auth::{AuthConfig, SessionStore, jwt};
-use db_mcp_gateway::authz::PermissionsCache;
+use db_mcp_gateway::authz::{PermissionsCache, load_db_grants_for};
 use db_mcp_gateway::state::permissions::{
     DbType, GrantAction, GrantTarget, PermissionsSeed, pg::PgPermissionsRepo,
 };
@@ -1033,8 +1033,17 @@ async fn patch_grant(h: &Harness, jwt: &str, id: Uuid, body: Value) -> reqwest::
 async fn patch_merges_per_key_and_never_drops_unnamed_constraints() {
     let (mut h, auth_cfg, sessions) = spawn_gateway().await;
     let jwt = admin_jwt(&sessions, &auth_cfg, &mut h).await;
-    let initial = json!({ "require_reason": true, "row_limit": 500, "statement_timeout_ms": 2000 });
-    let id = create_specific_grant(&mut h, &jwt, initial).await;
+    let (user_id, db_id, sub) = seed_target_user_and_db(&mut h).await;
+    let initial = json!({ "require_reason": true, "row_limit": 500, "statement_timeout_ms": 2000,
+                          "reason_pattern": "TASK-[0-9]+" });
+    let created: Value = client().post(format!("{}/admin/v1/grants", h.base_url))
+        .bearer_auth(&jwt).json(&json!({ "user_id": user_id, "database_id": db_id,
+                                        "action": "query_read", "constraints": initial }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    h.track_grant(id);
+    let loaded = load_db_grants_for(h.repo.as_ref(), &sub).await.unwrap();
+    assert_eq!(loaded[0].constraints.reason_patterns.as_slice()[0].source(), "TASK-[0-9]+");
 
     let resp = patch_grant(&h, &jwt, id, json!({ "constraints": { "row_limit": 100 } })).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1042,12 +1051,23 @@ async fn patch_merges_per_key_and_never_drops_unnamed_constraints() {
     assert_eq!(v["constraints"]["row_limit"], 100);
     assert_eq!(v["constraints"]["require_reason"], true, "unnamed key kept");
     assert_eq!(v["constraints"]["statement_timeout_ms"], 2000);
+    assert_eq!(v["constraints"]["reason_pattern"], "TASK-[0-9]+");
 
     let body = json!({ "constraints": { "statement_timeout_ms": null } });
     let v: Value = patch_grant(&h, &jwt, id, body).await.json().await.unwrap();
     assert!(v["constraints"]["statement_timeout_ms"].is_null());
     assert_eq!(v["constraints"]["require_reason"], true);
     assert_eq!(v["constraints"]["row_limit"], 100);
+
+    for (pattern, expected) in [(json!("approved$"), Some("approved$")), (Value::Null, None)] {
+        let res = patch_grant(&h, &jwt, id, json!({ "constraints": { "reason_pattern": pattern } })).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["constraints"].get("reason_pattern").and_then(Value::as_str), expected);
+        assert_eq!(body["constraints"]["require_reason"], true);
+        let loaded = load_db_grants_for(h.repo.as_ref(), &sub).await.unwrap();
+        assert_eq!(loaded[0].constraints.reason_patterns.as_slice().first().map(|p| p.source()), expected);
+    }
 
     h.cleanup().await;
 }
@@ -1184,6 +1204,7 @@ async fn zero_row_limit_or_timeout_is_400() {
     for constraints in [
         json!({ "row_limit": 0 }),
         json!({ "statement_timeout_ms": 0 }),
+        json!({ "reason_pattern": "[private-invalid-pattern" }),
     ] {
         let resp = client()
             .post(format!("{}/admin/v1/grants", h.base_url))
@@ -1198,6 +1219,7 @@ async fn zero_row_limit_or_timeout_is_400() {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{constraints}");
         let err: Value = resp.json().await.unwrap();
         assert_eq!(err["error"]["code"], "invalid_request");
+        assert!(!err.to_string().contains("private-invalid-pattern"));
     }
     let n: i64 = sqlx::query("SELECT COUNT(*) FROM permissions_grants WHERE user_id = $1")
         .bind(user_id)
@@ -1206,11 +1228,21 @@ async fn zero_row_limit_or_timeout_is_400() {
         .unwrap()
         .get(0);
     assert_eq!(n, 0, "a refused POST writes no grant");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM permissions_audit WHERE after->>'user_id' = $1 AND action = 'create'",
+    ).bind(user_id.to_string()).fetch_one(&h.pool).await.unwrap();
+    assert_eq!(audited, 0, "a refused POST writes no mutation audit");
 
     let id = create_specific_grant(&mut h, &jwt, json!({ "row_limit": 10 })).await;
-    let body = json!({ "constraints": { "statement_timeout_ms": 0 } });
-    let resp = patch_grant(&h, &jwt, id, body).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    for constraints in [json!({ "statement_timeout_ms": 0 }),
+                        json!({ "reason_pattern": "[private-invalid-pattern", "row_limit": 3 })] {
+        let resp = patch_grant(&h, &jwt, id, json!({ "constraints": constraints })).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(!resp.text().await.unwrap().contains("private-invalid-pattern"));
+    }
+    let persisted: Value = sqlx::query_scalar("SELECT constraints FROM permissions_grants WHERE id = $1")
+        .bind(id).fetch_one(&h.pool).await.unwrap();
+    assert_eq!(persisted["row_limit"], 10);
     let audit = latest_audit_for_target(&h.pool, id).await.expect("audit");
     assert_eq!(audit.0, "create", "a refused PATCH writes no audit row");
 

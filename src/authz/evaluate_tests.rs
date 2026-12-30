@@ -223,6 +223,7 @@ fn evaluate_allows_when_grant_action_includes() {
 
 #[test]
 fn evaluate_merges_constraints_most_restrictive() {
+    let pattern = |source| crate::config::schema::ReasonPattern::parse(source).unwrap();
     let id = identity(&["engineers", "oncall"]);
     let perms = vec![
         permission_with(
@@ -234,6 +235,7 @@ fn evaluate_merges_constraints_most_restrictive() {
                 require_reason: false,
                 row_limit: Some(10_000),
                 statement_timeout_ms: None,
+                reason_patterns: [pattern("TICKET-")].into_iter().collect(),
             },
         ),
         permission_with(
@@ -245,6 +247,7 @@ fn evaluate_merges_constraints_most_restrictive() {
                 require_reason: true,
                 row_limit: Some(1_000),
                 statement_timeout_ms: Some(5_000),
+                reason_patterns: [pattern("approved$")].into_iter().collect(),
             },
         ),
     ];
@@ -256,6 +259,9 @@ fn evaluate_merges_constraints_most_restrictive() {
                 require_reason: true,
                 row_limit: Some(1_000),
                 statement_timeout_ms: Some(5_000),
+                reason_patterns: [pattern("approved$"), pattern("TICKET-")]
+                    .into_iter()
+                    .collect(),
             }
         }
     );

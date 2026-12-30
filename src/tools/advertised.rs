@@ -127,7 +127,7 @@ fn demands<'a>(
                     Action::QueryWrite if accepts_writes(server, database) => &[ADVANCE_FENCE],
                     action => tools_for(server.kind, action),
                 };
-                note(tools, target.0, held.constraints.require_reason);
+                note(tools, target.0, held.constraints.requires_reason());
             }
         }
     }

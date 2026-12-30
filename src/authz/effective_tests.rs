@@ -1,5 +1,6 @@
 use super::*;
 use crate::auth::SessionId;
+use crate::config::schema::{ReasonPattern, ReasonPatterns};
 use crate::config::{Database, Password, ServerKind, Tls};
 
 fn identity(groups: &[&str]) -> Identity {
@@ -108,6 +109,13 @@ fn yaml_and_db_grants_merge_visibly() {
     ));
 }
 
+fn patterns(sources: &[&str]) -> ReasonPatterns {
+    sources
+        .iter()
+        .map(|source| ReasonPattern::parse(source).unwrap())
+        .collect()
+}
+
 // --- evaluate_effective ---
 
 #[test]
@@ -145,6 +153,7 @@ fn yaml_and_db_grants_merge_constraints() {
                 require_reason: false,
                 row_limit: Some(10_000),
                 statement_timeout_ms: None,
+                reason_patterns: patterns(&["TICKET-"]),
             },
         )],
     }];
@@ -156,6 +165,7 @@ fn yaml_and_db_grants_merge_constraints() {
             require_reason: true,
             row_limit: Some(1_000),
             statement_timeout_ms: Some(5_000),
+            reason_patterns: patterns(&["approved$"]),
         },
     )];
     let decision = evaluate_effective(
@@ -173,6 +183,7 @@ fn yaml_and_db_grants_merge_constraints() {
                 require_reason: true,
                 row_limit: Some(1_000),
                 statement_timeout_ms: Some(5_000),
+                reason_patterns: patterns(&["approved$", "TICKET-"]),
             }
         }
     );
@@ -191,19 +202,40 @@ fn evaluate_merges_yaml_and_db_most_restrictive() {
                 require_reason: false,
                 row_limit: Some(50_000),
                 statement_timeout_ms: Some(30_000),
+                reason_patterns: patterns(&["TICKET-"]),
             },
         )],
     }];
-    let db_grants = vec![grant_with(
-        "prod",
-        "app",
-        Action::QueryRead,
-        Constraints {
-            require_reason: false,
-            row_limit: Some(100),
-            statement_timeout_ms: Some(1_000),
-        },
-    )];
+    let excluded = |db, action| {
+        grant_with(
+            "prod",
+            db,
+            action,
+            Constraints {
+                reason_patterns: patterns(&["excluded"]),
+                ..Constraints::default()
+            },
+        )
+    };
+    let mut expired = excluded("app", Action::QueryRead);
+    expired.expires_at = Some(chrono::DateTime::UNIX_EPOCH);
+    let db_grants = vec![
+        grant_with(
+            "prod",
+            "app",
+            Action::QueryRead,
+            Constraints {
+                require_reason: false,
+                row_limit: Some(100),
+                statement_timeout_ms: Some(1_000),
+                reason_patterns: patterns(&["approved$"]),
+            },
+        ),
+        grant("prod", "app", Action::QueryRead),
+        excluded("app", Action::SchemaRead),
+        excluded("other", Action::QueryRead),
+        expired,
+    ];
     let decision = evaluate_effective(
         &id,
         Action::QueryRead,
@@ -219,6 +251,7 @@ fn evaluate_merges_yaml_and_db_most_restrictive() {
                 require_reason: false,
                 row_limit: Some(100),              // most restrictive
                 statement_timeout_ms: Some(1_000), // most restrictive
+                reason_patterns: patterns(&["TICKET-", "approved$"]),
             }
         }
     );

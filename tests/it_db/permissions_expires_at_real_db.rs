@@ -51,10 +51,10 @@ async fn seed_unreadable<R: PermissionsSeed>(repo: &R, user_sub: &str) -> Uuid {
     let user = repo.upsert_user(user_sub, "e@example.com", &[]).await;
     let user = user.expect("user").id;
     let mut unreadable = None;
-    for limit in [json!(5), json!("many")] {
+    for pattern in ["TASK-[0-9]+", "[invalid-pattern"] {
         let server = "prod".into();
         let target = GrantTarget::Wildcard { server };
-        let constraints = json!({ "row_limit": limit });
+        let constraints = json!({ "row_limit": 5, "reason_pattern": pattern });
         let grant = repo.create_grant(user, target, GrantAction::QueryRead, constraints);
         unreadable = Some(grant.await.expect("grant").id);
     }
@@ -73,6 +73,9 @@ async fn row_limits<R: PermissionsRepo>(repo: &R, user_sub: &str) -> Vec<Option<
     let rows = repo.live_grants_for_sub(user_sub).await.expect("rows");
     assert_eq!(rows.len(), 2, "the store still answers with both");
     let grants = load_db_grants_for(repo, user_sub).await.expect("loads");
+    let [grant] = grants.as_slice() else { panic!("one readable grant remains") };
+    let [pattern] = grant.constraints.reason_patterns.as_slice() else { panic!("one pattern persists") };
+    assert_eq!(pattern.source(), "TASK-[0-9]+");
     grants.iter().map(|g| g.constraints.row_limit).collect()
 }
 

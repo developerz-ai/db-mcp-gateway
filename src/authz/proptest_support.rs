@@ -3,6 +3,7 @@
 use proptest::prelude::*;
 
 use crate::auth::{Identity, SessionId};
+use crate::config::schema::ReasonPattern;
 use crate::config::{Action, Constraints, Grant, Permission};
 
 pub(super) const TEST_GROUP: &str = "g";
@@ -16,16 +17,27 @@ pub(super) fn any_action() -> impl Strategy<Value = Action> {
     ]
 }
 
+pub(super) fn any_reason_pattern() -> impl Strategy<Value = ReasonPattern> {
+    static PATTERNS: std::sync::LazyLock<Vec<ReasonPattern>> = std::sync::LazyLock::new(|| {
+        ["TASK-[0-9]+", "^review", "approved$"]
+            .map(|source| ReasonPattern::parse(source).unwrap())
+            .into()
+    });
+    proptest::sample::select(PATTERNS.clone())
+}
+
 /// Includes `Some(0)` on both bounds: zero is the tightest value, never "unset".
 pub(super) fn any_constraints() -> impl Strategy<Value = Constraints> {
     (
         any::<bool>(),
+        proptest::option::of(any_reason_pattern()),
         proptest::option::of(0u32..=1_000_000),
         proptest::option::of(0u32..=600_000),
     )
         .prop_map(
-            |(require_reason, row_limit, statement_timeout_ms)| Constraints {
+            |(require_reason, pattern, row_limit, statement_timeout_ms)| Constraints {
                 require_reason,
+                reason_patterns: pattern.into_iter().collect(),
                 row_limit,
                 statement_timeout_ms,
             },
@@ -112,6 +124,12 @@ pub(super) fn no_more_permissive_than(a: &Constraints, b: &Constraints) -> bool 
     bound_ok(a.row_limit, b.row_limit)
         && bound_ok(a.statement_timeout_ms, b.statement_timeout_ms)
         && reason_ok
+        && b.reason_patterns.as_slice().iter().all(|bp| {
+            a.reason_patterns
+                .as_slice()
+                .iter()
+                .any(|ap| ap.source() == bp.source())
+        })
 }
 
 fn bound_ok(a: Option<u32>, b: Option<u32>) -> bool {

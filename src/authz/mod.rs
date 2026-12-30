@@ -167,11 +167,13 @@ pub fn subject_matches(subject: &Subject, identity: &Identity) -> bool {
 /// output — so property tests can hammer it freely.
 ///
 /// Rule per spec 06: lowest `row_limit` wins, lowest `statement_timeout_ms`
-/// wins, `require_reason: true` always wins. `None` on either side means
+/// wins, `require_reason: true` always wins, and every distinct reason pattern
+/// must match. `None` on either side means
 /// "no constraint from this side" — the other side's value carries through.
 pub fn merge(a: &Constraints, b: &Constraints) -> Constraints {
     Constraints {
         require_reason: a.require_reason || b.require_reason,
+        reason_patterns: a.reason_patterns.union(&b.reason_patterns),
         row_limit: min_option(a.row_limit, b.row_limit),
         statement_timeout_ms: min_option(a.statement_timeout_ms, b.statement_timeout_ms),
     }

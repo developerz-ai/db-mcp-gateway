@@ -386,7 +386,7 @@ see [Write tier](#write-tier).
 
 ```yaml
 constraint_profiles:
-  prod-read: { row_limit: 1000, statement_timeout_ms: 5000, require_reason: true }
+  prod-read: { row_limit: 1000, statement_timeout_ms: 5000, reason_pattern: '^INC-[0-9]+\b' }
 permissions:
   - group: support
     grants:
@@ -397,6 +397,9 @@ permissions:
           constraints: { row_limit: 100 } }   # → row_limit 100 (tighter wins)
 ```
 
+If a grant and its profile both set `reason_pattern`, the reason must match both.
+Boot validates patterns on inline grants and in every profile, including unused ones.
+
 ## Constraints
 
 `#[serde(deny_unknown_fields)]` — this is where the headline typo case from
@@ -405,7 +408,8 @@ now they abort boot.
 
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `require_reason` | bool | no | `false` | Caller must pass a non-empty `reason` arg. |
+| `require_reason` | bool | no | `false` | Caller must pass a nonblank `reason` arg. |
+| `reason_pattern` | string | no | none | Requires a nonblank `reason` that matches this Rust regex. The source is at most 128 UTF-8 bytes, with a separate compiled size limit. See [spec 06](../initial-idea/06-permissions.md#reason-patterns) for syntax and matching. |
 | `row_limit` | u32 | no | none | Truncate cap. Combined with caller's `limit`, most-restrictive wins. `0` aborts boot. |
 | `statement_timeout_ms` | u32 | no | none | Postgres-side `SET LOCAL statement_timeout` for queries under this grant. `0` aborts boot (Postgres reads it as no timeout). |
 

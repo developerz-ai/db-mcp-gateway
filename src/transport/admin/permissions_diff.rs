@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value as JsonValue, json};
 
 use crate::config::schema::{GrantScope, Subject};
-use crate::config::{Action, Constraints, Grant};
+use crate::config::{Action, Grant};
 use crate::exec::weight::buffer;
 
-use super::grant_view::{Each, Unusable, constraints_json, subject_json};
+use super::grant_view::{DocConstraints, Each, Unusable, subject_json};
 use super::name::{Name, distinct};
 
 /// `{"group": …}` or `{"user": …}`.
@@ -41,7 +41,7 @@ pub struct DocGrant {
     pub database: Name,
     pub action: Action,
     #[serde(default)]
-    pub constraints: Constraints,
+    constraints: DocConstraints,
     #[serde(default)]
     pub except: Vec<Name>,
     /// How far a cluster grant reaches; its `database` is empty.
@@ -69,9 +69,7 @@ pub(super) struct Key {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Body {
-    require_reason: bool,
-    row_limit: Option<u32>,
-    statement_timeout_ms: Option<u32>,
+    constraints: DocConstraints,
     except: Vec<Name>,
     scope: Option<Scope>,
     expires_at: Option<DateTime<Utc>>,
@@ -102,7 +100,7 @@ pub(super) fn entry(subject: Subject, grant: Grant) -> Entry {
     let except = grant.except.into_iter().map(Name).collect();
     (
         key,
-        body(&grant.constraints, except, scope, grant.expires_at),
+        body(DocConstraints::from_grant(&grant.constraints), except, scope, grant.expires_at),
     )
 }
 
@@ -121,12 +119,12 @@ pub(super) fn desired_entry(doc: DocGrant) -> Result<Entry, &'static str> {
     };
     Ok((
         key,
-        body(&doc.constraints, doc.except, doc.scope, doc.expires_at),
+        body(doc.constraints, doc.except, doc.scope, doc.expires_at),
     ))
 }
 
 fn body(
-    constraints: &Constraints,
+    constraints: DocConstraints,
     mut except: Vec<Name>,
     scope: Option<Scope>,
     expires_at: Option<DateTime<Utc>>,
@@ -134,9 +132,7 @@ fn body(
     // A stable sort would take half the list again.
     except.sort_unstable();
     Body {
-        require_reason: constraints.require_reason,
-        row_limit: constraints.row_limit,
-        statement_timeout_ms: constraints.statement_timeout_ms,
+        constraints,
         except,
         scope,
         expires_at,
@@ -164,6 +160,7 @@ pub(super) fn entry_bytes((key, body): &Entry) -> usize {
     };
     let except = body.except.iter().map(Name::bytes).sum::<usize>();
     bare_bytes(&key.subject, &key.server, &key.database) + except + namespaces
+        + body.constraints.source_bytes()
 }
 
 type Grouped = BTreeMap<Key, Vec<Body>>;
@@ -249,11 +246,7 @@ fn render_key(key: &Key) -> JsonValue {
 
 fn render_body(body: &Body) -> JsonValue {
     let mut out = json!({
-        "constraints": constraints_json(&Constraints {
-            require_reason: body.require_reason,
-            row_limit: body.row_limit,
-            statement_timeout_ms: body.statement_timeout_ms,
-        }),
+        "constraints": body.constraints.json(),
         "except": body.except,
         "expires_at": body.expires_at,
     });

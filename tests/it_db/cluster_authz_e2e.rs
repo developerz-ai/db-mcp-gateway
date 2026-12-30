@@ -354,16 +354,19 @@ async fn a_change_needs_a_run_and_an_act_a_reason() {
             assert_eq!(code, expected, "{tool}: {body}");
         }
     }
-    let strict = "      - { server: k, action: mint, scope: cluster_wide, constraints: \
-                  { require_reason: true } }\n";
-    let strict = booted(&stub, strict).await;
+    let strict: String = ["cluster_read", "cluster_act", "mint"].into_iter().map(|action| {
+        format!("      - {{ server: k, action: {action}, scope: cluster_wide, constraints: {{ reason_pattern: 'TASK-[0-9]+' }} }}\n")
+    }).collect();
+    let strict = booted(&stub, &strict).await;
     let before = stub.seen().len();
-    // Skip both act tools: this grant is mint-only, so they are forbidden,
-    // not reason-required.
-    for (tool, mut args) in changes().into_iter().skip(2) {
-        args["reason"] = Value::Null;
-        let (code, body) = strict.call(RUN, tool, args).await;
-        assert_eq!(code, "reason_required", "{tool}: {body}");
+    let mut patterned_calls = changes();
+    patterned_calls.push(("k8s_get", json!({ "server": "k", "resource": "pods", "namespace": "web" })));
+    for (tool, mut args) in patterned_calls {
+        for reason in [Value::Null, json!("does not match")] {
+            args["reason"] = reason;
+            let (code, body) = strict.call(RUN, tool, args.clone()).await;
+            assert_eq!(code, "reason_required", "{tool}: {body}");
+        }
     }
     assert_eq!(stub.seen().len(), before);
     delete_audit_calls(&strict.gw.state_db, &strict.subject).await;

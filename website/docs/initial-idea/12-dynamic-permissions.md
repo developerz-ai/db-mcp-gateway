@@ -165,10 +165,14 @@ The `databases` endpoints register a *logical* db reference; the connection stri
   "constraints": {
     "row_limit": 1000,
     "statement_timeout_ms": 5000,
-    "require_reason": true
+    "reason_pattern": "^INC-[0-9]+\\b"
   }
 }
 ```
+
+`constraints.reason_pattern` is optional. On POST and in a batch upsert it is one JSON string, as above. It uses the bounds and matching rules in [06 §Reason patterns](06-permissions.md#reason-patterns). The grant stores it as a scalar in its existing JSON `constraints` object; no migration is needed. A matching DB-backed grant's pattern and every matching YAML pattern, including those from profiles, must all match the same reason. Neither source overrides the other.
+
+Both PostgreSQL and MySQL validate patterns when reading stored grants. An invalid pattern on a live row written directly to the store makes that subject's store-backed authorization fail closed instead of dropping the constraint. The MySQL store remains read-only to the gateway.
 
 `db_name_wildcard: true` + `database_id: null` + `server` is the `db_name = "*"` form (see §Wildcard). `server` must name a server the gateway config declares; `"*"` or an undeclared name is `invalid_request` (400).
 
@@ -180,9 +184,27 @@ The `databases` endpoints register a *logical* db reference; the connection stri
 
 ### Batch apply
 
-`POST /admin/v1/grants/batch` body: `{"changes": [{"op": "upsert", …CreateGrant fields…}, {"op": "delete", "id": …}]}`. Every change is validated before the transaction opens; then one audited transaction applies them in order. An upsert is keyed by `(user_id, target, action)`: the oldest live grant with that key is updated in place (constraints and `expires_at` replaced; audited `update`), otherwise one is created (audited `create`); an upsert that would change nothing writes and audits nothing (`op: unchanged`). Any failure — a validation error (message prefixed `changes[i]: `), a dead reference, a missing delete target, an audit write — rolls back every change. A batch touching one user invalidates that user's cached grants; several, every cache entry. Its body may be up to 1 MiB — 500 changes outgrow the 64 KiB every other admin body gets, save `permissions/diff`'s 16 MiB (500 maximal upserts, pretty-printed, take about 310 KiB).
+`POST /admin/v1/grants/batch` accepts `changes` containing `upsert` and `delete` entries. An upsert takes the POST fields, including the same scalar `constraints.reason_pattern`. A delete takes the grant's `id`.
+
+```json
+{
+  "changes": [
+    {
+      "op": "upsert",
+      "user_id": "uuid-of-user",
+      "database_id": "uuid-of-database",
+      "action": "query_read",
+      "constraints": { "reason_pattern": "^INC-[0-9]+\\b" }
+    }
+  ]
+}
+```
+
+Every change is validated before the transaction opens; then one audited transaction applies them in order. An upsert is keyed by `(user_id, target, action)`: the oldest live grant with that key is updated in place (constraints and `expires_at` replaced; audited `update`), otherwise one is created (audited `create`); an upsert that would change nothing writes and audits nothing (`op: unchanged`). A malformed typed body is rejected before applying any change. Per-change validation errors use the `changes[i]: ` prefix. A dead reference, missing delete target or audit failure rolls back the whole transaction. A batch touching one user invalidates that user's cached grants; several, every cache entry. Each body may hold 1 to 500 changes and is capped at 1 MiB, including JSON escaping and whitespace (`permissions/diff` gets 16 MiB; other admin routes get 64 KiB).
 
 ### Export and diff
+
+In export and diff documents and in `explain` constraints, `reason_pattern` is omitted when there is none, a string when there is one, or a sorted array of distinct strings when there are several. The array means every pattern must match, not a choice between them. A pattern requires a reason even when the separate `require_reason` boolean is `false`. For example, a YAML grant with both an inline pattern and a different profile pattern exports both. Only the read-only `permissions/diff` input accepts the array form, so a profile-folded export can be compared as-is and changing only a pattern is detected. Grant writes accept no arrays for this field.
 
 The export lists every YAML grant (`source: yaml`, its `subject` `{group}` or `{user}`) then every live DB grant (`source: db`, `grant_id`, `subject: {user: <sub>}`, `expires_at` / `expired` when set). A profile appears as its name; its constraints are already folded in. Stored grants evaluation cannot read (a row named `*`, malformed constraints) are listed apart, under `unusable`, in the export, the diff and `explain`: until one is mended, deleted or expired, every call of its user that reads the store is denied, so `explain` answers `deny`, save for `cluster_read`, `cluster_act` and `mint`: YAML alone grants those, and their tools load no stored grant. An expired one is in no list but that of `GET /admin/v1/grants`. `POST /admin/v1/permissions/diff` accepts that document back (export-only keys are ignored) and compares by `(subject, server, database, action)`: `add` (desired only), `remove` (effective only), `change` (both, bodies differ), `unchanged` (count). It changes nothing — its one write is its own `audit_calls` row (`admin.permissions_diff`), committed before the response like every audited admin read; apply a diff with `grants/batch` or a YAML PR. Export and diff share one size contract: diff takes a body of up to 16 MiB (`grants/batch` takes 1 MiB; the other admin routes keep 64 KiB), whatever its grant count, so an export — unedited or edited — posts back while it fits the body limit; a store whose export passes 16 MiB needs a scoped comparison, not offered yet.
 
@@ -202,6 +224,7 @@ The grants handlers validate at the API layer **before** the DB CHECKs would cat
 | Wildcard server | `server` is `"*"` or not declared in config | `invalid_request` (400) |
 | Past expiry | `expires_at` at or before now on POST or a batch upsert, or on a PATCH that changes it | `invalid_request` (400); nothing written |
 | Zero bound | `constraints.row_limit` or `constraints.statement_timeout_ms` is `0` on POST, or set to `0` by PATCH (a zero would disable the bound, not tighten it) | `invalid_request` (400); nothing written |
+| Malformed typed input | `constraints.reason_pattern` has the wrong type or fails validation on POST, PATCH or batch upsert | Generic `invalid_request` (400), without the rejected value or regex compiler output; no mutation or mutation audit |
 | Body too large | a body past its route's byte bound: 1 MiB for `grants/batch`, 16 MiB for `permissions/diff`, 64 KiB elsewhere | `payload_too_large` (413); nothing read or written |
 | Stale precondition | PATCH `expected_updated_at` differs from the locked row's `updated_at` | `conflict` (409); nothing written |
 | Deadlock / serialization abort (`40P01` / `40001`) | concurrent admin writes Postgres had to abort | `conflict` (409); safe to retry |
@@ -218,7 +241,7 @@ Every admin mutation runs one shape (`src/transport/admin/audited_tx.rs`): begin
 
 ### PATCH merges per key
 
-`constraints` on `PATCH /admin/v1/grants/:id` is a per-key patch onto the stored object, never a replacement: an absent key keeps its value, `null` clears it (`require_reason` clears to `false`), a value sets it. A PATCH naming only `row_limit` therefore keeps `require_reason` and `statement_timeout_ms` — no admin call can loosen a constraint it did not name. Proven by `src/authz/patch_proptests.rs`.
+`constraints` on `PATCH /admin/v1/grants/:id` is a per-key patch onto the stored object, never a replacement: an absent key keeps its value, `null` clears it (`require_reason` clears to `false`), a value sets it. For `reason_pattern`, omit the key to keep it, send `null` to clear it, or send a valid regex string to replace it. Clearing the pattern does not change the stored `require_reason` boolean or any remaining pattern from another grant. A PATCH naming only `row_limit` keeps all the other constraint values. Proven by `src/authz/patch_proptests.rs`.
 
 ### PATCH cannot change the target
 

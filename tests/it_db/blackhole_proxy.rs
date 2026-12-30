@@ -38,6 +38,10 @@ impl Proxy {
         Self { addr, conns }
     }
 
+    pub fn accepted_connections(&self) -> usize {
+        self.conns.lock().unwrap().len()
+    }
+
     /// Blackhole every open connection; new ones still go through.
     pub fn freeze_all(&self) {
         for conn in self.conns.lock().unwrap().iter() {

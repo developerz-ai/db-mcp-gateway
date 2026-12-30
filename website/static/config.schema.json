@@ -381,6 +381,12 @@
           "type": "boolean",
           "default": false
         },
+        "reason_pattern": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Requires a nonblank reason containing a match. The gateway validates Rust regex syntax and limits the source to 128 UTF-8 bytes and the compiled size."
+        },
         "row_limit": {
           "type": "integer",
           "minimum": 1

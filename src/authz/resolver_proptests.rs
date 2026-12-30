@@ -63,6 +63,7 @@ proptest! {
     fn zero_bound_is_never_relaxed(other in any_constraints(), zero_rows in any::<bool>()) {
         let zero = Constraints {
             require_reason: false,
+            reason_patterns: Default::default(),
             row_limit: zero_rows.then_some(0),
             statement_timeout_ms: (!zero_rows).then_some(0),
         };
