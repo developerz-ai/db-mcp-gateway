@@ -295,6 +295,16 @@ async fn no_road_returns_a_secret_value() {
             "{resource}: {text}"
         );
         assert!(text.to_lowercase().contains("password"), "{text}");
+        let row = latest_audit(&agent.gw.state_db, &agent.subject, "k8s_get", resource).await;
+        assert_eq!(
+            row.authorization_grants,
+            Some(json!([{
+                "source":"yaml", "subject_kind":"group", "subject_name":"svc-agents",
+                "server":"k", "database":"", "action":"cluster_read",
+                "block":0, "position":0
+            }]))
+        );
+        assert!(row.permissions_version.unwrap()["yaml"].is_string());
     }
     let stored = agent.stored_text().await;
     assert!(!stored.contains(VALUE) && !stored.contains(&encoded()));

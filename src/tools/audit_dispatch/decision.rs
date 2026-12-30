@@ -15,7 +15,7 @@ tokio::task_local! {
     pub(in crate::tools) static SNAPSHOT: Arc<GrantSnapshot>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Decision {
     pub grants: Value,
     pub version: Value,
@@ -95,7 +95,9 @@ pub(crate) fn clear() {
     });
 }
 
-pub(crate) fn checkpoint(mut decision: Decision, phase: &str) -> (Decision, i32) {
+pub(crate) fn checkpoint(mut decision: Decision, phase: &str) -> (Decision, i32, Value) {
+    let mut durable = decision.version.clone();
+    durable["phase"] = json!(phase);
     let mut phases =
         CAPTURE
             .try_with(|capture| {
@@ -113,7 +115,7 @@ pub(crate) fn checkpoint(mut decision: Decision, phase: &str) -> (Decision, i32)
     let step = i32::try_from(phases.len()).unwrap_or(i32::MAX);
     phases.push(json!({"phase":phase, "grants":decision.grants, "version":decision.version}));
     decision.version["phases"] = json!(phases);
-    (decision, step)
+    (decision, step, durable)
 }
 
 pub(crate) fn contribute(references: impl IntoIterator<Item = Value>) {
@@ -143,5 +145,38 @@ impl Decision {
     pub(super) fn apply(&self, row: &mut AuditRow) {
         row.authorization_grants = Some(self.grants.clone());
         row.permissions_version = Some(self.version.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn durable_checkpoints_contain_only_their_own_phase() {
+        CAPTURE
+            .scope(Capture::default(), async {
+                let initial = Decision {
+                    grants: json!(["initial"]),
+                    version: json!({"yaml":"a"}),
+                };
+                approve(initial);
+                let candidate = Decision {
+                    grants: json!(["next"]),
+                    version: json!({"yaml":"b"}),
+                };
+                let (completion, step, durable) = checkpoint(candidate.clone(), "fence");
+                assert_eq!(step, 1);
+                assert_eq!(durable["phase"], "fence");
+                assert!(durable.get("phases").is_none());
+                assert_eq!(durable["yaml"], "b");
+                assert_eq!(completion.version["phases"].as_array().unwrap().len(), 2);
+                approve(completion);
+                let (completion, step, durable) = checkpoint(candidate, "send_candidate");
+                assert_eq!(step, 2);
+                assert!(durable.get("phases").is_none());
+                assert_eq!(completion.version["phases"].as_array().unwrap().len(), 3);
+            })
+            .await;
     }
 }

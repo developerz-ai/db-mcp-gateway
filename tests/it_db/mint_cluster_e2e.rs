@@ -144,6 +144,15 @@ async fn a_minted_token_is_shown_once_and_recorded_nowhere() {
     let pool = &agent.gw.state_db;
     let row = latest_audit(pool, &agent.subject, "mint_kube_token", "mint").await;
     assert_eq!(
+        row.authorization_grants,
+        Some(json!([{
+            "source":"yaml", "subject_kind":"group", "subject_name":"svc-agents",
+            "server":"k", "database":"", "action":"mint",
+            "block":0, "position":0
+        }]))
+    );
+    assert!(row.permissions_version.unwrap()["yaml"].is_string());
+    assert_eq!(
         row.sql.as_deref(),
         Some("mint kube_token subject=reader scope=web ttl_seconds=600")
     );
@@ -230,6 +239,17 @@ async fn a_secret_is_minted_by_fingerprint_and_never_replaced() {
         .call(RUN, "mint_secret", secret("app", "other-key"))
         .await;
     assert_eq!(code, "ok");
+
+    let row = latest_audit(&agent.gw.state_db, &agent.subject, "mint_secret", "mint").await;
+    assert_eq!(
+        row.authorization_grants,
+        Some(json!([{
+            "source":"yaml", "subject_kind":"group", "subject_name":"svc-agents",
+            "server":"k", "database":"", "action":"mint",
+            "block":0, "position":0
+        }]))
+    );
+    assert!(row.permissions_version.unwrap()["yaml"].is_string());
 
     let written = store.lock().unwrap()["app"].clone();
     let encoded = written["data"]["session-key"].as_str().unwrap().to_owned();

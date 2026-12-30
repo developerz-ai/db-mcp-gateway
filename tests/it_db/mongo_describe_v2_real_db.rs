@@ -258,6 +258,7 @@ permissions:
   - group: readers
     grants:
       - { server: mongo, database: app, action: query_read }
+      - { server: mongo, database: app, action: schema_read }
   - group: metadata-only
     grants:
       - { server: mongo, database: app, action: schema_read }
@@ -272,7 +273,7 @@ async fn boot(group: &str) -> LoggedInGateway {
     spawn_logged_in(&config_yaml(YAML), user).await
 }
 
-async fn describe_full(gateway: &LoggedInGateway, coll: &str) -> Value {
+async fn describe_full(gateway: &LoggedInGateway, coll: &str, group: &str) -> Value {
     let response: Value = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
@@ -299,6 +300,32 @@ async fn describe_full(gateway: &LoggedInGateway, coll: &str) -> Value {
     )
     .await;
     assert_eq!(row.outcome, "success");
+    let grants = row.authorization_grants.unwrap();
+    let grants = grants
+        .as_array()
+        .expect("authorized schema read has provenance");
+    let reference = |group: &str, action: &str, block: usize, position: usize| {
+        json!({
+            "source":"yaml", "subject_kind":"group", "subject_name":group,
+            "server":"mongo", "database":"app", "action":action,
+            "block":block, "position":position
+        })
+    };
+    if group == "readers" {
+        assert_eq!(
+            grants.len(),
+            2,
+            "sampling merges and deduplicates both decisions"
+        );
+        assert!(grants.contains(&reference("readers", "query_read", 0, 0)));
+        assert!(grants.contains(&reference("readers", "schema_read", 0, 1)));
+    } else {
+        assert_eq!(grants, &[reference("metadata-only", "schema_read", 1, 0)]);
+    }
+    assert_eq!(
+        row.permissions_version.unwrap()["yaml"],
+        crate::common::gateway::config_file(&config_yaml(YAML)).permissions_revision
+    );
     let plain = format!("app.{coll}");
     let sql = row.sql.as_deref().unwrap_or_default();
     assert!(
@@ -319,8 +346,8 @@ async fn full_over_http_samples_only_under_query_read() {
     let secret = format!("leak-{}", Uuid::new_v4().simple());
     let scratch = seeded(&secret).await;
     let coll = scratch.name.as_str();
-    let reader = describe_full(&boot("readers").await, coll).await;
-    let metadata = describe_full(&boot("metadata-only").await, coll).await;
+    let reader = describe_full(&boot("readers").await, coll, "readers").await;
+    let metadata = describe_full(&boot("metadata-only").await, coll, "metadata-only").await;
 
     let sample = &reader["collections"][0]["sample"];
     assert_eq!(sample["sampled"], 2, "{reader}");

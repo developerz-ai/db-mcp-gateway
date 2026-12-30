@@ -362,6 +362,103 @@ async fn an_advance_refuses_the_old_holders_late_write() {
     fx.finish().await;
 }
 
+/// A checkpoint insert may take longer than the grant freshness window without
+/// forcing an unchanged grant through the same durable checkpoint forever.
+#[tokio::test]
+#[serial_test::serial(world, state)]
+async fn slow_checkpoint_persistence_does_not_repeat_unchanged_decisions() {
+    let fx = Fixture::new("writers").await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let function = format!("slow_fence_decision_{suffix}");
+    let trigger = format!("slow_fence_decision_insert_{suffix}");
+    for sql in [
+        format!(
+            "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_sleep(1.05); RETURN NEW; END $$"
+        ),
+        format!(
+            "CREATE TRIGGER {trigger} BEFORE INSERT ON audit_fence_decisions \
+             FOR EACH ROW EXECUTE FUNCTION {function}()"
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&fx.gw.state_db)
+            .await
+            .unwrap();
+    }
+
+    // Keep the responses until the trigger has been removed, including on the
+    // old looping implementation's bounded refusal.
+    let advanced = fx.advance(1).await;
+    let written = fx.write(1).await;
+    for sql in [
+        format!("DROP TRIGGER {trigger} ON audit_fence_decisions"),
+        format!("DROP FUNCTION {function}()"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&fx.gw.state_db)
+            .await
+            .unwrap();
+    }
+
+    let advance_row = fx.latest("advance_fence", "slow checkpoint advance").await;
+    let write_row = fx.latest("run_query", "slow checkpoint write").await;
+    let landed = fx.landed().await;
+    let recorded = fx.recorded().await;
+    let mut counts = Vec::new();
+    for row in [&advance_row, &write_row] {
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_fence_decisions WHERE request_id = $1")
+                .bind(&row.request_id)
+                .fetch_one(&fx.gw.state_db)
+                .await
+                .unwrap();
+        counts.push(count);
+    }
+    fx.finish().await;
+
+    assert_success(&advanced);
+    assert_success(&written);
+    assert_eq!(advance_row.outcome, "success");
+    assert_eq!(write_row.outcome, "success");
+    assert_eq!(recorded, Some(1));
+    assert_eq!(landed, vec![1]);
+    assert_eq!(counts, vec![1, 3], "one checkpoint per unchanged phase");
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn persisted_checkpoints_do_not_copy_the_cumulative_phase_history() {
+    let fx = Fixture::new("writers").await;
+    let response = fx.write(1).await;
+    let row = fx.latest("run_query", "checkpoint shape").await;
+    let checkpoints: Vec<(Value, Value)> = sqlx::query_as(
+        "SELECT authorization_grants, permissions_version FROM audit_fence_decisions \
+         WHERE request_id = $1 ORDER BY step",
+    )
+    .bind(&row.request_id)
+    .fetch_all(&fx.gw.state_db)
+    .await
+    .unwrap();
+    fx.finish().await;
+
+    assert_success(&response);
+    assert_eq!(row.outcome, "success");
+    assert_eq!(
+        checkpoints.len(),
+        3,
+        "two fence turns and one send candidate"
+    );
+    for (grants, version) in checkpoints {
+        assert!(!grants.as_array().unwrap().is_empty(), "{grants}");
+        assert!(
+            version.get("phases").is_none(),
+            "a durable checkpoint must contain only its own version, not cumulative phases: {version}"
+        );
+        assert!(version["yaml"].is_string(), "{version}");
+    }
+}
+
 /// The fenced write holds the key's row lock while its statement is in the
 /// target, so an advance to a newer epoch waits for it to land. Synchronised
 /// on what the target reports and the gateway sends, never on elapsed time.
@@ -773,6 +870,43 @@ async fn a_grant_revoked_while_advance_fence_waits_leaves_the_epoch() {
     let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
     forget_store_user(&fx, user.unwrap().id).await;
     fx.finish().await;
+}
+
+/// A durable checkpoint records a candidate, not permission to commit after a
+/// revocation that happened while the candidate's insert was blocked.
+#[tokio::test]
+#[serial_test::serial(world, state)]
+async fn a_grant_revoked_during_advance_checkpoint_persistence_leaves_no_approval() {
+    let proxy = StallProxy::start().await;
+    let (fx, repo, grant, cache) = writer_by_store_grant(&proxy).await;
+    let mut blocker = fx.gw.state_db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE audit_fence_decisions IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let call = fx.spawn_call(
+        "advance_fence",
+        json!({ "fence": { "key": fx.key, "epoch": 7 } }),
+    );
+    Fixture::until_lock_wait(&fx.gw.state_db, "INSERT INTO audit_fence_decisions").await;
+    revoke_grant(&fx, &repo, grant, &cache).await;
+    blocker.commit().await.unwrap();
+    let response = call.await.unwrap();
+    let row = fx
+        .latest("advance_fence", "revoked during checkpoint")
+        .await;
+    let recorded = fx.recorded().await;
+    let touched = fx.sequence_touched().await;
+    let user = repo.get_user_by_sub(&fx.gw.user_sub).await.unwrap();
+    forget_store_user(&fx, user.unwrap().id).await;
+    fx.finish().await;
+
+    assert_ended_while_waiting(&response);
+    assert_eq!(recorded, None, "the revoked advance committed its epoch");
+    assert!(!touched, "advance sent a statement to the target");
+    assert_eq!(row.outcome, "forbidden");
+    assert!(row.authorization_grants.is_none(), "{row:?}");
+    assert!(row.permissions_version.is_none(), "{row:?}");
 }
 
 /// Overwrite `column` of the grant, and let the gateway see it.

@@ -53,8 +53,8 @@ const IDENTITY_ERROR_BYTES: usize = 512;
 /// field in [`CUT_ORDER`] until the message fits: first down to [`CUT_FLOOR`]
 /// each, then, when the row's other fields leave no room for that, to the
 /// marker alone. Every cut ends in [`TRUNCATION_MARKER`] and the body stays
-/// valid JSON throughout; a row that still does not fit is sent as its
-/// identity.
+/// valid JSON throughout. If authorization alone prevents fitting, omit both
+/// provenance fields with a marker before falling back to the row's identity.
 pub(in crate::audit::stream) fn message(row: &AuditRow) -> String {
     let mut message = format_rfc5424(row);
     if over_cap(&message).is_none() {
@@ -71,10 +71,29 @@ pub(in crate::audit::stream) fn message(row: &AuditRow) -> String {
             }
         }
     }
-    match over_cap(&message) {
-        None => message,
-        Some(_) => identity_only(row),
+    if over_cap(&message).is_none() {
+        return message;
     }
+    if row.authorization_grants.is_some() || row.permissions_version.is_some() {
+        // Restore ordinary fields when omitting provenance alone is enough.
+        for candidate in [row, &shrunk] {
+            if let Some(message) =
+                without_authorization(candidate).filter(|message| over_cap(message).is_none())
+            {
+                return message;
+            }
+        }
+    }
+    identity_only(row)
+}
+
+fn without_authorization(row: &AuditRow) -> Option<String> {
+    let mut body = serde_json::to_value(row).ok()?;
+    let fields = body.as_object_mut()?;
+    fields.remove("authorization_grants");
+    fields.remove("permissions_version");
+    fields.insert("authorization_truncated".into(), serde_json::json!(true));
+    Some(envelope(&body.to_string()))
 }
 
 /// How far `message` is past the cap; `None` when it fits.

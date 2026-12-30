@@ -135,7 +135,9 @@ async fn record_epoch(
     fence: &Fence,
     wait: &mut Wait<'_>,
 ) -> Result<(), Box<Outcome>> {
-    let turn = take_turn(ctx, target, fence, wait).await?;
+    let turn = take_turn(ctx, target, fence, wait).await.inspect_err(|_| {
+        decision::clear();
+    })?;
     turn.release()
         .await
         .map_err(|err| Box::new(refused(ctx, &TurnError::Unconfirmed(err))))
@@ -163,29 +165,12 @@ async fn take_turn(
     } else {
         "fence"
     };
-    loop {
-        let (changes, asked) = (ctx.permissions_cache.changes(), Instant::now());
-        let snapshot = load_grants(ctx).await?;
-        let evaluate = || {
-            decision::SNAPSHOT.sync_scope(snapshot.clone(), || {
-                still_granted(ctx, target, wait.checked, &snapshot.grants)
-            })
-        };
-        let approval = evaluate()?;
-        if let Err(stale) = &turn {
-            return Err(Box::new(stale_outcome(fence, stale.recorded)));
-        }
-        persist_checkpoint(ctx, approval.clone(), phase).await?;
-        // COMMIT proves an epoch transaction is still alive; a write's final
-        // hold receives its own proof immediately before send. Do not issue
-        // a hold proof here on a transaction not yet ready to send.
-        if ctx.permissions_cache.changes() == changes
-            && asked.elapsed() < Duration::from_secs(1)
-            && evaluate()?.grants == approval.grants
-        {
-            return turn.map_err(|stale| Box::new(stale_outcome(fence, stale.recorded)));
-        }
+    if let Err(stale) = &turn {
+        current_decision(ctx, target, wait.checked).await?;
+        return Err(Box::new(stale_outcome(fence, stale.recorded)));
     }
+    checkpoint_current(ctx, target, wait.checked, phase, None).await?;
+    turn.map_err(|stale| Box::new(stale_outcome(fence, stale.recorded)))
 }
 
 /// Prove, immediately before the target send, that the caller may still write
@@ -199,42 +184,72 @@ pub(super) async fn confirm(
         return Ok(());
     };
     let unsent = |refused: Box<Outcome>| Box::new(not_applied(*refused));
-    loop {
+    checkpoint_current(ctx, target, Action::QueryRead, "send_candidate", Some(hold))
+        .await
+        .map_err(unsent)
+}
+
+async fn current_decision(
+    ctx: ToolCtx<'_>,
+    target: &Target<'_>,
+    checked: Action,
+) -> Result<decision::Decision, Box<Outcome>> {
+    let snapshot = load_grants(ctx).await?;
+    decision::SNAPSHOT.sync_scope(snapshot.clone(), || {
+        still_granted(ctx, target, checked, &snapshot.grants)
+    })
+}
+
+async fn checkpoint_current(
+    ctx: ToolCtx<'_>,
+    target: &Target<'_>,
+    checked: Action,
+    phase: &str,
+    mut hold: Option<&mut FenceTurn>,
+) -> Result<(), Box<Outcome>> {
+    let mut candidate = current_decision(ctx, target, checked).await?;
+    let mut saved: Option<(decision::Decision, decision::Decision)> = None;
+    // Churning policy must not turn one call into an unbounded audit writer.
+    for _ in 0..3 {
+        if saved
+            .as_ref()
+            .is_none_or(|(previous, _)| previous != &candidate)
+        {
+            let persisted = persist_checkpoint(ctx, candidate.clone(), phase).await?;
+            saved = Some((candidate.clone(), persisted));
+        }
+        // Durable audit writes are outside the freshness window. The final
+        // hold proof follows the read, so losing the hold during it fails closed.
         let (changes, asked) = (ctx.permissions_cache.changes(), Instant::now());
-        let snapshot = load_grants(ctx).await.map_err(unsent)?;
-        let proven = hold.confirm().await;
-        proven.map_err(|err| unsent(Box::new(refused(ctx, &err))))?;
-        // That was the last wait before the send. If a grant was changed since
-        // these were read, or they could by now be out of date unannounced,
-        // they are read again, and the hold, until its `send_by`, proven again.
-        let unchanged = ctx.permissions_cache.changes() == changes;
-        if unchanged && asked.elapsed() < Duration::from_secs(1) {
-            let evaluate = || {
-                decision::SNAPSHOT.sync_scope(snapshot.clone(), || {
-                    still_granted(ctx, target, Action::QueryRead, &snapshot.grants)
-                })
-            };
-            let candidate = evaluate().map_err(unsent)?;
-            let mut persisted = persist_checkpoint(ctx, candidate.clone(), "send_candidate")
-                .await
-                .map_err(unsent)?;
+        let fresh = current_decision(ctx, target, checked).await?;
+        if let Some(hold) = hold.as_deref_mut() {
             hold.confirm()
                 .await
-                .map_err(|err| unsent(Box::new(refused(ctx, &err))))?;
-            if ctx.permissions_cache.changes() == changes
-                && asked.elapsed() < Duration::from_secs(1)
-                && evaluate().map_err(unsent)?.grants == candidate.grants
-            {
-                persisted.version["send_approval_index"] = serde_json::json!(
-                    persisted.version["phases"]
-                        .as_array()
-                        .map_or(0, |phases| phases.len().saturating_sub(1))
-                );
-                decision::approve(persisted);
-                return Ok(());
-            }
+                .map_err(|err| Box::new(refused(ctx, &err)))?;
         }
+        if changes == ctx.permissions_cache.changes()
+            && asked.elapsed() < Duration::from_secs(1)
+            && fresh == candidate
+            && tokio::time::Instant::now() < send_by()
+        {
+            if let Some((_, mut persisted)) = saved {
+                if hold.is_some() {
+                    persisted.version["send_approval_index"] = serde_json::json!(
+                        persisted.version["phases"]
+                            .as_array()
+                            .map_or(0, |p| p.len().saturating_sub(1))
+                    );
+                }
+                decision::approve(persisted);
+            }
+            return Ok(());
+        }
+        candidate = fresh;
     }
+    Err(Box::new(error_outcome(
+        OutcomeCode::Unavailable,
+        GRANT_CHANGED,
+    )))
 }
 
 /// A call can wait for its turn on the key for [`PATIENCE`], and the grant
@@ -266,7 +281,7 @@ async fn persist_checkpoint(
     approval: decision::Decision,
     phase: &str,
 ) -> Result<decision::Decision, Box<Outcome>> {
-    let (approval, step) = decision::checkpoint(approval, phase);
+    let (approval, step, durable) = decision::checkpoint(approval, phase);
     let written = tokio::time::timeout_at(
         send_by(),
         crate::audit::intent::record_fence_decision(
@@ -274,11 +289,19 @@ async fn persist_checkpoint(
             ctx.request.request_id,
             step,
             &approval.grants,
-            &approval.version,
+            &durable,
         ),
     )
     .await;
-    if !matches!(written, Ok(Ok(()))) {
+    let failure = match written {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(err.class()),
+        Err(_) => Some("timeout".to_owned()),
+    };
+    if let Some(class) = failure {
+        tracing::error!(%class, request_id = %ctx.request.request_id,
+            tool = if phase == "advance" { "advance_fence" } else { "run_query" },
+            "fence approval audit write failed; request refused");
         return Err(Box::new(error_outcome(
             OutcomeCode::AuditUnavailable,
             "audit log unavailable; request refused",

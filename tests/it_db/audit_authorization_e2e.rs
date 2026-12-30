@@ -33,6 +33,7 @@ permissions:
 #[serial_test::parallel(world)]
 async fn discovery_audit_records_the_yaml_grant() {
     let yaml = crate::common::pg_target::config_yaml(YAML);
+    let yaml_revision = config_file(&yaml).permissions_revision;
     let sub = format!("audit-policy-{}", uuid::Uuid::new_v4());
     let gateway = spawn_logged_in(
         &yaml,
@@ -43,31 +44,50 @@ async fn discovery_audit_records_the_yaml_grant() {
         },
     )
     .await;
-    let reply: Value = reqwest::Client::new()
-        .post(format!("{}/mcp", gateway.url))
-        .bearer_auth(&gateway.bearer)
-        .json(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
-            "params":{"name":"list_databases", "arguments":{}}}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(reply["result"]["isError"].as_bool(), Some(false));
-    let row =
-        crate::common::audit::latest_audit(&gateway.state_db, &sub, "list_databases", "discovery")
-            .await;
-    let stored: (Value, Value) = sqlx::query_as(
-        "SELECT authorization_grants, permissions_version FROM audit_calls WHERE id = $1",
+    let checks: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT conrelid::regclass::text, convalidated FROM pg_constraint \
+         WHERE conrelid IN ('audit_calls'::regclass, 'audit_call_intents'::regclass) \
+         AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%authorization_grants%' \
+         ORDER BY conrelid::regclass::text",
     )
-    .bind(row.id)
-    .fetch_one(&gateway.state_db)
+    .fetch_all(&gateway.state_db)
     .await
     .unwrap();
-    assert_eq!(stored.0[0]["subject_name"], "engineers");
-    assert_eq!(stored.0[0]["action"], "query_read");
-    assert!(stored.1["yaml"].as_str().is_some());
+    assert_eq!(
+        checks,
+        vec![
+            ("audit_call_intents".into(), false),
+            ("audit_calls".into(), false)
+        ],
+        "new provenance checks must not scan existing audit tables during migration"
+    );
+    for tool in ["list_databases", "list_servers", "whoami"] {
+        let reply: Value = reqwest::Client::new()
+            .post(format!("{}/mcp", gateway.url))
+            .bearer_auth(&gateway.bearer)
+            .json(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":tool, "arguments":{}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
+        let row =
+            crate::common::audit::latest_audit(&gateway.state_db, &sub, tool, "discovery").await;
+        assert_eq!(row.outcome, "success");
+        assert_eq!(
+            row.authorization_grants,
+            Some(json!([{
+                "source":"yaml", "subject_kind":"group", "subject_name":"engineers",
+                "server":"target", "database":"app", "action":"query_read",
+                "block":0, "position":0
+            }])),
+            "{tool} records each contributing grant exactly once"
+        );
+        assert_eq!(row.permissions_version.unwrap()["yaml"], yaml_revision);
+    }
 }
 
 #[tokio::test]

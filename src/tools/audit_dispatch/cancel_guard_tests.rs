@@ -104,6 +104,23 @@ fn record_outcome_mirrors_all_audit_fields_onto_both_rows() {
     assert!(guard.completed);
 }
 
+#[test]
+fn approved_decision_reaches_the_primary_and_fallback_rows() {
+    let mut guard = unarmed_guard();
+    let grants = json!([{"source":"dynamic", "grant_id":Uuid::new_v4()}]);
+    let version = json!({"yaml":"v1:fixture", "dynamic":"v1:before-cancellation"});
+    *guard.authorization.lock().unwrap() = Some(super::super::decision::Decision {
+        grants: grants.clone(),
+        version: version.clone(),
+    });
+    assert!(!guard.completed);
+    let primary = guard.record_outcome(&outcome(OutcomeCode::Success, None));
+    for row in [&primary, &guard.row] {
+        assert_eq!(row.authorization_grants.as_ref(), Some(&grants));
+        assert_eq!(row.permissions_version.as_ref(), Some(&version));
+    }
+}
+
 /// After a failed primary write the fallback records the code the client
 /// saw; the tool's own outcome and message move to `error_message`.
 #[test]

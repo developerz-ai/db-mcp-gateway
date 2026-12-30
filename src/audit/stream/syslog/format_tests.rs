@@ -19,6 +19,67 @@ fn oversized_authorization_is_never_presented_as_complete() {
     assert_eq!(body["authorization_truncated"], true);
     assert!(body.get("authorization_grants").is_none());
     assert!(body.get("permissions_version").is_none());
+    let mut expected = serde_json::to_value(&row).unwrap();
+    let fields = expected.as_object_mut().unwrap();
+    fields.remove("authorization_grants");
+    fields.remove("permissions_version");
+    fields.insert("authorization_truncated".into(), json!(true));
+    assert_eq!(body, expected);
+}
+
+#[test]
+fn oversized_permissions_version_preserves_the_other_audit_fields() {
+    let mut row = row();
+    row.authorization_grants = Some(json!([]));
+    row.permissions_version = Some(json!({"phases": ["v".repeat(MAX_MESSAGE_BYTES)]}));
+    row.reason = Some("incident-42".into());
+    row.error_message = Some("target timed out".into());
+
+    let sent = body(&message(&row));
+    assert_eq!(sent["authorization_truncated"], true);
+    assert!(sent.get("authorization_grants").is_none());
+    assert!(sent.get("permissions_version").is_none());
+    let whole = serde_json::to_value(&row).unwrap();
+    for (field, value) in whole.as_object().unwrap() {
+        if !matches!(
+            field.as_str(),
+            "authorization_grants" | "permissions_version"
+        ) {
+            assert_eq!(&sent[field], value, "{field}");
+        }
+    }
+}
+
+#[test]
+fn oversized_authorization_and_text_keep_marked_fields_not_just_identity() {
+    let mut row = row();
+    row.sql = Some("s".repeat(MAX_MESSAGE_BYTES));
+    row.reason = Some("r".repeat(MAX_MESSAGE_BYTES));
+    row.authorization_grants = Some(json!(["x".repeat(MAX_MESSAGE_BYTES)]));
+    row.permissions_version = Some(json!({"yaml": "v1:fixture"}));
+
+    let sent = body(&message(&row));
+    assert_eq!(sent["authorization_truncated"], true);
+    assert!(sent.get("message_truncated").is_none());
+    assert_eq!(sent["user_sub"], row.user_sub);
+    assert_eq!(sent["server"], "prod");
+    assert_cut(&sent["sql"], row.sql.as_deref().unwrap(), 0);
+    assert_cut(&sent["reason"], row.reason.as_deref().unwrap(), 0);
+}
+
+#[test]
+fn oversized_authorization_and_fixed_fields_still_use_identity_only() {
+    let mut row = row();
+    row.groups = vec!["g".repeat(MAX_MESSAGE_BYTES)];
+    row.authorization_grants = Some(json!(["x".repeat(MAX_MESSAGE_BYTES)]));
+    row.permissions_version = Some(json!({"yaml": "v1:fixture"}));
+
+    let sent = body(&message(&row));
+    assert_eq!(sent["message_truncated"], true);
+    assert_eq!(sent["authorization_truncated"], true);
+    assert_eq!(sent["id"], row.id.to_string());
+    assert!(sent.get("authorization_grants").is_none());
+    assert!(sent.get("permissions_version").is_none());
 }
 
 fn row() -> AuditRow {
@@ -184,6 +245,10 @@ proptest! {
         let whole = serde_json::to_value(&row).unwrap();
         if body["message_truncated"] == true {
             prop_assert_eq!(&body["authorization_truncated"], &json!(row.authorization_grants.is_some()));
+            prop_assert!(!body.as_object().unwrap().contains_key("authorization_grants"));
+            prop_assert!(!body.as_object().unwrap().contains_key("permissions_version"));
+        } else if body["authorization_truncated"] == true {
+            prop_assert!(row.authorization_grants.is_some());
             prop_assert!(!body.as_object().unwrap().contains_key("authorization_grants"));
             prop_assert!(!body.as_object().unwrap().contains_key("permissions_version"));
         } else {

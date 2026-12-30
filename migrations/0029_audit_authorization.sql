@@ -1,12 +1,12 @@
 ALTER TABLE audit_calls
     ADD COLUMN authorization_grants JSONB,
     ADD COLUMN permissions_version JSONB,
-    ADD CHECK ((authorization_grants IS NULL) = (permissions_version IS NULL));
+    ADD CHECK ((authorization_grants IS NULL) = (permissions_version IS NULL)) NOT VALID;
 
 ALTER TABLE audit_call_intents
     ADD COLUMN authorization_grants JSONB,
     ADD COLUMN permissions_version JSONB,
-    ADD CHECK ((authorization_grants IS NULL) = (permissions_version IS NULL));
+    ADD CHECK ((authorization_grants IS NULL) = (permissions_version IS NULL)) NOT VALID;
 
 CREATE TABLE audit_fence_decisions (
     request_id TEXT NOT NULL,
