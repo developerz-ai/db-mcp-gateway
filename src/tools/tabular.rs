@@ -186,7 +186,8 @@ mod tests {
                 ServerKind::Postgres,
                 &columns,
             );
-            let key = [9; 32];
+            let mut key = [0; 32];
+            getrandom::fill(&mut key).expect("generate a test signing key");
             let request_id = uuid::Uuid::new_v4();
             let mut rendered = None;
             let (_, evidence) = result_digest::run(request_id, Some(("test", &key)), async {
