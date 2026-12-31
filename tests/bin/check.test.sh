@@ -82,7 +82,7 @@ set -euo pipefail
 name=${0##*/}
 printf '%s %s\n' "$name" "$*" >> "$CALLS"
 case "$name $*" in
-  'node -e '*) exit "${NODE_RC:-0}" ;;
+  'node --version') printf '%s\n' "${NODE_VERSION:-v24.21.0}" ;;
   'docker compose '*ps*)
     # Realistic service/state/health fields: 'running' alone is discarded by
     # the health check, so the fixture would prove nothing about it.
@@ -461,8 +461,8 @@ rm "$work/tools/node"
 run_gate 0
 not_called 'npm run typecheck'
 not_called 'npm run build'
-assert_output 'NOT RUN: pages typecheck/build/artifact guard - Node 20+ is not on PATH'
-assert_summary 'NOT RUN: pages typecheck/build/artifact guard - Node 20+ is not on PATH'
+assert_output 'NOT RUN: pages typecheck/build/artifact guard - Node 24.21.0 or later is not on PATH'
+assert_summary 'NOT RUN: pages typecheck/build/artifact guard - Node 24.21.0 or later is not on PATH'
 called 'cargo test --all-targets --all-features'
 
 fixture
@@ -484,12 +484,23 @@ for dependency in tsc docusaurus; do
   assert_summary 'NOT RUN: pages typecheck/build/artifact guard - website dependencies are absent (prepare: cd website && npm ci)'
 done
 
-fixture
-run_gate 0 NODE_RC=1
-not_called 'npm run typecheck'
-not_called 'npm run build'
-assert_output 'NOT RUN: pages typecheck/build/artifact guard - an older Node than 20 is on PATH'
-assert_summary 'NOT RUN: pages typecheck/build/artifact guard - an older Node than 20 is on PATH'
+for version in v22.23.2 v24.20.99 v24.21.0-rc.1; do
+  fixture
+  run_gate 0 NODE_VERSION="$version"
+  not_called 'npm run typecheck'
+  not_called 'npm run build'
+  assert_output 'NOT RUN: pages typecheck/build/artifact guard - Node on PATH does not meet the 24.21.0 minimum'
+  assert_summary 'NOT RUN: pages typecheck/build/artifact guard - Node on PATH does not meet the 24.21.0 minimum'
+done
+
+for version in v24.21.0 v24.22.0 v26.0.0; do
+  fixture
+  run_gate 0 NODE_VERSION="$version"
+  if ! called 'npm run build'; then
+    echo "FAIL: website build did not run with Node $version"
+    exit 1
+  fi
+done
 
 # A Pages build that leaves no build directory is refused, not passed.
 fixture

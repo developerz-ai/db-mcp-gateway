@@ -52,7 +52,7 @@ The rest of this page is reference.
 | Docker Engine 25+ or Docker Desktop, Compose 2.24+ | The daemon runs and your user reaches it without `sudo` |
 | A C compiler, `make`, `openssl`, `curl`, `python3` | Installed for you on Debian and Ubuntu (needs root or passwordless `sudo`); elsewhere use your package manager |
 | cargo-nextest, cargo-audit | Installed by setup, in CI's versions |
-| Node 20+ | Only for the website: `cd website && npm ci` |
+| Node 24.21.0 or later and npm | Only for the website: `cd website && npm ci` |
 
 Setup logs to `target/setup.log`. It can hold values from your environment, so never paste it in public.
 

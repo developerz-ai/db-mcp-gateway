@@ -20,8 +20,8 @@ from a single Pages artifact:
   `website/docs/`, structured by `website/sidebars.ts`.
 
 The uploaded artifact is the whole `website/build/` directory produced by
-`docusaurus build`. Docusaurus emits landing and docs together; no separate
-merge step.
+`docusaurus build`, which uses SWC for HTML minification. Docusaurus emits
+landing and docs together; no separate merge step.
 
 ## Landing shape
 
@@ -100,7 +100,7 @@ error blocks local success: a job that runs and fails keeps its own non-zero
 exit code and is never turned into a skip. Local diagnostics must not print
 sensitive asset contents.
 
-The Pages job has its own toolchain — Node 20+, npm and the installed website
+The Pages job requires Node 24.21.0 or later, npm and the installed website
 dependencies. When that toolchain is absent the gate does not treat it as an
 environment blocker: it reports a `NOT RUN:` notice naming the job, the reason
 and the command that enables it, and every other job is still graded, so the

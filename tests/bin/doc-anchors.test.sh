@@ -8,9 +8,9 @@
 # renders and fails when a fragment matches no heading. It needs no website
 # toolchain, so it runs even on a box where the Pages job is skipped.
 #
-# The heading IDs are the ones Docusaurus 3.10.2 renders, derived from its
+# The heading IDs are the ones Docusaurus 4.0.0-canary-6902 renders, derived from its
 # own pipeline (@docusaurus/mdx-loader :: remark/headings) and the slugger it
-# calls (@docusaurus/utils :: createSlugger -> github-slugger 1.5.0), whose
+# calls (@docusaurus/utils :: createSlugger -> github-slugger 2.0.0), whose
 # slugger() is:
 #
 #   text.toLowerCase().replace(regex, '').replace(/ /g, '-')
@@ -96,10 +96,10 @@ fi
 export LC_ALL="$locale_utf8"
 
 # ---------------------------------------------------------------------------
-# The characters github-slugger 1.5.0 DELETES.
+# The characters github-slugger 2.0.0 DELETES.
 #
-# Transcribed from the pinned upstream regex (github-slugger 1.5.0,
-# regex.js) as inclusive code-point ranges. The upstream set is GitHub's
+# Transcribed from the pinned upstream regex (github-slugger 2.0.0,
+# regex.js, unchanged from 1.5.0) as inclusive code-point ranges. This is GitHub's
 # historical punctuation list: it is NOT the Unicode punctuation/symbol
 # categories, so it cannot be re-derived — it is pinned here verbatim.
 #
@@ -107,9 +107,9 @@ export LC_ALL="$locale_utf8"
 # carries everything from U+0080 up.
 #
 # Regenerate with:
-#   npm pack github-slugger@1.5.0 && tar xzf github-slugger-1.5.0.tgz
-#   node -e 'const re = require("./package/regex.js"); /* probe every code
-#   point and print the deleted ranges */'
+#   npm pack github-slugger@2.0.0 && tar xzf github-slugger-2.0.0.tgz
+#   node --input-type=module -e 'import {regex} from "./package/regex.js";
+#   /* probe every code point and print the deleted ranges */'
 # ---------------------------------------------------------------------------
 DELETED_RANGES=(
   '7b a9' 'ab b4' 'b6 b9' 'bb bf' 'd7 d7' 'f7 f7'
