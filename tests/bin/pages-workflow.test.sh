@@ -360,5 +360,21 @@ else
 fi
 check_contract 'workflow' .github/workflows/pages.yml
 
+# The build takes the site's address from the step right before it, or a custom
+# domain serves pages whose scripts and styles 404. The two steps' active lines
+# are compared whole (minus the action's pin): asked too late, commented out,
+# misspelt or passed to another step, the build falls back to the default address.
+awk '/^ *- id: pages$/ { on = 1 }
+  on && build && /^ *- / { exit }
+  on && /^ *- run: npm run build$/ { build = 1 }
+  on && !/^ *#/ { sub(/@[0-9a-f]+ .*/, ""); print }' .github/workflows/pages.yml > "$work/address.yml"
+assert_file_equals 'workflow address' "$work/address.yml" "      - id: pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages
+      - run: npm run build
+        env:
+          PAGES_HOST: \${{ steps.pages.outputs.host }}
+          PAGES_BASE_PATH: \${{ steps.pages.outputs.base_path }}"
+
 printf 'pages artifact-handoff: %s passed, %s failed\n' "$pass" "$failed"
 if (( failed > 0 )); then exit 1; fi
