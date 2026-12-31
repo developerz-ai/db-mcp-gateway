@@ -13,7 +13,7 @@ use crate::exec::{MAX_RESULT_BYTES, answer_memory::AnswerMemory};
 
 use super::error::AdminError;
 use super::middleware::AdminActor;
-use super::read_audit::{AdminRead, ReadScope, audit_read_outcome};
+use super::read_audit::{AdminRead, ReadAuditGuard, ReadScope};
 use super::{ReadState, charged};
 
 const BODY_LIMIT: usize = MAX_RESULT_BYTES + 1024 * 1024;
@@ -104,6 +104,16 @@ pub(super) async fn verify(
         serde_json::from_str::<Rows>(candidate.rows.get()).map_err(|_| bad_body(rid))?;
         let subject = candidate.request_id.to_string();
         let scope = json!({ "request_id": subject });
+        let audit = ReadAuditGuard::arm(
+            &state.state_db,
+            &state.detached,
+            &actor,
+            AdminRead::VerifyResult,
+            ReadScope {
+                request: Some(&scope),
+                ..ReadScope::default()
+            },
+        );
         let verification = async {
             let evidence = crate::state::audit::select_result_evidence(&state.state_db, &subject)
                 .await
@@ -139,21 +149,13 @@ pub(super) async fn verify(
             Ok::<_, AdminError>(status)
         }
         .await;
-        audit_read_outcome(
-            &state.state_db,
-            &actor,
-            AdminRead::VerifyResult,
-            ReadScope {
-                request: Some(&scope),
-                ..ReadScope::default()
-            },
-            if verification.is_ok() {
+        audit
+            .complete(if verification.is_ok() {
                 OutcomeCode::Success
             } else {
                 OutcomeCode::Internal
-            },
-        )
-        .await?;
+            })
+            .await?;
         verification?
     };
     charged(Verification { status }, rid)

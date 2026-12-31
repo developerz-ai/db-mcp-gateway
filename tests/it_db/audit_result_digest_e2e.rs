@@ -480,3 +480,97 @@ async fn disconnected_signed_query_has_no_result_evidence() {
     assert_eq!(evidence(&h, &id).await, (None, None));
     h.cleanup().await;
 }
+
+#[tokio::test]
+#[serial_test::serial(world, state)]
+async fn disconnected_verification_audits_the_pending_evidence_read() {
+    let h = O10::spawn().await;
+    let subject = uuid::Uuid::new_v4().to_string();
+    let mut lock = h.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    sqlx::query("LOCK TABLE audit_calls IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let body = json!({"request_id":subject,"rows":[]}).to_string();
+    let address = h.url.strip_prefix("http://").unwrap();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST {VERIFY} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        h.admin,
+        body.len(),
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                 AND query LIKE 'SELECT result_digest_key_id, result_digest FROM audit_calls%' \
+                 AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+            if pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("evidence read reached the state DB");
+    drop(stream);
+    // Keep the lookup pending until cancellation starts the fallback insert.
+    let fallback =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                 AND query LIKE 'INSERT INTO audit_calls %' \
+                 AND $1 = ANY(pg_blocking_pids(pid)))",
+            ).bind(blocker).fetch_one(&h.pool).await.unwrap();
+                if pending {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+    lock.rollback().await.unwrap();
+    let audited = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if h.admin_reads("admin.audit_result_verify").await > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        fallback.is_ok(),
+        "disconnect must start a cancellation audit while lookup is pending"
+    );
+    audited.expect("cancellation audit commits after the lock is released");
+    assert_audit_outcome(
+        &h.pool,
+        &h.admin_sub,
+        "admin.audit_result_verify",
+        "cancelled",
+        "verification disconnected during evidence lookup",
+    )
+    .await;
+    let params: Vec<Value> = sqlx::query_scalar(
+        "SELECT params FROM audit_calls WHERE user_sub = $1 AND tool = 'admin.audit_result_verify'",
+    )
+    .bind(&h.admin_sub)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(params, vec![json!({"request_id":subject})]);
+    h.cleanup().await;
+}

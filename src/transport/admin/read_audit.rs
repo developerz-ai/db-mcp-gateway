@@ -3,6 +3,8 @@
 //! audit-call stream. Writes audit `permissions_audit` instead
 //! ([`super::audited_tx`]). Synchronous: no row, no response (MUST #4).
 
+use crate::audit::drain::DetachedTasks;
+use crate::mcp::in_flight::InFlight;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -61,7 +63,16 @@ pub(super) async fn audit_read_outcome(
     scope: ReadScope<'_>,
     outcome: OutcomeCode,
 ) -> Result<(), AdminError> {
-    let row = AuditRow {
+    persist(pool, &read_row(actor, read, scope, outcome)).await
+}
+
+fn read_row(
+    actor: &AdminActor,
+    read: AdminRead,
+    scope: ReadScope<'_>,
+    outcome: OutcomeCode,
+) -> AuditRow {
+    AuditRow {
         id: Uuid::new_v4(),
         request_id: actor.request_id.clone(),
         user_sub: actor.sub.clone(),
@@ -87,15 +98,71 @@ pub(super) async fn audit_read_outcome(
         upstream_run_id: None,
         rows_affected: None,
         sql_truncated: false,
-    };
-    audit::log(pool, &row).await.map_err(|err| {
+    }
+}
+
+async fn persist(pool: &PgPool, row: &AuditRow) -> Result<(), AdminError> {
+    audit::log(pool, row).await.map_err(|err| {
         audit_failures().mark(FailedAuditWrite::Write);
         tracing::error!(
-            tool = read.tool(),
+            tool = %row.tool,
             cause = %err.class(),
-            request_id = %actor.request_id,
+            request_id = %row.request_id,
             "admin read refused: audit write failed"
         );
-        AdminError::audit_unavailable().with_request_id(actor.request_id.as_str())
+        AdminError::audit_unavailable().with_request_id(row.request_id.as_str())
     })
+}
+
+/// Armed before a state read, retained through the synchronous completion write.
+pub(super) struct ReadAuditGuard {
+    row: AuditRow,
+    pool: Option<PgPool>,
+    tasks: DetachedTasks,
+    in_flight: Option<InFlight>,
+}
+
+impl ReadAuditGuard {
+    pub(super) fn arm(
+        pool: &PgPool,
+        tasks: &DetachedTasks,
+        actor: &AdminActor,
+        read: AdminRead,
+        scope: ReadScope<'_>,
+    ) -> Self {
+        Self {
+            row: read_row(actor, read, scope, OutcomeCode::Cancelled),
+            pool: Some(pool.clone()),
+            tasks: tasks.clone(),
+            in_flight: InFlight::current(),
+        }
+    }
+
+    pub(super) async fn complete(mut self, outcome: OutcomeCode) -> Result<(), AdminError> {
+        self.row.outcome = outcome;
+        if let Some(pool) = &self.pool
+            && let Err(error) = persist(pool, &self.row).await
+        {
+            self.row.outcome = OutcomeCode::AuditUnavailable;
+            return Err(error);
+        }
+        self.pool = None;
+        Ok(())
+    }
+}
+
+impl Drop for ReadAuditGuard {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool.take() else { return };
+        // Same primary key as the synchronous write: a commit racing with
+        // cancellation cannot produce a second completion.
+        let row = self.row.clone();
+        let in_flight = self.in_flight.take();
+        self.tasks.spawn(async move {
+            let _in_flight = in_flight;
+            if persist(&pool, &row).await.is_err() {
+                audit_failures().mark(FailedAuditWrite::Fallback);
+            }
+        });
+    }
 }
