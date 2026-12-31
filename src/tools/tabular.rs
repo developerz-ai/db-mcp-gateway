@@ -17,7 +17,7 @@ use caps::{ByteCaps, Effect, RowLimit, Sizing};
 
 use super::DATA_NOTICE;
 use super::audit_dispatch::{
-    Outcome, OutcomeCode, error_outcome, no_memory, success_outcome, written_outcome,
+    Outcome, OutcomeCode, error_outcome, no_memory, result_digest, success_outcome, written_outcome,
 };
 
 #[derive(Debug, Serialize)]
@@ -40,6 +40,7 @@ pub(super) fn tabular_outcome(id: Value, result: &ExecResult, rows: &[Vec<Value>
     let Ok(text) = serde_json::to_string(&payload) else {
         return error_outcome(OutcomeCode::Internal, "failed to serialize result");
     };
+    result_digest::record(rows);
     success_outcome(
         id,
         text,
@@ -143,14 +144,70 @@ fn with_rows(around: &str, rows: Vec<Vec<Value>>) -> AnswerText {
     const EMPTY_ROWS: &str = "\"rows\":[]";
     let mut text = AnswerText::default();
     let Some((head, tail)) = around.split_once(EMPTY_ROWS) else {
+        result_digest::refuse();
         text.push_json(around);
         return text;
     };
     text.push_json(head);
     text.push_json("\"rows\":");
+    result_digest::record(&rows);
     text.push_list('[', rows, ']', |text, row| {
         text.push_value(Value::Array(row))
     });
     text.push_json(tail);
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::result_digest::{sign, validate_format, verify};
+    use serde_json::{json, value::RawValue};
+
+    #[test]
+    fn signed_rows_match_streamed_moved_strings_and_capped_cells() {
+        let columns = vec!["payload".to_owned()];
+        let long = "é\n\t\u{1}\"\\".repeat(5_000);
+        let rows = vec![vec![
+            json!({"escaped": long, "null": null, "number": 1.125}),
+        ]];
+        for max_cell_bytes in [None, std::num::NonZeroU32::new(256)] {
+            let (rows, _) = caps::shape(
+                rows.clone(),
+                false,
+                RowLimit {
+                    effective: 2,
+                    asked: 2,
+                },
+                ByteCaps {
+                    max_bytes: None,
+                    max_cell_bytes,
+                },
+                ServerKind::Postgres,
+                &columns,
+            );
+            let key = [9; 32];
+            let evidence = sign("test", &key, &rows).unwrap();
+            let tag = validate_format(evidence.columns().1).unwrap();
+            let (_, frames) = with_rows(r#"{"rows":[]}"#, rows).into_frames();
+            let wire: Vec<_> = std::iter::once(b'"')
+                .chain(frames.flat_map(|frame| frame.bytes))
+                .chain(std::iter::once(b'"'))
+                .collect();
+            let payload: String = serde_json::from_slice(&wire).unwrap();
+            let raw: &RawValue = serde_json::from_str(
+                payload
+                    .strip_prefix(r#"{"rows":"#)
+                    .unwrap()
+                    .strip_suffix('}')
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(verify(&key, tag, raw));
+            assert_eq!(
+                raw.get().contains(caps::CELL_MARKER),
+                max_cell_bytes.is_some()
+            );
+        }
+    }
 }

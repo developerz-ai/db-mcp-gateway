@@ -18,6 +18,7 @@ mod outcome;
 pub mod permissions;
 pub mod pruner;
 pub mod reaper;
+pub(crate) mod result_digest;
 pub mod stream;
 mod write;
 
@@ -49,7 +50,7 @@ pub const AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// `error_message`).
 ///
 /// `Serialize` backs `audit::stream`'s network sinks (syslog's MSG body) —
-/// this is exactly what's already durable in `audit_calls`, nothing more.
+/// private result evidence is stored separately and is never streamed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AuditRow {
     /// Row primary key. Callers on the request path (see
@@ -138,6 +139,8 @@ pub fn cap_stored_params(params: &[serde_json::Value]) -> serde_json::Value {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuditError {
+    #[error("audit result signing failed")]
+    ResultDigest,
     #[error("audit write failed")]
     Write(#[source] sqlx::Error),
     #[error("audit write timed out after {0:?}")]
@@ -151,6 +154,7 @@ impl AuditError {
         match self {
             Self::Write(source) => crate::state::connect_error_class(source),
             Self::Timeout(_) => "timeout".to_owned(),
+            Self::ResultDigest => "result_digest".to_owned(),
         }
     }
 }
@@ -164,6 +168,20 @@ impl AuditError {
 pub async fn log(pool: &PgPool, row: &AuditRow) -> Result<(), AuditError> {
     write::persist("audit_completion", || {
         crate::state::audit::insert_call(pool, row)
+    })
+    .await
+}
+
+pub(crate) async fn log_completion(
+    pool: &PgPool,
+    row: &AuditRow,
+    evidence: Option<&result_digest::Evidence>,
+) -> Result<(), AuditError> {
+    let Some(evidence) = evidence else {
+        return log(pool, row).await;
+    };
+    write::persist("audit_completion", || {
+        crate::state::audit::insert_completion(pool, row, Some(evidence))
     })
     .await
 }

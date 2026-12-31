@@ -65,6 +65,14 @@ pub(super) fn collect(config: &ConfigFile) -> Vec<SecretRef> {
             &Password::EnvVar("PERMISSIONS_DB_DSN".to_owned()),
         );
     }
+    if let Some(digest) = &config.logging.result_digest {
+        for (id, reference) in digest.references() {
+            add(
+                format!("logging.result_digest.keys[{}]", shown(id)),
+                reference,
+            );
+        }
+    }
     refs
 }
 
@@ -101,13 +109,16 @@ permissions:
     grants: []
 service_accounts:
   - {{ name: bot, group: bots, token: '${{ENV:CHECK_REFS_UNSET_BOT}}' }}
+logging:
+  result_digest:
+    keys: {{ old: '${{ENV:CHECK_REFS_UNSET_DIGEST}}' }}
 "
         ))
         .unwrap();
         let refs = collect(&config);
         let (_, refused) = Ready::check(config, Secrets::Resolve);
         let refused: Vec<String> = refused.iter().flat_map(ConfigLoadError::lines).collect();
-        assert_eq!(refs.len(), 4, "{refs:?}");
+        assert_eq!(refs.len(), 5, "{refs:?}");
         assert_eq!(refs.len(), refused.len(), "{refs:?} {refused:?}");
         for (listed, failed) in refs.iter().zip(&refused) {
             assert!(failed.starts_with(&listed.used_by), "{listed:?} {failed}");

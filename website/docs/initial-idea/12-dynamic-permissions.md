@@ -104,7 +104,7 @@ Retention: the hourly audit pruner deletes `permissions_audit` rows whose `ts` i
 
 ## Admin API
 
-Surface: `/admin/v1/{users,databases,grants}` plus the read routes `explain`, `permissions/{export,diff}`, `audit/calls` and `openapi.json`. SSO-gated to a configured admin group. No UI ever.
+Surface: `/admin/v1/{users,databases,grants}` plus the read routes `explain`, `permissions/{export,diff}`, `audit/calls`, `audit/results/verify` and `openapi.json`. SSO-gated to a configured admin group. No UI ever.
 
 ```yaml
 admin:
@@ -117,6 +117,8 @@ If `admin.enabled` is false, the entire `/admin/*` route is `404`. Belt-and-susp
 ### Endpoints
 
 All endpoints require a valid SSO JWT with the admin group claim. Every write commits a `permissions_audit` row **before** the response goes out.
+
+`POST /admin/v1/audit/results/verify` checks saved rows against [private result evidence](07-logging-retention.md#result-digests). It requires an SSO admin session and writes `admin.audit_result_verify` to `audit_calls` synchronously. The attempt has its own gateway request ID; the only request parameter recorded is the subject request UUID. No status is returned if the audit write fails.
 
 **List endpoints are paginated.** `GET /admin/v1/{users,databases,grants}` accept `?limit=` and `?offset=`. `limit` defaults to **100** and is clamped to a maximum of **1000** — an oversized ask is clamped, not rejected, matching how the gateway treats every other caller-supplied bound. A non-numeric value is a client mistake and returns `invalid_request` (400). Ordering is stable and total (`created_at, id` for users and grants; `(server, db_name)` for databases), so a walk over a *stable* dataset returns rows in deterministic order and visits each one exactly once. Concurrent inserts, deletes, or updates between page requests can shift rows in or out of a later `offset` window — this is offset-pagination semantics, not a snapshot. Callers that need snapshot guarantees should either walk the pages inside a single admin batch (no writes in-flight) or fall back to a full re-read on the tail. Without pagination an install's entire permissions table loaded into memory and serialized into one response.
 

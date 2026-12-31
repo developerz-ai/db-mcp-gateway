@@ -34,6 +34,7 @@ pub mod permissions_doc;
 mod read_audit;
 pub mod users;
 mod validation;
+mod verify_result;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -155,6 +156,10 @@ pub fn router(deps: AdminDeps) -> Router {
                 .layer(DefaultBodyLimit::max(permissions_doc::DIFF_BODY_LIMIT)),
         )
         .route("/admin/v1/audit/calls", get(audit_calls::stream))
+        .route(
+            "/admin/v1/audit/results/verify",
+            post(verify_result::verify),
+        )
         .with_state(ReadState {
             repo: repo.clone(),
             state_db: state_db.clone(),

@@ -36,6 +36,37 @@ fn lines(refused: &[ConfigLoadError]) -> Vec<String> {
 }
 
 #[test]
+fn result_digest_keys_are_resolved_once_without_exposing_values() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let yaml = format!(
+        "logging: {{ result_digest: {{ active_key_id: k, keys: {{ k: '${{FILE:{}}}' }} }} }}",
+        file.path().display()
+    );
+    let key = "a9".repeat(32);
+    std::fs::write(file.path(), &key).unwrap();
+    let ready = Ready::of(config(&yaml)).unwrap();
+    assert!(!format!("{ready:?}").contains(&key));
+    std::fs::write(file.path(), "malformed-secret-fixture").unwrap();
+    assert_eq!(
+        ready.config.logging.result_keys.active(),
+        Some(("k", &[0xa9; 32]))
+    );
+    let error = Ready::of(config(&yaml)).unwrap_err().to_string();
+    assert!(error.contains("64 lowercase hexadecimal"));
+    assert!(!error.contains("malformed-secret-fixture"));
+    let (_, refused) = Ready::check(config(&yaml), Secrets::Resolve);
+    let diagnostics = lines(&refused);
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].contains("64 lowercase hexadecimal"));
+    assert!(!diagnostics[0].contains("malformed-secret-fixture"));
+    drop(file);
+    assert!(Ready::of(config(&yaml)).unwrap_err().is_unresolved_secret());
+    let (skipped, errors) = Ready::check(config(&yaml), Secrets::Skip);
+    assert!(errors.is_empty());
+    assert!(skipped.logging.result_keys.active().is_none());
+}
+
+#[test]
 fn a_config_with_nothing_wrong_is_ready_with_all_that_is_made_of_it() {
     let yaml = accounts(&[("bot", &good_token())])
         + &format!("logging: {{ stream: [{}] }}\n", tls_sink(CA));

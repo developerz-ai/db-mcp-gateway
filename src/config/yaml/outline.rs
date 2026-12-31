@@ -22,6 +22,7 @@ pub(super) enum Place {
     Grant(usize, usize),
     ServiceAccount(usize),
     Sink(usize),
+    ResultDigest,
 }
 
 impl Place {
@@ -33,6 +34,7 @@ impl Place {
             Self::Permission(block) => Some(format!("permissions[{block}]")),
             Self::Grant(block, index) => Some(format!("permissions[{block}].grants[{index}]")),
             Self::ServiceAccount(index) => Some(format!("service_accounts[{index}]")),
+            Self::ResultDigest => Some("logging.result_digest".to_owned()),
             Self::Admin
             | Self::PermissionsStore
             | Self::Server(_)
@@ -110,6 +112,7 @@ impl Outline {
             Place::Grant(block, index) => list("permissions", block)?.get("grants")?.nth(index),
             Place::ServiceAccount(index) => list("service_accounts", index),
             Place::Sink(index) => self.0.get("logging")?.get("stream")?.nth(index),
+            Place::ResultDigest => self.0.get("logging")?.get("result_digest"),
         }
     }
 }

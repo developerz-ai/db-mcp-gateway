@@ -272,6 +272,23 @@ curl -sN -H "Authorization: Bearer $ADMIN_TOKEN" \
   "$GATEWAY/admin/v1/audit/calls?user=alice@example.com&outcome=forbidden&limit=50"
 ```
 
+### Verify saved result rows
+
+Use `POST /admin/v1/audit/results/verify` over authenticated HTTPS, with a gateway SSO administrator session. Copy the original MCP response's `x-request-id` header, not the JSON-RPC `id`, into `request_id`. Decode the MCP `result.content[0].text` string, then copy just its `rows` array to a private JSON file, for example:
+
+```json
+{"request_id":"3f99ac3d-ada9-4b72-a466-936477f84576","rows":[[1,null],[2,"paid"]]}
+```
+
+Keep the number spellings, escaping, types and order from the saved rows. Pretty-printing whitespace is allowed, but tools that parse and reserialize JSON may change more than whitespace. Send the file as `application/json` (maximum 33 MiB). Use a protected curl config that sets the administrator Authorization header so neither the credential nor candidate rows appear in command arguments or shell history:
+
+```bash
+curl --config "$ADMIN_CURL_CONFIG" --header 'Content-Type: application/json' \
+  --data-binary @verification.json "$GATEWAY/admin/v1/audit/results/verify"
+```
+
+The response contains only `status`: `match` confirms the saved rows, `mismatch` means they differ, `no_digest` means no retained evidence for that UUID, and `historical_key_unavailable` means the recorded key ID is not available on this replica. An error is not a verification status. Keep both files private and disable request-body tracing in clients and proxies. The audit records the actor and subject UUID, not the submitted rows.
+
 ## End-to-end: first user + first grant
 
 The acceptance test for these docs — any deployer can stand up a fresh install and add a user + grant from this page alone.

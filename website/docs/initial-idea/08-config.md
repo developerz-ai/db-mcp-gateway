@@ -127,6 +127,23 @@ logging:
       endpoint: https://otel.internal:4317
 ```
 
+### Result digest keys
+
+`logging.result_digest` is optional and off by default. The following block enables signing with `v2` and retains `v1` for verification:
+
+```yaml
+logging:
+  result_digest:
+    active_key_id: v2
+    keys:
+      v2: '${FILE:/run/secrets/audit-result-v2}'
+      v1: '${ENV:AUDIT_RESULT_V1}'
+```
+
+IDs are 1 to 64 ASCII letters, digits, underscores or hyphens. At most 32 keys are accepted. Each reference must resolve to 64 lowercase hexadecimal characters encoding 32 independently generated cryptographically random bytes. Inline values and unsupported secret backends are refused. Generate and provision keys through the authorized secret store; never put their values in YAML. Leave out `active_key_id` to verify with retained keys without signing new calls.
+
+A key ID must always identify the same bytes. Live reload refuses changed bytes for any ID present in both configurations and keeps the previous configuration. Never reuse an ID, even after removing it, restarting the gateway, or moving to another replica. For a rolling rotation, provision the new ID and key on all replicas before making it active. Retain the old ID and key as long as its audit rows need verification. A missing historical ID is never replaced by the active key. See [result digest format and lifecycle](07-logging-retention.md#result-digests).
+
 ## Resolution order
 
 1. File at `--config` flag, else `$DB_MCP_GATEWAY_CONFIG`. The binary has no default path — with neither set it exits. The published image sets `DB_MCP_GATEWAY_CONFIG=/etc/gateway/config.yml`.
@@ -221,6 +238,8 @@ Validation errors name the server, database, group or account, which is what an 
 Operators lose nothing: `:line:column` points at the offending value in a file they already have, and the list names what the field accepts.
 
 ## Hot reload
+
+Result digest references are resolved during boot and reload, off the request runtime. Calls use the immutable configuration snapshot they acquired; a refused reload keeps the previous snapshot. Deploy a consistent keyring on every replica. For rotation, distribute the new ID and key across replicas before making it active, then keep the old key for the required verification window. Environment refs use the process environment; changing one requires a deployment roll.
 
 `SIGHUP` re-reads the file (and, with TLS on, the cert + key). The reload runs the boot path — parse, validate, resolve every secret ref, build the service-token store and the `logging.stream` sinks — and only then publishes, past a point where nothing can fail, the service tokens, the config snapshot and the `logging.stream` sinks, invalidates every cached grant, and retires the target pool of each `(server, database)` whose connection settings (host, port, `tls`, `tls_ca_file`, role, `auth_database`, password ref, `pool`) changed or that was removed: pools no request holds close at once; the rest close when their last request lets go, checked by a sweep every 10 s and bounded by the 5-minute snapshot lifetime. Any failure before the swap keeps the running config whole and logs the error — never half-applies. Each request reads one snapshot, so a request in flight finishes on the config it started with; retired pools serve their in-flight queries and close, new ones open lazily. A database with an inline literal password is always retired (the literal is never compared).
 

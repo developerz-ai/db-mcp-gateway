@@ -72,6 +72,7 @@ Every state-DB call but a migration is bounded on the gateway's side, because a 
 | `params` | The positional `params` of a `run_query` / `explain` call (spec 03), as the caller sent them: a JSONB array. A different shape on an admin read: an `admin.audit_calls` row holds the export's filters as a JSON **object** (`user`, `server`, `db`, `tool`, `outcome`, `since`, `until`, `limit`, `include_sql`), never positional params — a consumer keys on `tool` before reading `params` as an array. Under the same 64 KiB cap as `sql`: when the array's JSON is longer, the column holds that JSON text's prefix (cut on a character boundary) as a JSONB **string** — a string here is a cut array. NULL for a call without params and a call refused at the argument edge. The intent row carries them too, capped the same way (migration 0025), and the reaper copies them into the `abandoned` row and its stream event, so a parameterized write that may have committed keeps its values; an intent written by a release before 0025 has none. Migration 0024 |
 | `reason` | User-provided reason string, if any |
 | `row_count` | Final row count returned (after truncation) |
+| `result_digest`, `result_digest_key_id` | Private versioned HMAC (`BYTEA`) and nonsecret key ID (`TEXT`), both nullable; see [Result digests](#result-digests) |
 | `rows_affected` | Rows a write changed (rolled back again under `dry_run`); NULL for reads |
 | `upstream_actor`, `upstream_run_id` | `x-dbmcp-on-behalf-of` / `x-dbmcp-run-id` a **service-token** caller claimed ([14-service-tokens](14-service-tokens.md)). Unverified — stored for attribution, never used for authz; `user_sub` stays `service:<name>`. NULL for SSO sessions |
 | `truncated` | Whether the row cap cut the result |
@@ -80,6 +81,16 @@ Every state-DB call but a migration is bounded on the gateway's side, because a 
 | `error_message` | The sanitized message the client got — no credentials or raw connection details |
 
 `sql` and `params` are stored verbatim up to the cap, literals included, and every stream sink carries them the same way (`stdout` as the JSON text, `""` without params; `syslog` in the JSON body). The `sql_capture` policy (redacted / metadata-only per database) proposed with the stream sinks (#218) was never built: there is no setting that keeps literals out of `audit_calls` or the export. A database whose literals must not be stored should not be reachable through `run_query`.
+
+### Result digests
+
+The two evidence columns are null on existing and undigested rows. Enable signing through [config](08-config.md#result-digest-keys). Only the authoritative completion INSERT contains evidence; stdout, syslog, admin NDJSON and agent responses omit it. The returned rows and verification candidate are not stored for verification.
+
+Format v1 stores byte `0x01` followed by the 32-byte HMAC-SHA-256 tag. The MAC input is ASCII `dbmcp:audit-result:rows:v1`, one NUL, then the compact UTF-8 JSON `rows` array as rendered by the gateway, including `[]`. Row and column order, object member order, nulls, JSON types, numeric spellings and string escaping are significant. The verifier ignores only insignificant JSON whitespace outside strings. The input excludes all surrounding fields, including column metadata, truncation flags and timing.
+
+Signing covers `run_query` (including successful dry runs with a `rows` array), `sample_table`, `table_stats` and `db_activity`, after caps and final cell shaping. An audit count alone does not identify a row response. Signing or completion-write failure withholds the result; failed work and cancellation fallback do not create a tag. A primary commit that races a disconnect attests to the completed payload, not socket delivery.
+
+Use the operator [verification endpoint](../deployment/admin-api.md#verify-saved-result-rows) with the gateway `x-request-id`. It returns `match`, `mismatch`, `no_digest` (also unknown or pruned), or `historical_key_unavailable`. Matching requires both the retained audit row and its historical key. Audit retention prunes evidence with the row.
 
 ### Outcomes
 
@@ -181,7 +192,7 @@ where occurred_at > now() - interval '7 days'
 group by user_email order by 2 desc;
 
 -- Find every query that touched a sensitive table
-select * from audit_calls
+select occurred_at, request_id, user_email, server_name, database_name, tool, outcome from audit_calls
 where sql ilike '%customer_pii%'
 and occurred_at > now() - interval '30 days';
 

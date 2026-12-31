@@ -44,6 +44,7 @@ mod audit_integrity_real_db;
 mod audit_integrity_write_commit_e2e;
 mod audit_migrations_real_db;
 mod audit_pruner_real_db;
+mod audit_result_digest_e2e;
 mod audit_role_split_real_db;
 mod audit_rollback_admin_writes_e2e;
 mod audit_state_failover_real_db;

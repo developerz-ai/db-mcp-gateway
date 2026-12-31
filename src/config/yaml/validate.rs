@@ -48,6 +48,14 @@ impl ConfigFile {
             }
         }
         self.check_literals(&mut faults);
+        if let Some(digest) = &self.logging.result_digest {
+            faults.keep(
+                Place::ResultDigest,
+                digest
+                    .validate()
+                    .map_err(|e| ConfigFileError::Invalid(e.into())),
+            );
+        }
         faults
     }
 }

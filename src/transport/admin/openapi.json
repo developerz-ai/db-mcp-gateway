@@ -1247,6 +1247,54 @@
         }
       }
     },
+    "/admin/v1/audit/results/verify": {
+      "post": {
+        "operationId": "verifyAuditResult",
+        "summary": "Verify saved rows against a completed gateway response",
+        "description": "Requires an SSO administrator. Use the gateway x-request-id, not the JSON-RPC ID. The JSON body is limited to 33 MiB.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["request_id", "rows"],
+                "properties": {
+                  "request_id": {"type": "string", "format": "uuid"},
+                  "rows": {"type": "array", "items": {"type": "array", "items": {}}}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verification status only. Unknown, undigested and pruned requests are no_digest.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["status"],
+                  "properties": {
+                    "status": {"type": "string", "enum": ["match", "mismatch", "no_digest", "historical_key_unavailable"]}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Refusal"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "413": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Refusal"},
+          "500": {"$ref": "#/components/responses/Internal"},
+          "503": {"$ref": "#/components/responses/Unavailable"},
+          "504": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/admin/v1/audit/calls": {
       "get": {
         "summary": "Stream audit_calls rows as NDJSON, newest first",

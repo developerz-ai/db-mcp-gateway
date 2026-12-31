@@ -318,8 +318,17 @@ permissions:
 # real for `stdout` and `syslog`; `archive` (S3/GCS/Azure) and the `otlp` stream kind
 # are roadmap Phase 4 (#218) and are NOT valid config yet — the parser rejects them.
 logging:
+  # Off by default. To enable signing, uncomment the block and mount files
+  # containing independent 32-byte random keys as 64 lowercase hex digits.
+  # Use a new ID for each replacement key, even after an old ID is retired.
+  # Omit active_key_id for verification only.
+  # result_digest:
+  #   active_key_id: v2
+  #   keys:
+  #     v2: '${FILE:/run/secrets/audit-result-v2}'
+  #     v1: '${FILE:/run/secrets/audit-result-v1}'
   stream:
-    - kind: stdout      # emits the full audit row as a `target: "audit_stream"`
+    - kind: stdout      # emits audit fields (not result evidence) as a `target: "audit_stream"`
                          # tracing event, distinct from the operational log lines.
     - kind: syslog       # RFC 5424 over UDP — fire-and-forget, never blocks a request.
       host: syslog.internal

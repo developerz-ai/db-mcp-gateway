@@ -19,6 +19,7 @@ pub(super) enum AdminRead {
     Export,
     Diff,
     AuditCalls,
+    VerifyResult,
 }
 
 impl AdminRead {
@@ -28,6 +29,7 @@ impl AdminRead {
             Self::Export => "admin.permissions_export",
             Self::Diff => "admin.permissions_diff",
             Self::AuditCalls => "admin.audit_calls",
+            Self::VerifyResult => "admin.audit_result_verify",
         }
     }
 }
