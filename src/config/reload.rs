@@ -36,6 +36,8 @@ pub enum ReloadError {
     Load(#[from] ConfigLoadError),
     #[error("`{0}` is fixed at boot; restart the gateway to change it")]
     BootFixed(&'static str),
+    #[error("result digest key material changed under an existing ID; use a new key ID")]
+    ResultDigestKeyChanged,
     #[error("config load task failed")]
     Join(#[from] tokio::task::JoinError),
 }
@@ -59,6 +61,13 @@ async fn apply(targets: &ReloadTargets) -> Result<usize, ReloadError> {
         permissions_dsn: _,
         audit_sinks,
     } = load_off_runtime(targets.path.clone(), Arc::clone(&current)).await?;
+    if !current
+        .logging
+        .result_keys
+        .retains_key_material(&new.logging.result_keys)
+    {
+        return Err(ReloadError::ResultDigestKeyChanged);
+    }
     let changed = current.changed_databases(&new);
 
     // Point of no return: nothing below can fail. Tokens go first: a request

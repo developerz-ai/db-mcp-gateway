@@ -11,9 +11,9 @@ use crate::config::yaml::{AdminConfig, ConfigFile, non_leaking_options};
 
 const EXAMPLE: &str = include_str!("../../../../config/example.yaml");
 
-/// How a commented example starts: a list item or a top-level key. It ends
+/// How a commented example starts: a list item or a mapping key. It ends
 /// with its comment.
-const STARTS: [&str; 8] = [
+const STARTS: [&str; 9] = [
     "- name: ",
     "- group: ",
     "- user: ",
@@ -22,6 +22,7 @@ const STARTS: [&str; 8] = [
     "constraint_profiles:",
     "permissions_store:",
     "service_accounts:",
+    "result_digest:",
 ];
 
 /// The example with every commented example uncommented in place, and the
@@ -54,6 +55,7 @@ fn uncommented() -> (usize, String) {
 #[test]
 fn it_parses_as_committed() {
     let config = ConfigFile::from_yaml_str(EXAMPLE).expect("example.yaml stays parseable");
+    assert!(config.logging.result_digest.is_none());
     assert!(config.servers.iter().any(|s| s.name == "prod"));
     assert!(config.servers.iter().any(|s| s.name == "staging"));
     assert!(
@@ -69,10 +71,14 @@ fn it_parses_as_committed() {
 #[test]
 fn it_parses_with_every_example_uncommented() {
     let (examples, yaml) = uncommented();
-    assert_eq!(examples, 12, "an example is gone, or starts in a new way");
+    assert_eq!(examples, 13, "an example is gone, or starts in a new way");
     let config = ConfigFile::from_yaml_str(&yaml).expect("the examples parse together");
     assert!(config.servers.iter().any(|s| s.kubernetes.is_some()));
     assert!(matches!(config.admin, AdminConfig::Enabled { .. }));
+    assert_eq!(
+        config.logging.result_digest.unwrap().references().count(),
+        2
+    );
 }
 
 /// The parser itself says which keys a mapping takes, when it is handed one it
@@ -113,6 +119,7 @@ fn it_shows_every_key_the_parser_takes() {
         "",
         "/servers/[]",
         "/permissions/[]/grants/[]",
+        "/logging/result_digest",
         "/logging/stream/[]",
     ] {
         assert!(taken.contains_key(place), "nothing learnt at {place:?}");

@@ -217,6 +217,7 @@ async fn audit_write_failure_refuses_an_audited_read() {
     let closed = state_pool().await;
     closed.close().await;
     let state = ReadState {
+        detached: db_mcp_gateway::audit::drain::DetachedTasks::new(),
         repo,
         state_db: closed,
         config: Arc::new(ArcSwap::from_pointee(config_file(YAML))),

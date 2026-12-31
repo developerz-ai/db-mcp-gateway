@@ -25,6 +25,12 @@ pub enum ConfigLoadError {
     /// Every unresolved reference, from [`ConfigFile::resolve_all_secrets`].
     #[error("{} secret reference(s) did not resolve:\n{}", .0.len(), list_secret_errors(.0))]
     Secrets(Vec<SiteSecretError>),
+    #[error("logging.result_digest.keys[{id}]: {message}")]
+    ResultDigestKey {
+        id: String,
+        message: &'static str,
+        unresolved: bool,
+    },
     // Not "service tokens": before a colon that reads as a key whose value the
     // masker hides, and the start-up log would not say what is wrong.
     #[error("service_accounts")]
@@ -66,7 +72,15 @@ impl ConfigLoadError {
     /// The config names a secret that is not there, as opposed to one that is
     /// no good.
     pub fn is_unresolved_secret(&self) -> bool {
-        matches!(self, Self::Secrets(_) | Self::PermissionsDsn(_))
+        matches!(
+            self,
+            Self::Secrets(_)
+                | Self::PermissionsDsn(_)
+                | Self::ResultDigestKey {
+                    unresolved: true,
+                    ..
+                }
+        )
     }
 }
 
@@ -105,9 +119,9 @@ pub struct Ready {
 impl Ready {
     /// Every step on `config`, or the first refusal. Reads files, so a caller
     /// that is serving already moves it off the runtime.
-    pub fn of(config: ConfigFile) -> Result<Self, ConfigLoadError> {
+    pub fn of(mut config: ConfigFile) -> Result<Self, ConfigLoadError> {
         let (service_tokens, permissions_dsn, audit_sinks) =
-            steps(&config, Secrets::Resolve, &mut Err)?;
+            steps(&mut config, Secrets::Resolve, &mut Err)?;
         Ok(Self {
             config,
             service_tokens,
@@ -117,9 +131,9 @@ impl Ready {
     }
 
     /// The config back, with every refusal of every step.
-    pub fn check(config: ConfigFile, secrets: Secrets) -> (ConfigFile, Vec<ConfigLoadError>) {
+    pub fn check(mut config: ConfigFile, secrets: Secrets) -> (ConfigFile, Vec<ConfigLoadError>) {
         let mut refused = Vec::new();
-        let stopped = steps(&config, secrets, &mut |error| {
+        let stopped = steps(&mut config, secrets, &mut |error| {
             refused.push(error);
             Ok(())
         });
@@ -135,7 +149,7 @@ type Refuse<'a> = &'a mut dyn FnMut(ConfigLoadError) -> Result<(), ConfigLoadErr
 /// The steps, in the order boot reports them. What a refused or skipped one
 /// would have made is empty.
 fn steps(
-    config: &ConfigFile,
+    config: &mut ConfigFile,
     secrets: Secrets,
     refuse: Refuse<'_>,
 ) -> Result<(ServiceTokenStore, Option<SecretString>, StreamSinks), ConfigLoadError> {
@@ -160,6 +174,22 @@ fn steps(
             StreamSinks::default()
         }
     };
+    config.logging.result_keys = Default::default();
+    if secrets == Secrets::Resolve
+        && let Some(digest) = &config.logging.result_digest
+    {
+        config.logging.result_keys = digest.resolve(|id, unresolved| {
+            refuse(ConfigLoadError::ResultDigestKey {
+                id: super::shown(id).to_owned(),
+                message: if unresolved {
+                    "secret reference did not resolve"
+                } else {
+                    "expected 64 lowercase hexadecimal characters"
+                },
+                unresolved,
+            })
+        })?;
+    }
     Ok((service_tokens, permissions_dsn, audit_sinks))
 }
 

@@ -67,12 +67,14 @@ A `slow statement` line (`target: "sqlx::query"`, `WARN`, over 1 s) is always ab
 
 ## Audit stream
 
-`logging.stream` exports every `audit_calls` row — tool completions and the reaper's `abandoned` rows alike — after it commits ([spec 07 §Storage](../initial-idea/07-logging-retention.md#storage)):
+`logging.stream` can export a copy of each committed `audit_calls` row, including tool completions and the reaper's `abandoned` rows. These copies omit private columns ([spec 07 §Storage](../initial-idea/07-logging-retention.md#storage)):
 
-- **`kind: stdout`** — one line per row with `target: "audit_stream"` and `message: "audit row streamed"`, carrying every row field top-level: `audit_id`, `request_id`, `user_sub`, `user_email`, `groups` (JSON array string), `tool`, `server`, `database`, `sql`, `sql_truncated`, `reason`, `outcome`, `elapsed_ms`, `row_count`, `truncated`, `rows_affected` (absent for a read), `error_message`, `agent_client`, `ip`, `db_type`, `upstream_actor`, `upstream_run_id`. Other absent values are `""` / `0` / `false`.
+- **`kind: stdout`**: one line per row with `target: "audit_stream"` and `message: "audit row streamed"`, carrying fields at the top level: `audit_id`, `request_id`, `user_sub`, `user_email`, `groups` (JSON array string), `tool`, `server`, `database`, `sql`, `sql_truncated`, `reason`, `outcome`, `elapsed_ms`, `row_count`, `truncated`, `rows_affected` (absent for a read), `error_message`, `agent_client`, `ip`, `db_type`, `upstream_actor`, `upstream_run_id`. Other absent values are `""` / `0` / `false`.
 - **`kind: syslog`** — RFC 5424 with the row as a JSON body, over `transport: udp` (default), `tcp`, or `tls` with `ca_file` (PEM bundle the receiver's certificate must chain to; required for `tls`). TCP and TLS use RFC 5425 octet-counting framing, which rsyslog (`imtcp` / `imptcp`) and syslog-ng (`syslog()` source) accept.
 
 `sql` is exported verbatim (up to the 64 KiB audit cap, then to the 8 KiB syslog message cap); there is no redaction setting.
+
+Optional result evidence stays in the authoritative state DB completion. Stdout, syslog and the admin NDJSON export omit both the tag and its key ID. To check saved rows, use [operator verification](admin-api.md#verify-saved-result-rows) instead of exporting tags.
 
 ## Dropped lines
 

@@ -57,6 +57,7 @@ fn admin_router() -> axum::Router {
         group: AdminGroup::new("admins").expect("group"),
         repo: repo.clone(),
         state_db: pool.clone(),
+        detached: crate::audit::drain::DetachedTasks::new(),
         cache: PermissionsCache::new(repo, Duration::from_secs(1)),
         sessions: SessionStore::new(pool),
         max_session_age: None,

@@ -311,6 +311,7 @@ const BATCH_BYTES: usize = 1 << 20;
 /// no border of its own.
 async fn batches(h: &O10, caller: &str) -> Vec<String> {
     let state = ReadState {
+        detached: db_mcp_gateway::audit::drain::DetachedTasks::new(),
         repo: h.repo.clone(),
         state_db: h.pool.clone(),
         config: Arc::new(ArcSwap::from_pointee(config_file(YAML))),

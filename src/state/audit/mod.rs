@@ -33,6 +33,7 @@ use super::stall::execute_or_drop;
 use crate::audit::AuditRow;
 #[cfg(any(test, debug_assertions))]
 use crate::audit::OutcomeCode;
+use crate::audit::result_digest::Evidence;
 
 /// Insert one `audit_calls` row. `ON CONFLICT (id) DO NOTHING` makes the
 /// write idempotent when the request-path guard fires a fallback insert after
@@ -41,15 +42,24 @@ use crate::audit::OutcomeCode;
 /// fallback with the same `id` becomes a no-op instead of a duplicate row.
 /// Append-only semantics are preserved — never UPDATE, only skip inserting.
 pub async fn insert_call(pool: &PgPool, row: &AuditRow) -> Result<(), sqlx::Error> {
+    insert_completion(pool, row, None).await
+}
+
+pub(crate) async fn insert_completion(
+    pool: &PgPool,
+    row: &AuditRow,
+    evidence: Option<&Evidence>,
+) -> Result<(), sqlx::Error> {
     let groups_json = serde_json::to_value(&row.groups).unwrap_or(serde_json::Value::Array(vec![]));
     let insert = sqlx::query(
         "INSERT INTO audit_calls \
          (id, request_id, user_sub, user_email, groups, tool, server_name, database_name, \
           sql, reason, outcome, elapsed_ms, row_count, truncated, error_message, \
           agent_client, ip, db_type, upstream_actor, upstream_run_id, rows_affected, \
-          sql_truncated, params, authorization_grants, permissions_version) \
+          sql_truncated, params, authorization_grants, permissions_version, \
+          result_digest_key_id, result_digest) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-                 $19, $20, $21, $22, $23, $24, $25) \
+                 $19, $20, $21, $22, $23, $24, $25, $26, $27) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(row.id)
@@ -76,8 +86,32 @@ pub async fn insert_call(pool: &PgPool, row: &AuditRow) -> Result<(), sqlx::Erro
     .bind(row.sql_truncated)
     .bind(&row.params)
     .bind(&row.authorization_grants)
-    .bind(&row.permissions_version);
+    .bind(&row.permissions_version)
+    .bind(evidence.map(|e| e.columns().0))
+    .bind(evidence.map(|e| e.columns().1));
     execute_or_drop(pool, insert).await
+}
+
+pub(crate) async fn select_result_evidence(
+    pool: &PgPool,
+    request_id: &str,
+) -> Result<Option<(String, Vec<u8>)>, sqlx::Error> {
+    let rows = super::stall::within(
+        std::time::Duration::from_secs(15),
+        sqlx::query_as(
+            "SELECT result_digest_key_id, result_digest FROM audit_calls \
+             WHERE request_id = $1 AND result_digest IS NOT NULL LIMIT 2",
+        )
+        .bind(request_id)
+        .fetch_all(pool),
+    )
+    .await?;
+    if rows.len() > 1 {
+        return Err(sqlx::Error::Protocol(
+            "ambiguous audit result evidence".into(),
+        ));
+    }
+    Ok(rows.into_iter().next())
 }
 
 /// Most recent `audit_calls` row for `(user_sub, tool)`. Test-only read.

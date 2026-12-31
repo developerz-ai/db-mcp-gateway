@@ -100,6 +100,11 @@ fn credential_free_hash(bytes: &[u8]) -> Option<String> {
         db_mcp_gateway::config::yaml::non_leaking_options(),
     )
     .ok()?;
+    // The file was re-read without typed validation. A key may be pasted
+    // anywhere in this block, not only in the expected key map.
+    if let Some(Value::Object(logging)) = config.get_mut("logging") {
+        logging.shift_remove("result_digest");
+    }
     drop_credentials(&mut config);
     serde_json::to_vec(&config)
         .ok()
@@ -154,6 +159,10 @@ service_accounts:
   - { name: bot, group: g, token: dbmcp_svc_abc }
   - { name: bot2, group: g, tokens: [dbmcp_svc_one, dbmcp_svc_two] }
 permissions: []
+logging:
+  result_digest:
+    active_key_id: k1
+    keys: { k1: pasted-result-secret }
 ";
 
     #[test]
@@ -196,6 +205,7 @@ permissions: []
             ("s3cret", "x3"),
             ("dbmcp_svc_abc", "x4"),
             ("dbmcp_svc_two", "x5"),
+            ("pasted-result-secret", "x6"),
         ] {
             let changed = YAML.replace(secret, other);
             assert_eq!(
@@ -206,6 +216,10 @@ permissions: []
         }
         let renamed = YAML.replace("host: db.internal", "host: db2.internal");
         assert_ne!(credential_free_hash(renamed.as_bytes()).unwrap(), hash);
+        let malformed = YAML
+            .replace("active_key_id: k1", "active_key_id: pasted-key-id")
+            .replace("keys: { k1: pasted-result-secret }", "unknown: pasted-key");
+        assert_eq!(credential_free_hash(malformed.as_bytes()).unwrap(), hash);
     }
 
     #[test]
