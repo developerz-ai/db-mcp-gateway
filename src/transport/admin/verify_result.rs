@@ -7,13 +7,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, value::RawValue};
 use uuid::Uuid;
 
-use crate::audit::result_digest;
+use crate::audit::{OutcomeCode, result_digest};
 use crate::auth::{Identity, IdentityKind};
 use crate::exec::{MAX_RESULT_BYTES, answer_memory::AnswerMemory};
 
 use super::error::AdminError;
 use super::middleware::AdminActor;
-use super::read_audit::{AdminRead, ReadScope, audit_read};
+use super::read_audit::{AdminRead, ReadScope, audit_read_outcome};
 use super::{ReadState, charged};
 
 const BODY_LIMIT: usize = MAX_RESULT_BYTES + 1024 * 1024;
@@ -104,7 +104,42 @@ pub(super) async fn verify(
         serde_json::from_str::<Rows>(candidate.rows.get()).map_err(|_| bad_body(rid))?;
         let subject = candidate.request_id.to_string();
         let scope = json!({ "request_id": subject });
-        audit_read(
+        let verification = async {
+            let evidence = crate::state::audit::select_result_evidence(&state.state_db, &subject)
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        request_id = rid,
+                        cause = %crate::state::connect_error_class(&error),
+                        "audit result evidence lookup failed"
+                    );
+                    AdminError::internal().with_request_id(rid)
+                })?;
+            let status = match evidence {
+                None => Status::NoDigest,
+                Some((id, bytes)) => {
+                    let tag = result_digest::validate_format(&bytes)
+                        .map_err(|_| AdminError::internal().with_request_id(rid))?;
+                    match config.logging.result_keys.get(&id) {
+                        None => Status::HistoricalKeyUnavailable,
+                        Some(key)
+                            if result_digest::verify(
+                                &candidate.request_id,
+                                key,
+                                tag,
+                                candidate.rows,
+                            ) =>
+                        {
+                            Status::Match
+                        }
+                        Some(_) => Status::Mismatch,
+                    }
+                }
+            };
+            Ok::<_, AdminError>(status)
+        }
+        .await;
+        audit_read_outcome(
             &state.state_db,
             &actor,
             AdminRead::VerifyResult,
@@ -112,30 +147,14 @@ pub(super) async fn verify(
                 request: Some(&scope),
                 ..ReadScope::default()
             },
+            if verification.is_ok() {
+                OutcomeCode::Success
+            } else {
+                OutcomeCode::Internal
+            },
         )
         .await?;
-        let evidence = crate::state::audit::select_result_evidence(&state.state_db, &subject)
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    request_id = rid,
-                    cause = %crate::state::connect_error_class(&error),
-                    "audit result evidence lookup failed"
-                );
-                AdminError::internal().with_request_id(rid)
-            })?;
-        match evidence {
-            None => Status::NoDigest,
-            Some((id, bytes)) => {
-                let tag = result_digest::validate_format(&bytes)
-                    .map_err(|_| AdminError::internal().with_request_id(rid))?;
-                match config.logging.result_keys.get(&id) {
-                    None => Status::HistoricalKeyUnavailable,
-                    Some(key) if result_digest::verify(key, tag, candidate.rows) => Status::Match,
-                    Some(_) => Status::Mismatch,
-                }
-            }
-        }
+        verification?
     };
     charged(Verification { status }, rid)
 }

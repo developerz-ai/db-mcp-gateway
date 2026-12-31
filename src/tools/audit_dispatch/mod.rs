@@ -177,7 +177,7 @@ where
     // Keep the tool future out of the inline state of the nested audit scopes.
     let work = Box::pin(run_work(work, request_ctx, header.tool, state_db));
     let work = decision::CAPTURE.scope(capture, work);
-    let (outcome, evidence) = result_digest::run(signing_key, work).await;
+    let (outcome, evidence) = result_digest::run(request_ctx.request_id, signing_key, work).await;
     let row = guard.record_outcome(&outcome);
     let duration_ms = outcome.elapsed_ms.unwrap_or(0);
     if let Some(elapsed_ms) = outcome.elapsed_ms {

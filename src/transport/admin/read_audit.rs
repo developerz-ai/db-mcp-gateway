@@ -51,6 +51,16 @@ pub(super) async fn audit_read(
     read: AdminRead,
     scope: ReadScope<'_>,
 ) -> Result<(), AdminError> {
+    audit_read_outcome(pool, actor, read, scope, OutcomeCode::Success).await
+}
+
+pub(super) async fn audit_read_outcome(
+    pool: &PgPool,
+    actor: &AdminActor,
+    read: AdminRead,
+    scope: ReadScope<'_>,
+    outcome: OutcomeCode,
+) -> Result<(), AdminError> {
     let row = AuditRow {
         id: Uuid::new_v4(),
         request_id: actor.request_id.clone(),
@@ -65,7 +75,7 @@ pub(super) async fn audit_read(
         authorization_grants: None,
         permissions_version: None,
         reason: None,
-        outcome: OutcomeCode::Success,
+        outcome,
         elapsed_ms: None,
         row_count: scope.row_count,
         truncated: None,

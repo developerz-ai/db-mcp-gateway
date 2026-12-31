@@ -67,6 +67,55 @@ fn result_digest_keys_are_resolved_once_without_exposing_values() {
 }
 
 #[test]
+fn result_digest_check_reports_every_bad_key_without_exposing_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let malformed = dir.path().join("malformed");
+    let valid = dir.path().join("valid");
+    let secret = "malformed-secret-fixture";
+    std::fs::write(&malformed, secret).unwrap();
+    std::fs::write(&valid, "a9".repeat(32)).unwrap();
+    let yaml = format!(
+        "logging: {{ result_digest: {{ active_key_id: valid, keys: {{ \
+         a_missing: '${{FILE:{}/missing-a}}', b_malformed: '${{FILE:{}}}', \
+         c_missing: '${{FILE:{}/missing-c}}', d_malformed: '${{FILE:{}}}', \
+         valid: '${{FILE:{}}}' }} }} }}",
+        dir.path().display(),
+        malformed.display(),
+        dir.path().display(),
+        malformed.display(),
+        valid.display(),
+    );
+    let (checked, refused) = Ready::check(config(&yaml), Secrets::Resolve);
+    let diagnostics = lines(&refused);
+    let expected = [
+        ("a_missing", true),
+        ("b_malformed", false),
+        ("c_missing", true),
+        ("d_malformed", false),
+    ];
+    assert_eq!(diagnostics.len(), expected.len(), "{diagnostics:?}");
+    for ((error, line), (id, unresolved)) in refused.iter().zip(&diagnostics).zip(expected) {
+        assert!(line.contains(&format!("logging.result_digest.keys[{id}]")));
+        assert_eq!(error.is_unresolved_secret(), unresolved);
+        assert!(line.contains(if unresolved {
+            "secret reference did not resolve"
+        } else {
+            "expected 64 lowercase hexadecimal characters"
+        }));
+        assert!(!line.contains(secret));
+    }
+    assert!(checked.logging.result_keys.active().is_none());
+    assert!(checked.logging.result_keys.get("valid").is_none());
+    assert_eq!(
+        Ready::of(config(&yaml)).unwrap_err().lines(),
+        vec![diagnostics[0].clone()]
+    );
+    let (skipped, refused) = Ready::check(config(&yaml), Secrets::Skip);
+    assert!(refused.is_empty());
+    assert!(skipped.logging.result_keys.get("valid").is_none());
+}
+
+#[test]
 fn a_config_with_nothing_wrong_is_ready_with_all_that_is_made_of_it() {
     let yaml = accounts(&[("bot", &good_token())])
         + &format!("logging: {{ stream: [{}] }}\n", tls_sink(CA));

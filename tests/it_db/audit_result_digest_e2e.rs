@@ -122,7 +122,7 @@ async fn evidence(h: &O10, id: &str) -> (Option<usize>, Option<String>) {
     .unwrap();
     (
         tag.map(|b| {
-            assert_eq!(b[0], 1);
+            assert_eq!(b[0], 2);
             b.len()
         }),
         key,
@@ -262,6 +262,100 @@ async fn capped_and_empty_rows_verify_with_their_original_key() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(world)]
+async fn evidence_transplanted_to_another_request_does_not_verify() {
+    pg_target::ensure_read_role().await;
+    let key = key("a1");
+    let h = O10::spawn_config(state_pool().await, &keyring(Some("k"), &[("k", &key)])).await;
+    let (first, _) = query(&h, "SELECT 1").await;
+    let (second, _) = query(&h, "SELECT 2").await;
+    status(&h, &first, "[[1]]", "match").await;
+    status(&h, &second, "[[2]]", "match").await;
+    sqlx::query(
+        "UPDATE audit_calls AS destination SET result_digest = source.result_digest, \
+         result_digest_key_id = source.result_digest_key_id FROM audit_calls AS source \
+         WHERE destination.request_id = $1 AND source.request_id = $2",
+    )
+    .bind(&second)
+    .bind(&first)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    status(&h, &second, "[[1]]", "mismatch").await;
+    assert_audit_outcome(
+        &h.pool,
+        &h.admin_sub,
+        "admin.audit_result_verify",
+        "success",
+        "transplanted evidence rejected",
+    )
+    .await;
+    h.cleanup().await;
+}
+
+#[tokio::test]
+#[serial_test::parallel(world)]
+async fn malformed_stored_evidence_audits_the_verification_failure() {
+    pg_target::ensure_read_role().await;
+    let key = key("a1");
+    let h = O10::spawn_config(state_pool().await, &keyring(Some("k"), &[("k", &key)])).await;
+    let (id, _) = query(&h, "SELECT 1").await;
+    // A future/unknown version is permitted by the DB, but not interpretable here.
+    let mut malformed = vec![0_u8; 33];
+    malformed[0] = 255;
+    sqlx::query("UPDATE audit_calls SET result_digest = $1 WHERE request_id = $2")
+        .bind(malformed)
+        .bind(&id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let response = verify(&h, Some(&h.admin), &id, "[[1]]").await;
+    assert_eq!(response.status(), 500);
+    let request_id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "internal");
+    assert!(body.get("status").is_none());
+    assert_eq!(
+        calls_for_request(&h.pool, &request_id).await,
+        vec![("internal".into(), None)]
+    );
+    // Two authoritative completions for one request make the state lookup fail.
+    let (duplicate, _) = query(&h, "SELECT 2").await;
+    sqlx::query("UPDATE audit_calls SET request_id = $1 WHERE request_id = $2")
+        .bind(&id)
+        .bind(&duplicate)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let response = verify(&h, Some(&h.admin), &id, "[[1]]").await;
+    assert_eq!(response.status(), 500);
+    let request_id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "internal"
+    );
+    assert_eq!(
+        calls_for_request(&h.pool, &request_id).await,
+        vec![("internal".into(), None)]
+    );
+    assert_audit_outcome(
+        &h.pool,
+        &h.admin_sub,
+        "run_query",
+        "success",
+        "query preceding malformed evidence",
+    )
+    .await;
+    h.cleanup().await;
+}
+
+#[tokio::test]
 #[serial_test::serial(world, state)]
 async fn refused_audit_inserts_withhold_rows_and_verification_status() {
     pg_target::ensure_read_role().await;
@@ -290,6 +384,13 @@ async fn refused_audit_inserts_withhold_rows_and_verification_status() {
     .await;
     let (failed, body) = query(&h, "SELECT 2").await;
     let refused = verify(&h, Some(&h.admin), &good, "[[1]]").await;
+    sqlx::query("UPDATE audit_calls SET result_digest = $1 WHERE request_id = $2")
+        .bind(vec![255_u8; 33])
+        .bind(&good)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let refused_failure = verify(&h, Some(&h.admin), &good, "[[1]]").await;
     execute(format!("DROP TRIGGER {trigger} ON audit_calls")).await;
     execute(format!("DROP FUNCTION {trigger}()")).await;
     let body: Value = serde_json::from_str(&body).unwrap();
@@ -299,6 +400,10 @@ async fn refused_audit_inserts_withhold_rows_and_verification_status() {
     let refused: Value = refused.json().await.unwrap();
     assert_eq!(refused["error"]["code"], "audit_unavailable");
     assert!(refused.get("status").is_none());
+    assert_eq!(refused_failure.status(), 503);
+    let refused_failure: Value = refused_failure.json().await.unwrap();
+    assert_eq!(refused_failure["error"]["code"], "audit_unavailable");
+    assert!(refused_failure.get("status").is_none());
     let completion: (String, Option<Vec<u8>>, Option<String>) = tokio::time::timeout(
         std::time::Duration::from_secs(5), async {
             loop {

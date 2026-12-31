@@ -178,9 +178,8 @@ fn steps(
     if secrets == Secrets::Resolve
         && let Some(digest) = &config.logging.result_digest
     {
-        match digest.resolve() {
-            Ok(keys) => config.logging.result_keys = keys,
-            Err((id, unresolved)) => refuse(ConfigLoadError::ResultDigestKey {
+        config.logging.result_keys = digest.resolve(|id, unresolved| {
+            refuse(ConfigLoadError::ResultDigestKey {
                 id: super::shown(id).to_owned(),
                 message: if unresolved {
                     "secret reference did not resolve"
@@ -188,8 +187,8 @@ fn steps(
                     "expected 64 lowercase hexadecimal characters"
                 },
                 unresolved,
-            })?,
-        }
+            })
+        })?;
     }
     Ok((service_tokens, permissions_dsn, audit_sinks))
 }

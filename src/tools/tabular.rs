@@ -161,11 +161,11 @@ fn with_rows(around: &str, rows: Vec<Vec<Value>>) -> AnswerText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::result_digest::{sign, validate_format, verify};
+    use crate::audit::result_digest::{validate_format, verify};
     use serde_json::{json, value::RawValue};
 
-    #[test]
-    fn signed_rows_match_streamed_moved_strings_and_capped_cells() {
+    #[tokio::test]
+    async fn signed_rows_match_streamed_moved_strings_and_capped_cells() {
         let columns = vec!["payload".to_owned()];
         let long = "é\n\t\u{1}\"\\".repeat(5_000);
         let rows = vec![vec![
@@ -187,9 +187,16 @@ mod tests {
                 &columns,
             );
             let key = [9; 32];
-            let evidence = sign("test", &key, &rows).unwrap();
+            let request_id = uuid::Uuid::new_v4();
+            let mut rendered = None;
+            let (_, evidence) = result_digest::run(request_id, Some(("test", &key)), async {
+                rendered = Some(with_rows(r#"{"rows":[]}"#, rows));
+                success_outcome(Value::Null, "{}".into(), None, None, None)
+            })
+            .await;
+            let evidence = evidence.unwrap().expect("renderer records evidence");
             let tag = validate_format(evidence.columns().1).unwrap();
-            let (_, frames) = with_rows(r#"{"rows":[]}"#, rows).into_frames();
+            let (_, frames) = rendered.unwrap().into_frames();
             let wire: Vec<_> = std::iter::once(b'"')
                 .chain(frames.flat_map(|frame| frame.bytes))
                 .chain(std::iter::once(b'"'))
@@ -203,7 +210,7 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            assert!(verify(&key, tag, raw));
+            assert!(verify(&request_id, &key, tag, raw));
             assert_eq!(
                 raw.get().contains(caps::CELL_MARKER),
                 max_cell_bytes.is_some()

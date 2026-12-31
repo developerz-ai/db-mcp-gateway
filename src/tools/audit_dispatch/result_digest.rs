@@ -11,6 +11,7 @@ use super::{Outcome, OutcomeCode};
 pub(super) type SigningKey<'a> = (&'a str, &'a [u8; 32]);
 
 struct Capture {
+    request_id: uuid::Uuid,
     key_id: String,
     key: zeroize::Zeroizing<[u8; 32]>,
     result: RefCell<Option<Result<Evidence, AuditError>>>,
@@ -21,7 +22,7 @@ tokio::task_local! { static CAPTURE: Capture; }
 pub(in crate::tools) fn record(rows: &[Vec<Value>]) {
     let _ = CAPTURE.try_with(|capture| {
         capture.result.borrow_mut().get_or_insert_with(|| {
-            result_digest::sign(&capture.key_id, &capture.key, rows)
+            result_digest::sign(&capture.request_id, &capture.key_id, &capture.key, rows)
                 .map_err(|_| AuditError::ResultDigest)
         });
     });
@@ -35,7 +36,8 @@ pub(in crate::tools) fn refuse() {
     });
 }
 
-pub(super) async fn run(
+pub(in crate::tools) async fn run(
+    request_id: uuid::Uuid,
     key: Option<SigningKey<'_>>,
     work: impl Future<Output = Outcome>,
 ) -> (Outcome, Result<Option<Evidence>, AuditError>) {
@@ -45,6 +47,7 @@ pub(super) async fn run(
     CAPTURE
         .scope(
             Capture {
+                request_id,
                 key_id: id.to_owned(),
                 key: zeroize::Zeroizing::new(*key),
                 result: RefCell::default(),
@@ -70,7 +73,7 @@ mod tests {
     #[tokio::test]
     async fn only_successful_work_can_release_captured_evidence() {
         let key = Some(("test", &[9_u8; 32]));
-        let (_, failed) = run(key, async {
+        let (_, failed) = run(uuid::Uuid::nil(), key, async {
             record(&[]);
             error_outcome(OutcomeCode::Cancelled, "cancelled")
         })
@@ -78,19 +81,19 @@ mod tests {
         assert!(matches!(failed, Ok(None)));
 
         {
-            let mut dropped = std::pin::pin!(run(key, async {
+            let mut dropped = std::pin::pin!(run(uuid::Uuid::nil(), key, async {
                 record(&[]);
                 std::future::pending::<Outcome>().await
             }));
             assert!(futures::poll!(&mut dropped).is_pending());
         }
-        let (_, next) = run(key, async {
+        let (_, next) = run(uuid::Uuid::nil(), key, async {
             success_outcome(Value::Null, "{}".into(), None, None, None)
         })
         .await;
         assert!(matches!(next, Ok(None)));
 
-        let (_, refused) = run(key, async {
+        let (_, refused) = run(uuid::Uuid::nil(), key, async {
             refuse();
             success_outcome(Value::Null, "{}".into(), None, None, None)
         })

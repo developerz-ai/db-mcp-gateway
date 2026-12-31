@@ -94,12 +94,29 @@ impl ResultDigestConfig {
         Ok(())
     }
 
-    pub(crate) fn resolve(&self) -> Result<Keyring, (&str, bool)> {
+    pub(crate) fn resolve<E>(
+        &self,
+        mut refuse: impl FnMut(&str, bool) -> Result<(), E>,
+    ) -> Result<Keyring, E> {
         let mut keys = BTreeMap::new();
+        let mut refused = false;
         for (id, reference) in self.references() {
-            let secret = reference.resolve().map_err(|_| (id, true))?;
-            let key = decode(secret.expose_secret().as_bytes()).ok_or((id, false))?;
-            keys.insert(id.to_owned(), key);
+            let key = reference
+                .resolve()
+                .map_err(|_| true)
+                .and_then(|secret| decode(secret.expose_secret().as_bytes()).ok_or(false));
+            match key {
+                Ok(key) => {
+                    keys.insert(id.to_owned(), key);
+                }
+                Err(unresolved) => {
+                    refuse(id, unresolved)?;
+                    refused = true;
+                }
+            }
+        }
+        if refused {
+            return Ok(Keyring::default());
         }
         Ok(Keyring(Arc::new(Resolved {
             active: self.active_key_id.clone(),
