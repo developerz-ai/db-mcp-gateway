@@ -10,7 +10,7 @@
 # Both arches are fetched because `ADD --checksum` takes a literal; the
 # build's own arch is picked by TARGETARCH. busybox only unpacks the .tar.xz
 # (the rust slim image ships no xz).
-FROM busybox:1.38.0-musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6 AS chef-bin
+FROM busybox:1.38.0-musl@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c AS chef-bin
 ARG TARGETARCH
 ADD --checksum=sha256:ff390181459f53c787a496c4ee9a52d8c9c7975ab8d02c8dbd1a0fa1626171f4 \
     https://github.com/LukeMathWalker/cargo-chef/releases/download/v0.1.77/cargo-chef-x86_64-unknown-linux-gnu.tar.xz \
