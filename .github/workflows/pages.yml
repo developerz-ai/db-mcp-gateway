@@ -51,7 +51,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "20"
+          node-version: "24"
       # Not setup-node's `cache: npm`: it saved an entry from every PR (one per
       # npm bump, readable by that PR alone) and restored only on an exact lock
       # match. Restore with a prefix fallback; save from `main` alone, where
