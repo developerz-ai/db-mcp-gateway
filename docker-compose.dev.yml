@@ -29,7 +29,7 @@ configs:
 
 services:
   state-db:
-    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     command: *postgres-command
     configs: [{source: cheap-login, target: /docker-entrypoint-initdb.d/cheap-login.sql}]
     environment:
@@ -50,7 +50,7 @@ services:
       <<: *check-times
 
   target-db:
-    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     command: *postgres-command
     configs: [{source: cheap-login, target: /docker-entrypoint-initdb.d/cheap-login.sql}]
     environment:
@@ -89,7 +89,7 @@ services:
   # via spec 05; for the dev stack we lean on the rejector as the gateway
   # guardrail and keep the container's auth bootstrap simple.
   target-mongo:
-    image: mongo:7@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1
+    image: mongo:7@sha256:2e7d41a1f44c2298ee549ab9be485f1e09fc80864b39d55b2a738d7bd8651208
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${TARGET_MONGO_USER:-app}
       MONGO_INITDB_ROOT_PASSWORD: ${TARGET_MONGO_PASSWORD:-app-dev-only}
@@ -109,7 +109,7 @@ services:
   # which the gateway refuses as a role; tests create a least-privilege ACL
   # user (`+@read`, key-scoped) through it, as an operator would.
   target-redis:
-    image: redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    image: redis:8.12-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     command: ["redis-server", "--requirepass", "${TARGET_REDIS_PASSWORD:-redis-dev-only}", "--save", "", "--appendonly", "no"]
     ports:
       # Bind to localhost only (see state-db above).
@@ -218,7 +218,7 @@ services:
   # Privileged because it runs its own containerd; no volume, so every new
   # container is a fresh cluster.
   target-k3s:
-    image: rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956
+    image: rancher/k3s:v1.37.4-k3s1@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a
     profiles: ["k8s"]
     privileged: true
     command: ["server", "--disable=traefik,servicelb,local-storage", "--disable-network-policy", "--disable-helm-controller", "--tls-san=127.0.0.1"]
