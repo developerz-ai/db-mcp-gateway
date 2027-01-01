@@ -386,7 +386,7 @@ jobs:
           shared-key: ci-${{ needs.changes.outputs.week }}
           save-if: ${{ github.ref == 'refs/heads/main' && strategy.job-index == 0 }}
       - name: install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-nextest@0.9.151
       # Same runner `bin/test` uses locally (.config/nextest.toml, `ci`
@@ -476,7 +476,7 @@ jobs:
           shared-key: ci-${{ needs.changes.outputs.week }}
           save-if: false
       - name: install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-nextest@0.9.151
       - run: cargo nextest run --profile ci-yugabyte --cargo-profile ci --all-features --test it_db --no-run
@@ -538,7 +538,7 @@ jobs:
           shared-key: ci-${{ needs.changes.outputs.week }}
           save-if: false
       - name: install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-nextest@0.9.151
       # Cargo names the targets, so a new one is run by default. The stack
@@ -590,7 +590,7 @@ jobs:
           shared-key: ci-${{ needs.changes.outputs.week }}
           save-if: false
       - name: install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-nextest@0.9.151
       - run: cargo nextest run --profile ci --cargo-profile ci --all-features --test it_k8s --no-run
@@ -657,7 +657,7 @@ jobs:
       # Prebuilt binary, version pinned: a new cargo-audit release can change
       # what the same lock reports, which is a reviewed bump, not a surprise.
       - name: install cargo-audit
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-audit@0.23.0
       # No ignores, here or in .cargo/audit.toml: a new one is a reviewed change.
