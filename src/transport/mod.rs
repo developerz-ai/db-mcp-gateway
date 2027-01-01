@@ -157,6 +157,7 @@ pub fn router(config: &Config, state: AppState) -> Result<Router, TransportError
             group: group.clone(),
             repo: state.mcp.permissions_repo.clone(),
             state_db: state.mcp.state_db.clone(),
+            detached: state.mcp.detached.clone(),
             cache: state.mcp.permissions_cache.clone(),
             sessions: state.oauth.auth.sessions.clone(),
             max_session_age: *session_max_age,

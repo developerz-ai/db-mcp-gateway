@@ -17,6 +17,7 @@ mod metric_names;
 mod next_step;
 mod outcome;
 mod report;
+pub(in crate::tools) mod result_digest;
 mod types;
 mod with_grants;
 mod work;
@@ -102,7 +103,15 @@ where
     };
     let labels = CallLabels::of(ctx.config, &header);
     let call = (ctx.identity, ctx.request, header, labels);
-    dispatch(id, call, (params, read), store, work).await
+    dispatch(
+        id,
+        call,
+        (params, read),
+        store,
+        ctx.config.logging.result_keys.active(),
+        work,
+    )
+    .await
 }
 
 /// Run `work` audited, for a caller holding no config: its call metrics name
@@ -124,6 +133,7 @@ where
         (identity, request_ctx, header, labels),
         (None, LateRead::default()),
         store,
+        None,
         work,
     )
     .await
@@ -142,6 +152,7 @@ async fn dispatch<Fut>(
     call: Call<'_>,
     (params, read): (Option<&[Value]>, LateRead),
     store: AuditStore<'_>,
+    signing_key: Option<result_digest::SigningKey<'_>>,
     work: Fut,
 ) -> Response
 where
@@ -163,9 +174,10 @@ where
         store.tasks.clone(),
     );
     guard.authorization = capture.approved.clone();
-    let outcome = decision::CAPTURE
-        .scope(capture, run_work(work, request_ctx, header.tool, state_db))
-        .await;
+    // Keep the tool future out of the inline state of the nested audit scopes.
+    let work = Box::pin(run_work(work, request_ctx, header.tool, state_db));
+    let work = decision::CAPTURE.scope(capture, work);
+    let (outcome, evidence) = result_digest::run(request_ctx.request_id, signing_key, work).await;
     let row = guard.record_outcome(&outcome);
     let duration_ms = outcome.elapsed_ms.unwrap_or(0);
     if let Some(elapsed_ms) = outcome.elapsed_ms {
@@ -173,7 +185,10 @@ where
     }
 
     let audit_started = Instant::now();
-    let written = audit::log(state_db, &row).await;
+    let written = match evidence {
+        Ok(evidence) => audit::log_completion(state_db, &row, evidence.as_ref()).await,
+        Err(error) => Err(error),
+    };
     histogram!(AUDIT_WRITE_DURATION).record(audit_started.elapsed().as_secs_f64());
     if let Err(err) = written {
         // `class`, never the sqlx error's text: that can carry connection

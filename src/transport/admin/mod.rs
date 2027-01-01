@@ -34,6 +34,7 @@ pub mod permissions_doc;
 mod read_audit;
 pub mod users;
 mod validation;
+mod verify_result;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +67,7 @@ pub struct AdminDeps {
     pub group: AdminGroup,
     pub repo: Arc<dyn PermissionsRepo>,
     pub state_db: PgPool,
+    pub detached: crate::audit::drain::DetachedTasks,
     /// A committed change drops the affected cached grant sets on this
     /// replica (other replicas hear it over `NOTIFY`) — spec 12 §"Cache
     /// invalidation".
@@ -88,6 +90,7 @@ pub struct AdminDeps {
 pub struct ReadState {
     pub repo: Arc<dyn PermissionsRepo>,
     pub state_db: PgPool,
+    pub detached: crate::audit::drain::DetachedTasks,
     pub config: Arc<ArcSwap<ConfigFile>>,
 }
 
@@ -100,6 +103,7 @@ pub fn router(deps: AdminDeps) -> Router {
         group,
         repo,
         state_db,
+        detached,
         cache,
         sessions,
         max_session_age,
@@ -155,10 +159,15 @@ pub fn router(deps: AdminDeps) -> Router {
                 .layer(DefaultBodyLimit::max(permissions_doc::DIFF_BODY_LIMIT)),
         )
         .route("/admin/v1/audit/calls", get(audit_calls::stream))
+        .route(
+            "/admin/v1/audit/results/verify",
+            post(verify_result::verify),
+        )
         .with_state(ReadState {
             repo: repo.clone(),
             state_db: state_db.clone(),
             config,
+            detached,
         });
     let grants_routes = Router::new()
         .route("/admin/v1/grants", post(grants::create).get(grants::list))

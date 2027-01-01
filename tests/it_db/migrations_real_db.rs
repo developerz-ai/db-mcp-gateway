@@ -103,6 +103,38 @@ async fn migrations_apply_from_empty_and_rerun_as_a_no_op() {
     .await
     .expect("information_schema lookup");
 
+    let digest_columns: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT column_name::text, data_type::text, is_nullable::text \
+         FROM information_schema.columns WHERE table_name = 'audit_calls' \
+           AND column_name IN ('result_digest', 'result_digest_key_id') ORDER BY column_name",
+    )
+    .fetch_all(&fresh)
+    .await
+    .unwrap();
+    let legacy: (Option<Vec<u8>>, Option<String>) = sqlx::query_as(
+        "INSERT INTO audit_calls (id, request_id, user_sub, user_email, tool, outcome) \
+         VALUES ($1, 'legacy', 'legacy', '', 'run_query', 'success') \
+         RETURNING result_digest, result_digest_key_id",
+    )
+    .bind(Uuid::new_v4())
+    .fetch_one(&fresh)
+    .await
+    .unwrap();
+    let half = sqlx::query(
+        "INSERT INTO audit_calls (id, request_id, user_sub, user_email, tool, outcome, result_digest_key_id) \
+         VALUES ($1, 'half', 'legacy', '', 'run_query', 'success', 'key')",
+    ).bind(Uuid::new_v4()).execute(&fresh).await.unwrap_err();
+    let short_v1 = sqlx::query(
+        "INSERT INTO audit_calls (id, request_id, user_sub, user_email, tool, outcome, \
+         result_digest, result_digest_key_id) \
+         VALUES ($1, 'short', 'legacy', '', 'run_query', 'success', $2, 'key')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&[1_u8][..])
+    .execute(&fresh)
+    .await
+    .unwrap_err();
+
     fresh.close().await;
     admin
         .execute(sqlx::AssertSqlSafe(format!(
@@ -113,6 +145,16 @@ async fn migrations_apply_from_empty_and_rerun_as_a_no_op() {
     admin.close().await.expect("close admin connection");
 
     assert_eq!(applied, reapplied, "re-run must not apply anything");
+    assert_eq!(
+        digest_columns,
+        vec![
+            ("result_digest".into(), "bytea".into(), "YES".into()),
+            ("result_digest_key_id".into(), "text".into(), "YES".into()),
+        ]
+    );
+    assert_eq!(legacy, (None, None));
+    assert!(half.as_database_error().unwrap().is_check_violation());
+    assert!(short_v1.as_database_error().unwrap().is_check_violation());
     for column in [
         "request_id",
         "occurred_at",

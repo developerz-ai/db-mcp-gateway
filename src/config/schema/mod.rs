@@ -21,6 +21,8 @@ mod kubernetes;
 mod o13_tests;
 mod permission;
 mod profiles;
+pub(crate) mod result_digest;
+pub use result_digest::ResultDigestConfig;
 mod scope;
 mod service_account;
 mod target;
@@ -149,16 +151,15 @@ impl Action {
     }
 }
 
-/// `logging:` block (spec 07 §Storage). Only `stream` exists today —
-/// `hot_retention_days` stays env-driven (`AUDIT_RETENTION_DAYS`) until #16
-/// folds retention into YAML, and `archive` isn't implemented yet (#218
-/// tracks it). Absent `logging:` in YAML is identical to an empty one: no
-/// stream sinks, which is the pre-#218 behavior.
+/// `logging:` block (spec 07). Absent means no stream sinks or result tags.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoggingBlock {
     #[serde(default)]
     pub stream: Vec<StreamSinkConfig>,
+    pub result_digest: Option<ResultDigestConfig>,
+    #[serde(skip)]
+    pub(crate) result_keys: result_digest::Keyring,
 }
 
 /// One configured stream sink (spec 07 §Storage "Stream" tier). Fire-and-

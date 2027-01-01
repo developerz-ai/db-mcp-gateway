@@ -148,6 +148,52 @@ pub async fn admin_cmd(conn: &mut MultiplexedConnection, argv: &[&str]) -> redis
         .unwrap_or_else(|err| panic!("admin {argv:?}: {err}"))
 }
 
+/// Build large fixture values on the target so setup does not send megabytes
+/// of repeated bytes through the admin connection for each field.
+pub async fn seed_padded_hash_field(
+    side: &mut MultiplexedConnection,
+    flavor: Flavor,
+    key: &str,
+    field: &str,
+    prefix: &str,
+    padding: usize,
+) {
+    let inserted = redis::cmd("EVAL")
+        .arg(
+            // Lua 5.1's repeat repeatedly flushes its small buffer for big
+            // values. Double blocks and join once instead.
+            "local n = tonumber(ARGV[3]); local parts = {ARGV[2], string.rep('x', n % 4096)}; \
+             local block = string.rep('x', 4096); n = math.floor(n / 4096); \
+             while n > 0 do \
+               if n % 2 == 1 then parts[#parts + 1] = block end; \
+               n = math.floor(n / 2); if n > 0 then block = block .. block end; \
+             end; \
+             return redis.call('HSET', KEYS[1], ARGV[1], table.concat(parts))",
+        )
+        .arg(1)
+        .arg(key)
+        .arg(field)
+        .arg(prefix)
+        .arg(padding)
+        .query_async::<u32>(side)
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "{}: heavy hash seed ({padding} padding bytes): {:?} (timeout: {}, dropped: {})",
+                flavor.name(),
+                err.kind(),
+                err.is_timeout(),
+                err.is_connection_dropped()
+            )
+        });
+    assert_eq!(
+        inserted,
+        1,
+        "{}: heavy hash seed overwrote a field",
+        flavor.name()
+    );
+}
+
 /// A fresh key under [`KEY_PREFIX`], so concurrent runs never share data.
 pub fn unique_key(label: &str) -> String {
     format!("{KEY_PREFIX}{label}:{}", Uuid::new_v4().simple())

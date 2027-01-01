@@ -79,3 +79,42 @@ async fn a_refused_reload_names_every_reason_and_keeps_the_old_config() {
     reload(&targets).await.expect("a good file still lands");
     assert_eq!(targets.config.load().servers[0].host, "h2");
 }
+
+#[tokio::test]
+async fn result_keyring_swaps_only_after_all_references_resolve() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let old = tempfile::NamedTempFile::new().unwrap();
+    let new = tempfile::NamedTempFile::new().unwrap();
+    let targets = targets(file.path());
+    std::fs::write(old.path(), "a9".repeat(32)).unwrap();
+    let yaml = format!(
+        "{GOOD}logging:\n  result_digest:\n    active_key_id: old\n    keys:\n      old: '${{FILE:{}}}'\n",
+        old.path().display()
+    );
+    std::fs::write(file.path(), &yaml).unwrap();
+    reload(&targets).await.unwrap();
+    let previous = targets.config.load_full();
+    let next = yaml.replace("active_key_id: old", "active_key_id: new")
+        + &format!("      new: '${{FILE:{}}}'\n", new.path().display());
+    std::fs::write(file.path(), next).unwrap();
+    assert!(reload(&targets).await.is_err());
+    assert!(Arc::ptr_eq(&previous, &targets.config.load_full()));
+    std::fs::write(new.path(), "b7".repeat(32)).unwrap();
+    std::fs::write(old.path(), "c3".repeat(32)).unwrap();
+    let refused = reload(&targets).await.unwrap_err().to_string();
+    assert!(refused.contains("use a new key ID"));
+    assert!(!refused.contains(&"c3".repeat(32)));
+    assert!(Arc::ptr_eq(&previous, &targets.config.load_full()));
+    std::fs::write(old.path(), "a9".repeat(32)).unwrap();
+    reload(&targets).await.unwrap();
+    let live = targets.config.load_full();
+    assert_eq!(
+        live.logging.result_keys.active(),
+        Some(("new", &[0xb7; 32]))
+    );
+    assert_eq!(live.logging.result_keys.get("old"), Some(&[0xa9; 32]));
+    assert_eq!(
+        previous.logging.result_keys.active(),
+        Some(("old", &[0xa9; 32]))
+    );
+}

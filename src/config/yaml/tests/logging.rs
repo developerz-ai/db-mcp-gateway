@@ -6,6 +6,40 @@ use crate::config::yaml::{ConfigFile, ConfigFileError};
 fn absent_logging_block_means_no_stream_sinks() {
     let config = ConfigFile::from_yaml_str("servers: []\n").expect("no logging block parses");
     assert!(config.logging.stream.is_empty());
+    assert!(config.logging.result_digest.is_none());
+}
+
+#[test]
+fn result_digest_references_can_be_retained_without_an_active_key() {
+    let config = ConfigFile::from_yaml_str(
+        "logging: { result_digest: { keys: { old: '${ENV:OLD_DIGEST}' } } }",
+    )
+    .unwrap();
+    assert_eq!(
+        config.logging.result_digest.unwrap().references().count(),
+        1
+    );
+}
+
+#[test]
+fn invalid_result_digest_config_does_not_echo_values() {
+    for body in [
+        "keys: { old: pasted-sensitive-value }",
+        "keys: { 'bad id': '${ENV:OLD_DIGEST}' }",
+        "active_key_id: missing",
+        "unknown: pasted-sensitive-value",
+    ] {
+        let yaml = format!("logging: {{ result_digest: {{ {body} }} }}");
+        let error = ConfigFile::from_yaml_str(&yaml).unwrap_err().to_string();
+        assert!(!error.contains("pasted-sensitive-value"));
+    }
+    for id in ["a9".repeat(32), "dbmcp_svc_test-fixture".into()] {
+        let yaml = format!(
+            "logging: {{ result_digest: {{ keys: {{ '{id}': '${{ENV:OLD_DIGEST}}' }} }} }}"
+        );
+        let error = ConfigFile::from_yaml_str(&yaml).unwrap_err().to_string();
+        assert!(!error.contains(&id));
+    }
 }
 
 #[test]

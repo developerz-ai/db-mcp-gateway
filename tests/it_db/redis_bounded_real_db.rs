@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use crate::common::redis_target::{
-    Flavor, adapter, admin, admin_cmd, database, delete_keys, ok, run, seed, server, texts,
-    unique_key,
+    Flavor, adapter, admin, admin_cmd, database, delete_keys, ok, run, seed,
+    seed_padded_hash_field, server, texts, unique_key,
 };
 use db_mcp_gateway::config::{Database, Password};
 use db_mcp_gateway::exec::{
@@ -354,7 +354,13 @@ async fn page_through(
     let (mut seen, mut calls, mut cursor) = (Vec::new(), 0, "0".to_string());
     loop {
         let sql = argv(&cursor);
-        let page = ok(a, flavor, &sql, row_limit).await;
+        let page = run(a, &sql, row_limit).await.unwrap_or_else(|err| {
+            panic!(
+                "{}: page walk failed on call {}: {err:?}",
+                flavor.name(),
+                calls + 1
+            )
+        });
         calls += 1;
         let name = flavor.name();
         assert!(calls < 10_000, "{name}: the scan never ends");
@@ -550,8 +556,7 @@ async fn heavy_values_are_paged_not_dropped() {
         let h = unique_key("heavy");
         let names: Vec<String> = (0..45).map(|i| format!("f{i:02}")).collect();
         for name in &names {
-            let megabyte = format!("{name}{}", "x".repeat(MIB));
-            admin_cmd(&mut side, &["HSET", &h, name, &megabyte]).await;
+            seed_padded_hash_field(&mut side, flavor, &h, name, name, MIB).await;
         }
         let argv = format!(r#"["HSCAN","{h}","CURSOR"]"#);
         let (mut seen, calls) =
@@ -559,22 +564,28 @@ async fn heavy_values_are_paged_not_dropped() {
         seen.sort();
         seen.dedup();
 
-        admin_cmd(&mut side, &["DEL", &h]).await;
-        let giant = "x".repeat(33 * MIB);
-        admin_cmd(&mut side, &["HSET", &h, "giant", &giant]).await;
-        let refused = run(&a, &argv.replace("CURSOR", "0"), 1_000).await;
-        delete_keys(&mut side, &[&h]).await;
-
         let name = flavor.name();
         let fields: Vec<&String> = seen.iter().map(|row| &row[0]).collect();
         assert_eq!(fields, names.iter().collect::<Vec<_>>(), "{name}");
         for row in &seen {
             assert!(row[1].starts_with(&row[0]), "{name}: the value of another");
+            let padding = &row[1].as_bytes()[row[0].len()..];
+            assert_eq!(padding.len(), MIB, "{name}: shortened value");
+            assert!(
+                padding.iter().all(|&byte| byte == b'x'),
+                "{name}: changed value"
+            );
         }
         assert!(calls >= 2, "{name}: 45 MiB in one answer");
+        drop(seen);
+
+        admin_cmd(&mut side, &["DEL", &h]).await;
+        seed_padded_hash_field(&mut side, flavor, &h, "giant", "", 33 * MIB).await;
+        let refused = run(&a, &argv.replace("CURSOR", "0"), 1_000).await;
+        delete_keys(&mut side, &[&h]).await;
         assert!(
             matches!(&refused, Err(ExecError::Forbidden(why)) if why.contains("too large")),
-            "{name}: {:?}",
+            "{name}: giant-value refusal: {:?}",
             refused.map(|page| page.rows.len())
         );
     }
