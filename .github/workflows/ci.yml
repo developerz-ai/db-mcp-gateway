@@ -63,8 +63,8 @@ jobs:
   #   image    what the Dockerfile builds changed (PRs only; main builds the
   #            image itself).
   #   msrv     a manifest, the lock, build.rs or shipped Rust source changed.
-  #   website  the docs site's sources changed (PRs only; pages.yml builds and
-  #            deploys on main).
+  #   website  the docs site's sources or this file changed (PRs only; pages.yml
+  #            builds and deploys on main).
   #   deploy   the manifests under `deploy/`, the metric catalogue their rules
   #            and dashboard name, or the job's own script changed; every
   #            `main` push runs it.
@@ -161,7 +161,7 @@ jobs:
             if matches '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|rust-toolchain\.toml|src/|migrations/|migrations-mysql/|third_party/|config/example\.yaml$)'; then
               image=true
             fi
-            if matches '^(website/|README\.md$)'; then
+            if matches '^(website/|README\.md$|\.github/workflows/ci\.yml$)'; then
               website=true
             fi
             if ! matches '^(deploy/|src/startup/metrics/catalogue\.rs$|bin/check-deploy$|\.github/workflows/ci\.yml$)'; then
@@ -853,7 +853,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "20"
+          node-version: "24"
       # Restore only: pages.yml saves this key on `main`. A PR-saved entry is
       # readable by that PR alone, and one per npm bump filled half the cache.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

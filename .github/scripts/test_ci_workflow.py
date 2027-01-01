@@ -266,6 +266,14 @@ class Publish(Fixture):
             self.assertEqual({said[job] for job in ("image", "msrv", "website", "deploy")}, {image}, publish)
             self.assertEqual({said[job] for job in ("code", "deps")}, {"true"}, publish)
 
+    def test_a_pr_that_changes_this_workflow_builds_the_site(self):
+        # The job's Node version is set there: a PR once moved it and `gate` passed with the job skipped (#607).
+        for path, builds in ((".github/workflows/ci.yml", "true"), ("src/lib.rs", "false")):
+            self.commit(path)
+            result = self.run_step(step("changes", "diff"), GITHUB_EVENT_NAME="pull_request", RUNNER_TEMP=self.dir)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.outputs()["website"], builds, path)
+
     def test_no_path_of_the_build_context_is_on_the_list(self):
         with open(os.path.join(ROOT, ".dockerignore"), encoding="utf-8") as f:
             context = [line[1:].strip() for line in f if line.startswith("!")]
