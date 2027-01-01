@@ -22,9 +22,9 @@
 # against the heading IDs the build renders: a fragment pointing at no
 # heading is only a WARNING in the Docusaurus build (onBrokenAnchors
 # defaults to 'warn'), so without this the dead anchor would ship.
-# A missing GATE-SCOPED toolchain — python3 (the public-tree guard),
-# cargo-audit (the audit job) or Node 20+/npm plus the installed website
-# dependencies (the Pages job) — makes that one job report 'NOT RUN' while
+# Missing GATE-SCOPED prerequisites affect only their own job: python3 for
+# public-tree, cargo-audit for audit, and Node 24.21.0 or later, npm and the
+# installed website dependencies for Pages. That job reports 'NOT RUN' while
 # every other job is still graded. A skip is never silent, nor marked as passed:
 # it is printed, repeated in the final summary and named in the verdict line.
 # The jobs that take long run under report_spawn: stopping the gate stops them.
@@ -260,18 +260,31 @@ bash tests/bin/weekly-scan-contract.test.sh
 echo '→ website typecheck, build and Pages artifact guard'
 job_reached 'pages typecheck/build/artifact guard'
 # GATE-SCOPED prerequisites: absent -> this job is skipped, not the gate.
+# Keep this minimum in sync with website/package.json's engines.node.
+pages_node_min=24.21.0
+pages_node_supported() {
+  local version major minor patch min_major min_minor min_patch
+  version=$(node --version 2>/dev/null) || return 1
+  [[ $version =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
+  major=${BASH_REMATCH[1]}
+  minor=${BASH_REMATCH[2]}
+  patch=${BASH_REMATCH[3]}
+  IFS=. read -r min_major min_minor min_patch <<< "$pages_node_min"
+  (( 10#$major > min_major ||
+     (10#$major == min_major && (10#$minor > min_minor ||
+       (10#$minor == min_minor && 10#$patch >= min_patch))) ))
+}
 pages_reason=''
 pages_fix=''
 if ! command -v node >/dev/null 2>&1; then
-  pages_reason='Node 20+ is not on PATH'
-  pages_fix='install: Node 20+ and npm'
-elif ! node -e 'if (Number(process.versions.node.split(".")[0]) < 20) process.exit(1)' \
-  >/dev/null 2>&1; then
-  pages_reason='an older Node than 20 is on PATH'
-  pages_fix='install: Node 20+ and npm'
+  pages_reason="Node $pages_node_min or later is not on PATH"
+  pages_fix="install: Node $pages_node_min or later and npm"
+elif ! pages_node_supported; then
+  pages_reason="Node on PATH does not meet the $pages_node_min minimum"
+  pages_fix="install: Node $pages_node_min or later and npm"
 elif ! command -v npm >/dev/null 2>&1; then
   pages_reason='npm is not on PATH'
-  pages_fix='install: Node 20+ and npm'
+  pages_fix="install: Node $pages_node_min or later and npm"
 else
   for tool in tsc docusaurus; do
     if [[ ! -x website/node_modules/.bin/$tool ]]; then

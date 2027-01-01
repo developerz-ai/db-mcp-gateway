@@ -15,9 +15,9 @@
     "typecheck": "tsc"
   },
   "dependencies": {
-    "@docusaurus/core": "3.10.2",
-    "@docusaurus/faster": "3.10.2",
-    "@docusaurus/preset-classic": "3.10.2",
+    "@docusaurus/core": "4.0.0-canary-6902",
+    "@docusaurus/faster": "4.0.0-canary-6902",
+    "@docusaurus/preset-classic": "4.0.0-canary-6902",
     "@mdx-js/react": "^3.0.0",
     "clsx": "^2.0.0",
     "prism-react-renderer": "^2.3.0",
@@ -25,16 +25,15 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@docusaurus/module-type-aliases": "3.10.2",
-    "@docusaurus/tsconfig": "3.10.2",
-    "@docusaurus/types": "3.10.2",
+    "@docusaurus/module-type-aliases": "4.0.0-canary-6902",
+    "@docusaurus/tsconfig": "4.0.0-canary-6902",
+    "@docusaurus/types": "4.0.0-canary-6902",
     "@types/react": "^19.3.3",
-    "typescript": "~7.0.2"
+    "typescript": "~6.0.3"
   },
   "overrides": {
     "css-what": "8.1.0",
     "domutils": "4.1.2",
-    "joi": "17.13.9",
     "parse5": "8.1.1",
     "serialize-javascript": ">=7.1.6 <8",
     "sockjs": {
@@ -57,6 +56,6 @@
     ]
   },
   "engines": {
-    "node": "^20.19.0 || >=22.12.0"
+    "node": ">=24.21.0"
   }
 }

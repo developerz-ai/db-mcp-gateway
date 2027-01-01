@@ -2,8 +2,8 @@ import {themes as prismThemes} from 'prism-react-renderer';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
 
-// Docusaurus 3 (classic preset) — replaces the mdBook + hand-rolled landing
-// setup. Publishes at https://developerz-ai.github.io/db-mcp-gateway/.
+// Docusaurus 4 canary (classic preset), pinned to use SWC HTML minification.
+// Publishes at https://developerz-ai.github.io/db-mcp-gateway/.
 // Contract: docs/initial-idea/13-docs-site.md (moved into website/docs/).
 
 const GH_ORG = 'developerz-ai';
