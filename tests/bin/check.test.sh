@@ -93,6 +93,8 @@ case "$name $*" in
   'docker compose -f docker-compose.dev.yml up -d --wait --no-recreate')
     [[ "$name $*" != "${FAIL_AT:-}" ]] || exit 42
     touch "$CALLS.ready" ;;
+  'cargo nextest --version') exec cargo-nextest "$@" ;;
+  'cargo-nextest nextest --version') echo 'cargo-nextest 0.9.0' ;;
   'cargo test '*|'cargo nextest '*)
     # A running state DB is deliberately insufficient in this fixture.
     [[ -f $CALLS.ready ]] || { echo 'FAIL: cargo before full-stack readiness'; exit 46; }
@@ -303,8 +305,10 @@ assert_output 'bin/ci: 3 build jobs'
 fixture
 (cd "$work/repo" && PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
   bash bin/test --test smoke -- --nocapture 'filter with spaces')
+called 'cargo nextest --version'
+not_called 'cargo nextest run'
 called 'cargo test --all-features --test smoke -- --nocapture filter with spaces'
-# With cargo-nextest installed bin/test runs it instead, args intact.
+# When cargo-nextest answers the version probe, bin/test runs it, args intact.
 rm "$work/calls.ready"
 ln -s stub "$work/tools/cargo-nextest"
 mkdir -p "$work/cgroup/job"
@@ -318,6 +322,7 @@ chmod +x "$work/tools/nproc"
 (cd "$work/repo" && env -u NEXTEST_TEST_THREADS PATH="$work/tools" CALLS="$work/calls" EXPECT_FILTER='filter with spaces' \
   CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo" \
   bash bin/test --test smoke -- --nocapture 'filter with spaces') > "$work/output" 2>&1
+called 'cargo-nextest nextest --version'
 called 'cargo nextest run --all-features --test smoke -- --nocapture filter with spaces'
 # The plan is printed at startup, from the same capped budget that sizes it.
 assert_output 'Planned test threads: 2'

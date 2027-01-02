@@ -5,7 +5,8 @@
 #   bin/test --verbose …   stream the whole output; without it the terminal gets
 #                     the first failure and a verdict line, the log the rest
 #                     (bin/lib/report.sh)
-# Runs cargo-nextest when installed (.config/nextest.toml), else `cargo test`.
+# Uses nextest (.config/nextest.toml) if `cargo nextest --version` succeeds,
+# else `cargo test`.
 # Queued behind other heavy runs on this checkout (bin/lib/queue.sh;
 # DBMCP_NO_QUEUE=1 opts out).
 # Pass-through args go to the runner (e.g. bin/test --test smoke -- --nocapture);
@@ -56,8 +57,18 @@ cargo_test_args() {
   fi
 }
 
+# Probe only at first use and keep build and run on the same runner.
+nextest_status=
+nextest_available() {
+  if [[ -z $nextest_status ]]; then
+    nextest_status=0
+    cargo nextest --version >/dev/null 2>&1 || nextest_status=$?
+  fi
+  [[ $nextest_status == 0 ]]
+}
+
 run_tests() {
-  if command -v cargo-nextest >/dev/null 2>&1; then
+  if nextest_available; then
     # The width is .config/nextest.toml's `test-threads`, whatever the core
     # count: it is CI's, and a race that needs it would never show at a narrower
     # one. Only memory narrows it (bin/lib/resources.sh, cgroup-aware), a GiB a
@@ -95,7 +106,7 @@ run_tests() {
 # is. nextest refuses its runner options there, so only those that choose what
 # is built pass; one left out costs a rebuild in the run, never a wrong result.
 build_tests() {
-  if ! command -v cargo-nextest >/dev/null 2>&1; then
+  if ! nextest_available; then
     cargo_test_args "$@"
     report_run cargo test --no-run "${test_args[@]}"
     return

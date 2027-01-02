@@ -29,7 +29,13 @@ printf 'MemTotal: 16777216 kB\n' > "$work/meminfo"
 cat > "$work/tools/cargo" <<'STUB'
 #!/usr/bin/env bash
 printf '%s %s\n' "${0##*/}" "$*" >> "$CALLS"
+if [[ $* == 'nextest --version' ]]; then
+  exec cargo-nextest "$@"
+fi
 [[ $1 != nextest ]] || printf '%s\n' "${NEXTEST_TEST_THREADS-unset}" >> "$CALLS.threads"
+if [[ $1 == test && ${!#} == no_such_test ]]; then
+  echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s'
+fi
 STUB
 chmod +x "$work/tools/cargo"
 
@@ -38,26 +44,49 @@ unit() {
   (cd "$work/repo" && env -i PATH="$work/tools" CALLS="$work/calls" CGROUP_PROC="$work/cgroup-proc" CGROUP_MOUNTINFO="$work/mountinfo" MEMINFO_PROC="$work/meminfo" bash bin/test --unit "$@") > "$work/output" 2>&1
 }
 
+probe='cargo nextest --version'
+
+# An executable shim can be on PATH but fail when Cargo invokes it.
+cat > "$work/tools/broken-nextest" <<'STUB'
+#!/usr/bin/env bash
+echo 'broken nextest shim' >&2
+exit 1
+STUB
+chmod +x "$work/tools/broken-nextest"
+ln -s broken-nextest "$work/tools/cargo-nextest"
+unit a:: b:: || fail 'bin/test --unit failed with a broken nextest shim'
+[[ $(<"$work/calls") == "$probe"$'\ncargo test --lib --bins --test it_offline --all-features -- a:: b::' ]] \
+  || fail "broken nextest shim did not take the Cargo fallback: $(<"$work/calls")"
+! grep -qF 'broken nextest shim' "$work/output" || fail 'the version probe was not quiet'
+rm "$work/tools/cargo-nextest"
+
 # No docker stub exists: reaching cargo proves Docker is never probed.
 unit -- --nocapture || fail 'bin/test --unit failed without Docker'
-[[ $(<"$work/calls") == 'cargo test --lib --bins --test it_offline --all-features -- --nocapture' ]] \
+[[ $(<"$work/calls") == "$probe"$'\ncargo test --lib --bins --test it_offline --all-features -- --nocapture' ]] \
   || fail "unexpected cargo test call: $(<"$work/calls")"
 
 unit a:: || fail 'one filter failed'
-[[ $(<"$work/calls") == 'cargo test --lib --bins --test it_offline --all-features a::' ]] \
+[[ $(<"$work/calls") == "$probe"$'\ncargo test --lib --bins --test it_offline --all-features a::' ]] \
   || fail "one filter moved: $(<"$work/calls")"
 
 unit a:: b:: || fail 'two filters failed'
-[[ $(<"$work/calls") == 'cargo test --lib --bins --test it_offline --all-features -- a:: b::' ]] \
+[[ $(<"$work/calls") == "$probe"$'\ncargo test --lib --bins --test it_offline --all-features -- a:: b::' ]] \
   || fail "two filters not behind --: $(<"$work/calls")"
 
 unit --features x a:: -j 2 b:: -- --nocapture || fail 'filters with options failed'
-[[ $(<"$work/calls") == 'cargo test --lib --bins --test it_offline --all-features --features x -j 2 -- a:: b:: --nocapture' ]] \
+[[ $(<"$work/calls") == "$probe"$'\ncargo test --lib --bins --test it_offline --all-features --features x -j 2 -- a:: b:: --nocapture' ]] \
   || fail "option values read as filters: $(<"$work/calls")"
 
-ln -s cargo "$work/tools/cargo-nextest"
+cat > "$work/tools/runnable-nextest" <<'STUB'
+#!/usr/bin/env bash
+[[ $* == 'nextest --version' ]] || exit 1
+echo 'cargo-nextest 0.9.0'
+STUB
+chmod +x "$work/tools/runnable-nextest"
+ln -s runnable-nextest "$work/tools/cargo-nextest"
+rm -f "$work/calls.threads"
 unit || fail 'bin/test --unit failed with nextest'
-[[ $(<"$work/calls") == 'cargo nextest run --lib --bins --test it_offline --all-features' ]] \
+[[ $(<"$work/calls") == "$probe"$'\ncargo nextest run --lib --bins --test it_offline --all-features' ]] \
   || fail "unexpected nextest call: $(<"$work/calls")"
 [[ $(<"$work/calls.threads") == 2 ]] \
   || fail "nextest ran without a planned width: $(<"$work/calls.threads")"
@@ -77,7 +106,7 @@ unit || fail 'bin/test --unit failed with less memory'
 [[ $(<"$work/calls.threads") == $((configured - 1)) ]] || fail "memory did not narrow the width: $(<"$work/calls.threads")"
 
 unit a:: b:: || fail 'two filters failed with nextest'
-[[ $(<"$work/calls") == 'cargo nextest run --lib --bins --test it_offline --all-features a:: b::' ]] \
+[[ $(<"$work/calls") == "$probe"$'\ncargo nextest run --lib --bins --test it_offline --all-features a:: b::' ]] \
   || fail "nextest filters rewritten: $(<"$work/calls")"
 
 rm "$work/calls.threads" "$work/meminfo"
@@ -87,12 +116,9 @@ unit || fail 'missing resource probe must not prevent nextest'
 # A filter that matches nothing tested nothing. nextest exits 4; so must the
 # `cargo test` fallback, which passes.
 rm "$work/tools/cargo-nextest"
-cp "$work/tools/cargo" "$work/cargo.keep"
-printf '#!/usr/bin/env bash\necho "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s"\n' > "$work/tools/cargo"
 rc=0; unit no_such_test || rc=$?
 [[ $rc == 4 && $(tail -1 "$work/output") == 'bin/test --unit: FAILED (exit 4) in '*': no test matched '* ]] || fail "nothing matched, rc=$rc"
-cp "$work/cargo.keep" "$work/tools/cargo"
-ln -s cargo "$work/tools/cargo-nextest"
+ln -s runnable-nextest "$work/tools/cargo-nextest"
 
 # In a snapshot slot the test build comes first and names only what is built, so
 # the dev-database lock is held for the run alone; in the shared checkout
@@ -115,20 +141,27 @@ db() {
 # nor for an edit of that file.
 slot=(DBMCP_SNAPSHOT_SLOT=me DBMCP_COMPOSE_FILE=/checkout/docker-compose.dev.yml)
 db --test it_db a:: b:: --no-fail-fast -- --nocapture || fail "bin/test in a slot failed: $(<"$work/output")"
-[[ $(grep -vE '^docker (info|compose -f /checkout/docker-compose.dev.yml version)' "$work/calls") == "cargo nextest run --no-run --all-features --test it_db
+[[ $(grep -vE '^docker (info|compose -f /checkout/docker-compose.dev.yml version)' "$work/calls") == "$probe
+cargo nextest run --no-run --all-features --test it_db
 docker compose -f /checkout/docker-compose.dev.yml up -d --wait --no-recreate
 cargo nextest run --all-features --test it_db a:: b:: --no-fail-fast -- --nocapture" ]] || fail "slot calls: $(<"$work/calls")"
 # Whatever changes the build is in both, or the second compiles under the lock.
 selectors='--target t --config c=1 --target-dir d -p db-mcp-gateway'
 # shellcheck disable=SC2086
 db --test it_db a:: $selectors --retries 2 || fail 'bin/test with build selectors failed'
-[[ $(grep '^cargo' "$work/calls") == "cargo nextest run --no-run --all-features --test it_db $selectors
+[[ $(grep '^cargo' "$work/calls") == "$probe
+cargo nextest run --no-run --all-features --test it_db $selectors
 cargo nextest run --all-features --test it_db a:: $selectors --retries 2" ]] || fail "build selectors: $(<"$work/calls")"
 rm "$work/tools/cargo-nextest"
-db --test it_db a:: b:: --profile p || fail 'bin/test in a slot without nextest failed'
-[[ $(grep '^cargo' "$work/calls") == 'cargo test --no-run --all-features --test it_db --profile p -- a:: b::
-cargo test --all-features --test it_db --profile p -- a:: b::' ]] || fail "cargo test build: $(<"$work/calls")"
-ln -s cargo "$work/tools/cargo-nextest"
+for runner in absent broken; do
+  if [[ $runner == broken ]]; then ln -s broken-nextest "$work/tools/cargo-nextest"; fi
+  db --test it_db a:: b:: --profile p || fail "bin/test in a slot with $runner nextest failed"
+  [[ $(grep '^cargo' "$work/calls") == "$probe
+cargo test --no-run --all-features --test it_db --profile p -- a:: b::
+cargo test --all-features --test it_db --profile p -- a:: b::" ]] || fail "slot calls with $runner nextest: $(<"$work/calls")"
+done
+rm "$work/tools/cargo-nextest"
+ln -s runnable-nextest "$work/tools/cargo-nextest"
 slot=(A=b)
 db --test it_db a:: || fail 'bin/test failed'
 ! grep -q -- --no-run "$work/calls" || fail 'the shared checkout builds twice'
