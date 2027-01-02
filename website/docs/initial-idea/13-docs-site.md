@@ -70,6 +70,11 @@ Docusaurus does not perform mdBook-style recursive copies of the source docs
 directory. Only `sidebars.ts`-referenced markdown gets rendered, and only
 files under `website/static/` get copied verbatim.
 
+The README's pictures are in `website/static/img/readme/`: the landing's hero
+and receipts, each in both themes and at phone width, and its three limit
+icons, one file each for every theme and width. When one of those changes on
+the landing, its picture is taken again in the same PR.
+
 ## Guardrails
 
 `.github/workflows/pages.yml` enforces the contract in a post-build step inside
