@@ -15,7 +15,7 @@ fixture() {
   rm -rf "${work:?}/repo" "${work:?}/tools" "${work:?}/home"
   mkdir -p "$work/repo/bin/lib" "$work/tools" "$work/home/.cargo/bin"
   cp bin/setup "$work/repo/bin/"
-  for tool in bash dirname mkdir tail sed grep mktemp mv stat chmod cut cat rm python3; do
+  for tool in bash dirname mkdir tail sed grep mktemp mv stat chmod cut cat rm ln python3; do
     ln -s "$(command -v "$tool")" "$work/tools/$tool"
   done
   cp bin/lib/port.sh "$work/repo/bin/lib/port.sh"
@@ -38,6 +38,9 @@ if [[ $name == docker ]]; then
   printf 'TARGET_DB_PORT=%s\n' "${TARGET_DB_PORT-}" >> "$CALLS"
   printf 'COMPOSE_ENV_PORT=%s\n' "$(grep '^TARGET_DB_PORT=' .env 2>/dev/null | cut -d= -f2 || true)" >> "$CALLS"
 fi
+install_nextest_fixture() {
+  [[ ${NO_RUNNER_AFTER_INSTALL:-0} == 1 ]] || ln -s "${CALLS%/*}/tools/stub" "$1/cargo-nextest"
+}
 case "$name $*" in
   'docker compose '*' ps --status running --services') [[ -z ${PUBLISHED_PORT:-} ]] || echo target-db ;;
   'docker compose '*' port target-db 5432') echo "0.0.0.0:$PUBLISHED_PORT" ;;
@@ -45,8 +48,14 @@ case "$name $*" in
   'docker version --format {{.Server.Version}}') echo "${ENGINE_VERSION-29.1.0}" ;;
   'uname -s') echo Linux ;;
   'uname -m') echo x86_64 ;;
+  'cargo nextest --version') exec cargo-nextest --version ;;
+  'cargo-nextest --version') echo 'cargo-nextest 0.9.151' ;;
+  'cargo binstall --no-confirm --locked cargo-nextest@0.9.151')
+    install_nextest_fixture "${CARGO_HOME:-$HOME/.cargo}/bin" || exit 1 ;;
   'curl '*) echo 'tarball-bytes' ;;
-  'tar '*) cat > /dev/null ;;
+  'tar -xzf - -C '*)
+    cat > /dev/null
+    install_nextest_fixture "$4" || exit 1 ;;
 esac
 if [[ "$name $*" == "${FAIL_AT:-}" ]]; then
   echo 'simulated failure detail'
@@ -82,6 +91,12 @@ port_fixture() {
 called() { grep -qxF -- "$1" "$work/calls" || { cat "$work/calls" >&2; fail "missing call: $1"; }; }
 not_called() { ! grep -qF -- "$1" "$work/calls" || fail "unexpected call: $1"; }
 
+broken_nextest_shim() {
+  printf '#!/usr/bin/env bash\necho "mise ERROR No version is set for shim: cargo-nextest" >&2\nexit 1\n' \
+    > "$work/tools/cargo-nextest"
+  chmod +x "$work/tools/cargo-nextest"
+}
+
 # The compose stub records TARGET_DB_PORT as it sees it, immediately after
 # the docker compose call line. Read the value paired with that call only.
 compose_port() {
@@ -114,12 +129,54 @@ called 'cargo binstall --no-confirm --locked cargo-nextest@0.9.151'
 called 'cargo binstall --no-confirm --locked cargo-audit@0.23.0'
 not_called 'curl'
 
+# A discoverable shim is not necessarily runnable. Recover via the pinned
+# installer even with a custom Cargo home whose bin directory is not on PATH.
+fixture
+broken_nextest_shim
+env=(CARGO_HOME="$work/home/custom-cargo")
+setup || fail "setup did not repair the nextest shim: $(<"$work/output")"
+env=()
+called 'curl -fsSL https://get.nexte.st/0.9.151/linux'
+called 'cargo-nextest --version'
+[[ -x $work/home/custom-cargo/bin/cargo-nextest ]] || fail 'runner not installed in CARGO_HOME'
+called 'cargo fetch --locked'
+
+# An installer returning success is not enough if Cargo still hits the shim.
+fixture
+broken_nextest_shim
+env=(NO_RUNNER_AFTER_INSTALL=1)
+if setup; then fail 'setup accepted an unusable nextest after install'; fi
+env=()
+called 'curl -fsSL https://get.nexte.st/0.9.151/linux'
+grep -qF 'Cargo cannot run nextest after installation' "$work/output" || fail 'nextest dispatch failure not named'
+not_called 'cargo fetch'
+not_called 'docker compose -f docker-compose.dev.yml up'
+
+# A file at the Cargo bin path makes mkdir fail even when run as root.
+fixture
+broken_nextest_shim
+ln -s stub "$work/tools/cargo-binstall"
+mkdir "$work/home/custom-cargo"
+: > "$work/home/custom-cargo/bin"
+env=(CARGO_HOME="$work/home/custom-cargo")
+if setup; then fail 'setup accepted a blocked Cargo bin directory'; fi
+env=()
+grep -qF 'setup: cargo-nextest install failed.' "$work/output" || fail 'nextest installation failure not named'
+not_called 'cargo binstall'
+not_called 'curl'
+not_called 'tar -xzf'
+not_called 'cargo install'
+not_called 'cargo fetch'
+not_called 'docker compose -f docker-compose.dev.yml up'
+
 # Already installed: nothing reinstalled. --hooks sets core.hooksPath.
 fixture
 ln -s stub "$work/tools/cargo-nextest"
 ln -s stub "$work/tools/cargo-audit"
 setup --hooks || fail 'setup --hooks failed'
+called 'cargo-nextest --version'
 not_called 'install'
+not_called 'curl'
 called 'git config core.hooksPath .githooks'
 
 # Non-Debian and a tool missing: named, nothing installed.

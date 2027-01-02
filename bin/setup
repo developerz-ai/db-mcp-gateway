@@ -6,7 +6,8 @@
 # values — never paste it publicly). On failure the last lines are shown.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.cargo/bin:$PATH"
+cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+export PATH="${CARGO_HOME:+$cargo_bin:}$HOME/.cargo/bin:$PATH"
 
 NEXTEST_VERSION=0.9.151     # same as CI's test job
 CARGO_AUDIT_VERSION=0.23.0  # same as CI's audit job
@@ -95,11 +96,12 @@ nextest_platform() {
 
 install_nextest() {
   local platform
+  mkdir -p "$cargo_bin" || return 1
   if command -v cargo-binstall >/dev/null 2>&1; then
     cargo binstall --no-confirm --locked "cargo-nextest@${NEXTEST_VERSION}" && return 0
   fi
   if platform=$(nextest_platform); then
-    curl -fsSL "https://get.nexte.st/${NEXTEST_VERSION}/${platform}" | tar -xzf - -C "${CARGO_HOME:-$HOME/.cargo}/bin" && return 0
+    curl -fsSL "https://get.nexte.st/${NEXTEST_VERSION}/${platform}" | tar -xzf - -C "$cargo_bin" && return 0
   fi
   cargo install --locked "cargo-nextest@${NEXTEST_VERSION}"
 }
@@ -130,9 +132,13 @@ install_cargo_audit() {
   cargo install --locked "cargo-audit@${CARGO_AUDIT_VERSION}"
 }
 
-if ! command -v cargo-nextest >/dev/null 2>&1; then
+# A shim can be on PATH without a runnable nextest behind it. Probe the
+# same Cargo dispatch that bin/test uses, not the shim's presence.
+if ! cargo nextest --version >> "$log" 2>&1; then
   echo "→ installing cargo-nextest ${NEXTEST_VERSION} (test runner)"
   step 'cargo-nextest install failed. Check network access, then retry.' install_nextest
+  step 'Cargo cannot run nextest after installation. Check CARGO_HOME and PATH for a broken cargo-nextest shim, then retry.' \
+    cargo nextest --version
 fi
 if ! command -v cargo-audit >/dev/null 2>&1; then
   echo "→ installing cargo-audit ${CARGO_AUDIT_VERSION} (advisory check)"
