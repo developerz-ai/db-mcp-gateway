@@ -4,7 +4,7 @@ The gateway never creates, widens or owns a database role (MUST #3); you provisi
 
 Store each password in your secret manager and reference it as `${ENV:…}` or `${FILE:…}` in `databases[].password`.
 
-`db-mcp-gateway roles --config config.yml` prints these statements filled in from your config (print only), and `db-mcp-gateway doctor --config config.yml` connects as each configured Postgres role and reports superuser attributes, write privileges on a read role and tables it cannot read — see the [operator CLI](cli.md). Neither grants anything.
+`db-mcp-gateway roles --config config.yml` prints these statements filled in from your config. `db-mcp-gateway doctor --config config.yml` connects as each configured Postgres role and reports superuser attributes, write privileges on the read role, and tables it cannot read in the selected schemas. It also reports tables across user schemas that the read role effectively owns with row-level security enabled but not forced. To restore RLS for the read role, transfer ownership to a role whose privileges it does not inherit, or use `ALTER TABLE ... FORCE ROW LEVEL SECURITY`. See the [operator CLI](cli.md). Neither command changes grants.
 
 ## PostgreSQL
 

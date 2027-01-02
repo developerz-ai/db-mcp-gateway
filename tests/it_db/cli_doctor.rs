@@ -168,6 +168,110 @@ async fn doctor_reports_a_column_only_write_grant() {
 }
 
 #[tokio::test]
+#[serial_test::serial(world)]
+async fn doctor_reports_rls_enabled_relations_the_read_role_owns() {
+    let suffix = Uuid::new_v4().simple();
+    let schema = format!("dbmcp_doctor_rls_{suffix}");
+    let read_role = format!("doctor_read_{suffix}");
+    let noinherit = format!("doctor_noinherit_{suffix}");
+    let group = format!("doctor_owner_{suffix}");
+    let mut owner = owner().await;
+    for statement in [
+        format!("CREATE ROLE {read_role} LOGIN INHERIT PASSWORD '{ROLE_PASSWORD}'"),
+        format!("CREATE ROLE {noinherit} LOGIN NOINHERIT PASSWORD '{ROLE_PASSWORD}'"),
+        format!("CREATE ROLE {group} NOLOGIN"),
+        // On PG16 the role's INHERIT attribute sets the default for new grants.
+        format!("GRANT {group} TO {read_role}, {noinherit}"),
+        format!("GRANT CONNECT ON DATABASE {TARGET_DB} TO {read_role}, {noinherit}"),
+        format!("CREATE SCHEMA {schema}"),
+        format!("GRANT USAGE ON SCHEMA {schema} TO {read_role}, {noinherit}"),
+    ] {
+        owner.execute(sqlx::AssertSqlSafe(statement)).await.unwrap();
+    }
+    for (table, role) in [
+        ("direct", read_role.as_str()),
+        ("inherited", group.as_str()),
+        ("forced", read_role.as_str()),
+        ("disabled", read_role.as_str()),
+        ("unrelated", TARGET_USER),
+    ] {
+        let name = format!("{schema}.{table}");
+        for statement in [
+            format!("CREATE TABLE {name} (id int)"),
+            format!("ALTER TABLE {name} OWNER TO {role}"),
+            format!("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON {name} FROM {role}"),
+        ] {
+            owner.execute(sqlx::AssertSqlSafe(statement)).await.unwrap();
+        }
+        if table != "disabled" {
+            owner
+                .execute(sqlx::AssertSqlSafe(format!(
+                    "ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"
+                )))
+                .await
+                .unwrap();
+        }
+    }
+    owner
+        .execute(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {schema}.forced FORCE ROW LEVEL SECURITY"
+        )))
+        .await
+        .unwrap();
+
+    // Ownership findings are database-wide, not filtered by --schema.
+    let (code, out) = doctor(&config(&read_role, ROLE_PASSWORD), "public").await;
+    let noinherit_config = config(&noinherit, ROLE_PASSWORD);
+    let (_, noinherit_out) = doctor(&noinherit_config, "public").await;
+    owner
+        .execute(sqlx::AssertSqlSafe(format!(
+            "ALTER ROLE {noinherit} BYPASSRLS"
+        )))
+        .await
+        .unwrap();
+    let (bypass_code, bypass_out) = doctor(&noinherit_config, "public").await;
+
+    for statement in [
+        format!("DROP SCHEMA {schema} CASCADE"),
+        format!("REVOKE CONNECT ON DATABASE {TARGET_DB} FROM {read_role}, {noinherit}"),
+        format!("DROP ROLE {read_role}, {noinherit}, {group}"),
+    ] {
+        owner.execute(sqlx::AssertSqlSafe(statement)).await.unwrap();
+    }
+
+    let prefix = "finding: read role effectively owns";
+    assert_eq!(code, Some(1), "{out}");
+    let finding = out
+        .lines()
+        .find(|line| line.trim_start().starts_with(prefix))
+        .unwrap_or_else(|| panic!("missing ownership finding: {out}"));
+    for table in ["direct", "inherited"] {
+        let name = format!("{schema}.{table}");
+        assert!(finding.contains(&name), "{out}");
+        assert!(
+            !out.lines().any(|line| line
+                .trim_start()
+                .starts_with("finding: read role can write: ")
+                && line.contains(&name)),
+            "{out}"
+        );
+    }
+    for table in ["forced", "disabled", "unrelated"] {
+        assert!(!finding.contains(&format!("{schema}.{table}")), "{out}");
+    }
+    assert!(finding.contains("transfer ownership"), "{out}");
+    assert!(finding.contains("FORCE ROW LEVEL SECURITY"), "{out}");
+    assert!(noinherit_out.contains("0 error(s)"), "{noinherit_out}");
+    assert!(!noinherit_out.contains(prefix), "{noinherit_out}");
+    assert_eq!(bypass_code, Some(1), "{bypass_out}");
+    assert!(
+        bypass_out.contains("finding: role has rolbypassrls"),
+        "{bypass_out}"
+    );
+    assert!(!bypass_out.contains(prefix), "{bypass_out}");
+}
+
+#[tokio::test]
 #[serial_test::parallel(world)]
 async fn doctor_names_the_site_of_an_unresolved_secret() {
     let config = config(ROLE, "${ENV:DOCTOR_UNSET_PASSWORD}");
