@@ -185,7 +185,8 @@ Connects to each configured Postgres database (its `connect_name`, when set) as 
 
 - the role is a superuser or holds `BYPASSRLS` / `CREATEROLE` / `CREATEDB` (both tiers);
 - the read role can `INSERT` / `UPDATE` / `DELETE` / `TRUNCATE` any relation (a column-level `INSERT` / `UPDATE` grant counts), or `CREATE` in the database or a schema;
-- the read role has no `USAGE` on an in-scope schema or cannot `SELECT` an in-scope relation (`--schema`, default `public`).
+- the read role has no `USAGE` on an in-scope schema or cannot `SELECT` an in-scope relation (`--schema`, default `public`);
+- the read role owns a table with row-level security (RLS) enabled but not forced, either directly or through privileges it already inherits in the session. Membership that requires `SET ROLE` does not count. Doctor checks user schemas across the database regardless of `--schema` and reports up to 20 schema-qualified table names, even if write privileges were revoked. This finding is separate from `BYPASSRLS`. PostgreSQL skips RLS for the owner: transfer ownership to a role whose privileges the read role does not inherit, or use `ALTER TABLE ... FORCE ROW LEVEL SECURITY`.
 
 It notes a read role without `default_transaction_read_only = on`, and prints the target's `max_connections` beside this config's per-replica budget for the server. Exit `0` with no findings, `1` with any, `3` when a database cannot be reached. Doctor runs catalog queries only, in a `READ ONLY` transaction it rolls back, as unnamed statements, so it also works through a transaction-mode pooler; it never grants or revokes anything — the fix is yours, e.g. from `roles`. Mongo and Redis targets are skipped.
 

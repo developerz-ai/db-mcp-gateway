@@ -14,6 +14,9 @@ pub struct Privileges {
     pub create_schemas: Vec<String>,
     /// Relations the role may INSERT/UPDATE/DELETE/TRUNCATE (first 20).
     pub writable: Vec<String>,
+    /// User-schema tables with RLS enabled but not forced, owned directly
+    /// or through privileges already inherited in this session (first 20).
+    pub owned_rls: Vec<String>,
     /// In-scope schemas the role has no `USAGE` on.
     pub schemas_without_usage: Vec<String>,
     /// In-scope relations the role cannot `SELECT` (first 50).
@@ -26,10 +29,10 @@ pub struct Privileges {
 macro_rules! user_schemas {
     () => {
         "n.nspname NOT IN ('pg_catalog', 'information_schema') \
-         AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%'"
+         AND n.nspname NOT LIKE 'pg!_toast%' ESCAPE '!' \
+         AND n.nspname NOT LIKE 'pg!_temp!_%' ESCAPE '!'"
     };
 }
-
 pub async fn privileges(
     conn: &mut PgConnection,
     schemas: &[String],
@@ -84,8 +87,25 @@ pub async fn privileges(
             user_schemas!(),
             // A column-level grant writes too; `has_table_privilege` ignores it.
             " AND (has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE') \
-             OR has_any_column_privilege(c.oid, 'INSERT, UPDATE')) \
-             ORDER BY 1 LIMIT 20"
+             OR has_any_column_privilege(c.oid, 'INSERT, UPDATE'))",
+            " ORDER BY 1 LIMIT 20"
+        ),
+        None,
+    )
+    .await?;
+    let owned_rls = names(
+        &mut tx,
+        concat!(
+            "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             CROSS JOIN (SELECT oid, rolsuper FROM pg_roles WHERE rolname = current_user) me \
+             WHERE c.relkind IN ('r', 'p') AND ",
+            user_schemas!(),
+            // USAGE means inherited now, not merely eligible for SET ROLE.
+            // Superusers have USAGE on every role and bypass RLS separately.
+            " AND c.relrowsecurity AND NOT c.relforcerowsecurity \
+             AND (c.relowner = me.oid OR (NOT me.rolsuper AND pg_has_role(c.relowner, 'USAGE')))",
+            " ORDER BY 1 LIMIT 20"
         ),
         None,
     )
@@ -120,6 +140,7 @@ pub async fn privileges(
         can_create_in_database,
         create_schemas,
         writable,
+        owned_rls,
         schemas_without_usage,
         unreadable,
         max_connections,

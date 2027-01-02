@@ -1,8 +1,9 @@
 //! `doctor`: connect to each configured Postgres database as its configured
 //! role(s) and report what the role can do that it should not — superuser
-//! attributes, write or CREATE privileges on the read role, in-scope tables it
-//! cannot read — plus the target's `max_connections` against this config's
-//! connection budget. Catalog reads only, in a rolled-back `READ ONLY`
+//! attributes, write or CREATE privileges on the read role, ownership that
+//! bypasses RLS, and in-scope tables the read role cannot read. It also compares
+//! the target's `max_connections` against this config's connection budget.
+//! Catalog reads only, in a rolled-back `READ ONLY`
 //! transaction; it never grants or revokes anything (MUST #3) — the fix is
 //! the operator's, e.g. from `db-mcp-gateway roles`.
 
@@ -221,6 +222,19 @@ fn read_role_findings(p: &Privileges) -> Vec<String> {
     let mut findings = Vec::new();
     if !p.writable.is_empty() {
         findings.push(format!("read role can write: {}", p.writable.join(", ")));
+    }
+    if !p.owned_rls.is_empty() {
+        let names = p
+            .owned_rls
+            .iter()
+            .map(|name| shown(name))
+            .collect::<Vec<_>>();
+        findings.push(format!(
+            "read role effectively owns table(s) with row-level security enabled but not forced: {}. \
+             PostgreSQL skips RLS for the owner; transfer ownership to a role whose privileges \
+             the read role does not inherit, or use ALTER TABLE ... FORCE ROW LEVEL SECURITY",
+            names.join(", ")
+        ));
     }
     if p.can_create_in_database {
         findings.push("read role may CREATE schemas in the database".to_string());

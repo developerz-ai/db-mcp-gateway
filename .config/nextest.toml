@@ -50,6 +50,7 @@ k8s = { max-threads = 1 }
 filter = """
 binary(it_global) | (binary(it_db) & (
     test(=cli_doctor::doctor_reports_a_column_only_write_grant)
+  | test(=cli_doctor::doctor_reports_rls_enabled_relations_the_read_role_owns)
   | test(=exec_run_query::read_access_cannot_write_on_a_write_capable_role)
   | test(=pg_error_redaction_real_db::a_cancel_refused_at_login_carries_no_server_text)
   | test(=write_fence_e2e::a_lost_hold_fails_its_confirm)
