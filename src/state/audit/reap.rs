@@ -100,11 +100,10 @@ pub async fn reap_abandoned_batch(
                   'no completion recorded before the gateway stopped (access: ' || i.access || ')', \
                   i.occurred_at, i.upstream_actor, i.upstream_run_id, \
                   i.sql, i.sql_truncated, i.reason, i.params, \
-                  coalesce(f.authorization_grants, i.authorization_grants), \
-                  coalesce(f.permissions_version, i.permissions_version) \
+                  json_agg(json_build_object('step', step, 'authorization_grants', authorization_grants, 'permissions_version', permissions_version)) AS fence_decisions, \
+                  /* f removed: fence decisions aggregated below */ \
            FROM audit_call_intents i \
-           LEFT JOIN LATERAL (SELECT authorization_grants, permissions_version \
-             FROM audit_fence_decisions WHERE request_id = i.request_id ORDER BY step DESC LIMIT 1) f ON true \
+           LEFT JOIN LATERAL (SELECT json_agg(json_build_object('step', step, 'authorization_grants', authorization_grants, 'permissions_version', permissions_version) ORDER BY step) FROM audit_fence_decisions WHERE request_id = i.request_id) f ON true \
            WHERE i.request_id = ANY (ARRAY(SELECT request_id FROM orphaned)) \
            RETURNING id, request_id, user_sub, user_email, tool, server_name, \
                      database_name, db_type, error_message, upstream_actor, \
