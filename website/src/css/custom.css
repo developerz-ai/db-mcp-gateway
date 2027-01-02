@@ -6,11 +6,11 @@
  *   1. Primary brand color for links, sidebar-active, buttons: emerald-500 on
  *      dark, emerald-700 on light, where emerald-500 is too pale to read
  *      (2.5:1 on white; WCAG AA asks for 4.5:1).
- *   2. Font family (Inter + JetBrains Mono) so docs pages match the landing.
+ *   2. Font family (Inter + JetBrains Mono).
  *   3. GitHub navbar icon (replaces the "GitHub" text label with the mark).
  *
- * Everything else — hero, feature cards, dark-mode surfaces — inherits from
- * Docusaurus's default theme.
+ * Everything else — dark-mode surfaces included — inherits from Docusaurus's
+ * default theme. The landing page is styled in src/components/landing/.
  */
 
 :root {
